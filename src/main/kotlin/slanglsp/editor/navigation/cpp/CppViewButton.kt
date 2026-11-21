@@ -1,72 +1,42 @@
 package slanglsp.editor.navigation.cpp
 
-import com.intellij.ide.DataManager
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.ui.popup.JBPopup
-import com.intellij.openapi.ui.popup.JBPopupFactory
-import com.intellij.openapi.ui.popup.JBPopupListener
-import com.intellij.openapi.ui.popup.LightweightWindowEvent
-import com.intellij.openapi.util.Key
 import com.intellij.psi.PsiElement
-import com.intellij.ui.awt.RelativePoint
-import com.intellij.usages.UsageView
+import com.intellij.ui.components.ActionLink
 import com.intellij.util.ui.JBUI
-import java.awt.Point
-import java.awt.event.ComponentAdapter
-import java.awt.event.ComponentEvent
+import java.awt.BorderLayout
+import java.awt.Component
+import java.awt.Container
+import java.awt.Dimension
+import javax.swing.BorderFactory
 import javax.swing.JButton
-import javax.swing.SwingUtilities
-import javax.swing.Timer
+import javax.swing.JLabel
 import slanglsp.SlangBundle
 import slanglsp.editor.navigation.cpp.ReflectionMetadataLookup.Result.Unavailable
 
-/** Adds a companion to the stock Show Usages popup without modifying its toolbar. */
+/** Adds C++ View beside the native Show Usages title. */
 internal object CppViewButton {
-    private val pending = Key.create<Timer>("slang.cppView.pending")
-
-    fun watch(editor: Editor, target: PsiElement, anchor: RelativePoint) {
-        editor.getUserData(pending)?.stop()
-        editor.putUserData(pending, null)
+    fun prepare(editor: Editor, target: PsiElement): ((JBPopup) -> Unit)? {
         if (!supportsCppReflection() || !editor.contentComponent.isShowing) {
-            return
+            return null
         }
 
-        val file = target.containingFile ?: return
+        val file = target.containingFile ?: return null
         val project = file.project
         val offset = target.textOffset
         if (file.virtualFile?.isInLocalFileSystem != true || structDeclarationAt(file, offset) == null) {
-            return
+            return null
         }
-
-        // JBPopup.show uses the normalized component, not the original editor component.
-        val owner = anchor.component
-        val factory = JBPopupFactory.getInstance()
-        val existing = factory.getChildPopups(owner).toSet()
+        val symbolName = target.text
         val stamp = editor.document.modificationStamp
-        val caretOffset = editor.caretModel.offset
-        val deadline = System.nanoTime() + 4_000_000_000L
 
-        // The stock popup is created asynchronously and may not show at all for a lone usage.
-        val watcher = Timer(50) { event ->
-            val timer = event.source as Timer
-            fun stop() {
-                timer.stop()
-                editor.putUserData(pending, null)
+        return attach@{ stock ->
+            if (!file.isValid) {
+                return@attach
             }
 
-            if (editor.isDisposed || project.isDisposed || !file.isValid || !editor.contentComponent.isShowing ||
-                editor.caretModel.offset != caretOffset ||
-                editor.document.modificationStamp != stamp || System.nanoTime() >= deadline) {
-                stop()
-                return@Timer
-            }
-
-            val stock = factory.getChildPopups(owner).firstOrNull { popup ->
-                popup !in existing && popup.isVisibleUsagePopup()
-            } ?: return@Timer
-
-            stop()
-            show(stock) { button ->
+            show(stock, symbolName) { button ->
                 if (editor.isDisposed || editor.document.modificationStamp != stamp) {
                     notify(project, Unavailable.STALE.message())
                     return@show
@@ -97,7 +67,7 @@ internal object CppViewButton {
                             }
                         },
                         showUsages = { location, current ->
-                            CppQuickUsages.replace(editor, stock, position, location, current)
+                            CppQuickUsages.show(editor, stock, position, location, current)
                         },
                         finished = {
                             if (!openingSetup) {
@@ -111,59 +81,62 @@ internal object CppViewButton {
                 }
             }
         }
-
-        editor.putUserData(pending, watcher)
-        watcher.start()
     }
 
-    private fun show(stock: JBPopup, activate: (JButton) -> Unit) {
-        val button = JButton(SlangBundle.message("cpp.usages.quick.view"))
+    private fun show(stock: JBPopup, symbolName: String, activate: (JButton) -> Unit) {
+        val symbolType = SlangBundle.message("symbol.description")
+        val titles = stock.content.labels().filter { it.isShowing && it.text.orEmpty().contains(symbolType, ignoreCase = true) }.toList()
+        val title = titles.firstOrNull { it.text.orEmpty().contains(symbolName) } ?: titles.firstOrNull() ?: return
+        val button = ActionLink(SlangBundle.message("cpp.usages.quick.view"))
+        button.font = title.font
         button.isFocusable = false
+        button.autoHideOnDisable = false
         button.addActionListener { activate(button) }
-        val companion = JBPopupFactory.getInstance().createComponentPopupBuilder(button, null)
-            .setRequestFocus(false)
-            .setFocusable(false)
-            .setCancelOnClickOutside(false)
-            .setCancelOnOtherWindowOpen(false)
-            .setCancelOnWindowDeactivation(false)
-            .setBelongsToGlobalPopupStack(false)
-            .createPopup()
+        placeNextToTitle(title, button)
 
-        val content = stock.content
-        fun position(): RelativePoint {
-            val size = button.preferredSize
-            val gap = JBUI.scale(6)
-            return RelativePoint(content, Point((content.width - size.width).coerceAtLeast(0), -size.height - gap))
+        val titleSize = title.preferredSize
+        val width = (titleSize.width - title.width).coerceAtLeast(0)
+        val height = (titleSize.height - title.height).coerceAtLeast(0)
+        if (width > 0 || height > 0) {
+            val size = stock.size
+            stock.setSize(Dimension(size.width + width, size.height + height))
+            stock.moveToFitScreen()
         }
-
-        val window = SwingUtilities.getWindowAncestor(content)
-        val follow = object : ComponentAdapter() {
-            override fun componentMoved(event: ComponentEvent) = reposition()
-
-            override fun componentResized(event: ComponentEvent) = reposition()
-
-            private fun reposition() {
-                if (content.isShowing && companion.isVisible) {
-                    companion.setLocation(position().screenPoint)
-                }
-            }
-        }
-
-        stock.addListener(object : JBPopupListener {
-            override fun onClosed(event: LightweightWindowEvent) {
-                window?.removeComponentListener(follow)
-                content.removeComponentListener(follow)
-                if (!companion.isDisposed) {
-                    companion.cancel()
-                }
-            }
-        })
-        window?.addComponentListener(follow)
-        content.addComponentListener(follow)
-        companion.show(position())
+        title.revalidate()
+        title.repaint()
     }
 }
 
-internal fun JBPopup.isVisibleUsagePopup(): Boolean =
-    isVisible && content.isShowing &&
-        DataManager.getInstance().getDataContext(content).getData(UsageView.USAGE_VIEW_SETTINGS_KEY) != null
+private fun Component.labels(): Sequence<JLabel> = when (this) {
+    is JLabel -> sequenceOf(this)
+    is Container -> components.asSequence().flatMap { it.labels() }
+    else -> emptySequence()
+}
+
+/** Reserve room within the existing title cell without changing the IDE's header layout. */
+internal fun placeNextToTitle(title: JLabel, button: JButton) {
+    val gap = JBUI.scale(8)
+    val padding = title.insets
+    val link = button.preferredSize
+    val reserved = link.width + gap
+    val extraHeight = (link.height + padding.top + padding.bottom - title.preferredSize.height).coerceAtLeast(0)
+    title.border = BorderFactory.createCompoundBorder(
+        title.border, BorderFactory.createEmptyBorder(extraHeight / 2, 0, extraHeight - extraHeight / 2, reserved),
+    )
+    title.layout = object : BorderLayout() {
+        override fun layoutContainer(parent: Container) {
+            val textEnd = title.preferredSize.width - reserved - padding.right
+            val available = (parent.width - padding.left - padding.right).coerceAtLeast(0)
+            val width = minOf(link.width, available)
+            val height = minOf(link.height, parent.height)
+            val limit = parent.width - padding.right - width
+            if (limit < padding.left) {
+                button.setBounds(0, 0, 0, 0)
+            } else {
+                val x = (textEnd + gap).coerceIn(padding.left, limit)
+                button.setBounds(x, (parent.height - height) / 2, width, height)
+            }
+        }
+    }
+    title.add(button)
+}

@@ -76,8 +76,9 @@ In the Project tool window, Slang files show an entry-point stage suffix. Stages
 #### Find C++ Usages in CLion (experimental)
 
 Right-click a Slang **struct declaration** and choose **Find C++ Usages** to open CLion’s Find tool window.
-If Ctrl-click (Cmd-click on macOS) opens the stock **Show Usages** popup instead, click **C++ View** above it
-to see native C++ results in place, without switching editor tabs.
+If Ctrl-click (Cmd-click on macOS) opens the stock **Show Usages** popup instead, click **C++ View** beside its title
+to show native C++ usages at the popup without switching away from the Slang editor. CLion uses a background
+editor for the mapped C++ declaration.
 
 Both actions use only the [reflection metadata pack](docs/reflection-metadata-v1.md) for the selected CLion
 CMake target and configuration. They report missing, stale, and invalid or conflicting metadata separately.

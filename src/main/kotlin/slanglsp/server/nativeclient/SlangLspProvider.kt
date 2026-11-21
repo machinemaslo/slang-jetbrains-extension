@@ -103,7 +103,8 @@ private class SlangLspDescriptor(project: Project) : ProjectWideLspClientDescrip
         override fun serverStopped(shutdownNormally: Boolean) {
             if (!project.isDisposed) {
                 ServerSettings.invalidateAnalysis(project)
-                project.service<BuiltinFiles>().clear()
+                // The stop callback can arrive after plugin services are disposed, while the project is still open.
+                project.getServiceIfCreated(BuiltinFiles::class.java)?.clear()
             }
         }
     }
