@@ -1,10 +1,6 @@
 import groovy.json.JsonSlurper
-import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption.ATOMIC_MOVE
-import java.nio.file.StandardCopyOption.REPLACE_EXISTING
-import java.util.UUID
 import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
 import org.gradle.api.file.DirectoryProperty
@@ -45,23 +41,17 @@ abstract class LaunchPlayground : DefaultTask() {
             CMakePlaygroundState.disableWizard(config)
         }
         val vmOptions = config.resolve("slang-playground.vmoptions")
-        val launchId = if (configureCMake.get()) UUID.randomUUID().toString() else null
         val arguments = linkedMapOf(
             "idea.config.path" to config.toString(),
             "idea.plugins.path" to plugins.toString(),
             "idea.system.path" to system.toString(),
             "idea.log.path" to logs.toString(),
+            "slang.playground.shutdown.enabled" to "true",
             "platform.make.plugin.update.source.visible.in.ui" to "false",
         )
-        if (launchId != null) {
-            arguments["idea.auto.reload.plugins"] = "true"
-            arguments["slang.playground.project"] = playground.toString()
-            arguments["slang.playground.launch.id"] = launchId
-        }
         check(arguments.values.none { '\r' in it || '\n' in it }) { "Playground paths must not contain newlines" }
         Files.write(vmOptions, arguments.map { (key, value) -> "-D$key=$value" })
 
-        launchId?.let { requestPlaygroundReload(system, it) }
         val console = logs.resolve("launcher.log")
         ProcessBuilder(launcher.toString(), project.toString())
             .directory(playground.toFile())
@@ -71,22 +61,6 @@ abstract class LaunchPlayground : DefaultTask() {
             .start()
             .outputStream.close()
         logger.lifecycle("Launched the {} playground. Slang log task: {}. Full IDE logs: {}", ideName.get(), logTask.get(), logs)
-    }
-}
-
-private fun requestPlaygroundReload(system: Path, launchId: String) {
-    // Publish only after staging has succeeded. A cold IDE gets the same token in its VM options.
-    val request = system.resolve("slang-playground.reload")
-    val temporary = Files.createTempFile(system, ".slang-playground-", ".reload")
-    try {
-        Files.writeString(temporary, launchId)
-        try {
-            Files.move(temporary, request, ATOMIC_MOVE, REPLACE_EXISTING)
-        } catch (_: AtomicMoveNotSupportedException) {
-            Files.move(temporary, request, REPLACE_EXISTING)
-        }
-    } finally {
-        Files.deleteIfExists(temporary)
     }
 }
 

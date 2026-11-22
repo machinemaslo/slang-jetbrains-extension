@@ -50,6 +50,124 @@ internal class ReflectionMetadataLookup(private val project: Project) {
     private val indexes = RevisionCache<Revision, ReflectionPack.Index>(4)
     private val records = RevisionCache<RecordKey, ReflectionPack.Shader>(8)
     private val mappings = RevisionCache<MappingKey, ValidatedMapping>(64)
+    private val reverseIndexes = RevisionCache<Revision, Map<ReflectionPack.FileKey, List<ReverseBinding>>>(2)
+
+    data class SlangTarget(val file: VirtualFile, val stamp: Long, val offset: Int, val name: String)
+
+    private class ReverseBinding(
+        val shader: String,
+        val shaderHash: ByteArray,
+        val source: ReflectionPack.Declaration,
+        val destination: ReflectionPack.Destination,
+    )
+
+    fun findSlangTargets(
+        workspace: Path,
+        configuration: ActiveCppConfiguration,
+        cpp: CppLocation,
+        indicator: ProgressIndicator,
+    ): List<SlangTarget> {
+        if (!ActiveCppConfiguration.isCurrent(project, configuration) || !cpp.file.isValid) {
+            return emptyList()
+        }
+
+        return try {
+            val projectRoot = Root(workspace, Result.Unavailable.MISSING_SHADER)
+            val buildRoot = Root(configuration.buildDirectory, Result.Unavailable.MISSING_PACK)
+            val path = cpp.file.toNioPath().toAbsolutePath().normalize()
+            val keys = listOf(ReflectionPack.Root.PROJECT to projectRoot, ReflectionPack.Root.BUILD to buildRoot)
+                .mapNotNull { (kind, root) ->
+                    if (path.startsWith(root.path) && path != root.path) {
+                        ReflectionPack.FileKey(kind, root.path.relativize(path).joinToString("/"))
+                    } else {
+                        null
+                    }
+                }
+            if (keys.isEmpty()) {
+                return emptyList()
+            }
+
+            val identity = configuration.reflectionIdentity
+            val pack = metadataRevision(buildRoot, identity)
+            val reverse = reverseIndex(pack, identity, indicator) ?: return emptyList()
+            val files = Validation(projectRoot, buildRoot, indicator)
+            val targets = linkedSetOf<SlangTarget>()
+            var caretByte: Long? = null
+            for (binding in keys.flatMap { reverse[it].orEmpty() }) {
+                indicator.checkCanceled()
+                val destination = binding.destination
+                val (outputRoot, outputPath) = files.resolve(destination.snapshot.file)
+                val output = files.text(outputRoot, outputPath, destination.snapshot.hash)
+                val byteOffset = caretByte ?: output.byteOffset(cpp.offset)?.toLong() ?: return emptyList()
+                caretByte = byteOffset
+                if (byteOffset < destination.declaration.offset || byteOffset >= destination.declaration.end) {
+                    continue
+                }
+
+                output.checkIdentifier(destination.declaration)
+                val outputLocation = files.location(outputPath, output, output.documentOffset(destination.declaration.offset.toInt()))
+                if (outputLocation.file != cpp.file || outputLocation.stamp != cpp.stamp) {
+                    return emptyList()
+                }
+
+                val sourcePath = projectRoot.path.resolve(binding.shader)
+                val source = files.text(projectRoot, sourcePath, binding.shaderHash)
+                source.checkIdentifier(binding.source)
+                val location = files.location(sourcePath, source, source.documentOffset(binding.source.offset.toInt()))
+                val document = runReadActionBlocking { FileDocumentManager.getInstance().getDocument(location.file) }
+                    ?: return emptyList()
+                val declaration = Declaration(sourcePath, location.offset, binding.source.name, document, location.stamp)
+                val verified = find(workspace, configuration, declaration, indicator) as? Result.Mapped ?: return emptyList()
+                if (verified.matches.none { it.location == outputLocation }) {
+                    return emptyList()
+                }
+                targets.add(SlangTarget(location.file, location.stamp, location.offset, binding.source.name))
+            }
+            if (pack.isCurrent() && ActiveCppConfiguration.isCurrent(project, configuration)) targets.toList() else emptyList()
+        } catch (_: Unavailable) {
+            emptyList()
+        } catch (_: InvalidReflectionMetadata) {
+            emptyList()
+        } catch (_: InvalidPathException) {
+            emptyList()
+        } catch (_: IOException) {
+            emptyList()
+        }
+    }
+
+    private fun reverseIndex(
+        pack: Revision,
+        identity: ReflectionBuildIdentity,
+        indicator: ProgressIndicator,
+    ): Map<ReflectionPack.FileKey, List<ReverseBinding>>? {
+        reverseIndexes[pack]?.let { return it }
+        // Forward lookups still work for large packs; optional reverse discovery must stay bounded.
+        if (pack.size > MAX_REVERSE_PACK_BYTES) {
+            return null
+        }
+        val entries = mutableMapOf<ReflectionPack.FileKey, MutableList<ReverseBinding>>()
+        FileChannel.open(pack.realPath).use { channel ->
+            val index = indexes[pack] ?: ReflectionPack.index(channel, identity, indicator)
+            var count = 0
+            index.forEachShader(channel, indicator) { path, shader ->
+                for (binding in shader.bindings) {
+                    for (destination in binding.destinations) {
+                        indicator.checkCanceled()
+                        requireMetadata(++count <= MAX_REVERSE_BINDINGS)
+                        entries.getOrPut(destination.snapshot.file, ::ArrayList)
+                            .add(ReverseBinding(path, shader.hash, binding.source, destination))
+                    }
+                }
+            }
+        }
+        if (!pack.isCurrent()) {
+            return null
+        }
+        if (pack.cacheable) {
+            reverseIndexes.put(pack, entries)
+        }
+        return entries
+    }
 
     data class RenameInputs(val affected: Set<Path>, val recorded: Set<Path>)
 
@@ -505,6 +623,8 @@ internal class ReflectionMetadataLookup(private val project: Project) {
     private class Unavailable(val reason: Result.Unavailable) : Exception()
 
     private companion object {
+        const val MAX_REVERSE_PACK_BYTES = 64L * 1024 * 1024
+        const val MAX_REVERSE_BINDINGS = 100_000
         const val MAX_TEXT_BYTES = 64L * 1024 * 1024
         const val MAX_VALIDATION_BYTES = 512L * 1024 * 1024
     }

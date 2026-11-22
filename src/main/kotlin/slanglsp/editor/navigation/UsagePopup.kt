@@ -2,6 +2,7 @@ package slanglsp.editor.navigation
 
 import com.intellij.codeInsight.navigation.CtrlMouseHandler2
 import com.intellij.ide.DataManager
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.event.EditorMouseEvent
 import com.intellij.openapi.editor.event.EditorMouseEventArea
@@ -18,8 +19,17 @@ import javax.swing.Timer
 
 internal object UsagePopup {
     private val pending = Key.create<Timer>("slang.usagePopup.pending")
+    private val log = Logger.getInstance("#slanglsp.cpp.usage.timing")
 
-    fun watch(editor: Editor, anchor: RelativePoint, onShown: ((JBPopup) -> Unit)?) {
+    fun isWatching(editor: Editor): Boolean = editor.getUserData(pending)?.isRunning == true
+
+    fun watch(
+        editor: Editor,
+        anchor: RelativePoint,
+        onShown: ((JBPopup) -> Unit)?,
+        clearHover: Boolean = true,
+        accepts: (JBPopup) -> Boolean = { true },
+    ) {
         editor.getUserData(pending)?.stop()
         editor.putUserData(pending, null)
         val project = editor.project ?: return
@@ -28,9 +38,20 @@ internal object UsagePopup {
         }
 
         // JBPopup.show uses the normalized component, not the original editor component.
-        val owner = anchor.component
+        val owners = if (clearHover) {
+            listOf(anchor.component)
+        } else {
+            listOfNotNull(
+                anchor.component,
+                editor.contentComponent,
+                editor.component,
+                SwingUtilities.getRootPane(editor.contentComponent),
+                SwingUtilities.getWindowAncestor(editor.contentComponent),
+            ).distinct()
+        }
         val factory = JBPopupFactory.getInstance()
-        val existing = factory.getChildPopups(owner).toSet()
+        fun popups() = owners.flatMap { factory.getChildPopups(it) }
+        val existing = popups().toSet()
         val stamp = editor.document.modificationStamp
         val caretOffset = editor.caretModel.offset
         val deadline = System.nanoTime() + 4_000_000_000L
@@ -44,21 +65,26 @@ internal object UsagePopup {
             }
 
             if (editor.isDisposed || project.isDisposed || !editor.contentComponent.isShowing ||
-                editor.caretModel.offset != caretOffset ||
+                (clearHover && editor.caretModel.offset != caretOffset) ||
                 editor.document.modificationStamp != stamp || System.nanoTime() >= deadline) {
                 stop()
+                if (!clearHover) {
+                    log.debug("Slang View: no matching usage popup before the watcher ended")
+                }
                 return@Timer
             }
 
-            val popup = factory.getChildPopups(owner).firstOrNull { it !in existing && it.isVisibleUsagePopup() }
+            val popup = popups().firstOrNull { it !in existing && it.isVisibleUsagePopup() && accepts(it) }
                 ?: return@Timer
             stop()
-            clearEditorHover(editor)
-            // The pointer may cross more editor text with Ctrl/Cmd held on its way into the popup.
-            StartupUiUtil.addAwtListener(AWTEvent.MOUSE_EVENT_MASK, popup) { input ->
-                if (input is MouseEvent && input.id == MouseEvent.MOUSE_ENTERED &&
-                    SwingUtilities.isDescendingFrom(input.component, popup.content)) {
-                    clearEditorHover(editor)
+            if (clearHover) {
+                clearEditorHover(editor)
+                // The pointer may cross more editor text with Ctrl/Cmd held on its way into the popup.
+                StartupUiUtil.addAwtListener(AWTEvent.MOUSE_EVENT_MASK, popup) { input ->
+                    if (input is MouseEvent && input.id == MouseEvent.MOUSE_ENTERED &&
+                        SwingUtilities.isDescendingFrom(input.component, popup.content)) {
+                        clearEditorHover(editor)
+                    }
                 }
             }
             onShown?.invoke(popup)

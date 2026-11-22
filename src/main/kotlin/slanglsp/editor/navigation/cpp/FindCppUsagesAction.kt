@@ -10,13 +10,15 @@ import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.IdeActions
 import com.intellij.openapi.application.ApplicationInfo
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileDocumentManager
-import com.intellij.openapi.fileEditor.FileEditorManager
-import com.intellij.openapi.fileEditor.OpenFileDescriptor
+import com.intellij.openapi.fileEditor.TextEditor
+import com.intellij.openapi.fileEditor.ex.FileEditorManagerEx
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.progress.Task
 import com.intellij.openapi.project.DumbService
@@ -30,6 +32,7 @@ import com.intellij.psi.TokenType
 import com.intellij.psi.util.PsiTreeUtil
 import java.io.IOException
 import java.nio.file.Path
+import javax.swing.SwingUtilities
 import org.jetbrains.annotations.Nls
 import slanglsp.SlangBundle
 import slanglsp.editor.navigation.cpp.ReflectionMetadataLookup.Result
@@ -76,8 +79,8 @@ internal object CppUsageSearch {
         editor: Editor,
         sourceOffset: Int,
         unavailable: (Result.Unavailable) -> Unit = { notify(psi.project, it.message()) },
-        showUsages: (CppLocation, () -> Boolean) -> Unit = { location, current ->
-            openCppUsages(psi.project, location, current)
+        showUsages: (CppLocation, ActiveCppConfiguration?, () -> Boolean) -> Unit = { location, _, current ->
+            openCppUsages(editor, location, current)
         },
         finished: () -> Unit = {},
     ): Boolean {
@@ -192,7 +195,7 @@ internal object CppUsageSearch {
                                     it.location.offset == chosen.location.offset
                             }
                             when {
-                                target != null -> showUsages(target.location) { canUse(active, resolved) }
+                                target != null -> showUsages(target.location, active) { canUse(active, resolved) }
                                 chosen != null -> unavailable(Result.Unavailable.STALE)
                                 else -> choose(project, declaration.name, matches) { lookup(active, it, association) }
                             }
@@ -294,12 +297,13 @@ internal fun Result.Unavailable.message(): @Nls String = when (this) {
 private val handoffLog = Logger.getInstance(FindCppUsagesAction::class.java)
 
 private fun openCppUsages(
-    project: Project,
+    source: Editor,
     location: CppLocation,
     current: () -> Boolean,
 ) {
+    val project = source.project ?: return
     val (file, stamp, offset) = location
-    if (project.isDisposed || !current()) {
+    if (project.isDisposed || source.isDisposed || !source.contentComponent.isShowing || !current()) {
         return
     }
     if (!file.isValid || FileDocumentManager.getInstance().getDocument(file)?.modificationStamp != stamp) {
@@ -314,30 +318,53 @@ private fun openCppUsages(
         return
     }
 
-    val editors = FileEditorManager.getInstance(project)
-    val editor = editors.openTextEditor(OpenFileDescriptor(project, file, offset), true)
-    if (editor == null) {
-        handoffLog.info("Native C++ Find Usages: no text editor for ${file.path}:$offset")
+    fun failed(reason: String) {
+        handoffLog.info("Native C++ Find Usages: $reason for ${file.path}:$offset")
         notify(project, SlangBundle.message("cpp.usages.handoff.failed"))
+    }
+
+    val editors = FileEditorManagerEx.getInstanceEx(project)
+    fun runInBackgroundEditor(target: Editor) {
+        if (project.isDisposed || target.isDisposed) {
+            return
+        }
+        editors.runWhenLoaded(target) {
+            if (project.isDisposed || source.isDisposed || target.isDisposed || !source.contentComponent.isShowing || !current()) {
+                return@runWhenLoaded
+            }
+            if (!file.isValid || target.document.modificationStamp != stamp) {
+                notify(project, Result.Unavailable.STALE.message())
+                return@runWhenLoaded
+            }
+
+            // Give the native action a showing C++ editor without selecting its tab.
+            val root = SwingUtilities.getRootPane(source.contentComponent)
+            val position = JBPopupFactory.getInstance().guessBestPopupLocation(source).screenPoint
+            val restore = root?.let { hostPopupEditor(target, it.layeredPane, position) }
+            if (restore == null) {
+                failed("could not host the background editor")
+                return@runWhenLoaded
+            }
+            target.caretModel.moveToOffset(offset)
+            actions.tryToExecute(find, null, target.contentComponent, ActionPlaces.EDITOR_POPUP, true)
+                .doWhenProcessed { restore() }
+                .doWhenRejected { reason -> failed("IDE rejected the action: ${reason ?: "no reason provided"}") }
+        }
+    }
+
+    val existing = openedTextEditor(editors, file)
+    if (existing != null) {
+        runInBackgroundEditor(existing)
         return
     }
-
-    editors.runWhenLoaded(editor) {
-        if (project.isDisposed || editor.isDisposed || !current()) {
-            return@runWhenLoaded
+    openBackgroundFileEditor(editors, file).whenCompleteAsync({ opened, failure ->
+        val target = opened?.allEditors?.filterIsInstance<TextEditor>()?.firstOrNull()?.editor
+        if (target == null) {
+            failed(failure?.message ?: "no text editor")
+        } else {
+            runInBackgroundEditor(target)
         }
-        if (editor.document.modificationStamp != stamp) {
-            notify(project, Result.Unavailable.STALE.message())
-            return@runWhenLoaded
-        }
-
-        // Give CLion the C++ editor context and reference offset; don't fabricate a C++ PSI target.
-        editor.caretModel.moveToOffset(offset)
-        actions.tryToExecute(find, null, editor.contentComponent, ActionPlaces.EDITOR_POPUP, true).doWhenRejected(Runnable {
-            handoffLog.info("Native C++ Find Usages: IDE rejected the action for ${file.path}:$offset")
-            notify(project, SlangBundle.message("cpp.usages.handoff.failed"))
-        })
-    }
+    }, { task -> ApplicationManager.getApplication().invokeLater(task, ModalityState.nonModal()) })
 }
 
 internal fun notify(project: Project, @Nls message: String) {

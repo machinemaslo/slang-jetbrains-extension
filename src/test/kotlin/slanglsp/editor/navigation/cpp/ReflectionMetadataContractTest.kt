@@ -71,6 +71,24 @@ internal class ReflectionMetadataContractTest {
         )
     }
 
+    @Test
+    fun reversesOnlyTheExactFreshDeclarationInTheSelectedPack(@TempDir temporary: Path) = withWorkspace(temporary) {
+        configure()
+        build("Debug")
+        build("Release")
+
+        val cpp = (read("Debug") as Result.Mapped).matches.single().location
+        val source = reverse("Debug", cpp.copy(offset = cpp.offset + 2)).single()
+        assertEquals(shader, source.file.toNioPath())
+        assertEquals("PlaygroundMaterial", source.name)
+        assertEquals(document(shader).immutableCharSequence.indexOf(source.name), source.offset)
+        assertTrue(reverse("Debug", cpp.copy(offset = cpp.offset - 1)).isEmpty())
+        assertTrue(reverse("Release", cpp).isEmpty())
+
+        Files.writeString(root.resolve("generator-input.txt"), "inputs changed\n")
+        assertTrue(reverse("Debug", cpp).isEmpty())
+    }
+
     @ParameterizedTest
     @EnumSource(InvalidMetadata::class)
     fun rejectsUnusableMetadataWithoutPickingALegacyDecoy(problem: InvalidMetadata, @TempDir temporary: Path) =
@@ -291,6 +309,14 @@ internal class ReflectionMetadataContractTest {
             val request = ReflectionMetadataLookup.Declaration(shader, offset, name, source)
             return ProgressManager.getInstance().runProcess<Result>({
                 project.service<ReflectionMetadataLookup>().find(root, config, request, indicator)
+            }, indicator)
+        }
+
+        fun reverse(variant: String, location: CppLocation): List<ReflectionMetadataLookup.SlangTarget> {
+            val active = configuration(variant)
+            val indicator = EmptyProgressIndicator()
+            return ProgressManager.getInstance().runProcess<List<ReflectionMetadataLookup.SlangTarget>>({
+                project.service<ReflectionMetadataLookup>().findSlangTargets(root, active, location, indicator)
             }, indicator)
         }
 

@@ -6,4 +6,4 @@
 
 Needs Slang SDK 2026.22+. Logs: `./gradlew playgroundLogCLion`.
 
-Run `runPluginCLion` again to bring the open playground forward and reload it once its edits are saved.
+Run `runPluginCLion` again to quit the running sandbox, stage the updated plugin, and reopen CLion.

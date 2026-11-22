@@ -57,6 +57,17 @@ internal object ReflectionPack {
     class Shader(val hash: ByteArray, val inputs: List<Snapshot>, val bindings: List<Binding>)
 
     class Index(private val entries: ByteBuffer) {
+        fun forEachShader(channel: FileChannel, indicator: ProgressIndicator, consumer: (String, Shader) -> Unit) {
+            for (at in 0 until entries.limit() step ENTRY_SIZE) {
+                indicator.checkCanceled()
+                val record = Record(entries.getLong(at + DIGEST_SIZE), entries.getLong(at + DIGEST_SIZE + 8).toInt())
+                val data = readRecord(channel, record)
+                val path = data.path()
+                requireMetadata(entries.compareKey(at, reflectionDigest(path.encodeToByteArray())) == 0)
+                consumer(path, readShader(data, indicator))
+            }
+        }
+
         fun find(path: String): Record? {
             val key = reflectionDigest(path.encodeToByteArray())
             var low = 0
@@ -105,8 +116,15 @@ internal object ReflectionPack {
     }
 
     fun shader(channel: FileChannel, record: Record, requestedPath: String, indicator: ProgressIndicator): Shader {
-        val data = Reader(Reader(channel, record.offset, channel.size()).buffer(record.size))
+        val data = readRecord(channel, record)
         requireMetadata(data.path() == requestedPath)
+        return readShader(data, indicator)
+    }
+
+    private fun readRecord(channel: FileChannel, record: Record): Reader =
+        Reader(Reader(channel, record.offset, channel.size()).buffer(record.size))
+
+    private fun readShader(data: Reader, indicator: ProgressIndicator): Shader {
         val hash = data.bytes(DIGEST_SIZE)
         val inputCount = data.count(MIN_SNAPSHOT_BYTES)
         val inputKeys = HashSet<FileKey>()

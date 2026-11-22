@@ -1,6 +1,5 @@
 package slanglsp.editor.rename
 
-import com.intellij.execution.configurations.PathEnvironmentVariableUtil
 import com.intellij.openapi.application.ApplicationInfo
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.components.Service
@@ -12,9 +11,12 @@ import com.intellij.openapi.progress.EmptyProgressIndicator
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.platform.ide.progress.withBackgroundProgress
+import com.intellij.util.EnvironmentUtil
 import com.intellij.util.concurrency.AppExecutorUtil
+import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.InvalidPathException
 import java.nio.file.Path
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
@@ -243,8 +245,19 @@ internal class ReflectionRenameRegeneration(private val project: Project, scope:
     }
 
     private fun tool(task: GenerationTask): Path {
-        val executable = task.tool ?: PathEnvironmentVariableUtil.findInPath(task.executableName)?.toPath()
-        return executable?.takeIf { it.isAbsolute && Files.isRegularFile(it) && Files.isExecutable(it) }
+        fun isExecutable(path: Path): Boolean = path.isAbsolute && Files.isRegularFile(path) && Files.isExecutable(path)
+
+        val executable = task.tool ?: EnvironmentUtil.getValue("PATH")?.splitToSequence(File.pathSeparatorChar)
+            ?.filter { it.isNotBlank() }
+            ?.mapNotNull { directory ->
+                try {
+                    Path.of(directory.removeSurrounding("\"")).resolve(task.executableName)
+                } catch (_: InvalidPathException) {
+                    null
+                }
+            }
+            ?.firstOrNull(::isExecutable)
+        return executable?.takeIf(::isExecutable)
             ?: throw IOException("Cannot find ${task.executableName}")
     }
 

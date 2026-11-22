@@ -111,7 +111,7 @@ class NamingAnnotator : ExternalAnnotator<NamingAnnotator.Input, NamingAnnotator
                     }
                     val collected: MutableMap<Int?, Candidate?> = LinkedHashMap()
                     for (symbol in symbols) {
-                        Analysis.collect(source, symbol, null, collected)
+                        Analysis.collect(source, symbol, null, collected, onTheFly = !input.batchOnly)
                     }
                     collected.values.filterNotNull()
                 } ?: return null
@@ -204,7 +204,8 @@ class NamingAnnotator : ExternalAnnotator<NamingAnnotator.Input, NamingAnnotator
             input: UnusedSymbolsAnnotator.Input,
             symbol: DocumentSymbol?,
             parent: SymbolKind?,
-            result: MutableMap<Int?, Candidate?>
+            result: MutableMap<Int?, Candidate?>,
+            onTheFly: Boolean,
         ) {
             if (symbol?.selectionRange == null || symbol.range == null) {
                 return
@@ -222,12 +223,17 @@ class NamingAnnotator : ExternalAnnotator<NamingAnnotator.Input, NamingAnnotator
             val prefix = input.text.substring(boundary, start)
             val external = UnusedDeclarations.isExternal(symbol.name, prefix)
             val category: NamingRule.Category? = category(symbol.kind, parent, prefix)
-            if (!external && category != null && parent != SymbolKind.Interface && !symbol.name.startsWith("__")) {
+            val function = symbol.kind == SymbolKind.Function || symbol.kind == SymbolKind.Method
+            val symbolEnd = input.document.protocolOffset(symbol.range.end)
+            if (onTheFly && function && !NamingDeclarationSyntax.hasParameterList(input.text, end, symbolEnd)) {
+                return // Recovered parameter and local symbols are provisional too.
+            }
+            if (!external && category != null && parent != SymbolKind.Interface && !symbol.name.startsWith("__") &&
+                (!onTheFly || function || NamingDeclarationSyntax.isComplete(input.text, end, category))) {
                 result.putIfAbsent(start, Candidate(symbol.name, category, TextRange(start, end)))
             }
-            if (symbol.kind == SymbolKind.Function || symbol.kind == SymbolKind.Method) {
-                val endPosition = symbol.range.end
-                val bodyEnd = min(input.text.length, input.document.protocolOffset(endPosition))
+            if (function) {
+                val bodyEnd = min(input.text.length, symbolEnd)
                 for ((name, _, range) in UnusedDeclarations.locals(input.text, end, bodyEnd)) {
                     result[range.startOffset] =
                         Candidate(name, localCategory(input.text, end, range.startOffset), range)
@@ -239,7 +245,7 @@ class NamingAnnotator : ExternalAnnotator<NamingAnnotator.Input, NamingAnnotator
                 NamingParameters.collect(
                     input.text,
                     end,
-                    min(input.text.length, input.document.protocolOffset(symbol.range.end)),
+                    min(input.text.length, symbolEnd),
                     result)
             }
             if (symbol.children != null) {
@@ -252,7 +258,7 @@ class NamingAnnotator : ExternalAnnotator<NamingAnnotator.Input, NamingAnnotator
                     }
                 }
                 for (child in symbol.children) {
-                    collect(input, child, childParent, result)
+                    collect(input, child, childParent, result, onTheFly)
                 }
             }
         }
