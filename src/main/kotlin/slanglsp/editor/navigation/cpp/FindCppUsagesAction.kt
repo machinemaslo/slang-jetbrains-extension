@@ -86,19 +86,7 @@ internal object CppUsageSearch {
             return false
         }
 
-        val declaration = runReadActionBlocking {
-            if (!psi.isValid) {
-                return@runReadActionBlocking null
-            }
-            val declaration = structDeclarationAt(psi, sourceOffset) ?: return@runReadActionBlocking null
-            val file = psi.virtualFile?.takeIf { it.isInLocalFileSystem } ?: return@runReadActionBlocking null
-            val document = if (FileDocumentManager.getInstance().getFile(editor.document) == file) {
-                editor.document
-            } else {
-                FileDocumentManager.getInstance().getDocument(file) ?: return@runReadActionBlocking null
-            }
-            ReflectionMetadataLookup.Declaration(file.toNioPath(), declaration.textOffset, declaration.text, document)
-        } ?: return false
+        val declaration = captureDeclaration(psi, editor, sourceOffset) ?: return false
         val editorStamp = editor.document.modificationStamp
         val root = Path.of(project.basePath ?: return false)
         val rider = isRiderForWindows()
@@ -220,6 +208,25 @@ internal object CppUsageSearch {
 
         lookup()
         return true
+    }
+
+    private fun captureDeclaration(
+        psi: PsiFile,
+        editor: Editor,
+        sourceOffset: Int,
+    ): ReflectionMetadataLookup.Declaration? = runReadActionBlocking {
+        if (!psi.isValid) {
+            return@runReadActionBlocking null
+        }
+        val declaration = structDeclarationAt(psi, sourceOffset) ?: return@runReadActionBlocking null
+        val file = psi.virtualFile?.takeIf { it.isInLocalFileSystem } ?: return@runReadActionBlocking null
+        val documents = FileDocumentManager.getInstance()
+        val document = if (documents.getFile(editor.document) == file) {
+            editor.document
+        } else {
+            documents.getDocument(file) ?: return@runReadActionBlocking null
+        }
+        ReflectionMetadataLookup.Declaration(file.toNioPath(), declaration.textOffset, declaration.text, document)
     }
 
     private fun choose(

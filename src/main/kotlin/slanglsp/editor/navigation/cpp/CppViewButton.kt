@@ -43,40 +43,46 @@ internal object CppViewButton {
                 }
 
                 val position = stock.locationOnScreen
-                button.isEnabled = false
+                button.setCppViewSearching(true)
                 ReflectionHeaderSetup.checkVersion(project) { replaced ->
                     if (replaced || editor.isDisposed || !editor.contentComponent.isShowing) {
-                        button.isEnabled = true
+                        button.setCppViewSearching(false)
                         return@checkVersion
                     }
                     if (editor.document.modificationStamp != stamp) {
-                        button.isEnabled = true
+                        button.setCppViewSearching(false)
                         notify(project, Unavailable.STALE.message())
                         return@checkVersion
                     }
 
                     var openingSetup = false
+                    var handingOff = false
                     val started = CppUsageSearch.start(
                         file, editor, offset,
                         unavailable = { reason ->
                             if (stock.isVisible && (reason == Unavailable.MISSING_PACK || reason == Unavailable.NO_ACTIVE_BUILD)) {
                                 openingSetup = true
+                                button.setCppViewSearching(false)
                                 ReflectionHeaderSetup.open(project, button, reason.message())
                             } else {
                                 notify(project, reason.message())
                             }
                         },
                         showUsages = { location, current ->
-                            CppQuickUsages.show(editor, stock, position, location, current)
+                            handingOff = true
+                            CppQuickUsages.show(editor, stock, position, location, current) {
+                                handingOff = false
+                                button.setCppViewSearching(false)
+                            }
                         },
                         finished = {
-                            if (!openingSetup) {
-                                button.isEnabled = true
+                            if (!openingSetup && !handingOff) {
+                                button.setCppViewSearching(false)
                             }
                         },
                     )
                     if (!started) {
-                        button.isEnabled = true
+                        button.setCppViewSearching(false)
                     }
                 }
             }
@@ -92,7 +98,13 @@ internal object CppViewButton {
         button.isFocusable = false
         button.autoHideOnDisable = false
         button.addActionListener { activate(button) }
-        placeNextToTitle(title, button)
+
+        val readySize = button.preferredSize
+        button.setCppViewSearching(true)
+        val searchingSize = button.preferredSize
+        button.setCppViewSearching(false)
+        val reservedSize = Dimension(maxOf(readySize.width, searchingSize.width), maxOf(readySize.height, searchingSize.height))
+        placeNextToTitle(title, button, reservedSize)
 
         val titleSize = title.preferredSize
         val width = (titleSize.width - title.width).coerceAtLeast(0)
@@ -107,6 +119,12 @@ internal object CppViewButton {
     }
 }
 
+internal fun JButton.setCppViewSearching(searching: Boolean) {
+    text = SlangBundle.message(if (searching) "cpp.usages.quick.searching" else "cpp.usages.quick.view")
+    isEnabled = !searching
+    parent?.revalidate()
+}
+
 private fun Component.labels(): Sequence<JLabel> = when (this) {
     is JLabel -> sequenceOf(this)
     is Container -> components.asSequence().flatMap { it.labels() }
@@ -114,17 +132,17 @@ private fun Component.labels(): Sequence<JLabel> = when (this) {
 }
 
 /** Reserve room within the existing title cell without changing the IDE's header layout. */
-internal fun placeNextToTitle(title: JLabel, button: JButton) {
+internal fun placeNextToTitle(title: JLabel, button: JButton, reservedSize: Dimension = button.preferredSize) {
     val gap = JBUI.scale(8)
     val padding = title.insets
-    val link = button.preferredSize
-    val reserved = link.width + gap
-    val extraHeight = (link.height + padding.top + padding.bottom - title.preferredSize.height).coerceAtLeast(0)
+    val reserved = reservedSize.width + gap
+    val extraHeight = (reservedSize.height + padding.top + padding.bottom - title.preferredSize.height).coerceAtLeast(0)
     title.border = BorderFactory.createCompoundBorder(
         title.border, BorderFactory.createEmptyBorder(extraHeight / 2, 0, extraHeight - extraHeight / 2, reserved),
     )
     title.layout = object : BorderLayout() {
         override fun layoutContainer(parent: Container) {
+            val link = button.preferredSize
             val textEnd = title.preferredSize.width - reserved - padding.right
             val available = (parent.width - padding.left - padding.right).coerceAtLeast(0)
             val width = minOf(link.width, available)

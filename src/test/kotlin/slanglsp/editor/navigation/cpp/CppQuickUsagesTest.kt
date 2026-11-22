@@ -1,13 +1,14 @@
 package slanglsp.editor.navigation.cpp
 
 import com.intellij.openapi.fileEditor.TextEditor
+import com.intellij.openapi.fileEditor.ex.FileEditorManagerEx
 import com.intellij.testFramework.FileEditorManagerTestCase
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.runInEdtAndWait
 import java.awt.Point
-import javax.swing.JLayeredPane
-import org.junit.jupiter.api.Assertions.assertEquals
-import org.junit.jupiter.api.Assertions.assertSame
+import javax.swing.JRootPane
+import javax.swing.SwingUtilities
+import org.junit.jupiter.api.Assertions
 import org.junit.jupiter.api.Test
 
 internal class CppQuickUsagesTest {
@@ -22,7 +23,7 @@ internal class CppQuickUsagesTest {
         }
     }
 
-    private class RealEditorManagerFixture : FileEditorManagerTestCase() {
+    class RealEditorManagerFixture : FileEditorManagerTestCase() {
         init {
             name = "testCppBackgroundEditor"
         }
@@ -34,27 +35,32 @@ internal class CppQuickUsagesTest {
         fun verifyBackgroundOpen() {
             val shader = myFixture.addFileToProject("shader.slang", "struct Material {};").virtualFile
             val header = myFixture.addFileToProject("generated.hpp", "struct Material {};").virtualFile
-            val editors = checkNotNull(manager)
+            val editors = FileEditorManagerEx.getInstanceEx(project)
             editors.openFile(shader, true)
-            assertEquals(shader, editors.currentFile)
+            Assertions.assertEquals(shader, editors.currentFile)
+            Assertions.assertNull(openedTextEditor(editors, header))
 
             val opening = openBackgroundFileEditor(editors, header)
             PlatformTestUtil.waitWithEventsDispatching("Background header editor opens", { opening.isDone }, 10)
             val opened = checkNotNull(opening.join())
 
             val target = opened.allEditors.filterIsInstance<TextEditor>().first().editor
-            assertEquals(shader, editors.currentFile)
+            Assertions.assertSame(target, openedTextEditor(editors, header))
+            Assertions.assertEquals(shader, editors.currentFile)
 
             val originalParent = target.component.parent
-            val pane = JLayeredPane()
-            val restore = checkNotNull(hostPopupEditor(target, pane, Point(0, 0)))
+            val originalRoot = SwingUtilities.getRootPane(target.contentComponent)
+            val popupRoot = JRootPane()
+            val restore = checkNotNull(hostPopupEditor(target, popupRoot.layeredPane, Point(0, 0)))
             try {
-                assertSame(pane, target.component.parent)
-                assertEquals(shader, editors.currentFile)
+                Assertions.assertSame(popupRoot.layeredPane, target.component.parent)
+                Assertions.assertSame(popupRoot, SwingUtilities.getRootPane(target.contentComponent))
+                Assertions.assertEquals(shader, editors.currentFile)
             } finally {
                 restore()
             }
-            assertSame(originalParent, target.component.parent)
+            Assertions.assertSame(originalParent, target.component.parent)
+            Assertions.assertSame(originalRoot, SwingUtilities.getRootPane(target.contentComponent))
         }
     }
 }

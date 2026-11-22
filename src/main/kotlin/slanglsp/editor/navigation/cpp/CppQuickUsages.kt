@@ -14,6 +14,7 @@ import com.intellij.openapi.ui.popup.JBPopup
 import com.intellij.openapi.ui.popup.JBPopupFactory
 import com.intellij.openapi.ui.popup.JBPopupListener
 import com.intellij.openapi.ui.popup.LightweightWindowEvent
+import com.intellij.openapi.vfs.VirtualFile
 import java.awt.Point
 import javax.swing.SwingUtilities
 import javax.swing.Timer
@@ -24,21 +25,32 @@ import slanglsp.editor.navigation.isVisibleUsagePopup
 internal object CppQuickUsages {
     private val log = Logger.getInstance(CppQuickUsages::class.java)
 
-    fun show(source: Editor, slangPopup: JBPopup, fallbackPosition: Point, location: CppLocation, current: () -> Boolean) {
-        val project = source.project ?: return
-        val root = SwingUtilities.getRootPane(source.contentComponent) ?: return
-        if (project.isDisposed || source.isDisposed || !source.contentComponent.isShowing || !current()) {
+    fun show(
+        source: Editor,
+        slangPopup: JBPopup,
+        fallbackPosition: Point,
+        location: CppLocation,
+        current: () -> Boolean,
+        finished: () -> Unit,
+    ) {
+        val project = source.project
+        val root = SwingUtilities.getRootPane(source.contentComponent)
+        if (project == null || root == null || project.isDisposed || source.isDisposed ||
+            !source.contentComponent.isShowing || !current()) {
+            finished()
             return
         }
 
         val (file, stamp, offset) = location
         val document = FileDocumentManager.getInstance().getDocument(file)
         if (!file.isValid || document == null || document.modificationStamp != stamp) {
+            finished()
             notify(project, Unavailable.STALE.message())
             return
         }
 
         fun reportFailure(reason: String) {
+            finished()
             log.info("Native C++ Show Usages: $reason for ${file.path}:$offset")
             notify(project, SlangBundle.message("cpp.usages.handoff.failed"))
         }
@@ -63,16 +75,19 @@ internal object CppQuickUsages {
         fun showInTarget(target: Editor) {
             if (project.isDisposed || source.isDisposed || target.isDisposed || !source.contentComponent.isShowing || !current()) {
                 closeBackgroundTab()
+                finished()
                 return
             }
             if (target.document.modificationStamp != stamp) {
                 closeBackgroundTab()
+                finished()
                 notify(project, Unavailable.STALE.message())
                 return
             }
 
             val factory = JBPopupFactory.getInstance()
-            val owners = listOf(root, factory.guessBestPopupLocation(source).component, target.contentComponent)
+            // Child-popup lookup includes descendants. Only check a second root if the C++ tab is in another window.
+            val owners = listOfNotNull(root, SwingUtilities.getRootPane(target.contentComponent)).distinct()
             fun popups() = owners.flatMap { factory.getChildPopups(it) }
 
             val existing = popups().toSet()
@@ -86,7 +101,7 @@ internal object CppQuickUsages {
             }
 
             val deadline = System.nanoTime() + 8_000_000_000L
-            val watcher = Timer(25, null)
+            val watcher = Timer(15, null)
             fun release() {
                 restore()
                 closeBackgroundTab()
@@ -102,13 +117,15 @@ internal object CppQuickUsages {
                 if (project.isDisposed || source.isDisposed || target.isDisposed || !root.isShowing) {
                     watcher.stop()
                     release()
+                    finished()
                     return@addActionListener
                 }
                 if (System.nanoTime() >= deadline) {
                     failed("no usages popup appeared")
                     return@addActionListener
                 }
-                val popup = popups().firstOrNull { it !in existing && it.isVisibleUsagePopup() } ?: return@addActionListener
+                val popup = popups().firstOrNull { it !== slangPopup && it !in existing && it.isVisibleUsagePopup() }
+                    ?: return@addActionListener
                 watcher.stop()
                 popup.setLocation(Point(position))
                 popup.moveToFitScreen()
@@ -118,14 +135,16 @@ internal object CppQuickUsages {
                         ApplicationManager.getApplication().invokeLater({ release() }, ModalityState.any())
                     }
                 })
+                if (slangPopup.isVisible) {
+                    slangPopup.cancel()
+                }
+                finished()
             }
 
-            if (slangPopup.isVisible) {
-                slangPopup.cancel()
-            }
             target.caretModel.moveToOffset(offset)
             watcher.start()
-            actions.tryToExecute(action, null, target.contentComponent, ActionPlaces.UNKNOWN, false)
+            // Like Find C++ Usages, dispatch immediately once the target editor is ready.
+            actions.tryToExecute(action, null, target.contentComponent, ActionPlaces.UNKNOWN, true)
                 .doWhenRejected { reason ->
                     if (watcher.isRunning) {
                         failed("IDE rejected the action: ${reason ?: "no reason provided"}")
@@ -133,14 +152,35 @@ internal object CppQuickUsages {
                 }
         }
 
+        fun runWhenReady(target: Editor) {
+            if (project.isDisposed || target.isDisposed) {
+                closeBackgroundTab()
+                finished()
+            } else {
+                editors.runWhenLoaded(target) { showInTarget(target) }
+            }
+        }
+
+        val existing = openedTextEditor(editors, file)
+        if (existing != null) {
+            runWhenReady(existing)
+            return
+        }
+
         openBackgroundFileEditor(editors, file).whenCompleteAsync({ opened, failure ->
             val target = opened?.allEditors?.filterIsInstance<TextEditor>()?.firstOrNull()?.editor
             if (target == null) {
                 closeBackgroundTab()
                 reportFailure(failure?.message ?: "no text editor")
-            } else if (!project.isDisposed && !target.isDisposed) {
-                editors.runWhenLoaded(target) { showInTarget(target) }
+            } else {
+                runWhenReady(target)
             }
         }, { task -> ApplicationManager.getApplication().invokeLater(task, ModalityState.nonModal()) })
     }
 }
+
+internal fun openedTextEditor(editors: FileEditorManagerEx, file: VirtualFile): Editor? =
+    editors.getAllEditorList(file).asSequence()
+        .filterIsInstance<TextEditor>()
+        .map { it.editor }
+        .firstOrNull { !it.isDisposed }

@@ -4,9 +4,11 @@ import com.intellij.testFramework.runInEdtAndWait
 import javax.swing.JButton
 import javax.swing.JLabel
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import slanglsp.SlangBundle
 
 internal class CppViewButtonTest {
     @Test
@@ -28,5 +30,29 @@ internal class CppViewButtonTest {
         title.setSize(preferred.width - 20, preferred.height)
         title.doLayout()
         assertTrue(button.x + button.width <= title.width)
+    }
+
+    @Test
+    fun showsSearchStatusWithoutMovingTheLinkAndAllowsRetry() = runInEdtAndWait {
+        val title = JLabel("Slang symbol Material")
+        val button = JButton()
+        button.setCppViewSearching(true)
+        val searchingSize = button.preferredSize
+        button.setCppViewSearching(false)
+        placeNextToTitle(title, button, searchingSize)
+        title.setSize(title.preferredSize)
+        title.doLayout()
+        val readyX = button.x
+
+        button.setCppViewSearching(true)
+        title.doLayout()
+        assertEquals(readyX, button.x)
+        assertEquals(searchingSize, button.size)
+        assertFalse(button.isEnabled)
+        assertEquals(SlangBundle.message("cpp.usages.quick.searching"), button.text)
+
+        button.setCppViewSearching(false)
+        assertTrue(button.isEnabled)
+        assertEquals(SlangBundle.message("cpp.usages.quick.view"), button.text)
     }
 }
