@@ -54,7 +54,12 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
     }
 
     @JvmRecord
-    data class Candidate(val name: String, val kind: String, @JvmField val range: TextRange) {
+    data class Candidate(
+        val name: String,
+        val kind: String,
+        @JvmField val range: TextRange,
+        val parameterOwner: Int? = null,
+    ) {
         fun message(): String {
             return when (kind) {
                 "function" -> SlangBundle.message("unused.symbol.function", name)
@@ -64,6 +69,7 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
                 "enum" -> SlangBundle.message("unused.symbol.enum", name)
                 "field" -> SlangBundle.message("unused.symbol.field", name)
                 "constant" -> SlangBundle.message("unused.symbol.constant", name)
+                "parameter" -> SlangBundle.message("unused.symbol.parameter", name)
                 else -> SlangBundle.message("unused.symbol.variable", name)
             }
         }
@@ -77,6 +83,7 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
                 "enum" -> SlangBundle.message("unused.remove.enum")
                 "field" -> SlangBundle.message("unused.remove.field")
                 "constant" -> SlangBundle.message("unused.remove.constant")
+                "parameter" -> SlangBundle.message("unused.remove.parameter")
                 else -> SlangBundle.message("unused.remove.variable")
             }
         }
@@ -171,6 +178,10 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
 
             for (candidate in candidates) {
                 ProgressManager.checkCanceled()
+                if (candidate.kind == "parameter") {
+                    unused.add(candidate)
+                    continue
+                }
                 val element = runReadActionBlocking {
                     Analysis.check(input)
                     input.file.findElementAt(candidate.range.startOffset)
@@ -217,7 +228,11 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
                     .newAnnotation(HighlightSeverity.WEAK_WARNING, candidate.message())
                     .range(candidate.range)
                     .highlightType(ProblemHighlightType.LIKE_UNUSED_SYMBOL)
-            val fix = UnusedRemoval.quickFix(result.input, candidate)
+            val fix = if (candidate.kind == "parameter") {
+                UnusedParameterRemoval.quickFix(result.input, candidate)
+            } else {
+                UnusedRemoval.quickFix(result.input, candidate)
+            }
             if (fix != null) {
                 annotation = annotation.newFix(fix).range(candidate.range).registerFix()
             }
@@ -290,6 +305,12 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
                 val endPosition = symbol.range.end
                 val bodyEnd = input.document.protocolOffset(endPosition)
                 result.addAll(UnusedDeclarations.locals(input.text, end, min(bodyEnd, input.text.length)))
+                if (!external) {
+                    val namedSyntax = prefix.trimEnd().endsWith("func")
+                    UnusedDeclarations.parameters(input.text, end, min(bodyEnd, input.text.length), namedSyntax).forEach {
+                        result.add(it.copy(parameterOwner = start.takeIf { kind == "function" }))
+                    }
+                }
             }
 
             if (symbol.children != null) {

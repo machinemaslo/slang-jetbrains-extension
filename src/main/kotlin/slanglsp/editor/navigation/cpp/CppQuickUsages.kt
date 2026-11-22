@@ -14,6 +14,7 @@ import com.intellij.openapi.ui.popup.JBPopup
 import com.intellij.openapi.ui.popup.JBPopupFactory
 import com.intellij.openapi.ui.popup.JBPopupListener
 import com.intellij.openapi.ui.popup.LightweightWindowEvent
+import com.intellij.openapi.util.Key
 import com.intellij.openapi.vfs.VirtualFile
 import java.awt.Point
 import javax.swing.SwingUtilities
@@ -24,6 +25,9 @@ import slanglsp.editor.navigation.isVisibleUsagePopup
 
 internal object CppQuickUsages {
     private val log = Logger.getInstance(CppQuickUsages::class.java)
+    private val popupHost = Key.create<Boolean>("slang.cpp.usages.popupHost")
+
+    fun isPopupHost(editor: Editor): Boolean = editor.getUserData(popupHost) == true
 
     fun show(
         source: Editor,
@@ -31,6 +35,7 @@ internal object CppQuickUsages {
         fallbackPosition: Point,
         location: CppLocation,
         current: () -> Boolean,
+        configuration: ActiveCppConfiguration?,
         finished: () -> Unit,
     ) {
         val project = source.project
@@ -103,6 +108,7 @@ internal object CppQuickUsages {
             val deadline = System.nanoTime() + 8_000_000_000L
             val watcher = Timer(15, null)
             fun release() {
+                target.putUserData(popupHost, null)
                 restore()
                 closeBackgroundTab()
             }
@@ -138,10 +144,12 @@ internal object CppQuickUsages {
                 if (slangPopup.isVisible) {
                     slangPopup.cancel()
                 }
+                SlangViewButton.watch(source, popup, location, configuration)
                 finished()
             }
 
             target.caretModel.moveToOffset(offset)
+            target.putUserData(popupHost, true)
             watcher.start()
             // Like Find C++ Usages, dispatch immediately once the target editor is ready.
             actions.tryToExecute(action, null, target.contentComponent, ActionPlaces.UNKNOWN, true)

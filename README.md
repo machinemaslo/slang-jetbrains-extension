@@ -53,7 +53,9 @@ New projects have no predefined macros. Edit project macros under **General**.
 - [CLion](dev/playground-clion/README.md): `./gradlew runPluginCLion`
 - [Rider (Windows)](dev/playground-msbuild/README.md): `.\gradlew.bat runPluginRider`
 
-Uses your Toolbox installation and a separate sandbox. Sample changes belong in `dev/`.
+Uses your Toolbox installation and a separate sandbox. Running the task again quits that sandbox
+normally, then stages the plugin and reopens the IDE. If an older sandbox does not respond to the
+quit request, close it manually and rerun the task. Sample changes belong in `dev/`.
 
 ### Development notes
 
@@ -73,12 +75,24 @@ XML tag and registered IDs such as `SlangGotoDeclarationHandler` stable when ren
 
 In the Project tool window, Slang files show an entry-point stage suffix. Stages come from explicit `[shader("…")]` attributes.
 
+Slang block documentation comments render in JetBrains’ Quick Documentation and inline when
+rendered documentation is enabled. Use `/** … */` or put Doxygen-style tags in `/* … */`.
+For example, use one `\param name Description` per parameter and `\return Description`
+for the result. Use `\tparam` for a generic parameter. In `/** … */` and `/*! … */`, tags and
+parameter names have separate colors and code completion. The `@` spellings also work.
+
 #### Find C++ Usages in CLion (experimental)
 
-Right-click a Slang **struct declaration** and choose **Find C++ Usages** to open CLion’s Find tool window.
+Right-click a Slang **struct declaration** and choose **Find C++ Usages** to open CLion’s Find tool window
+while keeping the Slang tab selected.
 If Ctrl-click (Cmd-click on macOS) opens the stock **Show Usages** popup instead, click **C++ View** beside its title
 to show native C++ usages at the popup without switching away from the Slang editor. CLion uses a background
 editor for the mapped C++ declaration.
+
+On a mapped C++ struct declaration, the native **Show Usages** popup can offer **Slang View**. It uses the
+active build’s reflection metadata to find the corresponding Slang struct and runs native Show Usages
+at the same popup position. **C++ View** returns to the same C++ declaration. If more than one Slang
+struct maps to the declaration, choose which one to search.
 
 Both actions use only the [reflection metadata pack](docs/reflection-metadata-v1.md) for the selected CLion
 CMake target and configuration. They report missing, stale, and invalid or conflicting metadata separately.
@@ -135,6 +149,8 @@ Use **Refactor → Rename**. The plugin uses `slangd`, with a reference-verified
 Unreferenced declarations are marked automatically, excluding entry points, exports, and uncertain cases. Disable under **Settings → Tools → Slang → General → Check unused symbols**; server diagnostics stay enabled. Checks cover project Slang references only.
 
 Supported declarations offer an undoable **Remove unused** action after references are rechecked. Shared variable declarations and potentially side-effecting initializers are excluded from removal. Unused messages take precedence in hover tooltips while naming underlines and rename actions remain available.
+
+Unused function inputs are also highlighted. **Remove unused parameter** can update a module-local function and its verified direct calls, including calls in files reached through `__include`, in one undoable edit. If removing an argument may discard side effects, **Change Signature** lists the conflicts. **Next** applies the refactoring; **Cancel** leaves the files unchanged.
 
 ---
 

@@ -142,8 +142,13 @@ fun registerPluginPlayground(
     val logTaskName = "playgroundLog$suffix"
     val sandboxRegistration = "${taskName}Sandbox"
     val rider = suffix == "Rider"
+    val stopPlayground = tasks.register<StopPlayground>("stopPlayground$suffix") {
+        configDirectory.set(sandbox.map { it.dir("config_$taskName") })
+        systemDirectory.set(sandbox.map { it.dir("system_$taskName") })
+    }
     val preparePlayground =
         tasks.register<PreparePlayground>("preparePlayground$suffix") {
+            mustRunAfter(stopPlayground)
             group = "IntelliJ platform"
             description = "Refresh the $ideName playground templates and connect installed native tools."
             templateDirectory.set(layout.projectDirectory.dir(if (rider) "dev/playground-msbuild" else "dev/playground"))
@@ -196,7 +201,9 @@ fun registerPluginPlayground(
         }
     }
 
-    val stageSandbox = tasks.named<PrepareSandboxTask>("prepareSandbox_$sandboxRegistration")
+    val stageSandbox = tasks.named<PrepareSandboxTask>("prepareSandbox_$sandboxRegistration") {
+        dependsOn(stopPlayground)
+    }
     val platformOs = hostOs
     val platformArchitecture = hostArch
     val displayName = ideName

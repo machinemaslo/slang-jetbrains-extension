@@ -31,6 +31,9 @@ object SyntaxColors {
     val NUMBER: TextAttributesKey = key("SLANG_NUMBER", DefaultLanguageHighlighterColors.NUMBER)
     val LINE_COMMENT: TextAttributesKey = key("SLANG_LINE_COMMENT", DefaultLanguageHighlighterColors.LINE_COMMENT)
     val BLOCK_COMMENT: TextAttributesKey = key("SLANG_BLOCK_COMMENT", DefaultLanguageHighlighterColors.BLOCK_COMMENT)
+    val DOCUMENTATION_TAG: TextAttributesKey = key("SLANG_DOCUMENTATION_TAG", DefaultLanguageHighlighterColors.DOC_COMMENT_TAG)
+    val DOCUMENTATION_PARAMETER: TextAttributesKey =
+        key("SLANG_DOCUMENTATION_PARAMETER", DefaultLanguageHighlighterColors.DOC_COMMENT_TAG_VALUE)
     val OPERATOR: TextAttributesKey = key("SLANG_OPERATOR", DefaultLanguageHighlighterColors.OPERATION_SIGN)
     val BRACES: TextAttributesKey = key("SLANG_BRACES", DefaultLanguageHighlighterColors.BRACES)
     val BRACKETS: TextAttributesKey = key("SLANG_BRACKETS", DefaultLanguageHighlighterColors.BRACKETS)

@@ -1,6 +1,7 @@
 package slanglsp.editor.navigation
 
 import com.intellij.codeInsight.TargetElementUtil
+import com.intellij.find.findUsages.FindUsagesManager
 import com.intellij.find.findUsages.FindUsagesOptions
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.fileEditor.FileDocumentManager
@@ -12,7 +13,9 @@ import com.intellij.testFramework.fixtures.IdeaTestFixtureFactory
 import com.intellij.testFramework.fixtures.impl.TempDirTestFixtureImpl
 import com.intellij.testFramework.runInEdtAndWait
 import com.intellij.usageView.UsageInfo
+import com.intellij.usages.Usage
 import com.intellij.util.Processor
+import java.awt.Font
 import org.junit.jupiter.api.Assertions
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
@@ -139,6 +142,14 @@ internal class UsageTargetTest {
                         }
                         Assertions.assertFalse(isUnused(target[0]))
 
+                        val native = ArrayList<Usage>()
+                        val searcher = FindUsagesManager.createUsageSearcher(handler, arrayOf(target[0]!!), emptyArray(), options)
+                        searcher.generate { native.add(it) }
+                        Assertions.assertEquals(1, native.size)
+                        val presentation = native.single() as UsagePositionPresentation
+                        val text = runReadActionBlocking { presentation.computeText() }
+                        Assertions.assertEquals("(2; 49)", text.first().text)
+
                         usages.clear()
                         Assertions.assertTrue(
                             process(target[1], options.searchScope, Processor { e: UsageInfo? -> usages.add(e) }))
@@ -180,6 +191,16 @@ internal class UsageTargetTest {
 
         try {
             runInEdtAndWait {
+                val file = fixture.configureByText("positions.slang", "start();\nstruct Material {}")
+                for ((name, position) in listOf("start" to "(0; 0)", "Material" to "(1; 7)")) {
+                    val offset = file.text.indexOf(name)
+                    val usage = UsagePositionPresentation(UsageInfo(file, offset, offset + name.length))
+                    val text = usage.computeText()
+                    Assertions.assertEquals(position, text.first().text)
+                    Assertions.assertTrue(text.first().attributes.fontType and Font.ITALIC != 0)
+                    Assertions.assertTrue(text.drop(1).joinToString("") { it.text }.contains(name))
+                }
+
                 for (code in
                     arrayOf(
                         "module quartzContour;\npublic float4 quartz<caret>Contour(float2 p) { return 0; }",

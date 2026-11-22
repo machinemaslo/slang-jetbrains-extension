@@ -8,20 +8,210 @@ import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.progress.EmptyProgressIndicator
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.roots.ModuleRootModificationUtil
+import com.intellij.openapi.ui.TestDialog
+import com.intellij.openapi.ui.TestDialogManager
+import com.intellij.openapi.util.Computable
+import com.intellij.openapi.util.Disposer
 import com.intellij.psi.PsiFile
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.runInEdtAndWait
+import com.intellij.ui.UiInterceptors
 import java.nio.file.Path
 import org.junit.jupiter.api.Assertions
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import slanglsp.TestDependencies
+import slanglsp.analysis.DocumentSymbolRequests
 import slanglsp.editor.AnnotationRecorder
 import slanglsp.editor.NativeServerSupport
 import slanglsp.editor.inspections.naming.InconsistentNamingInspection
 import slanglsp.settings.project.ProjectSettings
 
 internal class UnusedSymbolsTest {
+    @Test
+    @Timeout(90)
+    fun updatesUnopenedModuleFilesTransitivelyAndUndoesAllEditsTogether() {
+        val fixture = NativeServerSupport.isolatedFixture("MultiFileUnusedInput")
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            val primary = """
+                module parameters;
+                __include functions;
+                int next() { return 5; }
+                void unsafeCaller() { unsafe(next()); }
+            """.trimIndent()
+            val functions = """
+                implementing parameters;
+                __include "deep_calls.slang";
+                void unsafe(int ignored) {}
+            """.trimIndent()
+            val deep = """
+                implementing "parameters";
+                void deepCaller() { unsafe(4); }
+            """.trimIndent()
+            lateinit var declaration: PsiFile
+            lateinit var root: PsiFile
+            lateinit var nested: PsiFile
+            runInEdtAndWait {
+                fixture.enableInspections(UnusedSymbolsInspection())
+                NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                    root = fixture.addFileToProject("parameters.slang", primary)
+                    declaration = fixture.addFileToProject("functions.slang", functions)
+                    nested = fixture.addFileToProject("deep_calls.slang", deep)
+                    root.virtualFile.parent.path
+                }
+                fixture.configureFromExistingVirtualFile(declaration.virtualFile)
+                FileEditorManager.getInstance(fixture.project).openFile(declaration.virtualFile, true)
+            }
+            NativeServerSupport.awaitLiveSymbols(declaration)
+            val annotator = UnusedSymbolsAnnotator()
+            val input = runReadActionBlocking { checkNotNull(annotator.collectForEditor(declaration)) }
+            val result = ProgressManager.getInstance().runProcess(
+                Computable { annotator.doAnnotate(input) }, EmptyProgressIndicator(),
+            )
+            runInEdtAndWait {
+                val holder = AnnotationRecorder()
+                annotator.apply(declaration, checkNotNull(result), holder.holder())
+                val fileDocuments = FileDocumentManager.getInstance()
+                val rootDocument = checkNotNull(fileDocuments.getDocument(root.virtualFile))
+                val nestedDocument = checkNotNull(fileDocuments.getDocument(nested.virtualFile))
+                val editors = FileEditorManager.getInstance(fixture.project)
+                Assertions.assertFalse(editors.isFileOpen(root.virtualFile))
+                Assertions.assertFalse(editors.isFileOpen(nested.virtualFile))
+
+                val unsafe = holder.single { it.message == "Parameter 'ignored' is never used" }
+                val disposable = Disposer.newDisposable()
+                try {
+                    var conflicts: List<String>? = null
+                    UiInterceptors.registerPossible(
+                        disposable,
+                        object : UiInterceptors.UiInterceptor<ParameterConflictsDialog>(ParameterConflictsDialog::class.java) {
+                            override fun doIntercept(dialog: ParameterConflictsDialog) {
+                                Assertions.assertEquals("Change Signature", dialog.title)
+                                Assertions.assertTrue(dialog.isOKActionEnabled)
+                                Assertions.assertEquals(functions, fixture.editor.document.text)
+                                Assertions.assertEquals(primary, rootDocument.text)
+                                Assertions.assertEquals(deep, nestedDocument.text)
+                                conflicts = dialog.conflictDescriptions
+                                dialog.doOKAction()
+                            }
+                        },
+                    )
+                    unsafe.quickFixes.single().quickFix.invoke(fixture.project, fixture.editor, declaration)
+                    PlatformTestUtil.waitWithEventsDispatching("cross-file side-effect conflict", { conflicts != null }, 30)
+                    Assertions.assertEquals(listOf("Expression may have side effects"), conflicts)
+                } finally {
+                    Disposer.dispose(disposable)
+                }
+
+                PlatformTestUtil.waitWithEventsDispatching("multi-file signature change", {
+                    fixture.editor.document.text == functions.replace("unsafe(int ignored)", "unsafe()") &&
+                        rootDocument.text == primary.replace("unsafe(next())", "unsafe()") &&
+                        nestedDocument.text == deep.replace("unsafe(4)", "unsafe()")
+                }, 30)
+                val previous = TestDialogManager.setTestDialog(TestDialog.OK)
+                try {
+                    UndoManager.getInstance(fixture.project).undo(editors.getSelectedEditor(declaration.virtualFile))
+                } finally {
+                    TestDialogManager.setTestDialog(previous)
+                }
+                Assertions.assertEquals(functions, fixture.editor.document.text)
+                Assertions.assertEquals(primary, rootDocument.text)
+                Assertions.assertEquals(deep, nestedDocument.text)
+                Assertions.assertFalse(editors.isFileOpen(root.virtualFile))
+                Assertions.assertFalse(editors.isFileOpen(nested.virtualFile))
+            }
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
+    @Test
+    @Timeout(90)
+    fun removesUnusedInputAndItsVerifiedArgumentsInOneUndoableEdit() {
+        val fixture = NativeServerSupport.isolatedFixture("UnusedInput")
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            val code = """
+                module parameters;
+                func helper(used : int, unused : int) -> int { return used; }
+                int caller() { return helper(1, 2) + helper(3, 4); }
+                int next() { return 1; }
+                void sideEffect(int ignored) {}
+                void otherCaller() { sideEffect(next()); }
+            """.trimIndent()
+            lateinit var file: PsiFile
+            runInEdtAndWait {
+                fixture.enableInspections(UnusedSymbolsInspection())
+                NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                    file = fixture.addFileToProject("parameters.slang", code)
+                    file.virtualFile.parent.path
+                }
+                fixture.configureFromExistingVirtualFile(file.virtualFile)
+                FileEditorManager.getInstance(fixture.project).openFile(file.virtualFile, true)
+            }
+            NativeServerSupport.awaitLiveSymbols(file)
+            val annotator = UnusedSymbolsAnnotator()
+            val input = runReadActionBlocking { checkNotNull(annotator.collectForEditor(file)) }
+            val result = ProgressManager.getInstance().runProcess(
+                Computable { annotator.doAnnotate(input) },
+                EmptyProgressIndicator(),
+            )
+            val symbols = runReadActionBlocking {
+                DocumentSymbolRequests.get(file, input.document, input.stamp, batch = false)
+            }.get()
+            Assertions.assertTrue(result?.unused?.any { it.kind == "parameter" } == true) { "$result; $symbols" }
+            runInEdtAndWait {
+                val holder = AnnotationRecorder()
+                annotator.apply(file, checkNotNull(result), holder.holder())
+                val unsafe = holder.single { it.message == "Parameter 'ignored' is never used" }
+                val dialogRegistration = Disposer.newDisposable()
+                try {
+                    var conflicts: List<String>? = null
+                    UiInterceptors.registerPossible(
+                        dialogRegistration,
+                        object : UiInterceptors.UiInterceptor<ParameterConflictsDialog>(ParameterConflictsDialog::class.java) {
+                            override fun doIntercept(dialog: ParameterConflictsDialog) {
+                                conflicts = dialog.conflictDescriptions
+                                dialog.doCancelAction()
+                            }
+                        },
+                    )
+                    unsafe.quickFixes.single().quickFix.invoke(fixture.project, fixture.editor, file)
+                    PlatformTestUtil.waitWithEventsDispatching("side-effect conflict", { conflicts != null }, 30)
+                    Assertions.assertEquals(listOf("Expression may have side effects"), conflicts)
+                    Assertions.assertEquals(code, fixture.editor.document.text)
+                } finally {
+                    Disposer.dispose(dialogRegistration)
+                }
+                val warning = holder.single { it.message == "Parameter 'unused' is never used" }
+                val fix = warning.quickFixes.single().quickFix
+                Assertions.assertEquals("Remove unused parameter", fix.text)
+                fix.invoke(fixture.project, fixture.editor, file)
+                val expected = code.replace(", unused : int", "").replace("helper(1, 2)", "helper(1)")
+                    .replace("helper(3, 4)", "helper(3)")
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "signature and calls are updated",
+                    { fixture.editor.document.text == expected },
+                    30,
+                )
+                UndoManager.getInstance(fixture.project)
+                    .undo(FileEditorManager.getInstance(fixture.project).getSelectedEditor(file.virtualFile))
+                Assertions.assertEquals(code, fixture.editor.document.text)
+            }
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
     @Test
     @Timeout(90)
     @Throws(Exception::class)

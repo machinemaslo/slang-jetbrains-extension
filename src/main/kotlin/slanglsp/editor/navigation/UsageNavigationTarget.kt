@@ -23,7 +23,11 @@ internal class UsageNavigationTarget(element: PsiElement, private val editor: Ed
         val sourceEditor = editor ?: return
         val anchor = JBPopupFactory.getInstance().guessBestPopupLocation(sourceEditor)
 
-        UsagePopup.watch(sourceEditor, anchor, CppViewButton.prepare(sourceEditor, target))
+        val cppView = CppViewButton.prepare(sourceEditor, target)
+        UsagePopup.watch(sourceEditor, anchor, { popup ->
+            UsagePositionColumn.install(popup)
+            cppView?.invoke(popup)
+        })
         ShowUsagesAction.startFindUsages(target, anchor, sourceEditor)
     }
 
