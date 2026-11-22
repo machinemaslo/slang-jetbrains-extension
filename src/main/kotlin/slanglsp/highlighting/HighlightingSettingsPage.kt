@@ -49,9 +49,9 @@ class HighlightingSettingsPage : ColorSettingsPage {
                 }
                 static const float <constant>PI</constant> = 3.14159;
                 #define <macro>LABEL</macro> "lighting"
-                float <decl>shade</decl>(float <param>intensity</param>) {
+                func <decl>shade</decl>(<param>intensity</param>: float) -> float {
                     uint3 threadId = uint3(0, 1, 2);
-                    float result = <param>intensity</param> * <constant>PI</constant>;
+                    let result = <param>intensity</param> * <constant>PI</constant>;
                     return result;
                 }
                 float <decl>main</decl>() { return <call>shade</call>(1.0); }

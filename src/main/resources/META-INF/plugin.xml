@@ -166,6 +166,8 @@
         <lang.documentationProvider language="Slang"
                                     implementationClass="slanglsp.editor.documentation.HoverDocumentationProvider"/>
         <annotator language="Slang" implementationClass="slanglsp.editor.documentation.DocumentationTagAnnotator"/>
+        <codeInsight.parameterInfo language="Slang"
+                                   implementationClass="slanglsp.editor.documentation.CallParameterInfo"/>
         <completion.contributor language="Slang" order="first"
                                 implementationClass="slanglsp.editor.documentation.DocumentationCompletionContributor"/>
         <completion.confidence language="Slang" order="first"

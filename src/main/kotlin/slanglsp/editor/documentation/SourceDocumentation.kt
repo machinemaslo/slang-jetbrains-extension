@@ -117,6 +117,12 @@ internal object SourceDocumentation {
 
     fun hasTags(text: String): Boolean = split(text).hasCommands
 
+    fun parameterDescriptions(text: String): Map<String, String> =
+        split(normalizeHover(text)).tags.asSequence()
+            .filter { it.section == Section.PARAMETERS && it.name != null }
+            .groupBy({ it.name!!.substringBefore(' ') }, { it.text.toString().trim() })
+            .mapValues { (_, descriptions) -> descriptions.filter { it.isNotEmpty() }.joinToString("\n\n") }
+
     /** slangd can leave the block's leading stars in place, which Markdown reads as list bullets. */
     fun normalizeHover(text: String): String {
         if (hasTags(text)) {

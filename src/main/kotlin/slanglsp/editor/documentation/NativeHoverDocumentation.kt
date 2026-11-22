@@ -5,6 +5,7 @@ import com.intellij.markdown.utils.doc.DocMarkdownToHtmlConverter
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.Logger
+import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.richcopy.HtmlSyntaxInfoUtil
 import com.intellij.openapi.util.text.HtmlChunk
 import com.intellij.openapi.util.text.StringUtil
@@ -49,18 +50,11 @@ internal object NativeHoverDocumentation {
         val parts = HoverParts(enriched)
         val description = SourceDocumentation.normalizeHover(parts.description)
         val tagged = SourceDocumentation.hasTags(description)
-        val source = local?.body ?: if ((tagged || description.isBlank()) && runReadActionBlocking {
+        val target = if ((parts.isFunction || (local == null && (tagged || description.isBlank()))) && runReadActionBlocking {
             file.isValid && isSlangIdentifier(file.findElementAt(offset))
         }) {
             val definition = await(requests.definitions(virtualFile, document, offset, verify = false))?.distinct()?.singleOrNull()
-            val declaration = definition?.let { NavigationTargets.toPsiElement(it, project) }
-            runReadActionBlocking {
-                if (declaration?.isValid == true) {
-                    SourceDocumentation.forDeclaration(declaration.containingFile, declaration.textOffset)?.body
-                } else {
-                    null
-                }
-            }
+            definition?.let { NavigationTargets.toPsiElement(it, project) }
         } else {
             null
         }
@@ -69,16 +63,30 @@ internal object NativeHoverDocumentation {
         }
 
         return runReadActionBlocking {
+            val declaration = target?.takeIf { it.isValid }
+            val source = local?.body ?: declaration?.let {
+                SourceDocumentation.forDeclaration(it.containingFile, it.textOffset)?.body
+            }
+            val signatureText = if (parts.isFunction) {
+                declaration?.let { SourceFunctionSignature.at(it.containingFile, it.textOffset) }
+                    ?: if (local != null || parts.isDefinedAt(virtualFile.path, document.getLineNumber(offset) + 1)) {
+                        SourceFunctionSignature.at(file, offset) ?: parts.signature
+                    } else {
+                        parts.signature
+                    }
+            } else {
+                parts.signature
+            }
             fun convert(value: String): String =
                 DocMarkdownToHtmlConverter.convert(project, value, SlangLanguage.INSTANCE)
             val html = when {
-                source != null || tagged || (markdown && parts.signature.isNotEmpty()) -> buildString {
-                    if (parts.signature.isNotEmpty()) {
+                source != null || tagged || (markdown && signatureText.isNotEmpty()) -> buildString {
+                    if (signatureText.isNotEmpty()) {
                         val definition = DocumentationMarkup.DEFINITION_ELEMENT
                         val highlighted = HtmlSyntaxInfoUtil.appendHighlightedByLexerAndEncodedAsHtmlCodeSnippet(
-                            StringBuilder(), project, SlangLanguage.INSTANCE, parts.signature, 1f,
+                            StringBuilder(), project, SlangLanguage.INSTANCE, signatureText, 1f,
                         ).toString()
-                        val signature = HtmlChunk.tag("div").attr("style", "font-family: monospace")
+                        val signature = HtmlChunk.div()
                             .child(HtmlChunk.raw(highlighted.replace("\n", "<br>")))
                         if (parts.isFunction) {
                             append(definition.children(
@@ -103,7 +111,9 @@ internal object NativeHoverDocumentation {
                 markdown -> convert(enriched)
                 else -> "<pre>${StringUtil.escapeXmlEntities(enriched)}</pre>"
             }
-            html?.takeIf { it.isNotBlank() }
+            html?.takeIf { it.isNotBlank() }?.let {
+                withTooltipFont(it, EditorColorsManager.getInstance().globalScheme)
+            }
         }
     }
 
@@ -128,9 +138,15 @@ internal object NativeHoverDocumentation {
         private val location = LOCATION.find(rest)?.takeIf { it.range.last == rest.lastIndex }
         val fileName = location?.groupValues?.get(1)?.substringAfterLast('/')?.substringAfterLast('\\')
         val description = rest.removeSuffix(location?.value.orEmpty()).trim()
+
+        fun isDefinedAt(path: String, line: Int): Boolean {
+            val definition = location ?: return false
+            return definition.groupValues[1].replace('\\', '/') == path.replace('\\', '/') &&
+                definition.groupValues[2].toIntOrNull() == line
+        }
     }
 
     private val SIGNATURE = Regex("""(?s)\A```[^\n]*\n(.*?)\n```""")
     private val FUNCTION = Regex("""\bfunc\s+""")
-    private val LOCATION = Regex("""(?m)^Defined in (.+)\([0-9]+\)[ \t]*$""")
+    private val LOCATION = Regex("""(?m)^Defined in (.+)\(([0-9]+)\)[ \t]*$""")
 }

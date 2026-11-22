@@ -2,7 +2,10 @@ package slanglsp.editor.documentation
 
 import com.intellij.lang.documentation.DocumentationMarkup
 import com.intellij.openapi.application.runReadActionBlocking
+import com.intellij.openapi.editor.colors.EditorColorsManager
+import com.intellij.openapi.editor.colors.EditorFontType
 import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.util.text.StringUtil
 import com.intellij.psi.PsiFile
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.runInEdtAndWait
@@ -36,6 +39,8 @@ internal class SourceDocumentationTest {
                  * */
                 float getRoughness(PlaygroundMaterial value, float scale) { return value.roughness * scale; }
                 float use(PlaygroundMaterial material) { return getRoughness(material, 0.5); }
+                func twice(value: float) -> float { return value * 2.0; }
+                float useTwice() { return twice(1.0); }
             """.trimIndent()
             lateinit var file: PsiFile
             runInEdtAndWait {
@@ -66,10 +71,19 @@ internal class SourceDocumentationTest {
                 NativeHoverDocumentation.html(file, code.lastIndexOf("getRoughness"))
             }
             assertRendered(checkNotNull(hover))
-            assertTrue(hover.contains("<div>function</div><div style=\"font-family: monospace\">"), hover)
+            val fontFamily = EditorColorsManager.getInstance().globalScheme.getFont(EditorFontType.PLAIN).family
+            assertTrue(hover.startsWith("<div style=\"font-family:"), hover)
+            assertTrue(hover.contains(fontFamily), hover)
+            assertTrue(hover.contains("<div>function</div><div>"), hover)
             assertFalse(hover.contains("<pre"), hover)
             assertFalse(hover.contains("background-color"), hover)
             assertTrue(hover.contains("<code>materials.slang</code>"), hover)
+            assertTrue(plainText(hover).contains("float getRoughness(PlaygroundMaterial value, float scale)"), hover)
+            assertFalse(plainText(hover).contains("func getRoughness"), hover)
+            val modern = NativeServerSupport.awaitResult {
+                NativeHoverDocumentation.html(file, code.lastIndexOf("twice"))
+            }
+            assertTrue(plainText(checkNotNull(modern)).contains("func twice(value: float) -> float"), modern)
         } finally {
             try {
                 NativeServerSupport.stop(fixture.project)
@@ -78,6 +92,9 @@ internal class SourceDocumentationTest {
             }
         }
     }
+
+    private fun plainText(html: String): String =
+        StringUtil.unescapeXmlEntities(html.replace(Regex("<[^>]*>"), "").replace("&#32;", " ").replace("&nbsp;", " "))
 
     private fun assertRendered(html: String) {
         assertTrue(html.contains(DocumentationMarkup.SECTIONS_START), html)

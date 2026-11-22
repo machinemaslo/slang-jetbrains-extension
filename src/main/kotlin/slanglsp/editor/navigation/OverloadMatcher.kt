@@ -41,6 +41,7 @@ internal object OverloadMatcher {
             kind === SlangLexer.BUILTIN_TYPE ||
                 kind === SlangLexer.TYPE ||
                 kind === SlangLexer.VARIABLE ||
+                previous.textMatches("func") ||
                 previous.textMatches("void") ||
                 previous.textMatches(">")
 
@@ -63,7 +64,9 @@ internal object OverloadMatcher {
             (afterParameters.textMatches("{") ||
                 afterParameters.textMatches(";") ||
                 afterParameters.textMatches(":") ||
-                afterParameters.textMatches("throws"))
+                afterParameters.textMatches("throws") ||
+                previous.textMatches("func") && afterParameters.textMatches("-") &&
+                    codeLeaf(afterParameters, true)?.textMatches(">") == true)
     }
 
     private fun afterBalanced(start: PsiElement, open: String, close: String): PsiElement? {

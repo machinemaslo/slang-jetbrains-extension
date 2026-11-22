@@ -81,6 +81,10 @@ For example, use one `\param name Description` per parameter and `\return Descri
 for the result. Use `\tparam` for a generic parameter. In `/** … */` and `/*! … */`, tags and
 parameter names have separate colors and code completion. The `@` spellings also work.
 
+Function completion shows the resolved Slang signature alongside the suggestion.
+Inside a call, **Parameter Info** highlights the active parameter and shows its `\param` description if available.
+Use the IDE's **Parameter Info** action to reopen the popup.
+
 #### Find C++ Usages in CLion (experimental)
 
 Right-click a Slang **struct declaration** and choose **Find C++ Usages** to open CLion’s Find tool window

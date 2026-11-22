@@ -1,6 +1,7 @@
 package slanglsp.server.nativeclient
 
 import com.intellij.codeInsight.hint.ShowParameterInfoHandler
+import com.intellij.codeInsight.lookup.LookupElementPresentation
 import com.intellij.ide.structureView.TreeBasedStructureViewBuilder
 import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.lang.LanguageStructureViewBuilder
@@ -8,11 +9,13 @@ import com.intellij.lang.annotation.HighlightSeverity
 import com.intellij.lang.parameterInfo.CreateParameterInfoContext
 import com.intellij.lang.parameterInfo.ParameterInfoHandler
 import com.intellij.lang.parameterInfo.ParameterInfoUIContext
+import com.intellij.lang.parameterInfo.UpdateParameterInfoContext
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.colors.EditorFontType
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.roots.ModuleRootModificationUtil
@@ -20,6 +23,7 @@ import com.intellij.openapi.util.Disposer
 import com.intellij.platform.lsp.api.LspClientManager
 import com.intellij.platform.lsp.api.getClients
 import com.intellij.platform.lsp.api.stopClients
+import com.intellij.platform.lsp.util.getLsp4jPosition
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
@@ -27,13 +31,13 @@ import com.intellij.psi.search.LocalSearchScope
 import com.intellij.testFramework.runInEdtAndWait
 import com.intellij.usageView.UsageInfo
 import com.intellij.util.Processor
-import java.awt.Color
 import java.lang.reflect.InvocationHandler
 import java.lang.reflect.Proxy
 import java.nio.file.Path
 import java.util.concurrent.TimeUnit
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
+import org.eclipse.lsp4j.CompletionParams
 import org.eclipse.lsp4j.SemanticTokensParams
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -45,6 +49,7 @@ import slanglsp.TestDependencies
 import slanglsp.analysis.DocumentSymbolRequests
 import slanglsp.editor.AnnotationRecorder
 import slanglsp.editor.NativeServerSupport
+import slanglsp.editor.documentation.CallCompletion
 import slanglsp.editor.documentation.NativeHoverDocumentation
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator
 import slanglsp.editor.navigation.SymbolDeclarationHandler
@@ -67,11 +72,15 @@ internal class SlangNativeLspTest {
         val source = """
             public struct Material { float roughness; };
 
-            public float evaluate(Material material) { return material.roughness; }
+            /**
+             * \param material The input surface.
+             * \param weight Scales the roughness.
+             */
+            public float evaluate(Material material, float weight = 1.0) { return material.roughness * weight; }
 
             public float importedOnly() { return 1; }
 
-            float shade(Material material) { float unusedLocal = 0; return evaluate(material) + sin(1.0); }
+            float shade(Material material) { float unusedLocal = 0; return evaluate(material, sin(1.0)); }
         """.trimIndent()
 
         try {
@@ -117,10 +126,30 @@ internal class SlangNativeLspTest {
 
             val editors = FileEditorManager.getInstance(fixture.project)
             val editor = runReadActionBlocking { checkNotNull(editors.selectedTextEditor) }
-            val argumentOffset = source.lastIndexOf("evaluate(material)") + "evaluate(".length
-            assertParameterInfo(file, editor, argumentOffset)
+            val argumentOffset = source.lastIndexOf("evaluate(material,") + "evaluate(".length
+            assertParameterInfo(
+                file, editor, argumentOffset, "evaluate", "material", "The input surface.",
+                nextArgument = source.indexOf("sin(1.0)"),
+            )
+            val builtinArgument = source.indexOf("sin(1.0)") + "sin(".length
+            assertParameterInfo(file, editor, builtinArgument, "sin")
 
             val client = checkNotNull(runningSlangClient(fixture.project))
+            val completionOffset = source.lastIndexOf("evaluate") + "eval".length
+            val completion = client.sendRequestSync {
+                it.textDocumentService.completion(
+                    CompletionParams(client.getDocumentIdentifier(file.virtualFile), getLsp4jPosition(editor.document, completionOffset)),
+                )
+            }
+            val completionItems = if (completion?.isLeft == true) completion.left else completion?.right?.items
+            val item = checkNotNull(completionItems?.firstOrNull { it.label == "evaluate" })
+            val resolved = checkNotNull(client.sendRequestSync { it.textDocumentService.resolveCompletionItem(item) })
+            val lookup = LookupElementPresentation()
+            CallCompletion().renderLookupElement(resolved, lookup)
+            assertEquals("evaluate", lookup.itemText)
+            assertTrue(lookup.typeText?.contains("material") == true, lookup.typeText)
+            assertTrue(lookup.typeText?.contains("float") == true, lookup.typeText)
+
             runInEdtAndWait {
                 val cpp = fixture.addFileToProject("other.cpp", "int main() { return 0; }")
                 assertFalse(client.descriptor.isSupportedFile(cpp.virtualFile))
@@ -199,6 +228,19 @@ internal class SlangNativeLspTest {
                 assertFalse(FileEditorManager.getInstance(fixture.project).isFileOpen(consumer.virtualFile))
             }
 
+            val draft = "\nvoid draft() { evaluateSurface(); }\n"
+            var emptyArgument = -1
+            runInEdtAndWait {
+                val document = editor.document
+                emptyArgument = document.textLength + draft.indexOf("evaluateSurface(") + "evaluateSurface(".length
+                WriteCommandAction.runWriteCommandAction(fixture.project) {
+                    document.insertString(document.textLength, draft)
+                }
+                PsiDocumentManager.getInstance(fixture.project).commitDocument(document)
+            }
+            assertTrue(requestSymbols().get(12, TimeUnit.SECONDS)?.any { it.name == "draft" } == true)
+            assertParameterInfo(file, editor, emptyArgument, "evaluateSurface", "material", "The input surface.")
+
             runInEdtAndWait {
                 val documents = PsiDocumentManager.getInstance(fixture.project)
                 val document = checkNotNull(documents.getDocument(file))
@@ -236,21 +278,32 @@ internal class SlangNativeLspTest {
     }
 
     @Suppress("UNCHECKED_CAST")
-    private fun assertParameterInfo(file: PsiFile, editor: Editor, offset: Int) {
+    private fun assertParameterInfo(
+        file: PsiFile,
+        editor: Editor,
+        offset: Int,
+        function: String,
+        parameter: String? = null,
+        description: String? = null,
+        nextArgument: Int? = null,
+    ) {
         var items = emptyArray<Any>()
         var hintShown = false
+        var opening = -1
         val context = testContext<CreateParameterInfoContext> { _, method, args ->
             when (method.name) {
                 "getFile" -> file
                 "getProject" -> file.project
                 "getEditor" -> editor
                 "getOffset" -> offset
+                "getItemsToShow" -> items
                 "setItemsToShow" -> {
                     items = args!![0] as Array<Any>
                     null
                 }
                 "showHint" -> {
                     hintShown = true
+                    opening = args!![1] as Int
                     null
                 }
                 else -> error("Unexpected parameter-info call: ${method.name}")
@@ -266,22 +319,55 @@ internal class SlangNativeLspTest {
             handler.showParameterInfo(owner, context)
             assertTrue(hintShown)
 
-            var highlighted: String? = null
+            var html: String? = null
+            var activeParameter = 0
             val presentation = testContext<ParameterInfoUIContext> { _, method, args ->
                 when (method.name) {
-                    "getCurrentParameterIndex" -> 0
-                    "getDefaultParameterColor" -> Color.BLACK
-                    "setupUIComponentPresentation" -> {
-                        val label = args!![0] as String
-                        assertTrue(label.contains("evaluate"), label)
-                        highlighted = label.substring(args[1] as Int, args[2] as Int)
-                        label
+                    "getCurrentParameterIndex" -> activeParameter
+                    "setupRawUIComponentPresentation" -> {
+                        html = args!![0] as String
+                        null
                     }
                     else -> error("Unexpected signature presentation call: ${method.name}")
                 }
             }
             handler.updateUI(items.single(), presentation)
-            assertTrue(highlighted?.contains("material") == true, highlighted)
+            val label = checkNotNull(html)
+            val fontFamily = editor.colorsScheme.getFont(EditorFontType.PLAIN).family
+            assertTrue(label.startsWith("<div style=\"font-family:"), label)
+            assertTrue(label.contains(fontFamily), label)
+            assertTrue(label.contains(function), label)
+            assertFalse(label.contains("<html>"), label)
+            if (description != null) {
+                assertTrue(label.contains("<b>$parameter</b>"), label)
+                assertTrue(label.contains(description), label)
+                assertTrue(label.contains("</div><p>"), label)
+            } else {
+                assertTrue(label.contains("<b>"), "No active parameter for $function: $label")
+            }
+            if (nextArgument != null) {
+                val update = testContext<UpdateParameterInfoContext> { _, method, args ->
+                    when (method.name) {
+                        "getFile" -> file
+                        "getProject" -> file.project
+                        "getEditor" -> editor
+                        "getOffset" -> nextArgument
+                        "getParameterListStart" -> opening
+                        "getObjectsToView" -> items
+                        "setCurrentParameter" -> {
+                            activeParameter = args!![0] as Int
+                            null
+                        }
+                        else -> error("Unexpected parameter update call: ${method.name}")
+                    }
+                }
+                val updatedOwner = checkNotNull(handler.findElementForUpdatingParameterInfo(update))
+                handler.updateParameterInfo(updatedOwner, update)
+                handler.updateUI(items.single(), presentation)
+                assertEquals(1, activeParameter)
+                assertTrue(html.contains("<b>weight</b>"), html)
+                assertTrue(html.contains("Scales the roughness."), html)
+            }
         }
     }
 
