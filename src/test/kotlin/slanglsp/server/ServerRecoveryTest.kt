@@ -1,21 +1,15 @@
 package slanglsp.server
 
-import com.intellij.notification.Notification
-import com.intellij.notification.NotificationAction
-import com.intellij.notification.NotificationsManager
 import com.intellij.ide.trustedProjects.TrustedProjects
-import com.intellij.openapi.actionSystem.ActionPlaces
-import com.intellij.openapi.actionSystem.ActionUiKind
-import com.intellij.openapi.actionSystem.AnActionEvent
-import com.intellij.openapi.actionSystem.CommonDataKeys
-import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.openapi.application.WriteAction
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.roots.ModuleRootModificationUtil
+import com.intellij.openapi.ui.Messages
+import com.intellij.openapi.ui.TestDialogManager
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.wm.IdeFrame
 import com.intellij.openapi.wm.StatusBar
-import com.intellij.openapi.roots.ModuleRootModificationUtil
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.runInEdtAndWait
 import com.intellij.ui.BalloonLayout
@@ -29,6 +23,7 @@ import org.junit.jupiter.api.Assumptions
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.EnumSource
+import org.junit.jupiter.params.provider.ValueSource
 import slanglsp.SlangBundle.message
 import slanglsp.TestDependencies
 import slanglsp.discovery.ExecutableLocator.slangdName
@@ -40,8 +35,7 @@ import slanglsp.settings.project.ProjectSettings
 internal class ServerRecoveryTest {
     internal enum class Trigger {
         ACTIVATION,
-        VFS,
-        RETRY_ACTION
+        VFS
     }
 
     @ParameterizedTest
@@ -61,7 +55,13 @@ internal class ServerRecoveryTest {
             try {
                 Assumptions.assumeTrue(
                     findExecutable(project) == null, "Requires no unrelated slangd on PATH or in Vulkan SDK")
+                val recovery = project.getService(ServerRecovery::class.java)
+                var shownMessage: String? = null
                 runInEdtAndWait {
+                    TestDialogManager.setTestDialog({ message ->
+                        shownMessage = message
+                        Messages.CANCEL
+                    }, fixture.testRootDisposable)
                     TrustedProjects.setProjectTrusted(project, true)
                     ModuleRootModificationUtil.addContentRoot(fixture.module, fixture.tempDirPath)
                     val file = fixture.addFileToProject("recover.slang", "float value = 0;\n")
@@ -69,14 +69,10 @@ internal class ServerRecoveryTest {
                 }
                 runInEdtAndWait {
                     PlatformTestUtil.waitWithEventsDispatching(
-                        "missing slangd startup stops",
-                        {
-                            project.getServiceIfCreated(ServerRecovery::class.java) != null &&
-                                NotificationsManager.getNotificationsManager()
-                                    .getNotificationsOfType(Notification::class.java, project)
-                                    .any { notice -> notice.actions.any { it.templateText == message("server.retry") } }
-                        },
+                        "missing slangd message is shown",
+                        { shownMessage != null },
                         15)
+                    Assertions.assertEquals(message("server.missing.message"), shownMessage)
                     Assertions.assertNull(runningSlangClient(project))
                 }
 
@@ -86,7 +82,7 @@ internal class ServerRecoveryTest {
                     when (trigger) {
                         // Other platform subscribers expect a real ProjectFrameHelper, not this fixture frame.
                         Trigger.ACTIVATION ->
-                            project.getService(ServerRecovery::class.java).applicationActivated(TestFrame(project))
+                            recovery.applicationActivated(TestFrame(project))
 
                         Trigger.VFS -> {
                             val directory =
@@ -96,29 +92,6 @@ internal class ServerRecoveryTest {
                             WriteAction.run<IOException?> {
                                 directory.createChildData(this, slangdName)
                             }
-                        }
-
-                        Trigger.RETRY_ACTION -> {
-                            val retryText = message("server.retry")
-                            val (notice, retry) =
-                                NotificationsManager.getNotificationsManager()
-                                    .getNotificationsOfType(Notification::class.java, project)
-                                    .firstNotNullOfOrNull { notice ->
-                                        notice.actions
-                                            .filterIsInstance<NotificationAction>()
-                                            .firstOrNull { it.templateText == retryText }
-                                            ?.let { notice to it }
-                                    } ?: throw AssertionError("Missing Slang notification with the '$retryText' action")
-
-                            val context =
-                                SimpleDataContext.builder()
-                                    .add(Notification.KEY, notice)
-                                    .add(CommonDataKeys.PROJECT, project)
-                                    .build()
-                            val event =
-                                AnActionEvent.createEvent(
-                                    retry, context, null, ActionPlaces.NOTIFICATION, ActionUiKind.NONE, null)
-                            retry.actionPerformed(event)
                         }
                     }
                     PlatformTestUtil.waitWithEventsDispatching(
@@ -131,6 +104,62 @@ internal class ServerRecoveryTest {
                 settings.loadState(original)
             }
         } finally {
+            runInEdtAndWait { fixture.tearDown() }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun reportsABackgroundMissOnlyIfRecoveryStillFailsWhenEditing(recovers: Boolean) {
+        val fixture = NativeServerSupport.isolatedFixture("ForegroundSlangRecovery")
+        runInEdtAndWait { fixture.setUp() }
+        val project = fixture.project
+        try {
+            val settings = ProjectSettings.getInstance(project)
+            val state = settings.getState()
+            state.useLocalVcpkgSlangd = false
+            state.explicitSlangdLocation = ""
+            settings.loadState(state)
+            Assumptions.assumeTrue(findExecutable(project) == null, "Requires no unrelated slangd on PATH or in Vulkan SDK")
+
+            val editors = FileEditorManager.getInstance(project)
+            var shownMessage: String? = null
+            runInEdtAndWait {
+                TestDialogManager.setTestDialog({ message ->
+                    shownMessage = message
+                    Messages.CANCEL
+                }, fixture.testRootDisposable)
+                TrustedProjects.setProjectTrusted(project, true)
+                ModuleRootModificationUtil.addContentRoot(fixture.module, fixture.tempDirPath)
+                val notes = fixture.addFileToProject("notes.txt", "notes")
+                editors.openFile(notes.virtualFile, true)
+                project.getService(ServerRecovery::class.java).missingExecutable()
+            }
+
+            // Let the background retry finish while the editor still shows a non-Slang file.
+            Thread.sleep(500)
+            runInEdtAndWait {
+                Assertions.assertNull(shownMessage)
+                val shader = fixture.addFileToProject("example.slang", "float value = 0;\n")
+                editors.openFile(shader.virtualFile, true)
+                if (recovers) {
+                    state.explicitSlangdLocation = Path.of(TestDependencies.slangd()).parent.toString()
+                    settings.loadState(state)
+                    PlatformTestUtil.waitWithEventsDispatching(
+                        "slangd recovers without showing the missing executable dialog",
+                        { runningSlangClient(project) != null || shownMessage != null },
+                        15)
+                    Assertions.assertNull(shownMessage)
+                } else {
+                    PlatformTestUtil.waitWithEventsDispatching(
+                        "the missing executable dialog appears in the Slang editor",
+                        { shownMessage != null },
+                        15)
+                    Assertions.assertEquals(message("server.missing.message"), shownMessage)
+                }
+            }
+        } finally {
+            NativeServerSupport.stop(project)
             runInEdtAndWait { fixture.tearDown() }
         }
     }

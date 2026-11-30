@@ -8,6 +8,14 @@ import org.junit.jupiter.api.Test
 
 internal class SettingsPanelTest {
     @Test
+    fun functionParameterInlaysAreOptIn() {
+        val state = ProjectSettings.State()
+        Assertions.assertEquals(false, state.createServerSettings()["slang.inlayHints.parameterNames"])
+        state.enableInlayHintsForParameterNames = true
+        Assertions.assertEquals(true, state.createServerSettings()["slang.inlayHints.parameterNames"])
+    }
+
+    @Test
     fun readsLegacyProjectSettingsXml() {
         val xml =
             JDOMUtil.load(
@@ -28,6 +36,7 @@ internal class SettingsPanelTest {
         Assertions.assertEquals(listOf("shaders/include"), restored.additionalIncludePaths)
         Assertions.assertEquals("tools", restored.explicitSlangdLocation)
         Assertions.assertFalse(restored.enableInlayHintsForParameterNames)
+        Assertions.assertFalse(restored.inlayHintsOnControl)
         Assertions.assertTrue(restored.useLocalVcpkgSlangd)
     }
 
@@ -45,6 +54,7 @@ internal class SettingsPanelTest {
             state.predefinedMacros = mutableListOf("FEATURE=1")
             state.enableFormatOnType = false
             state.useSlangdUnusedDiagnosticsOnly = true
+            state.inlayHintsOnControl = true
             state.clangFormatLocation = "/tools with spaces/clang-format"
             state.clangFormatStyle = "file:/project/.clang-format"
             state.clangFormatFallbackStyle = "LLVM"

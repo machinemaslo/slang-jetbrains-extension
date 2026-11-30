@@ -1,4 +1,4 @@
-package slanglsp.editor.navigation.cpp
+package slanglsp.reflection
 
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.fileEditor.FileDocumentManager

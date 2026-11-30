@@ -2,26 +2,31 @@ package slanglsp.editor.navigation
 
 import com.intellij.codeInsight.navigation.CtrlMouseHandler2
 import com.intellij.ide.DataManager
-import com.intellij.openapi.diagnostic.Logger
+import com.intellij.openapi.Disposable
+import com.intellij.openapi.components.Service
+import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.event.EditorMouseEvent
 import com.intellij.openapi.editor.event.EditorMouseEventArea
 import com.intellij.openapi.ui.popup.JBPopup
-import com.intellij.openapi.ui.popup.JBPopupFactory
+import com.intellij.openapi.ui.popup.util.PopupUtil
+import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.Key
 import com.intellij.ui.awt.RelativePoint
 import com.intellij.usages.UsageView
 import com.intellij.util.ui.StartupUiUtil
 import java.awt.AWTEvent
+import java.awt.Window
+import java.awt.event.ComponentEvent
 import java.awt.event.MouseEvent
+import javax.swing.RootPaneContainer
 import javax.swing.SwingUtilities
 import javax.swing.Timer
 
 internal object UsagePopup {
-    private val pending = Key.create<Timer>("slang.usagePopup.pending")
-    private val log = Logger.getInstance("#slanglsp.cpp.usage.timing")
+    private val pending = Key.create<Disposable>("slang.usagePopup.pending")
 
-    fun isWatching(editor: Editor): Boolean = editor.getUserData(pending)?.isRunning == true
+    fun isWatching(editor: Editor): Boolean = editor.getUserData(pending) != null
 
     fun watch(
         editor: Editor,
@@ -29,54 +34,60 @@ internal object UsagePopup {
         onShown: ((JBPopup) -> Unit)?,
         clearHover: Boolean = true,
         accepts: (JBPopup) -> Boolean = { true },
-    ) {
-        editor.getUserData(pending)?.stop()
-        editor.putUserData(pending, null)
-        val project = editor.project ?: return
-        if (!editor.contentComponent.isShowing) {
-            return
+        onAbandoned: () -> Unit = {},
+    ): Disposable? {
+        editor.getUserData(pending)?.let(Disposer::dispose)
+        val project = editor.project
+        if (project == null || project.isDisposed || editor.isDisposed || !editor.contentComponent.isShowing) {
+            onAbandoned()
+            return null
         }
 
-        // JBPopup.show uses the normalized component, not the original editor component.
-        val owners = if (clearHover) {
-            listOf(anchor.component)
-        } else {
-            listOfNotNull(
-                anchor.component,
-                editor.contentComponent,
-                editor.component,
-                SwingUtilities.getRootPane(editor.contentComponent),
-                SwingUtilities.getWindowAncestor(editor.contentComponent),
-            ).distinct()
-        }
-        val factory = JBPopupFactory.getInstance()
-        fun popups() = owners.flatMap { factory.getChildPopups(it) }
-        val existing = popups().toSet()
+        val owner = PopupUtil.getOwner(anchor.component) ?: anchor.component
         val stamp = editor.document.modificationStamp
         val caretOffset = editor.caretModel.offset
-        val deadline = System.nanoTime() + 4_000_000_000L
+        val watch = Disposer.newDisposable("Slang Show Usages popup observation")
+        Disposer.register(project.service<UsagePopupLifetime>(), watch)
+        editor.putUserData(pending, watch)
 
-        // Show Usages is asynchronous and may navigate directly instead of creating a popup.
-        val watcher = Timer(50) { event ->
-            val timer = event.source as Timer
-            fun stop() {
-                timer.stop()
+        var active = true
+        var matched = false
+        // A native search with one result can finish without ever showing a popup.
+        val expiry = Timer(8_000) { Disposer.dispose(watch) }.apply { isRepeats = false }
+        Disposer.register(watch) {
+            active = false
+            expiry.stop()
+            if (editor.getUserData(pending) === watch) {
                 editor.putUserData(pending, null)
             }
+            if (!matched) {
+                onAbandoned()
+            }
+        }
 
-            if (editor.isDisposed || project.isDisposed || !editor.contentComponent.isShowing ||
-                (clearHover && editor.caretModel.offset != caretOffset) ||
-                editor.document.modificationStamp != stamp || System.nanoTime() >= deadline) {
-                stop()
-                if (!clearHover) {
-                    log.debug("Slang View: no matching usage popup before the watcher ended")
+        StartupUiUtil.addAwtListener(AWTEvent.COMPONENT_EVENT_MASK, watch) { event ->
+            val window = (event as? ComponentEvent)?.component as? Window
+            if (event.id != ComponentEvent.COMPONENT_SHOWN || window !is RootPaneContainer) {
+                return@addAwtListener
+            }
+            val popup = window.rootPane.getClientProperty(JBPopup.KEY) as? JBPopup ?: return@addAwtListener
+            val popupOwner = popup.owner ?: return@addAwtListener
+            if (popupOwner !== owner && !SwingUtilities.isDescendingFrom(popupOwner, editor.component)) {
+                return@addAwtListener
+            }
+            if (!active || editor.isDisposed || project.isDisposed || !editor.contentComponent.isShowing ||
+                editor.document.modificationStamp != stamp || (clearHover && editor.caretModel.offset != caretOffset)) {
+                if (active) {
+                    Disposer.dispose(watch)
                 }
-                return@Timer
+                return@addAwtListener
+            }
+            if (popup.isDisposed || !popup.isVisibleUsagePopup() || !accepts(popup)) {
+                return@addAwtListener
             }
 
-            val popup = popups().firstOrNull { it !in existing && it.isVisibleUsagePopup() && accepts(it) }
-                ?: return@Timer
-            stop()
+            matched = true
+            Disposer.dispose(watch)
             if (clearHover) {
                 clearEditorHover(editor)
                 // The pointer may cross more editor text with Ctrl/Cmd held on its way into the popup.
@@ -90,8 +101,8 @@ internal object UsagePopup {
             onShown?.invoke(popup)
         }
 
-        editor.putUserData(pending, watcher)
-        watcher.start()
+        expiry.start()
+        return watch
     }
 
     internal fun clearEditorHover(editor: Editor) {
@@ -110,6 +121,11 @@ internal object UsagePopup {
     }
 }
 
-internal fun JBPopup.isVisibleUsagePopup(): Boolean =
+@Service(Service.Level.PROJECT)
+internal class UsagePopupLifetime : Disposable {
+    override fun dispose() {}
+}
+
+private fun JBPopup.isVisibleUsagePopup(): Boolean =
     isVisible && content.isShowing &&
         DataManager.getInstance().getDataContext(content).getData(UsageView.USAGE_VIEW_SETTINGS_KEY) != null

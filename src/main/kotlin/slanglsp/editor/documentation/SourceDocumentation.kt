@@ -5,6 +5,7 @@ import com.intellij.markdown.utils.doc.DocMarkdownToHtmlConverter
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.TextRange
+import com.intellij.openapi.util.text.HtmlChunk
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
@@ -140,29 +141,26 @@ internal object SourceDocumentation {
 
         return buildString {
             if (overview.isNotBlank()) {
-                append(DocumentationMarkup.CONTENT_START).append(markdown(overview)).append(DocumentationMarkup.CONTENT_END)
+                append(DocumentationMarkup.CONTENT_ELEMENT.child(HtmlChunk.raw(markdown(overview))))
             }
             if (tags.isNotEmpty()) {
-                append(DocumentationMarkup.SECTIONS_START)
-                for ((section, entries) in tags.groupBy { it.section }) {
-                    append(DocumentationMarkup.SECTION_HEADER_START)
-                    val heading = SlangBundle.message("documentation.section.heading", SlangBundle.message(section.key))
-                    append(StringUtil.escapeXmlEntities(heading))
-                    append(DocumentationMarkup.SECTION_SEPARATOR)
-                    for (entry in entries) {
-                        val description = entry.text.toString().trim().takeIf { it.isNotEmpty() }?.let(::markdown).orEmpty()
-                        val name = entry.name?.let { "<b>${StringUtil.escapeXmlEntities(it)}</b>" }
-                        when {
-                            name == null -> append(description)
-                            description.startsWith("<p>") -> append("<p>").append(
-                                SlangBundle.message("documentation.named.entry", name, description.removePrefix("<p>")),
+                val rows = tags.groupBy { it.section.key }.map { (key, entries) ->
+                    val heading = SlangBundle.message("documentation.section.heading", SlangBundle.message(key))
+                    val header = DocumentationMarkup.SECTION_HEADER_CELL.child(HtmlChunk.p().addText(heading))
+                    val content = DocumentationMarkup.SECTION_CONTENT_CELL.children(entries.map { entry ->
+                        val description = entry.text.toString().trim().takeIf(String::isNotEmpty)?.let(::markdown).orEmpty()
+                        val name = entry.name?.let { HtmlChunk.text(it).bold() }
+                        HtmlChunk.raw(when {
+                            name == null -> description
+                            description.startsWith("<p>") -> "<p>" + SlangBundle.message(
+                                "documentation.named.entry", name.toString(), description.removePrefix("<p>"),
                             )
-                            else -> append("<p>").append(name).append("</p>").append(description)
-                        }
-                    }
-                    append(DocumentationMarkup.SECTION_END)
+                            else -> "${HtmlChunk.p().child(name)}$description"
+                        })
+                    })
+                    HtmlChunk.tag("tr").children(header, content)
                 }
-                append(DocumentationMarkup.SECTIONS_END)
+                append(DocumentationMarkup.SECTIONS_TABLE.children(rows))
             }
         }
     }
@@ -200,6 +198,7 @@ internal object SourceDocumentation {
             val description = match?.groupValues?.get(3).orEmpty()
             val section = sections[tag]
             when {
+                tag == "category" -> Unit // Slang's documentation index metadata is not part of the popup.
                 section != null -> {
                     val named = if (section.named) parameter.matchEntire(description) else null
                     // A bare \param Description still shows the description, even without a name.

@@ -4,11 +4,14 @@ import com.intellij.openapi.application.readAction
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.components.service
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.platform.lsp.api.LspClient
 import com.intellij.platform.lsp.util.getLsp4jPosition
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionException
+import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.future.await
 import kotlinx.coroutines.future.future
@@ -17,13 +20,16 @@ import org.eclipse.lsp4j.DocumentSymbol
 import org.eclipse.lsp4j.DocumentSymbolParams
 import org.eclipse.lsp4j.HoverParams
 import org.eclipse.lsp4j.Location
+import org.eclipse.lsp4j.LocationLink
 import org.eclipse.lsp4j.MarkupContent
 import org.eclipse.lsp4j.Position
 import org.eclipse.lsp4j.Range
 import org.eclipse.lsp4j.ReferenceContext
 import org.eclipse.lsp4j.ReferenceParams
 import org.eclipse.lsp4j.TextDocumentIdentifier
+import org.eclipse.lsp4j.jsonrpc.messages.Either
 import org.eclipse.lsp4j.services.LanguageServer
+import slanglsp.analysis.AnalysisDeadline
 
 /** Live editor requests and snapshot verification for files that may not have an open editor. */
 @Service(Service.Level.PROJECT)
@@ -33,17 +39,35 @@ internal class NativeNavigationRequests(private val project: Project, private va
         document: Document,
         offset: Int,
         verify: Boolean,
-    ): CompletableFuture<List<Location>?> {
-        return request(file, document, offset, verify, send = { server, identifier, position ->
-            server.textDocumentService.definition(DefinitionParams(identifier, position))
-        }) { response ->
-            when {
-                response == null -> null
-                response.isLeft -> response.left.mapNotNull { location(it.uri, it.range) }
-                else -> response.right.mapNotNull { location(it.targetUri, it.targetSelectionRange) }
+    ): CompletableFuture<List<Location>?> =
+        request(file, document, offset, verify, send = ::sendDefinitionRequest, convert = ::definitionLocations)
+
+    fun definitionsInEditor(file: VirtualFile, document: Document, offset: Int, timeoutMillis: Int): List<Location>? =
+        definitionLocations(requestLiveDocumentSync(project, file, document, offset, timeoutMillis, ::sendDefinitionRequest))
+
+    fun definitionsInSnapshot(file: VirtualFile, document: Document, offset: Int, timeoutMillis: Int): List<Location>? {
+        val request = definitions(file, document, offset, verify = true)
+        return try {
+            AnalysisDeadline.open(timeoutMillis.milliseconds).use { AnalysisDeadline.await(request) }
+        } catch (failure: CompletionException) {
+            log.debug("Snapshot definition unavailable", failure)
+            null
+        } finally {
+            if (!request.isDone) {
+                request.cancel(true)
             }
         }
     }
+
+    private fun sendDefinitionRequest(server: LanguageServer, identifier: TextDocumentIdentifier, position: Position) =
+        server.textDocumentService.definition(DefinitionParams(identifier, position))
+
+    private fun definitionLocations(response: Either<out List<Location>, out List<LocationLink>>?): List<Location>? =
+        when {
+            response == null -> null
+            response.isLeft -> response.left.mapNotNull { location(it.uri, it.range) }
+            else -> response.right.mapNotNull { location(it.targetUri, it.targetSelectionRange) }
+        }
 
     fun references(file: VirtualFile, document: Document, offset: Int): CompletableFuture<List<Location>?> {
         return request(file, document, offset, supported = { client ->
@@ -120,5 +144,9 @@ internal class NativeNavigationRequests(private val project: Project, private va
         val end = range.end ?: return null
 
         return uri?.let { Location(it, Range(start, end)) }
+    }
+
+    private companion object {
+        val log = Logger.getInstance(NativeNavigationRequests::class.java)
     }
 }

@@ -6,8 +6,8 @@ import com.intellij.openapi.util.SystemInfo
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
-import slanglsp.editor.navigation.cpp.decodeMetadataText
-import slanglsp.editor.navigation.cpp.isReflectionPath
+import slanglsp.reflection.decodeMetadataText
+import slanglsp.reflection.isReflectionPath
 
 /** Explicit project-authored generation requests. Reflection packs remain passive data. */
 internal class ReflectionRenameRegistration private constructor(tasks: List<GenerationTask>) {

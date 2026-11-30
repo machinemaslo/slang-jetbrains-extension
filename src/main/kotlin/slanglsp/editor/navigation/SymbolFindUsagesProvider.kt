@@ -8,6 +8,7 @@ import com.intellij.psi.tree.TokenSet
 import slanglsp.SlangBundle
 import slanglsp.language.SlangLanguage
 import slanglsp.language.SlangLexer
+import slanglsp.language.isSlangIdentifierToken
 
 class SymbolFindUsagesProvider : FindUsagesProvider {
     override fun getWordsScanner(): WordsScanner {
@@ -45,5 +46,5 @@ internal fun isSlangIdentifier(element: PsiElement?): Boolean {
         return false
     }
     val type = file.findElementAt(element.textOffset)?.node?.elementType ?: return false
-    return type === SlangLexer.TYPE || type === SlangLexer.FUNCTION || type === SlangLexer.VARIABLE
+    return type.isSlangIdentifierToken()
 }

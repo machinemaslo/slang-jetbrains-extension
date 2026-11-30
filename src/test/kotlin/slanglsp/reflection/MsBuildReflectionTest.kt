@@ -1,7 +1,9 @@
-package slanglsp.editor.navigation.cpp
+package slanglsp.reflection
 
+import com.intellij.openapi.components.service
 import com.intellij.openapi.progress.EmptyProgressIndicator
 import com.intellij.openapi.progress.ProgressManager
+import com.intellij.openapi.project.Project
 import com.intellij.testFramework.fixtures.IdeaTestFixtureFactory
 import com.intellij.testFramework.runInEdtAndWait
 import java.io.IOException
@@ -11,6 +13,7 @@ import java.util.concurrent.TimeUnit
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertInstanceOf
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -19,8 +22,10 @@ import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import slanglsp.TestDependencies
-import slanglsp.editor.navigation.cpp.ReflectionMetadataLookup.Result
 import slanglsp.editor.rename.MsBuildReflectionProducer
+import slanglsp.reflection.ReflectionMetadataLookup.Result
+import slanglsp.reflection.ReflectionNavigation.BuildChoice
+import slanglsp.reflection.ReflectionNavigation.Lookup
 
 @EnabledOnOs(OS.WINDOWS)
 @EnabledIfEnvironmentVariable(named = "SLANG_MSBUILD_FIXTURE_TESTS", matches = "1")
@@ -83,7 +88,7 @@ internal class MsBuildReflectionTest {
                 command(temporary.resolve("host-$solutionConfiguration.log"),
                     root.resolve("host/artifacts/bin/$config/x64/ReflectionHost.exe").toString())
 
-                val mapped = ProgressManager.getInstance().runProcess<Result>({
+                val mapped = ProgressManager.getInstance().runProcess<Result<CppDeclaration>>({
                     lookup.find(root, active, declaration, indicator)
                 }, indicator)
                 assertTrue(mapped is Result.Mapped, "Expected metadata from the mapped project configuration, got $mapped")
@@ -91,6 +96,9 @@ internal class MsBuildReflectionTest {
                 assertEquals("${config}Material", match.type)
                 assertEquals(intermediate.resolve("generated/bindings.hpp"), match.location.file.toNioPath())
                 assertFalse(Files.readString(match.location.file.toNioPath()).contains("#line"))
+                if (index == 0) {
+                    assertNavigationRevalidatesAssociation(project, root, choice, declaration)
+                }
             }
             assertEquals(choices, MsBuildReflectionConfiguration.choices(root, indicator), "Publishing must not choose the last build")
 
@@ -105,8 +113,8 @@ internal class MsBuildReflectionTest {
                 assertInstanceOf(MsBuildReflectionConfiguration.Association.Found::class.java,
                     MsBuildReflectionConfiguration.resolve(project, root, choice)).configuration
             }
-            fun lookupRenamed(configuration: ActiveCppConfiguration): Result =
-                ProgressManager.getInstance().runProcess<Result>({
+            fun lookupRenamed(configuration: ActiveCppConfiguration): Result<CppDeclaration> =
+                ProgressManager.getInstance().runProcess<Result<CppDeclaration>>({
                     lookup.find(root, configuration, renamedDeclaration, indicator)
                 }, indicator)
             assertTrue(variants.values.all { lookupRenamed(it) == Result.Unavailable.STALE })
@@ -134,7 +142,9 @@ internal class MsBuildReflectionTest {
                 }
                 command(temporary.resolve("regenerate-$configuration.log"), engine, *task.arguments().toTypedArray(),
                     environment = environment)
-                val mapped = assertInstanceOf(Result.Mapped::class.java, lookupRenamed(variants.getValue(choice)))
+                val result = lookupRenamed(variants.getValue(choice))
+                assertTrue(result is Result.Mapped)
+                val mapped = result as Result.Mapped
                 assertEquals("${configuration}Material", mapped.matches.single().type)
                 assertEquals(hostTime, Files.getLastModifiedTime(host), "Rename must not rebuild the C++ host")
             }
@@ -149,6 +159,40 @@ internal class MsBuildReflectionTest {
             assertTrue(plan().isEmpty(), "Stale associations should not queue regeneration")
         } finally {
             runInEdtAndWait { fixture.tearDown() }
+        }
+    }
+
+    private fun assertNavigationRevalidatesAssociation(
+        project: Project,
+        root: Path,
+        choice: MsBuildReflectionConfiguration.Choice,
+        declaration: ReflectionMetadataLookup.Declaration,
+    ) {
+        val navigation = project.service<ReflectionNavigation>()
+        val indicator = EmptyProgressIndicator()
+        val selected = BuildChoice(choice)
+        val forward = navigation.findCpp(declaration, indicator, selected) as Lookup.Mapped
+        val cpp = forward.targets.single().location
+        val reverse = navigation.findSlang(cpp, indicator, selected) as Lookup.Mapped
+        assertNull(navigation.checkCurrent(forward, indicator))
+        assertNull(navigation.checkCurrent(reverse, indicator))
+
+        val path = MsBuildReflectionConfiguration.associationPath(root, choice)
+        val original = Files.readAllBytes(path)
+        try {
+            // Producer availability can change without changing the directory, tuple, or generated files.
+            val originalText = original.decodeToString()
+            val updated = originalText.replace("jb_slanglsp_reflection_bindings\n", "unavailable\n")
+            assertTrue(updated != originalText)
+            Files.writeString(path, updated)
+            assertEquals(Result.Unavailable.BUILD_CHANGED, navigation.checkCurrent(forward, indicator))
+            assertEquals(Result.Unavailable.BUILD_CHANGED, navigation.checkCurrent(reverse, indicator))
+
+            val refreshed = navigation.findSlang(cpp, indicator, selected) as Lookup.Mapped
+            assertEquals(reverse.targets, refreshed.targets)
+            assertNull(navigation.checkCurrent(refreshed, indicator))
+        } finally {
+            Files.write(path, original)
         }
     }
 

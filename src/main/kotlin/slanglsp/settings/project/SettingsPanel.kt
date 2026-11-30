@@ -6,15 +6,20 @@ import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.util.text.HtmlChunk
+import com.intellij.openapi.wm.IdeFocusManager
+import com.intellij.ui.ColorUtil
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTabbedPane
 import com.intellij.ui.dsl.builder.AlignX
 import com.intellij.ui.dsl.builder.panel
 import com.intellij.util.ui.JBUI
+import com.intellij.util.ui.UIUtil
 import java.awt.*
+import java.awt.event.HierarchyEvent
 import javax.swing.*
 import slanglsp.SlangBundle
 import slanglsp.discovery.VcpkgDiscoveryService
+import slanglsp.editor.inlay.PushToHint
 import slanglsp.server.ServerSettings
 import slanglsp.server.nativeclient.restartSlangClient
 
@@ -27,10 +32,16 @@ internal class SettingsPanel {
     private val includePathsHelp = tooltip(SlangBundle.message("settings.path.to.an.include.directory"))
     private val macrosHelp = tooltip(SlangBundle.message("settings.examples.my.macro.or.my.value.1"))
     private val slangdDirectory = JTextField(30)
+    private val tabs = JBTabbedPane()
+    private var revealSlangdDirectoryWhenShown = false
+    private val slangdDirectoryHighlight = Timer(2000) {
+        slangdDirectory.background = UIUtil.getTextFieldBackground()
+    }.apply { isRepeats = false }
     private val useVcpkg = JCheckBox(SlangBundle.message("settings.use.local.vcpkg.slangd.package.if.found"))
     private val commitCharacters = ComboBox<String?>(arrayOf("off", "membersOnly", "on"))
     private val deducedTypes = JCheckBox(SlangBundle.message("settings.show.inlay.hints.for.deduced.types"))
     private val parameterNames = JCheckBox(SlangBundle.message("settings.show.inlay.hints.for.parameter.names"))
+    private val inlayHintsOnControl = JCheckBox(SlangBundle.message("settings.inlay.hints.on.control"))
     private val searchWorkspace =
         JCheckBox(SlangBundle.message("settings.search.workspace.subdirectories.for.imports.and.includes"))
     private val checkUnusedSymbols = JCheckBox(SlangBundle.message("settings.check.unused.symbols"))
@@ -87,6 +98,7 @@ internal class SettingsPanel {
             }
             row { cell(deducedTypes) }
             row { cell(parameterNames) }
+            row { cell(inlayHintsOnControl) }
             row { cell(searchWorkspace) }
             row { cell(checkUnusedSymbols) }
         }
@@ -97,10 +109,41 @@ internal class SettingsPanel {
             row { label(SlangBundle.message("settings.formatter.settings.location")) }
         }
 
-        val tabs = JBTabbedPane()
         tabs.addTab(SlangBundle.message("settings.general"), scrollable(general))
         tabs.addTab(SlangBundle.message("settings.formatting"), scrollable(formatting))
         rootPanel.add(tabs, BorderLayout.CENTER)
+
+        slangdDirectory.addHierarchyListener { event ->
+            if (event.changeFlags and HierarchyEvent.SHOWING_CHANGED.toLong() != 0L) {
+                focusSlangdDirectoryIfShown()
+            }
+        }
+    }
+
+    fun revealSlangdDirectory() {
+        revealSlangdDirectoryWhenShown = true
+        tabs.selectedIndex = 0
+        focusSlangdDirectoryIfShown()
+    }
+
+    private fun focusSlangdDirectoryIfShown() {
+        if (!revealSlangdDirectoryWhenShown || !slangdDirectory.isShowing) {
+            return
+        }
+
+        SwingUtilities.invokeLater {
+            if (revealSlangdDirectoryWhenShown && slangdDirectory.isShowing) {
+                revealSlangdDirectoryWhenShown = false
+                slangdDirectory.scrollRectToVisible(Rectangle(slangdDirectory.size))
+                slangdDirectory.background = ColorUtil.mix(
+                    UIUtil.getTextFieldBackground(),
+                    JBUI.CurrentTheme.Focus.focusColor(),
+                    0.25,
+                )
+                slangdDirectoryHighlight.restart()
+                IdeFocusManager.findInstanceByComponent(slangdDirectory).requestFocus(slangdDirectory, true)
+            }
+        }
     }
 
     fun createUI(project: Project) {
@@ -119,6 +162,7 @@ internal class SettingsPanel {
                 commitCharacters.selectedItem as? String ?: initialState.enableCommitCharactersInAutoCompletion,
             enableInlayHintsForDeducedTypes = deducedTypes.isSelected,
             enableInlayHintsForParameterNames = parameterNames.isSelected,
+            inlayHintsOnControl = inlayHintsOnControl.isSelected,
             enableSearchingSubDirectoriesOfWorkspace = searchWorkspace.isSelected,
             useSlangdUnusedDiagnosticsOnly = !checkUnusedSymbols.isSelected,
             enableFormatOnType = formatOnType.isSelected,
@@ -134,6 +178,7 @@ internal class SettingsPanel {
         commitCharacters.selectedItem = state.enableCommitCharactersInAutoCompletion
         deducedTypes.isSelected = state.enableInlayHintsForDeducedTypes
         parameterNames.isSelected = state.enableInlayHintsForParameterNames
+        inlayHintsOnControl.isSelected = state.inlayHintsOnControl
         searchWorkspace.isSelected = state.enableSearchingSubDirectoriesOfWorkspace
         checkUnusedSymbols.isSelected = !state.useSlangdUnusedDiagnosticsOnly
         formatOnType.isSelected = state.enableFormatOnType
@@ -149,6 +194,11 @@ internal class SettingsPanel {
             next.useLocalVcpkgSlangd != previous.useLocalVcpkgSlangd ||
                 next.explicitSlangdLocation != previous.explicitSlangdLocation
         config!!.setState(next)
+        if (next.inlayHintsOnControl) {
+            project.service<PushToHint>()
+        } else {
+            project.getServiceIfCreated(PushToHint::class.java)?.hide()
+        }
 
         if (executableChanged) {
             project.service<VcpkgDiscoveryService>().invalidate()

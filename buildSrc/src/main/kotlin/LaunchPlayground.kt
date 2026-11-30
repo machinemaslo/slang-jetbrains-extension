@@ -4,6 +4,7 @@ import java.nio.file.Path
 import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
 import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.provider.MapProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.Internal
@@ -21,7 +22,9 @@ abstract class LaunchPlayground : DefaultTask() {
 
     @get:Input abstract val ideName: Property<String>
     @get:Input abstract val configureCMake: Property<Boolean>
-    @get:Input @get:Optional abstract val solutionName: Property<String>
+    @get:Input @get:Optional abstract val projectFile: Property<String>
+    @get:Input @get:Optional abstract val fileToOpen: Property<String>
+    @get:Input abstract val additionalJvmProperties: MapProperty<String, String>
     @get:Input abstract val vmOptionsVariable: Property<String>
     @get:Input abstract val hostOs: Property<String>
     @get:Input abstract val hostArchitecture: Property<String>
@@ -36,9 +39,10 @@ abstract class LaunchPlayground : DefaultTask() {
         val system = systemDirectory.get().asFile.toPath()
         val logs = logDirectory.get().asFile.toPath()
         val playground = playgroundDirectory.get().asFile.toPath()
-        val project = solutionName.orNull?.let(playground::resolve) ?: playground
+        val project = projectFile.orNull?.let(playground::resolve) ?: playground
         if (configureCMake.get()) {
             CMakePlaygroundState.disableWizard(config)
+            CMakePlaygroundState.invalidateStaleModel(playground, system)
         }
         val vmOptions = config.resolve("slang-playground.vmoptions")
         val arguments = linkedMapOf(
@@ -49,11 +53,16 @@ abstract class LaunchPlayground : DefaultTask() {
             "slang.playground.shutdown.enabled" to "true",
             "platform.make.plugin.update.source.visible.in.ui" to "false",
         )
+        val extraProperties = additionalJvmProperties.get()
+        check(extraProperties.keys.none(arguments::containsKey)) { "Additional JVM properties must not override playground defaults" }
+        arguments.putAll(extraProperties)
         check(arguments.values.none { '\r' in it || '\n' in it }) { "Playground paths must not contain newlines" }
         Files.write(vmOptions, arguments.map { (key, value) -> "-D$key=$value" })
 
         val console = logs.resolve("launcher.log")
-        ProcessBuilder(launcher.toString(), project.toString())
+        val command = listOf(launcher.toString(), project.toString()) +
+            listOfNotNull(fileToOpen.orNull?.let { playground.resolve(it).toString() })
+        ProcessBuilder(command)
             .directory(playground.toFile())
             .redirectErrorStream(true)
             .redirectOutput(ProcessBuilder.Redirect.appendTo(console.toFile()))
@@ -69,8 +78,7 @@ internal fun nativeIdeLauncher(home: Path, os: String, architecture: String): Pa
         "osx" -> "macOS"
         else -> os
     }
-    val metadata = home.resolve("product-info.json").takeIf { Files.isRegularFile(it) }
-        ?: home.resolve("Contents/Resources/product-info.json")
+    val metadata = ideProductInfoPath(home)
     val product = JsonSlurper().parse(metadata.toFile()) as? Map<*, *>
     val launches = product?.get("launch") as? List<*>
     val entry = launches.orEmpty().filterIsInstance<Map<*, *>>().singleOrNull {

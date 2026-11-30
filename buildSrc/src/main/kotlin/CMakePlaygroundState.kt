@@ -1,14 +1,16 @@
-import groovy.json.JsonSlurper
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import kotlin.io.path.invariantSeparatorsPathString
 import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilderFactory
 import javax.xml.transform.TransformerFactory
 import javax.xml.transform.dom.DOMSource
 import javax.xml.transform.stream.StreamResult
+import org.w3c.dom.Document
 import org.w3c.dom.Element
 
 internal object CMakePlaygroundState {
@@ -57,60 +59,9 @@ internal object CMakePlaygroundState {
         }
     }
 
-    fun seedProfiles(project: Path) {
-        val idea = project.resolve(".idea")
-        val workspace = idea.resolve("workspace.xml")
-        val marker = idea.resolve("slang-playground-cmake-v1")
-        if (Files.isRegularFile(marker) && Files.isRegularFile(workspace)) {
-            return
-        }
-        val presets = project.resolve("CMakePresets.json")
-        if (!Files.isRegularFile(presets)) {
-            return
-        }
-        val catalog = JsonSlurper().parse(presets.toFile()) as Map<*, *>
-        val profiles = (catalog["configurePresets"] as List<*>)
-            .filterIsInstance<Map<*, *>>()
-            .filter { it["hidden"] != true }
-        if (profiles.isEmpty()) {
-            return
-        }
-
-        updateXml(workspace, "project") { root ->
-            root.setAttribute("version", "4")
-            if (root.child("component", "name", "CMakePresetLoader") == null) {
-                val loader = root.ensure("component", "name", "CMakePresetLoader")
-                loader.appendChild(loader.ownerDocument.createCDATASection("""{"useNewFormat":true}"""))
-            }
-            val configurations = root.ensure("component", "name", "CMakeSettings").ensure("configurations")
-            for (preset in profiles) {
-                val name = preset["name"] as String
-                val saved = configurations.child("configuration", "PROFILE_NAME", name)
-                val profile = saved ?: configurations.ensure("configuration", "PROFILE_NAME", name).apply {
-                    setAttribute("FROM_PRESET", "true")
-                    (preset["displayName"] as? String)?.let { setAttribute("PROFILE_DISPLAY_NAME", it) }
-                    (preset["binaryDir"] as? String)?.let {
-                        setAttribute("GENERATION_DIR", it.replace("\${sourceDir}", "\$PROJECT_DIR\$"))
-                    }
-                }
-                if (profile.getAttribute("FROM_PRESET") == "true") {
-                    profile.setAttribute("ENABLED", "true")
-                }
-            }
-            val debug = configurations.child("configuration", "PROFILE_NAME", "Debug")
-            // Disable CLion's unmodified fallback, but not a customized or additional profile.
-            if (debug != null && debug.attributes.length == 3 && debug.getAttribute("CONFIG_NAME") == "Debug" &&
-                debug.getAttribute("ENABLED") == "true" && !debug.hasChildNodes()) {
-                debug.setAttribute("ENABLED", "false")
-            }
-            true
-        }
-        Files.writeString(marker, "CMake playground profiles initialized.\n")
-    }
-
     fun hideBuildOnlyTargets(project: Path) {
         val workspace = project.resolve(".idea/workspace.xml")
-        if (!Files.isRegularFile(project.resolve("CMakePresets.json")) || !Files.isRegularFile(workspace)) {
+        if (!Files.isRegularFile(project.resolve("CMakePresets.json"))) {
             return
         }
         updateXml(workspace, "project") { root ->
@@ -128,6 +79,10 @@ internal object CMakePlaygroundState {
                     })
                     changed = true
                 }
+            }
+            if (!root.hasAttribute("version")) {
+                root.setAttribute("version", "4")
+                changed = true
             }
             val runs = root.child("component", "name", "RunManager") ?: return@updateXml changed
             val removedNames = runs.elements("configuration").filter {
@@ -159,6 +114,30 @@ internal object CMakePlaygroundState {
         }
     }
 
+    fun invalidateStaleModel(project: Path, sandboxSystem: Path) {
+        val projectPath = project.toAbsolutePath().normalize()
+        // Match IntelliJ's getProjectCacheFileName for the directory-based playground.
+        val hash = Integer.toHexString(projectPath.invariantSeparatorsPathString.hashCode())
+        val cacheName = "${projectPath.fileName.toString().lowercase()}.$hash"
+        val model = sandboxSystem.resolve("projects").resolve(cacheName).resolve("cmake/CMakeModel")
+        val shared = projectPath.resolve(".idea/cmake.xml")
+        if (!Files.isRegularFile(model, NOFOLLOW_LINKS) || !Files.isRegularFile(shared)) {
+            return
+        }
+
+        // CLion can reuse this model after a build directory is cleaned, skipping CMake generation.
+        val projectPrefix = "\$PROJECT_DIR\$/"
+        val profiles = readXml(shared).documentElement.child("component", "name", "CMakeSharedSettings")
+            ?.child("configurations")?.elements("configuration").orEmpty()
+        val missingCache = profiles.filter { it.getAttribute("ENABLED") == "true" }
+            .map { it.getAttribute("GENERATION_DIR") }
+            .filter { it.startsWith(projectPrefix) }
+            .any { !Files.isRegularFile(projectPath.resolve(it.removePrefix(projectPrefix)).resolve("CMakeCache.txt")) }
+        if (missingCache) {
+            Files.deleteIfExists(model)
+        }
+    }
+
     fun disableWizard(sandboxConfig: Path) {
         updateXml(sandboxConfig.resolve("options/advancedSettings.xml"), "application") { root ->
             val settings = root.ensure("component", "name", "AdvancedSettings").ensure("option", "name", "settings").ensure("map")
@@ -172,12 +151,16 @@ internal object CMakePlaygroundState {
         }
     }
 
-    private fun updateXml(path: Path, rootName: String, edit: (Element) -> Boolean) {
+    private fun readXml(path: Path): Document {
         val builder = DocumentBuilderFactory.newDefaultInstance().apply {
             setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "")
             setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "")
         }.newDocumentBuilder()
-        val document = if (Files.exists(path)) readAppearanceXml(path, builder) else builder.newDocument()
+        return if (Files.exists(path)) readAppearanceXml(path, builder) else builder.newDocument()
+    }
+
+    private fun updateXml(path: Path, rootName: String, edit: (Element) -> Boolean) {
+        val document = readXml(path)
         val root = document.documentElement ?: document.createElement(rootName).also { document.appendChild(it) }
         check(root.tagName == rootName) { "Expected <$rootName> in $path" }
         if (!edit(root)) {

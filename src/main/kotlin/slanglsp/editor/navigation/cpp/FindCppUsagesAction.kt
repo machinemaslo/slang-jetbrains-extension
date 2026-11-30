@@ -9,7 +9,6 @@ import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.IdeActions
-import com.intellij.openapi.application.ApplicationInfo
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.runReadActionBlocking
@@ -25,20 +24,24 @@ import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.IndexNotReadyException
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.popup.JBPopupFactory
-import com.intellij.openapi.util.SystemInfo
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
-import com.intellij.psi.TokenType
-import com.intellij.psi.util.PsiTreeUtil
-import java.io.IOException
-import java.nio.file.Path
 import javax.swing.SwingUtilities
 import org.jetbrains.annotations.Nls
 import slanglsp.SlangBundle
-import slanglsp.editor.navigation.cpp.ReflectionMetadataLookup.Result
 import slanglsp.editor.navigation.isSlangIdentifier
 import slanglsp.language.SlangFileType
 import slanglsp.language.SlangLexer
+import slanglsp.language.adjacentCodeToken
+import slanglsp.reflection.CppDeclaration
+import slanglsp.reflection.CppLocation
+import slanglsp.reflection.ReflectionMetadataLookup
+import slanglsp.reflection.ReflectionMetadataLookup.Result.Unavailable
+import slanglsp.reflection.ReflectionNavigation
+import slanglsp.reflection.ReflectionNavigation.BuildChoice
+import slanglsp.reflection.ReflectionNavigation.Lookup
+import slanglsp.reflection.isRiderForWindows
+import slanglsp.reflection.supportsCppReflection
 
 class FindCppUsagesAction : AnAction() {
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
@@ -61,7 +64,13 @@ class FindCppUsagesAction : AnAction() {
         val stamp = editor.document.modificationStamp
         ReflectionHeaderSetup.checkVersion(project) { replaced ->
             if (!replaced && !editor.isDisposed && editor.document.modificationStamp == stamp) {
-                CppUsageSearch.start(psi, editor, offset)
+                CppUsageSearch.start(psi, editor, offset, unavailable = { reason ->
+                    if (reason == Unavailable.MISSING_PACK || reason == Unavailable.NO_ACTIVE_BUILD) {
+                        ReflectionHeaderSetup.open(project, reason.message()) {}
+                    } else {
+                        notify(project, reason.message())
+                    }
+                })
             }
         }
     }
@@ -78,9 +87,9 @@ internal object CppUsageSearch {
         psi: PsiFile,
         editor: Editor,
         sourceOffset: Int,
-        unavailable: (Result.Unavailable) -> Unit = { notify(psi.project, it.message()) },
-        showUsages: (CppLocation, ActiveCppConfiguration?, () -> Boolean) -> Unit = { location, _, current ->
-            openCppUsages(editor, location, current)
+        unavailable: (Unavailable) -> Unit = { notify(psi.project, it.message()) },
+        showUsages: (CppLocation, Lookup.Mapped<CppDeclaration>, () -> Boolean) -> Unit = { location, mapping, current ->
+            openCppUsages(editor, location, mapping, current, unavailable)
         },
         finished: () -> Unit = {},
     ): Boolean {
@@ -91,10 +100,9 @@ internal object CppUsageSearch {
 
         val declaration = captureDeclaration(psi, editor, sourceOffset) ?: return false
         val editorStamp = editor.document.modificationStamp
-        val root = Path.of(project.basePath ?: return false)
-        val rider = isRiderForWindows()
+        val navigation = project.service<ReflectionNavigation>()
 
-        fun canUse(configuration: ActiveCppConfiguration?, mapped: Result.Mapped? = null): Boolean {
+        fun canUse(): Boolean {
             if (project.isDisposed || editor.isDisposed) {
                 return false
             }
@@ -102,102 +110,52 @@ internal object CppUsageSearch {
                 notify(project, SlangBundle.message("cpp.usages.indexing"))
                 return false
             }
-            val problem = when {
-                !ActiveCppConfiguration.isCurrent(project, configuration) -> Result.Unavailable.BUILD_CHANGED
-                !declaration.isCurrent() || editor.document.modificationStamp != editorStamp ||
-                    mapped?.documentsAreCurrent?.invoke() == false -> Result.Unavailable.STALE
-                else -> return true
+            if (!declaration.isCurrent() || editor.document.modificationStamp != editorStamp) {
+                unavailable(Unavailable.STALE)
+                return false
             }
-            unavailable(problem)
-            return false
+            return true
         }
 
-        fun lookup(
-            configuration: ActiveCppConfiguration? = null,
-            chosen: CppDeclaration? = null,
-            build: MsBuildReflectionConfiguration.Choice? = null,
-        ) {
+        fun lookup(build: BuildChoice? = null, chosen: CppDeclaration? = null) {
             object : Task.Backgroundable(project, SlangBundle.message("cpp.usages.progress"), true) {
-                private var active = configuration
-                private var result: Result? = null
-                private var options = emptyList<MsBuildReflectionConfiguration.Choice>()
-                private var association = build
+                private var result: Lookup<CppDeclaration>? = null
 
                 override fun run(indicator: ProgressIndicator) {
                     try {
                         if (DumbService.isDumb(project)) {
                             return
                         }
-                        if (rider) {
-                            if (association == null) {
-                                options = MsBuildReflectionConfiguration.choices(root, indicator)
-                                association = options.singleOrNull()
-                            }
-                            val selection = association
-                            if (selection == null) {
-                                result = Result.Unavailable.NO_ACTIVE_BUILD
-                                return
-                            }
-                            when (val found = MsBuildReflectionConfiguration.resolve(project, root, selection)) {
-                                is MsBuildReflectionConfiguration.Association.Found -> {
-                                    active = found.configuration
-                                    if (configuration != null && configuration != active) {
-                                        result = Result.Unavailable.BUILD_CHANGED
-                                        return
-                                    }
-                                }
-                                is MsBuildReflectionConfiguration.Association.Rejected -> {
-                                    result = found.reason
-                                    return
-                                }
-                            }
-                        } else {
-                            active = configuration ?: ActiveCppConfiguration.readCMake(project)
-                        }
-                        result = project.service<ReflectionMetadataLookup>().find(root, active, declaration, indicator)
-                        val selection = association
-                        val current = if (selection != null) {
-                            (MsBuildReflectionConfiguration.resolve(project, root, selection) as?
-                                MsBuildReflectionConfiguration.Association.Found)?.configuration
-                        } else {
-                            ActiveCppConfiguration.readCMake(project)
-                        }
-                        if (active != null && current != active) {
-                            result = Result.Unavailable.BUILD_CHANGED
-                        }
+                        result = navigation.findCpp(declaration, indicator, build)
                     } catch (_: IndexNotReadyException) {
                         // A project model change can restart indexing.
                         result = null
-                    } catch (_: InvalidReflectionMetadata) {
-                        result = Result.Unavailable.CONFLICTING
-                    } catch (_: IOException) {
-                        result = Result.Unavailable.CONFLICTING
                     }
                 }
 
                 override fun onSuccess() {
-                    val resolved = result
-                    val mapped = resolved as? Result.Mapped
-                    if (!canUse(active, mapped)) {
+                    if (!canUse()) {
                         return
                     }
-                    if (options.size > 1) {
-                        chooseBuild(project, options) { lookup(build = it) }
-                        return
-                    }
-                    when (resolved) {
+                    when (val resolved = result) {
                         null -> notify(project, SlangBundle.message("cpp.usages.indexing"))
-                        is Result.Unavailable -> unavailable(resolved)
-                        is Result.Mapped -> {
-                            val matches = resolved.matches
+                        is Lookup.ChooseBuild -> chooseBuild(project, resolved.choices) { lookup(build = it) }
+                        is Lookup.Rejected -> unavailable(resolved.reason)
+                        is Lookup.Mapped -> {
+                            val problem = navigation.checkDocuments(resolved)
+                            if (problem != null) {
+                                unavailable(problem)
+                                return
+                            }
+                            val matches = resolved.targets
                             val target = if (chosen == null) matches.singleOrNull() else matches.singleOrNull {
                                 it.type == chosen.type && it.location.file == chosen.location.file &&
                                     it.location.offset == chosen.location.offset
                             }
                             when {
-                                target != null -> showUsages(target.location, active) { canUse(active, resolved) }
-                                chosen != null -> unavailable(Result.Unavailable.STALE)
-                                else -> choose(project, declaration.name, matches) { lookup(active, it, association) }
+                                target != null -> showUsages(target.location, resolved, ::canUse)
+                                chosen != null -> unavailable(Unavailable.STALE)
+                                else -> choose(project, declaration.name, matches) { lookup(resolved.buildChoice, it) }
                             }
                         }
                     }
@@ -213,7 +171,7 @@ internal object CppUsageSearch {
         return true
     }
 
-    private fun captureDeclaration(
+    fun captureDeclaration(
         psi: PsiFile,
         editor: Editor,
         sourceOffset: Int,
@@ -247,13 +205,13 @@ internal object CppUsageSearch {
 
     private fun chooseBuild(
         project: Project,
-        choices: List<MsBuildReflectionConfiguration.Choice>,
-        confirmed: (MsBuildReflectionConfiguration.Choice) -> Unit,
+        choices: List<BuildChoice>,
+        confirmed: (BuildChoice) -> Unit,
     ) {
         val options = choices.map { choice ->
             val identity = choice.identity
-            val solution = choice.solutionConfigurations.joinToString()
-            BuildChoice("${choice.solution}: $solution → ${identity.target} [${identity.configuration}|${identity.platform}]", choice)
+            val solution = choice.labels.joinToString()
+            BuildChoiceRow("${choice.solution}: $solution → ${identity.target} [${identity.configuration}|${identity.platform}]", choice)
         }
         JBPopupFactory.getInstance().createPopupChooserBuilder(options)
             .setTitle(SlangBundle.message("cpp.usages.metadata.choose.build"))
@@ -272,26 +230,21 @@ internal object CppUsageSearch {
         override fun toString(): String = label
     }
 
-    private data class BuildChoice(val label: String, val build: MsBuildReflectionConfiguration.Choice) {
+    private data class BuildChoiceRow(val label: String, val build: BuildChoice) {
         override fun toString(): String = label
     }
 }
 
-internal fun supportsCppReflection(): Boolean =
-    ApplicationInfo.getInstance().build.productCode == "CL" || isRiderForWindows()
-
-internal fun isRiderForWindows(): Boolean = SystemInfo.isWindows && ApplicationInfo.getInstance().build.productCode == "RD"
-
-internal fun Result.Unavailable.message(): @Nls String = when (this) {
-    Result.Unavailable.NO_ACTIVE_BUILD -> SlangBundle.message(
+internal fun Unavailable.message(): @Nls String = when (this) {
+    Unavailable.NO_ACTIVE_BUILD -> SlangBundle.message(
         if (isRiderForWindows()) "cpp.usages.metadata.no.msbuild" else "cpp.usages.metadata.no.build",
     )
-    Result.Unavailable.MISSING_PACK -> SlangBundle.message("cpp.usages.metadata.missing.pack")
-    Result.Unavailable.MISSING_SHADER -> SlangBundle.message("cpp.usages.metadata.missing.shader")
-    Result.Unavailable.NOT_MAPPED -> SlangBundle.message("cpp.usages.metadata.not.mapped")
-    Result.Unavailable.STALE -> SlangBundle.message("cpp.usages.metadata.stale")
-    Result.Unavailable.CONFLICTING -> SlangBundle.message("cpp.usages.metadata.conflicting")
-    Result.Unavailable.BUILD_CHANGED -> SlangBundle.message("cpp.usages.configuration.changed")
+    Unavailable.MISSING_PACK -> SlangBundle.message("cpp.usages.metadata.missing.pack")
+    Unavailable.MISSING_SHADER -> SlangBundle.message("cpp.usages.metadata.missing.shader")
+    Unavailable.NOT_MAPPED -> SlangBundle.message("cpp.usages.metadata.not.mapped")
+    Unavailable.STALE -> SlangBundle.message("cpp.usages.metadata.stale")
+    Unavailable.CONFLICTING -> SlangBundle.message("cpp.usages.metadata.conflicting")
+    Unavailable.BUILD_CHANGED -> SlangBundle.message("cpp.usages.configuration.changed")
 }
 
 private val handoffLog = Logger.getInstance(FindCppUsagesAction::class.java)
@@ -299,7 +252,9 @@ private val handoffLog = Logger.getInstance(FindCppUsagesAction::class.java)
 private fun openCppUsages(
     source: Editor,
     location: CppLocation,
+    mapping: Lookup.Mapped<CppDeclaration>,
     current: () -> Boolean,
+    unavailable: (Unavailable) -> Unit,
 ) {
     val project = source.project ?: return
     val (file, stamp, offset) = location
@@ -307,7 +262,7 @@ private fun openCppUsages(
         return
     }
     if (!file.isValid || FileDocumentManager.getInstance().getDocument(file)?.modificationStamp != stamp) {
-        notify(project, Result.Unavailable.STALE.message())
+        unavailable(Unavailable.STALE)
         return
     }
 
@@ -329,26 +284,28 @@ private fun openCppUsages(
             return
         }
         editors.runWhenLoaded(target) {
-            if (project.isDisposed || source.isDisposed || target.isDisposed || !source.contentComponent.isShowing || !current()) {
-                return@runWhenLoaded
-            }
-            if (!file.isValid || target.document.modificationStamp != stamp) {
-                notify(project, Result.Unavailable.STALE.message())
-                return@runWhenLoaded
-            }
+            withCurrentReflection(project, mapping, { reason -> reason?.let(unavailable) }) navigate@{
+                if (source.isDisposed || target.isDisposed || !source.contentComponent.isShowing || !current()) {
+                    return@navigate
+                }
+                if (!file.isValid || target.document.modificationStamp != stamp) {
+                    unavailable(Unavailable.STALE)
+                    return@navigate
+                }
 
-            // Give the native action a showing C++ editor without selecting its tab.
-            val root = SwingUtilities.getRootPane(source.contentComponent)
-            val position = JBPopupFactory.getInstance().guessBestPopupLocation(source).screenPoint
-            val restore = root?.let { hostPopupEditor(target, it.layeredPane, position) }
-            if (restore == null) {
-                failed("could not host the background editor")
-                return@runWhenLoaded
+                // Give the native action a showing C++ editor without selecting its tab.
+                val root = SwingUtilities.getRootPane(source.contentComponent)
+                val position = JBPopupFactory.getInstance().guessBestPopupLocation(source).screenPoint
+                val restore = root?.let { hostPopupEditor(target, it.layeredPane, position) }
+                if (restore == null) {
+                    failed("could not host the background editor")
+                    return@navigate
+                }
+                target.caretModel.moveToOffset(offset)
+                actions.tryToExecute(find, null, target.contentComponent, ActionPlaces.EDITOR_POPUP, true)
+                    .doWhenProcessed { restore() }
+                    .doWhenRejected { reason -> failed("IDE rejected the action: ${reason ?: "no reason provided"}") }
             }
-            target.caretModel.moveToOffset(offset)
-            actions.tryToExecute(find, null, target.contentComponent, ActionPlaces.EDITOR_POPUP, true)
-                .doWhenProcessed { restore() }
-                .doWhenRejected { reason -> failed("IDE rejected the action: ${reason ?: "no reason provided"}") }
         }
     }
 
@@ -383,12 +340,12 @@ internal fun structDeclarationAt(file: PsiFile, offset: Int): PsiElement? {
     }
     val current = file.findElementAt(offset)
     if (current.isStructKeyword()) {
-        val next = adjacentToken(current!!, forward = true)
+        val next = current.adjacentCodeToken()
         return next?.takeIf(::isSlangIdentifier)
     }
     val previous = if (offset > 0) file.findElementAt(offset - 1) else null
     for (token in listOfNotNull(current, previous).distinct()) {
-        if (isSlangIdentifier(token) && adjacentToken(token, forward = false).isStructKeyword()) {
+        if (isSlangIdentifier(token) && token.adjacentCodeToken(forward = false).isStructKeyword()) {
             return token
         }
     }
@@ -396,14 +353,3 @@ internal fun structDeclarationAt(file: PsiFile, offset: Int): PsiElement? {
 }
 
 private fun PsiElement?.isStructKeyword(): Boolean = this?.node?.elementType === SlangLexer.KEYWORD && text == "struct"
-
-private fun adjacentToken(element: PsiElement, forward: Boolean): PsiElement? {
-    var token = element
-    while (true) {
-        token = (if (forward) PsiTreeUtil.nextLeaf(token) else PsiTreeUtil.prevLeaf(token)) ?: return null
-        when (token.node.elementType) {
-            TokenType.WHITE_SPACE, SlangLexer.COMMENT, SlangLexer.BLOCK_COMMENT -> continue
-            else -> return token
-        }
-    }
-}

@@ -1,5 +1,6 @@
-package slanglsp.editor.navigation.cpp
+package slanglsp.reflection
 
+import com.intellij.execution.ExecutionTarget
 import com.intellij.execution.Executor
 import com.intellij.execution.RunManager
 import com.intellij.execution.configurations.ConfigurationFactory
@@ -19,6 +20,7 @@ import com.intellij.openapi.util.NotNullLazyValue
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.testFramework.fixtures.IdeaTestFixtureFactory
 import com.intellij.testFramework.runInEdtAndWait
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
@@ -30,6 +32,7 @@ import java.util.concurrent.TimeUnit
 import org.junit.jupiter.api.Assertions.assertAll
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -40,8 +43,9 @@ import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.EnumSource
 import slanglsp.TestDependencies
-import slanglsp.editor.navigation.cpp.ReflectionMetadataLookup.Result
-import slanglsp.editor.navigation.cpp.ReflectionMetadataLookup.Result.Unavailable
+import slanglsp.reflection.ReflectionMetadataLookup.Result
+import slanglsp.reflection.ReflectionMetadataLookup.Result.Unavailable
+import slanglsp.reflection.ReflectionNavigation.Lookup
 
 /** The fixture emits v1 without using the bundled header or the IDE reader. */
 @EnabledOnOs(OS.LINUX)
@@ -87,6 +91,49 @@ internal class ReflectionMetadataContractTest {
 
         Files.writeString(root.resolve("generator-input.txt"), "inputs changed\n")
         assertTrue(reverse("Debug", cpp).isEmpty())
+    }
+
+    @Test
+    fun bothDirectionsRevalidateTheResolvedBuildAndPackBeforeHandoff(@TempDir temporary: Path) = withWorkspace(temporary) {
+        configure()
+        build("Debug")
+        build("Release")
+        val manager = RunManager.getInstance(project)
+        val selected = manager.createConfiguration("CMake fixture", VariantFixtureType().factory)
+        val runConfig = selected.configuration as VariantFixtureRunConfiguration
+        runInEdtAndWait {
+            runConfig.build = FixtureCMakeBuild(buildDirectory.toFile(), "Debug")
+            manager.addConfiguration(selected)
+            manager.selectedConfiguration = selected
+        }
+
+        val navigation = project.service<ReflectionNavigation>()
+        val indicator = EmptyProgressIndicator()
+        val name = "PlaygroundMaterial"
+        val source = document(shader)
+        val declaration = ReflectionMetadataLookup.Declaration(shader, source.text.indexOf(name), name, source)
+        val debug = navigation.findCpp(declaration, indicator) as Lookup.Mapped
+        assertEquals("DebugPayload", debug.targets.single().type)
+        val cpp = debug.targets.single().location
+        val backFromDebug = navigation.findSlang(cpp, indicator) as Lookup.Mapped
+        assertEquals(name, backFromDebug.targets.single().name)
+        assertNull(navigation.checkCurrent(debug, indicator))
+        assertNull(navigation.checkCurrent(backFromDebug, indicator))
+
+        // The profile changes in place, without selecting a different run configuration or target.
+        runInEdtAndWait { runConfig.build = FixtureCMakeBuild(buildDirectory.toFile(), "Release") }
+        assertTrue(ActiveCppConfiguration.matchesIdeSelection(project, debug.build.configuration))
+        assertEquals(Unavailable.BUILD_CHANGED, navigation.checkCurrent(debug, indicator))
+        assertEquals(Unavailable.BUILD_CHANGED, navigation.checkCurrent(backFromDebug, indicator))
+        assertEquals(Lookup.Rejected(Unavailable.NOT_MAPPED), navigation.findSlang(cpp, indicator))
+
+        val release = navigation.findCpp(declaration, indicator) as Lookup.Mapped
+        assertEquals("ReleasePayload", release.targets.single().type)
+        val backFromRelease = navigation.findSlang(release.targets.single().location, indicator) as Lookup.Mapped
+        assertEquals(name, backFromRelease.targets.single().name)
+        Files.delete(packPath("Release"))
+        assertEquals(Unavailable.STALE, navigation.checkCurrent(release, indicator))
+        assertEquals(Unavailable.STALE, navigation.checkCurrent(backFromRelease, indicator))
     }
 
     @ParameterizedTest
@@ -192,7 +239,7 @@ internal class ReflectionMetadataContractTest {
         }
 
         val snapshot = configuration("Debug")
-        assertTrue(ActiveCppConfiguration.isCurrent(project, snapshot))
+        assertTrue(ActiveCppConfiguration.matchesIdeSelection(project, snapshot))
         var switched = false
         var checks = 0
         val delegate = EmptyProgressIndicator()
@@ -210,7 +257,7 @@ internal class ReflectionMetadataContractTest {
 
         val result = read("Debug", snapshot, indicator)
         assertTrue(switched, "The lookup must check cancellation during its work")
-        assertFalse(ActiveCppConfiguration.isCurrent(project, snapshot))
+        assertFalse(ActiveCppConfiguration.matchesIdeSelection(project, snapshot))
         assertEquals(Unavailable.BUILD_CHANGED, result)
     }
 
@@ -305,9 +352,9 @@ internal class ReflectionMetadataContractTest {
             source: Document? = null,
             name: String = "PlaygroundMaterial",
             offset: Int = editorText(shader).indexOf(name),
-        ): Result {
+        ): Result<CppDeclaration> {
             val request = ReflectionMetadataLookup.Declaration(shader, offset, name, source)
-            return ProgressManager.getInstance().runProcess<Result>({
+            return ProgressManager.getInstance().runProcess<Result<CppDeclaration>>({
                 project.service<ReflectionMetadataLookup>().find(root, config, request, indicator)
             }, indicator)
         }
@@ -316,11 +363,14 @@ internal class ReflectionMetadataContractTest {
             val active = configuration(variant)
             val indicator = EmptyProgressIndicator()
             return ProgressManager.getInstance().runProcess<List<ReflectionMetadataLookup.SlangTarget>>({
-                project.service<ReflectionMetadataLookup>().findSlangTargets(root, active, location, indicator)
+                when (val result = project.service<ReflectionMetadataLookup>().findSlangTargets(root, active, location, indicator)) {
+                    is Result.Mapped -> result.matches
+                    is Unavailable -> emptyList()
+                }
             }, indicator)
         }
 
-        fun assertBinding(variant: String, result: Result) {
+        fun assertBinding(variant: String, result: Result<CppDeclaration>) {
             val name = "${variant}Payload"
             assertTrue(result is Result.Mapped, "Expected $name from the pack, got $result")
             val matches = (result as Result.Mapped).matches
@@ -473,16 +523,34 @@ internal class ReflectionMetadataContractTest {
         val factory = object : ConfigurationFactory(this) {
             override fun getId(): String = "SlangContractFixture"
 
-            override fun createTemplateConfiguration(project: Project) =
-                object : RunConfigurationBase<Any>(project, this, "Slang contract fixture") {
-                    override fun getConfigurationEditor() = error("The fixture has no configuration editor")
-
-                    override fun getState(executor: Executor, environment: ExecutionEnvironment) = null
-                }
+            override fun createTemplateConfiguration(project: Project) = VariantFixtureRunConfiguration(project, this)
         }
 
         init {
             addFactory(factory)
         }
     }
+
+    // CMake's optional model is read through the run configuration's reflected API.
+    class VariantFixtureRunConfiguration(project: Project, factory: ConfigurationFactory) :
+        RunConfigurationBase<Any>(project, factory, "Slang contract fixture") {
+        var build: FixtureCMakeBuild? = null
+
+        @Suppress("UNUSED_PARAMETER")
+        fun getBuildAndRunConfigurations(target: ExecutionTarget): FixtureCMakeSelection? = build?.let(::FixtureCMakeSelection)
+
+        override fun getConfigurationEditor() = error("The fixture has no configuration editor")
+
+        override fun getState(executor: Executor, environment: ExecutionEnvironment) = null
+    }
+
+    @Suppress("unused") // Read through ActiveCppConfiguration's reflected CMake model.
+    class FixtureCMakeSelection(@JvmField val buildConfiguration: FixtureCMakeBuild)
+
+    @Suppress("unused") // Read through ActiveCppConfiguration's reflected CMake model.
+    class FixtureCMakeBuild(val configurationGenerationDir: File, val buildType: String) {
+        val target = FixtureCMakeTarget("host")
+    }
+
+    class FixtureCMakeTarget(val name: String)
 }

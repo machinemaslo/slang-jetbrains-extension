@@ -25,7 +25,7 @@ import org.eclipse.lsp4j.ConfigurationItem
 import org.eclipse.lsp4j.DidChangeConfigurationParams
 import org.eclipse.lsp4j.InitializeResult
 import slanglsp.SlangBundle
-import slanglsp.editor.documentation.CallCompletion
+import slanglsp.editor.completion.CompletionPresentation
 import slanglsp.highlighting.semanticColor
 import slanglsp.language.SlangFileType
 import slanglsp.language.SlangLanguage
@@ -112,7 +112,8 @@ private class SlangLspDescriptor(project: Project) : ProjectWideLspClientDescrip
     }
 
     override val lspCustomization = object : LspCustomization() {
-        override val completionCustomizer = CallCompletion()
+        override val completionCustomizer = CompletionPresentation()
+        override val inlayHintCustomizer = SlangInlayHints(project)
         override val signatureHelpCustomizer = LspSignatureHelpDisabled
 
         override val semanticTokensCustomizer = object : LspSemanticTokensSupport() {

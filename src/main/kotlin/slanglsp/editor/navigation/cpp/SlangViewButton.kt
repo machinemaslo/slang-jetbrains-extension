@@ -1,72 +1,77 @@
 package slanglsp.editor.navigation.cpp
 
 import com.intellij.find.actions.ShowUsagesAction
-import com.intellij.openapi.application.ApplicationManager
-import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.progress.ProgressIndicator
-import com.intellij.openapi.progress.ProgressManager
-import com.intellij.openapi.progress.util.ProgressIndicatorBase
-import com.intellij.openapi.project.DumbService
-import com.intellij.openapi.project.IndexNotReadyException
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.popup.JBPopup
 import com.intellij.openapi.ui.popup.JBPopupFactory
-import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.ui.popup.JBPopupListener
+import com.intellij.openapi.ui.popup.LightweightWindowEvent
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiManager
 import com.intellij.ui.awt.RelativePoint
 import com.intellij.ui.components.ActionLink
-import com.intellij.util.concurrency.AppExecutorUtil
 import java.awt.Point
-import java.io.IOException
-import java.nio.file.Path
+import java.awt.event.KeyEvent
 import javax.swing.JLabel
+import javax.swing.SwingUtilities
 import slanglsp.SlangBundle
-import slanglsp.editor.navigation.UsagePositionColumn
 import slanglsp.editor.navigation.UsagePopup
-import slanglsp.editor.navigation.cpp.ReflectionMetadataLookup.Result.Unavailable
-import slanglsp.editor.navigation.cpp.ReflectionMetadataLookup.SlangTarget
+import slanglsp.reflection.CppLocation
+import slanglsp.reflection.ReflectionMetadataLookup.Result.Unavailable
+import slanglsp.reflection.ReflectionMetadataLookup.SlangTarget
+import slanglsp.reflection.ReflectionNavigation
+import slanglsp.reflection.ReflectionNavigation.BuildChoice
+import slanglsp.reflection.ReflectionNavigation.Lookup
 
 internal object SlangViewButton {
     private val log = Logger.getInstance("#slanglsp.cpp.usage.timing")
 
-    fun watch(editor: Editor, popup: JBPopup, cpp: CppLocation, configuration: ActiveCppConfiguration? = null) {
+    fun watch(editor: Editor, popup: JBPopup, cpp: CppLocation, buildChoice: BuildChoice? = null) {
         val project = editor.project ?: return
         val document = FileDocumentManager.getInstance().getCachedDocument(cpp.file) ?: return
         val identifier = cppIdentifier(document.immutableCharSequence, cpp.offset) ?: return
         val title = title(popup, identifier) ?: return
         log.debug("Slang View: matching C++ usage popup found; checking the reflection pack")
 
-        inPopup(project, popup, { indicator -> lookup(project, cpp, configuration, indicator) }) { prepared ->
-            if (prepared == null || prepared.targets.isEmpty()) {
+        val navigation = project.service<ReflectionNavigation>()
+        computeForUsagePopup(project, popup, { indicator ->
+            prepareTargets(project, navigation.findSlang(cpp, indicator, buildChoice), indicator)
+        }) apply@{ prepared ->
+            val mapping = prepared?.result as? Lookup.Mapped ?: return@apply
+            if (prepared.targets.isEmpty()) {
                 log.debug("Slang View: no fresh Slang mapping for the C++ popup")
-                return@inPopup
+                return@apply
             }
             val button = ActionLink(SlangBundle.message("cpp.usages.slang.view"))
             button.name = "slang.view"
             button.font = title.font
-            button.isFocusable = false
+            button.isFocusable = true
+            button.mnemonic = KeyEvent.VK_S
             button.autoHideOnDisable = false
             button.addActionListener {
-                val position = popup.locationOnScreen
                 button.isEnabled = false
-                inPopup(project, popup, { indicator -> lookup(project, cpp, prepared.configuration, indicator) }) { fresh ->
-                    if (fresh == null || prepared != fresh) {
-                        button.isEnabled = true
-                        notify(project, Unavailable.STALE.message())
-                        return@inPopup
-                    }
-                    val target = fresh.targets.singleOrNull()
-                    if (target != null) {
-                        button.isEnabled = true
-                        showUsages(editor, popup, position, target, cpp, fresh.configuration)
-                    } else {
-                        chooseTarget(editor, popup, position, cpp, fresh)
+                computeForUsagePopup(project, popup, { indicator ->
+                    prepareTargets(project, navigation.findSlang(cpp, indicator, mapping.buildChoice), indicator)
+                }) { preparedFresh ->
+                    val fresh = preparedFresh?.result
+                    val targets = preparedFresh?.targets.orEmpty()
+                    when {
+                        fresh !is Lookup.Mapped || targets.isEmpty() -> {
+                            button.isEnabled = true
+                            notify(project, (fresh as? Lookup.Rejected)?.reason?.message() ?: Unavailable.STALE.message())
+                        }
+                        targets.size == 1 -> showUsages(editor, popup, targets.single(), cpp, fresh) {
+                            button.isEnabled = true
+                        }
+                        else -> chooseTarget(editor, popup, cpp, fresh, targets) {
+                            button.isEnabled = true
+                        }
                     }
                 }
             }
@@ -77,40 +82,44 @@ internal object SlangViewButton {
     }
 
     fun title(popup: JBPopup, identifier: String): JLabel? {
-        val token = Regex("(?<![\\p{L}\\p{N}_])${Regex.escape(identifier)}(?![\\p{L}\\p{N}_])")
+        val token = usageSymbolPattern(identifier)
         return popup.content.labels()
             .filter { label -> label.isShowing && label.text?.let(token::containsMatchIn) == true }
             .minByOrNull { label -> if (label.text.startsWith("<html", ignoreCase = true)) 0 else 1 }
     }
 
-    private data class Prepared(val configuration: ActiveCppConfiguration, val targets: List<SlangTarget>)
+    private data class Prepared(val result: Lookup<SlangTarget>, val targets: List<SlangTarget>)
 
-    private fun lookup(
-        project: Project, cpp: CppLocation, hint: ActiveCppConfiguration?, indicator: ProgressIndicator,
-    ): Prepared? {
-        val root = Path.of(project.basePath ?: return null)
-        val configuration = hint ?: if (isRiderForWindows()) {
-            val choice = MsBuildReflectionConfiguration.choices(root, indicator).singleOrNull() ?: return null
-            (MsBuildReflectionConfiguration.resolve(project, root, choice) as? MsBuildReflectionConfiguration.Association.Found)
-                ?.configuration
-        } else {
-            ActiveCppConfiguration.readCMake(project)
-        } ?: return null
-        val matches = project.service<ReflectionMetadataLookup>().findSlangTargets(root, configuration, cpp, indicator)
-        return Prepared(configuration, matches.filter { target ->
+    private fun prepareTargets(project: Project, result: Lookup<SlangTarget>, indicator: ProgressIndicator): Prepared {
+        val targets = (result as? Lookup.Mapped)?.targets.orEmpty().filter { target ->
+            indicator.checkCanceled()
             runReadActionBlocking { declaration(project, target) != null }
-        })
+        }
+        return Prepared(result, targets)
     }
 
-    private fun chooseTarget(editor: Editor, popup: JBPopup, position: Point, cpp: CppLocation, prepared: Prepared) {
-        val chooser = JBPopupFactory.getInstance().createPopupChooserBuilder(prepared.targets.map { TargetChoice(it) })
+    private fun chooseTarget(
+        editor: Editor,
+        popup: JBPopup,
+        cpp: CppLocation,
+        mapping: Lookup.Mapped<SlangTarget>,
+        targets: List<SlangTarget>,
+        finished: () -> Unit,
+    ) {
+        val chooser = JBPopupFactory.getInstance().createPopupChooserBuilder(targets.map(::TargetChoice))
             .setTitle(SlangBundle.message("cpp.usages.slang.choose"))
             .setItemChosenCallback { choice ->
-                showUsages(editor, null, position, choice.target, cpp, prepared.configuration)
+                showUsages(editor, popup, choice.target, cpp, mapping, finished)
             }
+            .addListener(object : JBPopupListener {
+                override fun onClosed(event: LightweightWindowEvent) {
+                    if (!event.isOk) {
+                        finished()
+                    }
+                }
+            })
             .createPopup()
-        popup.cancel()
-        chooser.show(RelativePoint(position))
+        chooser.showInScreenCoordinates(popup.content, popup.locationOnScreen)
     }
 
     private data class TargetChoice(val target: SlangTarget) {
@@ -120,37 +129,53 @@ internal object SlangViewButton {
 
     private fun showUsages(
         editor: Editor,
-        popup: JBPopup?,
-        position: Point,
+        popup: JBPopup,
         target: SlangTarget,
         cpp: CppLocation,
-        configuration: ActiveCppConfiguration,
+        mapping: Lookup.Mapped<SlangTarget>,
+        finished: () -> Unit,
     ) {
-        val project = editor.project ?: return
-        if (project.isDisposed || editor.isDisposed || !editor.contentComponent.isShowing) {
+        val project = editor.project
+        if (project == null || project.isDisposed || editor.isDisposed) {
+            finished()
             return
         }
-        val symbol = runReadActionBlocking { declaration(project, target) }
-        if (symbol == null || !ActiveCppConfiguration.isCurrent(project, configuration)) {
-            notify(project, Unavailable.STALE.message())
-            return
-        }
+        withCurrentReflection(project, mapping, { reason ->
+            finished()
+            reason?.let { notify(project, it.message()) }
+        }) navigate@{
+            if (editor.isDisposed || !editor.contentComponent.isShowing || !popup.isVisible) {
+                finished()
+                return@navigate
+            }
+            val symbol = runReadActionBlocking { declaration(project, target) }
+            if (symbol == null) {
+                finished()
+                notify(project, Unavailable.STALE.message())
+                return@navigate
+            }
 
-        val anchor = JBPopupFactory.getInstance().guessBestPopupLocation(editor)
-        popup?.cancel()
-        UsagePopup.watch(
-            editor, anchor,
-            onShown = { slangPopup ->
-                slangPopup.setLocation(Point(position))
-                slangPopup.moveToFitScreen()
-                UsagePositionColumn.install(slangPopup)
-                addReturnLink(editor, slangPopup, target, cpp, configuration)
-            },
-            clearHover = false,
-            accepts = { candidate -> CppViewButton.title(candidate, target.name) != null },
-        )
-        // The visible editor supplies the anchor, not the search target. Don't open a Slang editor.
-        ShowUsagesAction.startFindUsages(symbol, anchor, null)
+            val position = popup.locationOnScreen
+            val component = editor.contentComponent
+            val point = Point(position)
+            SwingUtilities.convertPointFromScreen(point, component)
+            val anchor = RelativePoint(component, point)
+            UsagePopup.watch(
+                editor, anchor,
+                onShown = { slangPopup ->
+                    slangPopup.setLocation(position)
+                    slangPopup.moveToFitScreen()
+                    addReturnLink(editor, slangPopup, target, cpp, mapping.buildChoice)
+                    finished()
+                },
+                clearHover = false,
+                accepts = { candidate -> CppViewButton.title(candidate, target.name) != null },
+                onAbandoned = finished,
+            )
+            popup.cancel()
+            // The source editor owns the native popup; native Show Usages may navigate directly instead.
+            ShowUsagesAction.startFindUsages(symbol, anchor, editor)
+        }
     }
 
     private fun addReturnLink(
@@ -158,25 +183,24 @@ internal object SlangViewButton {
         popup: JBPopup,
         target: SlangTarget,
         cpp: CppLocation,
-        configuration: ActiveCppConfiguration,
+        buildChoice: BuildChoice?,
     ) {
         val project = editor.project ?: return
         val header = CppViewButton.title(popup, target.name) ?: return
+        val navigation = project.service<ReflectionNavigation>()
         CppViewButton.show(popup, header) { button ->
             val position = popup.locationOnScreen
             button.setCppViewSearching(true)
-            inPopup(project, popup, { indicator ->
-                lookup(project, cpp, configuration, indicator)?.targets?.contains(target) == true
-            }) { verified ->
-                if (verified != true) {
+            computeForUsagePopup(project, popup, { indicator ->
+                navigation.findSlang(cpp, indicator, buildChoice)
+            }) apply@{ fresh ->
+                if (fresh !is Lookup.Mapped || target !in fresh.targets) {
                     button.setCppViewSearching(false)
-                    notify(project, Unavailable.STALE.message())
-                    return@inPopup
+                    notify(project, (fresh as? Lookup.Rejected)?.reason?.message() ?: Unavailable.STALE.message())
+                    return@apply
                 }
                 CppQuickUsages.show(
-                    editor, popup, position, cpp,
-                    current = { ActiveCppConfiguration.isCurrent(project, configuration) },
-                    configuration = configuration,
+                    editor, popup, position, cpp, fresh, current = { popup.isVisible },
                 ) { button.setCppViewSearching(false) }
             }
         }
@@ -189,33 +213,6 @@ internal object SlangViewButton {
         }
         val file = PsiManager.getInstance(project).findFile(target.file) ?: return null
         return structDeclarationAt(file, target.offset)?.takeIf { it.textOffset == target.offset && it.text == target.name }
-    }
-
-    private fun <T> inPopup(project: Project, popup: JBPopup, compute: (ProgressIndicator) -> T?, complete: (T?) -> Unit) {
-        if (project.isDisposed || popup.isDisposed) {
-            return
-        }
-        val indicator = ProgressIndicatorBase()
-        Disposer.register(popup) { indicator.cancel() }
-        AppExecutorUtil.getAppExecutorService().submit {
-            val result = try {
-                ProgressManager.getInstance().runProcess<T?>({
-                    indicator.checkCanceled()
-                    if (project.isDisposed || DumbService.isDumb(project)) null else compute(indicator)
-                }, indicator)
-            } catch (_: IndexNotReadyException) {
-                null
-            } catch (_: IOException) {
-                null
-            } catch (_: InvalidReflectionMetadata) {
-                null
-            }
-            ApplicationManager.getApplication().invokeLater({
-                if (!project.isDisposed && !indicator.isCanceled && popup.isVisible) {
-                    complete(result)
-                }
-            }, ModalityState.nonModal())
-        }
     }
 }
 

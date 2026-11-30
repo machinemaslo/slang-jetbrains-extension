@@ -10,6 +10,30 @@ import slanglsp.editor.documentation.BuiltinHoverDocumentation.documentationAtLi
 
 internal class BuiltinHoverDocumentationTest {
     @Test
+    fun linksPublishedSymbolsAndUsesSearchWhenCompletionHasNoOrigin() {
+        val docs = "https://docs.shader-slang.org/en/latest/"
+        val reference = docs + "external/core-module-reference/"
+        val signature = "func sin<T>(T x) -> T"
+        Assertions.assertEquals(ReferencePages.forBuiltin("sin", signature), reference + "global-decls/sin.html")
+        Assertions.assertEquals(
+            ReferencePages.forBuiltin("WaveActiveSum", "func WaveActiveSum<T>(T value) -> T"),
+            reference + "global-decls/waveactivesum-04a.html",
+        )
+        Assertions.assertEquals(
+            ReferencePages.forBuiltin("Load", "func StructuredBuffer<vector<float,4>, DefaultDataLayout>.Load<int>(int location)"),
+            reference + "types/structuredbuffer-0a/index.html",
+        )
+        Assertions.assertNull(ReferencePages.forBuiltin("sin", "func UnpublishedType.sin(float x)"))
+        Assertions.assertEquals(
+            ReferencePages.forCompletion("sin", signature, "Sine.\n\nDefined in core(12)\r\n"),
+            reference + "global-decls/sin.html",
+        )
+        Assertions.assertEquals(ReferencePages.forCompletion("sin", signature, "\n\n"), docs + "search.html?q=sin")
+        Assertions.assertNull(ReferencePages.forCompletion("sin", signature, "Defined in utils.slang(12)"))
+        Assertions.assertNull(ReferencePages.forCompletion("projectFunction", "", ""))
+    }
+
+    @Test
     fun recognizesMissingAbsoluteBuiltinPathsButNotRealFiles(@TempDir directory: Path) {
         val parent = Files.createDirectory(directory.resolve("slang project (test)"))
         val core = parent.resolve("core")
@@ -48,10 +72,9 @@ internal class BuiltinHoverDocumentationTest {
                 .trimIndent()
         val docs = documentationAtLine(source, 12)
         Assertions.assertTrue(docs.startsWith("A read-only buffer of `T` elements."))
-        Assertions.assertTrue(docs.contains("**Parameter `T`:** The element type."))
-        Assertions.assertTrue(docs.contains("**Remarks**"))
-        Assertions.assertTrue(docs.contains("**See also:** `RWStructuredBuffer`."))
-        Assertions.assertFalse(docs.contains("@category"))
+        Assertions.assertTrue(docs.contains("@param T The element type."))
+        Assertions.assertTrue(docs.contains("@remarks"))
+        Assertions.assertTrue(docs.contains("@see `RWStructuredBuffer`."))
         Assertions.assertFalse(docs.contains("__generic"))
     }
 
@@ -73,7 +96,7 @@ internal class BuiltinHoverDocumentationTest {
                 
                 """
                 .trimIndent()
-        Assertions.assertTrue(documentationAtLine(source, 6).contains("**Returns:** The sine of `x`."))
+        Assertions.assertTrue(documentationAtLine(source, 6).contains("@return The sine of `x`."))
         Assertions.assertEquals("", documentationAtLine(source, 7))
         Assertions.assertEquals("", documentationAtLine(source, 10))
         Assertions.assertEquals("", documentationAtLine(source, 0))

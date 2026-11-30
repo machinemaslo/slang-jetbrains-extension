@@ -26,7 +26,7 @@ internal fun hostPopupEditor(editor: Editor, pane: JLayeredPane, screenPosition:
     }
     val position = Point(screenPosition)
     SwingUtilities.convertPointFromScreen(position, pane)
-    pane.add(component, Integer.valueOf(JLayeredPane.FRAME_CONTENT_LAYER - 1))
+    pane.add(component, JLayeredPane.FRAME_CONTENT_LAYER - 1, -1)
     component.setBounds(position.x, position.y, 1, 1)
     component.doLayout()
 

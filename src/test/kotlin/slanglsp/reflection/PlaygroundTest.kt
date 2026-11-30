@@ -1,5 +1,6 @@
-package slanglsp.editor.navigation.cpp
+package slanglsp.reflection
 
+import com.google.gson.JsonParser
 import com.intellij.openapi.progress.EmptyProgressIndicator
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.testFramework.fixtures.IdeaTestFixtureFactory
@@ -9,7 +10,6 @@ import java.nio.file.Path
 import java.util.concurrent.TimeUnit
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
-import org.junit.jupiter.api.Assertions.assertInstanceOf
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
@@ -17,9 +17,9 @@ import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import slanglsp.TestDependencies
-import slanglsp.editor.navigation.cpp.ReflectionMetadataLookup.Result
 import slanglsp.editor.rename.CMakeReflectionProducer
 import slanglsp.editor.rename.ReflectionRenameRegistration.Entry
+import slanglsp.reflection.ReflectionMetadataLookup.Result
 
 @EnabledOnOs(OS.LINUX)
 @EnabledIfEnvironmentVariable(named = "SLANG_REFLECTION_CONTRACT_TESTS", matches = "1")
@@ -52,6 +52,8 @@ internal class PlaygroundTest {
         }
         configure(build, "Ninja Multi-Config", "-DCMAKE_CONFIGURATION_TYPES=Debug;Release;RelWithDebInfo")
         configure(secondBuild, "Ninja", "-DCMAKE_BUILD_TYPE=Debug")
+        assertGeneratedHeadersInCMakeModel(workspace, build, setOf("Debug", "Release", "RelWithDebInfo"))
+        assertGeneratedHeadersInCMakeModel(workspace, secondBuild, setOf("Debug"))
         Files.writeString(workspace.resolve("CMakePresets.json"), """
             {
               "version": 3,
@@ -82,10 +84,11 @@ internal class PlaygroundTest {
                 for ((target, type) in types) {
                     command(log, build.resolve("$configuration/$target").toString())
                     val active = ActiveCppConfiguration.snapshot(project, build, configuration, target)
-                    val result = ProgressManager.getInstance().runProcess<Result>({
+                    val result = ProgressManager.getInstance().runProcess<Result<CppDeclaration>>({
                         lookup.find(workspace, active, declaration, indicator)
                     }, indicator)
-                    val mapped = assertInstanceOf(Result.Mapped::class.java, result)
+                    assertTrue(result is Result.Mapped)
+                    val mapped = result as Result.Mapped
                     val destination = mapped.matches.single()
                     assertEquals(if (configuration == "Release") "${type}Release" else type, destination.type)
                     val header = build.resolve("generated/$configuration/$target/bindings.hpp")
@@ -107,8 +110,8 @@ internal class PlaygroundTest {
             val renamedDeclaration = ReflectionMetadataLookup.Declaration(
                 shader, renamedText.indexOf("struct $renamed") + "struct ".length, renamed,
             )
-            fun lookupRenamed(variant: ActiveCppConfiguration): Result =
-                ProgressManager.getInstance().runProcess<Result>({
+            fun lookupRenamed(variant: ActiveCppConfiguration): Result<CppDeclaration> =
+                ProgressManager.getInstance().runProcess<Result<CppDeclaration>>({
                     lookup.find(workspace, variant, renamedDeclaration, indicator)
                 }, indicator)
 
@@ -137,7 +140,9 @@ internal class PlaygroundTest {
             }
 
             for (variant in variants) {
-                val mapped = assertInstanceOf(Result.Mapped::class.java, lookupRenamed(variant))
+                val result = lookupRenamed(variant)
+                assertTrue(result is Result.Mapped)
+                val mapped = result as Result.Mapped
                 val type = types.getValue(variant.targetName)
                 assertEquals(if (variant.buildType == "Release") "${type}Release" else type, mapped.matches.single().type)
             }
@@ -147,6 +152,28 @@ internal class PlaygroundTest {
             }
         } finally {
             runInEdtAndWait { fixture.tearDown() }
+        }
+    }
+
+    private fun assertGeneratedHeadersInCMakeModel(workspace: Path, build: Path, profiles: Set<String>) {
+        val reply = build.resolve(".cmake/api/v1/reply")
+        val model = Files.newDirectoryStream(reply, "codemodel-v2-*.json").use { it.single() }
+        val configurations = JsonParser.parseString(Files.readString(model)).asJsonObject.getAsJsonArray("configurations")
+        assertEquals(profiles, configurations.mapTo(hashSetOf()) { it.asJsonObject.get("name").asString })
+        for (configuration in configurations.map { it.asJsonObject }) {
+            val profile = configuration.get("name").asString
+            for (targetName in listOf("playground", "reflection_preview")) {
+                val target = configuration.getAsJsonArray("targets").map { it.asJsonObject }
+                    .single { it.get("name").asString == targetName }
+                val targetModel = JsonParser.parseString(Files.readString(reply.resolve(target.get("jsonFile").asString)))
+                    .asJsonObject
+                val header = build.resolve("generated/$profile/$targetName/bindings.hpp")
+                assertTrue(targetModel.getAsJsonArray("sources").any {
+                    val source = it.asJsonObject
+                    source.get("isGenerated")?.asBoolean == true &&
+                        workspace.resolve(source.get("path").asString).normalize() == header
+                }, "$header must be a generated source of $targetName ($profile)")
+            }
         }
     }
 

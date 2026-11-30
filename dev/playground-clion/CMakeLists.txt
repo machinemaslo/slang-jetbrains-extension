@@ -53,7 +53,8 @@ function(add_playground target debug_type debug_sources release_sources)
     )
     # Keep the evaluated pack visible in the File API, including generator-expression outputs.
     add_custom_target(${target}_bindings DEPENDS "${pack}" SOURCES "${pack}")
-    add_executable(${target} "${sources}/main.cpp" "${sources}/material.cpp")
+    # Expose the generated header in the CMake target model used by CLion.
+    add_executable(${target} "${sources}/main.cpp" "${sources}/material.cpp" "${header}")
     add_dependencies(${target} ${target}_bindings)
     target_include_directories(${target} PRIVATE "${generated}")
     target_compile_features(${target} PRIVATE cxx_std_17)

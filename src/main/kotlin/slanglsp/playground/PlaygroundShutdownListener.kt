@@ -2,7 +2,6 @@ package slanglsp.playground
 
 import com.intellij.ide.AppLifecycleListener
 import com.intellij.openapi.application.ApplicationManager
-import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
@@ -18,7 +17,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /** Enabled only in an IDE JVM started by the Gradle playground launcher. */
 internal class PlaygroundShutdownListener : AppLifecycleListener {
@@ -47,10 +45,8 @@ internal class PlaygroundShutdown(private val scope: CoroutineScope) {
             while (isActive) {
                 delay(500.milliseconds)
                 if (acceptRequest(request, pid)) {
-                    withContext(Dispatchers.EDT) {
-                        // Use normal Exit so the IDE can save files or let the user cancel.
-                        ApplicationManager.getApplication().exit()
-                    }
+                    // Off the EDT, exit queues the non-modal shutdown outside this service's coroutine.
+                    ApplicationManager.getApplication().exit(/* force = */ false, /* exitConfirmed = */ true, /* restart = */ false)
                 }
             }
         }

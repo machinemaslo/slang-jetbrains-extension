@@ -1,4 +1,4 @@
-package slanglsp.editor.navigation.cpp
+package slanglsp.reflection
 
 import com.intellij.execution.ExecutionTarget
 import com.intellij.execution.ExecutionTargetManager
@@ -79,9 +79,10 @@ internal data class ActiveCppConfiguration(
             system, platform,
         )
 
-        fun isCurrent(project: Project, snapshot: ActiveCppConfiguration?): Boolean =
-            snapshot == null || (snapshot.selection == selection(project) &&
-                snapshot.rootsVersion == ProjectRootModificationTracker.getInstance(project).modificationCount)
+        /** Cheap IDE check only; a build association or model can change without changing the selection. */
+        fun matchesIdeSelection(project: Project, snapshot: ActiveCppConfiguration): Boolean =
+            snapshot.selection == selection(project) &&
+                snapshot.rootsVersion == ProjectRootModificationTracker.getInstance(project).modificationCount
 
         private fun selection(project: Project): String =
             "${RunManager.getInstance(project).selectedConfiguration?.uniqueID}\n${ExecutionTargetManager.getActiveTarget(project).id}"

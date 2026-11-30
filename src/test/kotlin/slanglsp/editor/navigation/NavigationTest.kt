@@ -58,6 +58,7 @@ internal class NavigationTest {
                     float shadow() { float sharedValue = 2; return sharedValue; }
                     float useGlobal() { return sharedValue + sin(1.0); }
                     StructuredBuffer<float> values;
+                    RWStructuredBuffer<float> writableValues;
                     
                     """
                     .trimIndent()
@@ -209,6 +210,22 @@ internal class NavigationTest {
             Assertions.assertNotNull(bufferDocs)
             Assertions.assertTrue(bufferDocs!!.contains("read-only structured buffer"), bufferDocs)
             Assertions.assertTrue(bufferDocs.contains("The element type of the buffer"), bufferDocs)
+            val writableBufferDocs = runReadActionBlocking {
+                HoverDocumentationProvider()
+                    .generateDoc(files[0]!!.findElementAt(code.indexOf("RWStructuredBuffer")), null)
+            }
+            Assertions.assertNotNull(writableBufferDocs)
+            Assertions.assertTrue(writableBufferDocs!!.contains("mutable structured buffer"), writableBufferDocs)
+            fun hasSection(heading: String): Boolean =
+                Regex("""class="section"[^>]*><p>${Regex.escape(heading)}:</p>""").containsMatchIn(writableBufferDocs)
+
+            Assertions.assertTrue(hasSection("Params"), writableBufferDocs)
+            Assertions.assertTrue(writableBufferDocs.contains("<b>T</b> — The element type"), writableBufferDocs)
+            Assertions.assertTrue(writableBufferDocs.contains("<b>L</b> — The memory layout"), writableBufferDocs)
+            Assertions.assertTrue(hasSection("Remarks"), writableBufferDocs)
+            Assertions.assertTrue(hasSection("See also"), writableBufferDocs)
+            Assertions.assertFalse(writableBufferDocs.contains("@category"), writableBufferDocs)
+            Assertions.assertFalse(writableBufferDocs.substringBefore("<div class=\"bottom\">").contains("font-family:"), writableBufferDocs)
             val sineDocs = runReadActionBlocking {
                 HoverDocumentationProvider().generateDoc(files[0]!!.findElementAt(code.indexOf("sin(")), null)
             }

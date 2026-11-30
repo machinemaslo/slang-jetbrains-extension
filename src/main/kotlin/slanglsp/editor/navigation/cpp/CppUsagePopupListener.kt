@@ -8,6 +8,7 @@ import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.IdeActions
 import com.intellij.openapi.actionSystem.MouseShortcut
 import com.intellij.openapi.actionSystem.ex.AnActionListener
+import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.event.EditorMouseEvent
@@ -21,8 +22,11 @@ import java.awt.event.MouseEvent
 import java.util.Locale
 import javax.swing.SwingUtilities
 import slanglsp.editor.navigation.UsagePopup
+import slanglsp.language.SlangFileType
+import slanglsp.reflection.CppLocation
+import slanglsp.reflection.supportsCppReflection
 
-/** Observes native C++ navigation without replacing the IDE's actions. */
+/** Attaches the view switch to native usages popups opened through the IDE's actions. */
 internal class CppUsagePopupListener : AnActionListener, EditorMouseListener {
     override fun beforeActionPerformed(action: AnAction, event: AnActionEvent) {
         if (!supportsCppReflection()) {
@@ -33,6 +37,21 @@ internal class CppUsagePopupListener : AnActionListener, EditorMouseListener {
             return
         }
         val editor = event.getData(CommonDataKeys.EDITOR) ?: return
+        if (id == ShowUsagesAction.ID && FileDocumentManager.getInstance().getFile(editor.document)?.fileType === SlangFileType) {
+            val offset = event.getData(CommonDataKeys.CARET)?.offset ?: editor.caretModel.offset
+            val (name, attach) = runReadActionBlocking {
+                val file = event.getData(CommonDataKeys.PSI_FILE) ?: return@runReadActionBlocking null
+                val declaration = structDeclarationAt(file, offset) ?: return@runReadActionBlocking null
+                CppViewButton.prepare(editor, declaration)?.let { declaration.text to it }
+            } ?: return
+            val anchor = JBPopupFactory.getInstance().guessBestPopupLocation(editor)
+            UsagePopup.watch(
+                editor, anchor, attach,
+                clearHover = false,
+                accepts = { CppViewButton.title(it, name) != null },
+            )
+            return
+        }
         val mouse = event.inputEvent as? MouseEvent
         // Prefer the original editor press. Some keymaps dispatch navigation through the action system instead.
         val offset = if (id == IdeActions.ACTION_GOTO_DECLARATION && mouse != null) {

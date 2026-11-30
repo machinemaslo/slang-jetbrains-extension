@@ -168,8 +168,18 @@
         <annotator language="Slang" implementationClass="slanglsp.editor.documentation.DocumentationTagAnnotator"/>
         <codeInsight.parameterInfo language="Slang"
                                    implementationClass="slanglsp.editor.documentation.CallParameterInfo"/>
-        <completion.contributor language="Slang" order="first"
+        <codeInsight.declarativeInlayProvider language="Slang" providerId="slang.initializer.fields"
+                implementationClass="slanglsp.editor.initializers.InitializerInlayHints"
+                group="PARAMETERS_GROUP" isEnabledByDefault="true" bundle="messages.SlangBundle"
+                nameKey="inlay.initializer.fields" descriptionKey="inlay.initializer.fields.description"/>
+        <postStartupActivity implementation="slanglsp.editor.inlay.PushToHintStartup"/>
+        <postStartupActivity implementation="slanglsp.playground.UiPreviewStartup"/>
+        <completion.contributor language="Slang" id="SlangDocumentationCompletion" order="first"
                                 implementationClass="slanglsp.editor.documentation.DocumentationCompletionContributor"/>
+        <completion.contributor language="Slang" order="first, after SlangDocumentationCompletion"
+                                implementationClass="slanglsp.editor.completion.SlangCompletionContributor"/>
+        <weigher id="SlangCompletionSortWeigher" key="completion" order="after LspCompletionWeigher, before prefix"
+                 implementationClass="slanglsp.editor.completion.CompletionSortWeigher"/>
         <completion.confidence language="Slang" order="first"
                                implementationClass="slanglsp.editor.documentation.DocumentationCompletionConfidence"/>
 
@@ -185,13 +195,14 @@
         <platform.lsp.integrationProvider implementation="slanglsp.server.nativeclient.SlangLspProvider"/>
         <platform.backend.documentation.targetProvider id="SlangNativeDocumentation"
                                                        implementation="slanglsp.editor.documentation.NativeDocumentationTargetProvider"/>
+        <platform.backend.documentation.lookupElementTargetProvider order="first"
+                implementation="slanglsp.editor.completion.CompletionDocumentation"/>
         <platform.backend.documentation.inlineDocumentationProvider
                 implementation="slanglsp.editor.documentation.SourceInlineDocumentationProvider"/>
 
         <notificationGroup id="Slang LSP"
                            key="notification.group.slang"
                            displayType="BALLOON"/>
-
         <projectConfigurable
                 parentId="tools"
                 instance="slanglsp.settings.project.SettingsConfigurable"
@@ -205,8 +216,6 @@
         <listener class="slanglsp.playground.PlaygroundShutdownListener"
                   topic="com.intellij.ide.AppLifecycleListener" activeInHeadlessMode="false" activeInTestMode="false"/>
         <listener class="slanglsp.editor.navigation.cpp.CppUsagePopupListener"
-                  topic="com.intellij.openapi.actionSystem.ex.AnActionListener"/>
-        <listener class="slanglsp.editor.navigation.UsagePositionColumnListener"
                   topic="com.intellij.openapi.actionSystem.ex.AnActionListener"/>
     </applicationListeners>
 

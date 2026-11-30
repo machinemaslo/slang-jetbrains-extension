@@ -1,9 +1,10 @@
-package slanglsp.editor.navigation.cpp
+package slanglsp.reflection
 
 import com.intellij.openapi.progress.ProgressIndicator
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.channels.FileChannel
+import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.Arrays
 import java.util.HexFormat
@@ -45,6 +46,11 @@ internal fun isReflectionPath(path: String): Boolean =
 
 /** Version 1 wire decoding, independent of the IDE's file system, build model and document offsets. */
 internal object ReflectionPack {
+    fun directory(buildDirectory: Path): Path = buildDirectory.resolve(".jb-slanglsp/reflection/v1")
+
+    fun path(buildDirectory: Path, identity: ReflectionBuildIdentity): Path =
+        directory(buildDirectory).resolve(identity.packName())
+
     enum class Root { PROJECT, BUILD }
 
     data class FileKey(val root: Root, val path: String)

@@ -1,94 +1,130 @@
 package slanglsp.server
 
-import com.intellij.notification.Notification
-import com.intellij.notification.NotificationAction
-import com.intellij.notification.NotificationGroupManager
-import com.intellij.notification.NotificationType
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationActivationListener
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.components.Service
+import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.fileEditor.FileEditorManagerEvent
+import com.intellij.openapi.fileEditor.FileEditorManagerListener
+import com.intellij.openapi.fileEditor.TextEditor
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.wm.IdeFrame
 import com.intellij.util.Alarm
-import kotlin.concurrent.Volatile
-import slanglsp.SlangBundle
+import javax.swing.SwingUtilities
 import slanglsp.discovery.VcpkgDiscoveryService
+import slanglsp.language.SlangFileType
 import slanglsp.server.nativeclient.restartSlangClient
 
 /** Retries only after startup failed to locate slangd, without polling. */
 @Service(Service.Level.PROJECT)
-class ServerRecovery(private val project: Project) : Disposable, ApplicationActivationListener {
+class ServerRecovery(private val project: Project) : Disposable, ApplicationActivationListener, FileEditorManagerListener {
     private val checks = Alarm(Alarm.ThreadToUse.POOLED_THREAD, this)
+    private val vcpkg = project.getService(VcpkgDiscoveryService::class.java)
 
-    @Volatile private var missing = false
-    private var notification: Notification? = null
+    private class MissingAttempt {
+        var latestCheck: Any? = null
+        var dialogShown = false
+    }
+
+    private var missingAttempt: MissingAttempt? = null
 
     init {
-        // Keep the VFS listener active even when vcpkg lookup is disabled.
-        project.getService<VcpkgDiscoveryService?>(VcpkgDiscoveryService::class.java)
         ApplicationManager.getApplication()
             .messageBus
             .connect(this)
             .subscribe(ApplicationActivationListener.TOPIC, this)
+        project.messageBus.connect(this).subscribe(FileEditorManagerListener.FILE_EDITOR_MANAGER, this)
     }
 
     override fun applicationActivated(frame: IdeFrame) {
         retry()
     }
 
+    override fun selectionChanged(event: FileEditorManagerEvent) {
+        val editor = event.newEditor as? TextEditor ?: return
+        if (isSlangEditor(editor)) {
+            retry()
+        }
+    }
+
     @Synchronized
     fun missingExecutable() {
-        missing = true
-        if (notification == null || notification!!.isExpired) {
-            notification =
-                NotificationGroupManager.getInstance()
-                    .getNotificationGroup("Slang LSP")
-                    .createNotification(
-                        SlangBundle.message("notification.group.slang"),
-                        SlangBundle.message("server.not.found"),
-                        NotificationType.ERROR)
-                    .addAction(NotificationAction.createSimple(SlangBundle.message("server.retry")) { this.retry() })
-            notification!!.notify(project)
+        if (missingAttempt == null && !project.isDisposed) {
+            missingAttempt = MissingAttempt()
+            // Startup can have seen a cached miss. Try discovery again before considering the dialog.
+            retry()
         }
     }
 
     @Synchronized
     fun executableFound() {
-        missing = false
-        if (notification != null) {
-            notification!!.expire()
-            notification = null
-        }
+        missingAttempt = null
     }
 
     @Synchronized
     fun retry() {
-        if (missing && !project.isDisposed && !checks.isDisposed) {
+        val attempt = missingAttempt ?: return
+        if (!project.isDisposed && !checks.isDisposed) {
+            val request = Any()
+            attempt.latestCheck = request
             checks.cancelAllRequests()
-            checks.addRequest({ this.check() }, 200)
+            checks.addRequest({ check(attempt, request) }, 200)
         }
     }
 
-    private fun check() {
-        if (!missing || project.isDisposed) {
+    private fun check(attempt: MissingAttempt, request: Any) {
+        if (project.isDisposed || !isCurrentCheck(attempt, request)) {
             return
         }
-        project.getService<VcpkgDiscoveryService?>(VcpkgDiscoveryService::class.java)!!.invalidate()
-        if (ServerConnection.findExecutable(project) == null) {
-            return
-        }
+        vcpkg.invalidate()
+        val found = ServerConnection.findExecutable(project) != null
         ApplicationManager.getApplication()
             .invokeLater(
                 Runnable {
-                    if (!missing || project.isDisposed) {
+                    if (project.isDisposed || (!found && !isEditingSlang()) || !acceptResult(attempt, request, found)) {
                         return@Runnable
                     }
-                    executableFound()
-                    restartSlangClient(project)
+                    if (found) {
+                        restartSlangClient(project)
+                    } else {
+                        showMissingDaemonDialog(project)
+                    }
                 },
-                project.disposed)
+                ModalityState.nonModal(),
+                project.disposed,
+            )
     }
+
+    @Synchronized
+    private fun isCurrentCheck(attempt: MissingAttempt, request: Any): Boolean =
+        missingAttempt === attempt && attempt.latestCheck === request
+
+    @Synchronized
+    private fun acceptResult(attempt: MissingAttempt, request: Any, found: Boolean): Boolean {
+        if (!isCurrentCheck(attempt, request)) {
+            return false
+        }
+        if (found) {
+            missingAttempt = null
+        } else if (attempt.dialogShown) {
+            return false
+        } else {
+            attempt.dialogShown = true
+        }
+        return true
+    }
+
+    private fun isEditingSlang(): Boolean {
+        val editor = FileEditorManager.getInstance(project).selectedEditor as? TextEditor ?: return false
+        return isSlangEditor(editor) &&
+            SwingUtilities.getWindowAncestor(editor.editor.contentComponent)?.isActive != false
+    }
+
+    private fun isSlangEditor(editor: TextEditor): Boolean =
+        editor.isValid && !editor.editor.isViewer &&
+            editor.file?.let { it.isValid && it.isInLocalFileSystem && it.fileType === SlangFileType } == true
 
     override fun dispose() {
         executableFound()
@@ -96,8 +132,7 @@ class ServerRecovery(private val project: Project) : Disposable, ApplicationActi
 
     companion object {
         fun retryIfMissing(project: Project) {
-            val recovery = project.getServiceIfCreated<ServerRecovery?>(ServerRecovery::class.java)
-            recovery?.retry()
+            project.getServiceIfCreated(ServerRecovery::class.java)?.retry()
         }
     }
 }

@@ -23,11 +23,17 @@ abstract class PreparePlayground : DefaultTask() {
 
     @get:OutputDirectory abstract val playgroundDirectory: DirectoryProperty
 
+    @get:Input abstract val connectNativeTools: Property<Boolean>
+
     @get:Input abstract val slangdCandidate: Property<String>
 
     @get:Input abstract val clangFormatCandidate: Property<String>
 
     @get:Input abstract val searchPath: Property<String>
+
+    init {
+        connectNativeTools.convention(true)
+    }
 
     @TaskAction
     @Throws(IOException::class)
@@ -40,15 +46,24 @@ abstract class PreparePlayground : DefaultTask() {
         }
         copyTemplates(template, target, if (cppTemplate == null) emptySet() else ideaWorkspaceFiles)
         if (cppTemplate != null) {
-            copyTemplates(cppTemplate.asFile.toPath(), target, keepExisting = setOf(Path.of(".idea", "misc.xml")))
-            CMakePlaygroundState.seedProfiles(target)
+            copyTemplates(
+                cppTemplate.asFile.toPath(), target,
+                keepExisting = setOf(Path.of(".idea", "misc.xml"), Path.of(".idea", "cmake.xml")),
+            )
             CMakePlaygroundState.migrateProjectName(target)
             CMakePlaygroundState.hideBuildOnlyTargets(target)
         }
         reflectionSourcesDirectory.orNull?.let { sources ->
             copyTemplates(sources.asFile.toPath(), target.resolve("reflection"))
         }
+        if (connectNativeTools.get()) {
+            configureNativeTools(target, cppTemplate != null)
+        }
 
+        logger.lifecycle("Slang playground: {}", target)
+    }
+
+    private fun configureNativeTools(target: Path, configureCMake: Boolean) {
         val settings = target.resolve(".idea/SlangPluginSettings.xml")
         val slangd = findExecutable(slangdCandidate.get(), "slangd")
         val clang = findExecutable(clangFormatCandidate.get(), "clang-format")
@@ -68,12 +83,10 @@ abstract class PreparePlayground : DefaultTask() {
                 </project>
                 """.trimIndent() + "\n",
         )
-        if (cppTemplate != null) {
+        if (configureCMake) {
             val tools = Path.of(slangd).toAbsolutePath().normalize().parent.toString().replace('\\', '/')
             Files.writeString(target.resolve(".idea/slang-tools.path"), "$tools\n")
         }
-
-        logger.lifecycle("Slang playground: {}", target)
     }
 
     private fun copyTemplates(

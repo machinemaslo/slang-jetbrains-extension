@@ -19,7 +19,8 @@ class ProjectSettings : PersistentStateComponent<ProjectSettings.State> {
         var useLocalVcpkgSlangd: Boolean = true,
         var enableCommitCharactersInAutoCompletion: String = "membersOnly",
         var enableInlayHintsForDeducedTypes: Boolean = true,
-        var enableInlayHintsForParameterNames: Boolean = true,
+        var enableInlayHintsForParameterNames: Boolean = false,
+        var inlayHintsOnControl: Boolean = false,
         var enableSearchingSubDirectoriesOfWorkspace: Boolean = true,
         var useSlangdUnusedDiagnosticsOnly: Boolean = false,
         var enableFormatOnType: Boolean = true,
@@ -65,6 +66,9 @@ class ProjectSettings : PersistentStateComponent<ProjectSettings.State> {
 
     // Published states are never mutated or exposed to callers.
     override fun getState(): State = state.snapshot()
+
+    internal val inlayHintsOnControl: Boolean
+        get() = state.inlayHintsOnControl
 
     override fun loadState(config: State) {
         setState(config)

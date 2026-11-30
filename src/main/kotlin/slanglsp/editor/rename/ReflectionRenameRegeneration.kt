@@ -34,11 +34,11 @@ import kotlinx.coroutines.withContext
 import org.jetbrains.annotations.Nls
 import slanglsp.SlangBundle
 import slanglsp.analysis.ProjectTrust
-import slanglsp.editor.navigation.cpp.ReflectionMetadataLookup
-import slanglsp.editor.navigation.cpp.isRiderForWindows
 import slanglsp.editor.navigation.cpp.notify
 import slanglsp.editor.rename.ReflectionRenameRegistration.Entry
 import slanglsp.editor.rename.ReflectionRenameRegistration.GenerationTask
+import slanglsp.reflection.ReflectionMetadataLookup
+import slanglsp.reflection.isRiderForWindows
 
 /** A per-project queue: merge Rename edits and never run two generation tasks concurrently. */
 @Service(Service.Level.PROJECT)

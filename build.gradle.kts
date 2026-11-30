@@ -130,18 +130,19 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile>().configureEa
 val mcpSmokeTest = providers.gradleProperty("mcpSmokeTest").map(String::toBoolean).getOrElse(false)
 val mcpSmokeTests = listOf("McpCallsTest", "McpRegistrationTest", "McpRouterVisibilityTest")
 
+/** Registers the shared sandbox lifecycle. Projects and launch options are supplied by each playground. */
 fun registerPluginPlayground(
     taskName: String,
-    ideName: String,
-    suffix: String,
-    vararg productCodes: String,
+    ide: PlaygroundIde,
+    suffix: String = ide.suffix,
+    prepareProject: PreparePlayground.() -> Unit = {},
+    configureLaunch: LaunchPlayground.() -> Unit = {},
 ) {
-    val ideInstallation = toolboxInventory.map { ToolboxInstallations.find(it, ideName, productCodes.toList()) }
+    val ideInstallation = toolboxInventory.map { ToolboxInstallations.find(it, ide.displayName, ide.productCodes) }
     val playground = layout.buildDirectory.dir("playground$suffix")
     val sandbox = intellijPlatform.sandboxContainer.dir("${project.name}/IU-$minimumIdeaVersion")
     val logTaskName = "playgroundLog$suffix"
     val sandboxRegistration = "${taskName}Sandbox"
-    val rider = suffix == "Rider"
     val stopPlayground = tasks.register<StopPlayground>("stopPlayground$suffix") {
         configDirectory.set(sandbox.map { it.dir("config_$taskName") })
         systemDirectory.set(sandbox.map { it.dir("system_$taskName") })
@@ -150,25 +151,21 @@ fun registerPluginPlayground(
         tasks.register<PreparePlayground>("preparePlayground$suffix") {
             mustRunAfter(stopPlayground)
             group = "IntelliJ platform"
-            description = "Refresh the $ideName playground templates and connect installed native tools."
-            templateDirectory.set(layout.projectDirectory.dir(if (rider) "dev/playground-msbuild" else "dev/playground"))
-            if (suffix == "CLion") {
-                cppTemplateDirectory.set(layout.projectDirectory.dir("dev/playground-clion"))
-            }
-            if (rider) {
-                reflectionSourcesDirectory.set(layout.projectDirectory.dir("dev/playground-clion/reflection"))
-            }
+            description = "Refresh the project templates for the ${ide.displayName} playground."
+            templateDirectory.set(layout.projectDirectory.dir("dev/playground"))
             playgroundDirectory.set(playground)
             slangdCandidate.set(testSlangd.asFile.absolutePath)
             clangFormatCandidate.set(testClangFormat.asFile.absolutePath)
             searchPath.set(providers.environmentVariable("PATH").getOrElse(""))
             outputs.upToDateWhen { false }
+            prepareProject()
         }
 
     val syncAppearance =
         tasks.register<SyncSandboxAppearance>("syncSandboxAppearance$suffix") {
             group = "IntelliJ platform"
-            description = "Copy the user's IDEA appearance settings into the $ideName sandbox."
+            description = "Copy the user's appearance settings into the ${ide.displayName} sandbox."
+            installation.set(layout.dir(ideInstallation))
             val home = providers.systemProperty("user.home").get()
             val configRoot =
                 when (hostOs) {
@@ -193,7 +190,7 @@ fun registerPluginPlayground(
             enabled = false
         }
         plugins {
-            if (suffix == "CLion" &&
+            if (ide == PlaygroundIde.CLION &&
                 !providers.gradleProperty("playgroundPython").map(String::toBoolean).getOrElse(false)) {
                 // Some Toolbox CLion builds ship a Python ML module with a broken classloader dependency.
                 disablePlugin("PythonCore")
@@ -206,10 +203,9 @@ fun registerPluginPlayground(
     }
     val platformOs = hostOs
     val platformArchitecture = hostArch
-    val displayName = ideName
     tasks.register<LaunchPlayground>(taskName) {
         group = "IntelliJ platform"
-        description = "Prepare the $displayName sandbox, then open the playground independently of Gradle."
+        description = "Prepare the ${ide.displayName} sandbox, then open the playground independently of Gradle."
         dependsOn(preparePlayground, syncAppearance)
         installation.set(layout.dir(ideInstallation))
         playgroundDirectory.set(playground)
@@ -217,26 +213,18 @@ fun registerPluginPlayground(
         pluginsDirectory.set(stageSandbox.flatMap { it.sandboxPluginsDirectory })
         systemDirectory.set(stageSandbox.flatMap { it.sandboxSystemDirectory })
         logDirectory.set(stageSandbox.flatMap { it.sandboxLogDirectory })
-        this.ideName.set(displayName)
-        configureCMake.set(suffix == "CLion")
+        ideName.set(ide.displayName)
+        configureCMake.set(ide == PlaygroundIde.CLION)
         hostOs.set(platformOs)
         hostArchitecture.set(platformArchitecture)
         logTask.set(logTaskName)
-        vmOptionsVariable.set(
-            when (suffix) {
-                "CLion" -> "CLION_VM_OPTIONS"
-                "Rider" -> "RIDER_VM_OPTIONS"
-                else -> "IDEA_VM_OPTIONS"
-            },
-        )
-        if (rider) {
-            solutionName.set("Reflection.sln")
-        }
+        vmOptionsVariable.set(ide.vmOptionsVariable)
+        configureLaunch()
     }
 
     tasks.register<ShowPlaygroundLog>(logTaskName) {
         group = "IntelliJ platform"
-        description = "Show recent Slang plugin entries from the $displayName playground without starting it."
+        description = "Show recent Slang plugin entries from the ${ide.displayName} playground without starting it."
         logDirectory.set(sandbox.map { it.dir("log_$taskName") })
     }
 
@@ -246,12 +234,34 @@ fun registerPluginPlayground(
     }
 }
 
-registerPluginPlayground("runPlugin", "IntelliJ IDEA", "", "IU", "IC")
+registerPluginPlayground("runPlugin", PlaygroundIde.IDEA)
 
-registerPluginPlayground("runPluginCLion", "CLion", "CLion", "CL")
+registerPluginPlayground("runPluginCLion", PlaygroundIde.CLION, prepareProject = {
+    cppTemplateDirectory.set(layout.projectDirectory.dir("dev/playground-clion"))
+})
+
+registerPluginPlayground(
+    "previewUi", PlaygroundIde.CLION, suffix = "UiPreviewCLion",
+    prepareProject = {
+        templateDirectory.set(layout.projectDirectory.dir("dev/ui-preview"))
+        connectNativeTools.set(false)
+    },
+    configureLaunch = {
+        additionalJvmProperties.put("slang.playground.previewUi", "true")
+    },
+)
 
 if (windowsHost) {
-    registerPluginPlayground("runPluginRider", "Rider", "Rider", "RD")
+    registerPluginPlayground(
+        "runPluginRider", PlaygroundIde.RIDER,
+        prepareProject = {
+            templateDirectory.set(layout.projectDirectory.dir("dev/playground-msbuild"))
+            reflectionSourcesDirectory.set(layout.projectDirectory.dir("dev/playground-clion/reflection"))
+        },
+        configureLaunch = {
+            projectFile.set("Reflection.sln")
+        },
+    )
 }
 
 tasks.named<PatchPluginXmlTask>("patchPluginXml") {

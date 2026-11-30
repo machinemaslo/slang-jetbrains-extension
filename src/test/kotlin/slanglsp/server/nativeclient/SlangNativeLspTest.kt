@@ -1,5 +1,6 @@
 package slanglsp.server.nativeclient
 
+import com.intellij.codeInsight.CodeInsightSettings
 import com.intellij.codeInsight.hint.ShowParameterInfoHandler
 import com.intellij.codeInsight.lookup.LookupElementPresentation
 import com.intellij.ide.structureView.TreeBasedStructureViewBuilder
@@ -15,11 +16,11 @@ import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.Editor
-import com.intellij.openapi.editor.colors.EditorFontType
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.roots.ModuleRootModificationUtil
 import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.util.text.StringUtil
 import com.intellij.platform.lsp.api.LspClientManager
 import com.intellij.platform.lsp.api.getClients
 import com.intellij.platform.lsp.api.stopClients
@@ -29,6 +30,7 @@ import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
 import com.intellij.psi.search.LocalSearchScope
 import com.intellij.testFramework.runInEdtAndWait
+import com.intellij.ui.JBColor
 import com.intellij.usageView.UsageInfo
 import com.intellij.util.Processor
 import java.lang.reflect.InvocationHandler
@@ -49,7 +51,8 @@ import slanglsp.TestDependencies
 import slanglsp.analysis.DocumentSymbolRequests
 import slanglsp.editor.AnnotationRecorder
 import slanglsp.editor.NativeServerSupport
-import slanglsp.editor.documentation.CallCompletion
+import slanglsp.editor.completion.CompletionPresentation
+import slanglsp.editor.completion.completionDocumentationHtml
 import slanglsp.editor.documentation.NativeHoverDocumentation
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator
 import slanglsp.editor.navigation.SymbolDeclarationHandler
@@ -133,6 +136,14 @@ internal class SlangNativeLspTest {
             )
             val builtinArgument = source.indexOf("sin(1.0)") + "sin(".length
             assertParameterInfo(file, editor, builtinArgument, "sin")
+            val options = CodeInsightSettings.getInstance()
+            val original = options.SHOW_FULL_SIGNATURES_IN_PARAMETER_INFO
+            try {
+                options.SHOW_FULL_SIGNATURES_IN_PARAMETER_INFO = true
+                assertParameterInfo(file, editor, builtinArgument, "sin")
+            } finally {
+                options.SHOW_FULL_SIGNATURES_IN_PARAMETER_INFO = original
+            }
 
             val client = checkNotNull(runningSlangClient(fixture.project))
             val completionOffset = source.lastIndexOf("evaluate") + "eval".length
@@ -145,10 +156,13 @@ internal class SlangNativeLspTest {
             val item = checkNotNull(completionItems?.firstOrNull { it.label == "evaluate" })
             val resolved = checkNotNull(client.sendRequestSync { it.textDocumentService.resolveCompletionItem(item) })
             val lookup = LookupElementPresentation()
-            CallCompletion().renderLookupElement(resolved, lookup)
+            CompletionPresentation().renderLookupElement(resolved, lookup)
             assertEquals("evaluate", lookup.itemText)
-            assertTrue(lookup.typeText?.contains("material") == true, lookup.typeText)
-            assertTrue(lookup.typeText?.contains("float") == true, lookup.typeText)
+            assertEquals(resolved.labelDetails?.description ?: resolved.detail, lookup.typeText)
+            assertEquals(resolved.labelDetails?.detail, lookup.tailText)
+            val details = runReadActionBlocking { completionDocumentationHtml(fixture.project, resolved) }
+            assertTrue(details?.contains("material") == true, details)
+            assertTrue(details?.contains("float") == true, details)
 
             runInEdtAndWait {
                 val cpp = fixture.addFileToProject("other.cpp", "int main() { return 0; }")
@@ -165,8 +179,12 @@ internal class SlangNativeLspTest {
             val callOffset = source.lastIndexOf("evaluate")
             val callHover = NativeHoverDocumentation.html(file, callOffset)
             assertTrue(callHover?.contains("evaluate") == true, callHover)
-            val builtinHover = NativeHoverDocumentation.html(file, source.indexOf("sin("))
-            assertTrue(builtinHover?.contains("The angle in radians") == true, builtinHover)
+            val builtinHover = checkNotNull(NativeHoverDocumentation.page(file, source.indexOf("sin(")))
+            assertTrue("The angle in radians" in builtinHover.html, builtinHover.html)
+            assertEquals(
+                "https://docs.shader-slang.org/en/latest/external/core-module-reference/global-decls/sin.html",
+                builtinHover.externalUrl,
+            )
 
             val call = runReadActionBlocking { checkNotNull(file.findElementAt(callOffset)) }
             val declarationOffset = source.indexOf("evaluate")
@@ -242,6 +260,15 @@ internal class SlangNativeLspTest {
             assertParameterInfo(file, editor, emptyArgument, "evaluateSurface", "material", "The input surface.")
 
             runInEdtAndWait {
+                WriteCommandAction.runWriteCommandAction(fixture.project) {
+                    editor.document.insertString(emptyArgument, "m")
+                }
+                PsiDocumentManager.getInstance(fixture.project).commitDocument(editor.document)
+            }
+            assertTrue(requestSymbols().get(12, TimeUnit.SECONDS)?.any { it.name == "draft" } == true)
+            assertParameterInfo(file, editor, emptyArgument, "evaluateSurface", "material", "The input surface.")
+
+            runInEdtAndWait {
                 val documents = PsiDocumentManager.getInstance(fixture.project)
                 val document = checkNotNull(documents.getDocument(file))
 
@@ -296,6 +323,7 @@ internal class SlangNativeLspTest {
                 "getProject" -> file.project
                 "getEditor" -> editor
                 "getOffset" -> offset
+                "getParameterListStart" -> offset - 1
                 "getItemsToShow" -> items
                 "setItemsToShow" -> {
                     items = args!![0] as Array<Any>
@@ -320,30 +348,55 @@ internal class SlangNativeLspTest {
             assertTrue(hintShown)
 
             var html: String? = null
+            val signatures = mutableListOf<Pair<String, String>>()
             var activeParameter = 0
+            var descriptionRow = false
             val presentation = testContext<ParameterInfoUIContext> { _, method, args ->
                 when (method.name) {
-                    "getCurrentParameterIndex" -> activeParameter
+                    "getDefaultParameterColor" -> JBColor.WHITE
+                    "setupUIComponentPresentation" -> {
+                        val label = args!![0] as String
+                        val start = args[1] as Int
+                        val end = args[2] as Int
+                        signatures.add(label to if (start >= 0) label.substring(start, end) else "")
+                        label
+                    }
+                    "setUIComponentVisible" -> {
+                        descriptionRow = args!![0] as Boolean
+                        null
+                    }
                     "setupRawUIComponentPresentation" -> {
-                        html = args!![0] as String
+                        val content = args!![0] as String
+                        if (descriptionRow) {
+                            html = content
+                            descriptionRow = false
+                        } else {
+                            val label = StringUtil.unescapeXmlEntities(StringUtil.removeHtmlTags(content))
+                            val highlighted = content.substringAfter("<b>", "").substringBefore("</b>")
+                            signatures.add(label to highlighted)
+                        }
                         null
                     }
                     else -> error("Unexpected signature presentation call: ${method.name}")
                 }
             }
-            handler.updateUI(items.single(), presentation)
-            val label = checkNotNull(html)
-            val fontFamily = editor.colorsScheme.getFont(EditorFontType.PLAIN).family
-            assertTrue(label.startsWith("<div style=\"font-family:"), label)
-            assertTrue(label.contains(fontFamily), label)
-            assertTrue(label.contains(function), label)
-            assertFalse(label.contains("<html>"), label)
+            items.forEach { handler.updateUI(it, presentation) }
+            val (label, highlighted) = signatures.first()
+            val full = CodeInsightSettings.getInstance().SHOW_FULL_SIGNATURES_IN_PARAMETER_INFO
+            assertEquals(full, label.contains(function), label)
+            assertEquals(full, label.contains("->"), label)
+            assertTrue(highlighted.isNotEmpty(), "No active parameter for $function: $label")
+            if (function == "sin") {
+                assertTrue(signatures.any { (text, _) -> text.contains("vector") }, signatures.toString())
+                assertTrue(signatures.any { (text, _) -> text.contains("matrix") }, signatures.toString())
+            }
             if (description != null) {
-                assertTrue(label.contains("<b>$parameter</b>"), label)
-                assertTrue(label.contains(description), label)
-                assertTrue(label.contains("</div><p>"), label)
-            } else {
-                assertTrue(label.contains("<b>"), "No active parameter for $function: $label")
+                assertTrue(highlighted.contains(checkNotNull(parameter)), highlighted)
+                assertTrue(highlighted.contains("<span style="), highlighted)
+                val docs = checkNotNull(html)
+                assertTrue(docs.contains("<b>$parameter</b>"), docs)
+                assertTrue(docs.contains(description), docs)
+                assertFalse(docs.contains("font-family:"), docs)
             }
             if (nextArgument != null) {
                 val update = testContext<UpdateParameterInfoContext> { _, method, args ->
@@ -354,6 +407,7 @@ internal class SlangNativeLspTest {
                         "getOffset" -> nextArgument
                         "getParameterListStart" -> opening
                         "getObjectsToView" -> items
+                        "setHighlightedParameter" -> null
                         "setCurrentParameter" -> {
                             activeParameter = args!![0] as Int
                             null
@@ -363,10 +417,14 @@ internal class SlangNativeLspTest {
                 }
                 val updatedOwner = checkNotNull(handler.findElementForUpdatingParameterInfo(update))
                 handler.updateParameterInfo(updatedOwner, update)
-                handler.updateUI(items.single(), presentation)
+                signatures.clear()
+                html = null
+                items.forEach { handler.updateUI(it, presentation) }
                 assertEquals(1, activeParameter)
-                assertTrue(html.contains("<b>weight</b>"), html)
-                assertTrue(html.contains("Scales the roughness."), html)
+                assertTrue(signatures.first().second.contains("weight"), signatures.toString())
+                val docs = checkNotNull(html)
+                assertTrue(docs.contains("<b>weight</b>"), docs)
+                assertTrue(docs.contains("Scales the roughness."), docs)
             }
         }
     }

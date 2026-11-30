@@ -1,6 +1,7 @@
 import java.nio.file.Files
 import java.nio.file.Path
 import javax.xml.parsers.DocumentBuilderFactory
+import kotlin.io.path.invariantSeparatorsPathString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -11,44 +12,6 @@ import org.w3c.dom.Element
 
 class CMakePlaygroundStateTest {
     @get:Rule val directory = TemporaryFolder()
-
-    @Test
-    fun seedsThePresetsForAFreshProject() {
-        val project = projectWithPresets()
-        CMakePlaygroundState.seedProfiles(project)
-        val profiles = elements(project.resolve(".idea/workspace.xml"), "configuration").associateBy { it.getAttribute("PROFILE_NAME") }
-        assertEquals(setOf("playground", "playground-release"), profiles.keys)
-        assertTrue(profiles.values.all { it.getAttribute("FROM_PRESET") == "true" && it.getAttribute("ENABLED") == "true" })
-        assertEquals("\$PROJECT_DIR\$/cmake-build-playground-release", profiles.getValue("playground-release").getAttribute("GENERATION_DIR"))
-    }
-
-    @Test
-    fun repairsDisabledPresetsOnceWithoutResettingTheWorkspace() {
-        val project = projectWithPresets()
-        val workspace = project.resolve(".idea/workspace.xml")
-        Files.createDirectories(workspace.parent)
-        Files.writeString(workspace, """
-            <project version="4">
-              <component name="RunManager" selected="CMake Application.reflection_preview"/>
-              <component name="CMakeSettings"><configurations>
-                <configuration PROFILE_NAME="Debug" CONFIG_NAME="Debug" ENABLED="true"/>
-                <configuration PROFILE_NAME="playground" FROM_PRESET="true" ENABLED="false" />
-                <configuration PROFILE_NAME="playground-release" FROM_PRESET="true" ENABLED="false" />
-                <configuration PROFILE_NAME="Custom" CONFIG_NAME="Debug" ENABLED="true"/>
-              </configurations></component>
-            </project>
-        """.trimIndent())
-        CMakePlaygroundState.seedProfiles(project)
-        val profiles = elements(workspace, "configuration").associate { it.getAttribute("PROFILE_NAME") to it.getAttribute("ENABLED") }
-        assertEquals(mapOf("Debug" to "false", "playground" to "true", "playground-release" to "true", "Custom" to "true"), profiles)
-        assertEquals("CMake Application.reflection_preview",
-            elements(workspace, "component").single { it.getAttribute("name") == "RunManager" }.getAttribute("selected"))
-
-        val saved = Files.readString(workspace).replace("ENABLED=\"true\"", "ENABLED=\"false\"")
-        Files.writeString(workspace, saved)
-        CMakePlaygroundState.seedProfiles(project)
-        assertEquals(saved, Files.readString(workspace))
-    }
 
     @Test
     fun changesOnlyTheSandboxCmakeWizardSetting() {
@@ -127,6 +90,43 @@ class CMakePlaygroundStateTest {
         val saved = Files.readString(workspace)
         CMakePlaygroundState.hideBuildOnlyTargets(project)
         assertEquals(saved, Files.readString(workspace))
+    }
+
+    @Test
+    fun invalidatesOnlyTheSandboxCmakeModelForMissingEnabledBuildDirectories() {
+        val project = projectWithPresets()
+        val shared = project.resolve(".idea/cmake.xml")
+        Files.createDirectories(shared.parent)
+        Files.writeString(shared, """
+            <project version="4"><component name="CMakeSharedSettings"><configurations>
+              <configuration PROFILE_NAME="Playground Debug" ENABLED="true" GENERATION_DIR="${'$'}PROJECT_DIR${'$'}/debug"/>
+              <configuration PROFILE_NAME="Playground Release" ENABLED="false" GENERATION_DIR="${'$'}PROJECT_DIR${'$'}/release"/>
+            </configurations></component></project>
+        """.trimIndent())
+
+        CMakePlaygroundState.hideBuildOnlyTargets(project)
+        val workspace = project.resolve(".idea/workspace.xml")
+        assertTrue(elements(workspace, "config").any { it.getAttribute("targetName") == "playground_generator" })
+
+        val system = directory.newFolder("system").toPath()
+        val hash = Integer.toHexString(project.invariantSeparatorsPathString.hashCode())
+        val model = system.resolve("projects/playground.$hash/cmake/CMakeModel")
+        val otherModel = system.resolve("projects/other/cmake/CMakeModel")
+        for (path in listOf(model, otherModel)) {
+            Files.createDirectories(path.parent)
+            Files.createFile(path)
+        }
+        val debug = Files.createDirectory(project.resolve("debug"))
+        val cache = Files.createFile(debug.resolve("CMakeCache.txt"))
+        CMakePlaygroundState.invalidateStaleModel(project, system)
+        assertTrue(Files.isRegularFile(model))
+
+        Files.delete(cache)
+        val savedWorkspace = Files.readString(workspace)
+        CMakePlaygroundState.invalidateStaleModel(project, system)
+        assertFalse(Files.exists(model))
+        assertTrue(Files.isRegularFile(otherModel))
+        assertEquals(savedWorkspace, Files.readString(workspace))
     }
 
     private fun projectWithPresets(): Path {

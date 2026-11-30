@@ -1,5 +1,6 @@
 package slanglsp.editor.typing
 
+import com.intellij.codeInsight.AutoPopupController
 import com.intellij.codeInsight.CodeInsightSettings
 import com.intellij.codeInsight.editorActions.TypedHandlerDelegate
 import com.intellij.openapi.editor.Editor
@@ -39,6 +40,12 @@ class SmartTypingHandler : TypedHandlerDelegate() {
         val document = editor.document
         if (c == '<') {
             AngleBrackets.afterTyped(editor)
+        } else if ((c == '(' || c == '{') && offset > 0) {
+            // Request after the IDE has inserted the matching delimiter.
+            val token = editor.highlighter.createIterator(offset - 1).tokenType
+            if (token === SlangLexer.LPAREN || token === SlangLexer.LBRACE) {
+                AutoPopupController.getInstance(project).autoPopupParameterInfo(editor, null)
+            }
         } else if (c == '}' || c == ')' || c == ']') {
             val token = editor.highlighter.createIterator(offset - 1)
             if (token.tokenType === SlangLexer.RBRACE) {

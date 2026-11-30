@@ -18,11 +18,12 @@ import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import slanglsp.discovery.buildsystems.CmakeDiscoveryAdapter
-import slanglsp.editor.navigation.cpp.ReflectionBuildIdentity
-import slanglsp.editor.navigation.cpp.ReflectionMetadataLookup
-import slanglsp.editor.navigation.cpp.decodeMetadataText
 import slanglsp.editor.rename.ReflectionRenameRegistration.Entry
 import slanglsp.editor.rename.ReflectionRenameRegistration.GenerationTask
+import slanglsp.reflection.ReflectionBuildIdentity
+import slanglsp.reflection.ReflectionMetadataLookup
+import slanglsp.reflection.ReflectionPack
+import slanglsp.reflection.decodeMetadataText
 
 /** Uses CLion's existing CMake File API reply. Never substitutes the host or default target. */
 internal object CMakeReflectionProducer {
@@ -73,7 +74,7 @@ internal object CMakeReflectionProducer {
         for (directory in directories) {
             indicator.checkCanceled()
             try {
-                if (!Files.isDirectory(directory.resolve(PACK_DIRECTORY))) {
+                if (!Files.isDirectory(ReflectionPack.directory(directory))) {
                     continue
                 }
                 val build = directory.toRealPath()
@@ -96,7 +97,7 @@ internal object CMakeReflectionProducer {
 
     private fun model(workspace: Path, build: Path): BuildModel? {
         val reply = build.resolve(".cmake/api/v1/reply").takeIf { Files.isDirectory(it) }?.toRealPath() ?: return null
-        val packDirectory = build.resolve(PACK_DIRECTORY).toRealPath()
+        val packDirectory = ReflectionPack.directory(build).toRealPath()
         if (!reply.startsWith(build) || !packDirectory.startsWith(build)) {
             return null
         }
@@ -155,12 +156,8 @@ internal object CMakeReflectionProducer {
                             continue
                         }
                         val identity = ReflectionBuildIdentity("cmake", name, configuration, "")
-                        val packName = identity.packName()
-                        if (packName !in packs) {
-                            continue
-                        }
-                        val pack = build.resolve(PACK_DIRECTORY).resolve(packName)
-                        if (!Files.isRegularFile(pack, NOFOLLOW_LINKS)) {
+                        val pack = ReflectionPack.path(build, identity)
+                        if (pack.fileName.toString() !in packs || !Files.isRegularFile(pack, NOFOLLOW_LINKS)) {
                             continue
                         }
                         val inputs = lookup.inputsForRename(workspace, build, identity, changed, indicator) ?: continue
@@ -262,7 +259,6 @@ internal object CMakeReflectionProducer {
         "com.jetbrains.cidr.cpp.execution.testing.CMakeTestRunConfiguration",
     )
     private val log = Logger.getInstance(CMakeReflectionProducer::class.java)
-    private const val PACK_DIRECTORY = ".jb-slanglsp/reflection/v1"
     private const val MAX_REPLY_BYTES = 16 * 1024 * 1024
     private const val MAX_DEPENDENCIES = 512
     private const val MAX_PACKS = 65_536

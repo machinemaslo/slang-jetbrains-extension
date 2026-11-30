@@ -7,15 +7,13 @@ import com.intellij.psi.TokenType
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
-import java.util.regex.Matcher
-import slanglsp.SlangBundle
 import slanglsp.language.SlangLexer
 import slanglsp.server.BuiltinFiles
 
 /** Recovers standard-library comments when slangd only supplies a signature. */
 internal object BuiltinHoverDocumentation {
     fun enrich(project: Project, markdown: String): String {
-        val location = DEFINITION_LOCATION.find(markdown) ?: return markdown
+        val location = definitionFooter(markdown) ?: return markdown
         val prefix = markdown.substring(0, location.range.first)
         if (!Comments.lacksExplanation(prefix)) {
             return markdown
@@ -32,8 +30,6 @@ internal object BuiltinHoverDocumentation {
 
         return "${prefix.trimEnd()}\n\n$documentation\n\n${markdown.substring(location.range.first)}"
     }
-
-    private val DEFINITION_LOCATION = Regex("""(?m)^Defined in (.+)\(([1-9][0-9]*)\)[ \t\r]*$""")
 
     internal fun builtinModuleAtLocation(location: String): String? {
         if (location == "core" || location == "glsl") {
@@ -127,25 +123,13 @@ internal object BuiltinHoverDocumentation {
                 lexer.advance()
             }
 
-            return renderComment(comment.toString())
-        }
-
-        private fun renderComment(comment: String): String {
-            return comment
-                .replace(
-                    "(?m)^\\h*@param\\s+(\\w+)\\h*".toRegex(),
-                    "\n**" + Matcher.quoteReplacement(SlangBundle.message("documentation.parameter")) + " `$1`:** ")
-                .replace(
-                    "(?m)^\\h*@returns?\\h*".toRegex(),
-                    Matcher.quoteReplacement("\n**" + SlangBundle.message("documentation.returns") + ":** "))
-                .replace(
-                    "(?m)^\\h*@remarks\\h*".toRegex(),
-                    Matcher.quoteReplacement("\n**" + SlangBundle.message("documentation.remarks") + "**\n\n"))
-                .replace(
-                    "(?m)^\\h*@see\\h*".toRegex(),
-                    Matcher.quoteReplacement("\n**" + SlangBundle.message("documentation.see.also") + ":** "))
-                .replace("(?m)^\\h*@category[^\\n]*".toRegex(), "")
-                .trim()
+            // Keep the tags so built-ins use the same sections and parameter descriptions as source comments.
+            return comment.toString().trim()
         }
     }
 }
+
+/** slangd appends the source location after the description. */
+internal fun definitionFooter(text: String): MatchResult? = definitionLocation.find(text)
+
+private val definitionLocation = Regex("""(?m)^Defined in (.+)\(([0-9]+)\)[ \t\r\n]*(?=(?:\+[0-9]+ overloads?[ \t\r\n]*)?\z)""")

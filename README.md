@@ -52,10 +52,15 @@ New projects have no predefined macros. Edit project macros under **General**.
 - IntelliJ IDEA: `./gradlew runPlugin`
 - [CLion](dev/playground-clion/README.md): `./gradlew runPluginCLion`
 - [Rider (Windows)](dev/playground-msbuild/README.md): `.\gradlew.bat runPluginRider`
+- Popup previews in CLion: **Preview UI**, or `./gradlew previewUi`
 
 Uses your Toolbox installation and a separate sandbox. Running the task again quits that sandbox
 normally, then stages the plugin and reopens the IDE. If an older sandbox does not respond to the
 quit request, close it manually and rerun the task. Sample changes belong in `dev/`.
+
+To add a playground, call `registerPluginPlayground` in `build.gradle.kts`. Set a distinct suffix
+for each project and supply its template in `prepareProject` and any opening file or JVM properties
+in `configureLaunch`. The registration handles sandbox settings, staging, launch, shutdown, and logs.
 
 ### Development notes
 

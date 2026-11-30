@@ -1,7 +1,17 @@
 package slanglsp.editor.navigation.cpp
 
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
+import com.intellij.openapi.progress.ProgressIndicator
+import com.intellij.openapi.progress.ProgressManager
+import com.intellij.openapi.progress.util.ProgressIndicatorBase
+import com.intellij.openapi.project.DumbService
+import com.intellij.openapi.project.IndexNotReadyException
+import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.popup.JBPopup
+import com.intellij.openapi.util.Disposer
 import com.intellij.ui.dsl.gridLayout.GridLayout
+import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.util.ui.JBUI
 import java.awt.BorderLayout
 import java.awt.Component
@@ -18,6 +28,38 @@ internal fun Component.labels(): Sequence<JLabel> = when (this) {
     is JLabel -> sequenceOf(this)
     is Container -> components.asSequence().flatMap { it.labels() }
     else -> emptySequence()
+}
+
+internal fun usageSymbolPattern(name: String): Regex =
+    Regex("(?<![\\p{L}\\p{N}_])${Regex.escape(name)}(?![\\p{L}\\p{N}_])")
+
+internal fun <T> computeForUsagePopup(
+    project: Project,
+    popup: JBPopup,
+    compute: (ProgressIndicator) -> T?,
+    complete: (T?) -> Unit,
+) {
+    if (project.isDisposed || popup.isDisposed) {
+        return
+    }
+
+    val indicator = ProgressIndicatorBase()
+    Disposer.register(popup) { indicator.cancel() }
+    AppExecutorUtil.getAppExecutorService().submit {
+        val result = try {
+            ProgressManager.getInstance().runProcess<T?>({
+                indicator.checkCanceled()
+                if (project.isDisposed || DumbService.isDumb(project)) null else compute(indicator)
+            }, indicator)
+        } catch (_: IndexNotReadyException) {
+            null
+        }
+        ApplicationManager.getApplication().invokeLater({
+            if (!project.isDisposed && !indicator.isCanceled && popup.isVisible) {
+                complete(result)
+            }
+        }, ModalityState.nonModal())
+    }
 }
 
 internal fun installPopupHeaderLink(

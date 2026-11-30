@@ -1,0 +1,10 @@
+<project version="4">
+  <component name="CMakeSharedSettings">
+    <configurations>
+      <configuration PROFILE_NAME="Playground Debug" CONFIG_NAME="Debug" ENABLED="true"
+                     GENERATION_DIR="$PROJECT_DIR$/cmake-build-playground" GENERATION_OPTIONS="-G Ninja" />
+      <configuration PROFILE_NAME="Playground Release" CONFIG_NAME="Release" ENABLED="true"
+                     GENERATION_DIR="$PROJECT_DIR$/cmake-build-playground-release" GENERATION_OPTIONS="-G Ninja" />
+    </configurations>
+  </component>
+</project>

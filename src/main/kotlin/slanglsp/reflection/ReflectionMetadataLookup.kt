@@ -1,4 +1,4 @@
-package slanglsp.editor.navigation.cpp
+package slanglsp.reflection
 
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.components.Service
@@ -20,7 +20,7 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.FileTime
 import java.security.MessageDigest
 
-/** The sole production source of Slang-to-C++ mappings. No source search, subprocesses, or alternate builds. */
+/** Reads and validates mappings in an exact reflection pack, without source search or subprocesses. */
 @Service(Service.Level.PROJECT)
 internal class ReflectionMetadataLookup(private val project: Project) {
     data class Declaration(
@@ -33,10 +33,14 @@ internal class ReflectionMetadataLookup(private val project: Project) {
         fun isCurrent(): Boolean = document?.modificationStamp == stamp
     }
 
-    sealed interface Result {
-        class Mapped(val matches: List<CppDeclaration>, val documentsAreCurrent: () -> Boolean) : Result
+    sealed interface Result<out T> {
+        class Mapped<T>(
+            val matches: List<T>,
+            val filesAreCurrent: () -> Boolean,
+            val documentsAreCurrent: () -> Boolean,
+        ) : Result<T>
 
-        enum class Unavailable : Result {
+        enum class Unavailable : Result<Nothing> {
             NO_ACTIVE_BUILD,
             MISSING_PACK,
             MISSING_SHADER,
@@ -66,73 +70,86 @@ internal class ReflectionMetadataLookup(private val project: Project) {
         configuration: ActiveCppConfiguration,
         cpp: CppLocation,
         indicator: ProgressIndicator,
-    ): List<SlangTarget> {
-        if (!ActiveCppConfiguration.isCurrent(project, configuration) || !cpp.file.isValid) {
-            return emptyList()
+    ): Result<SlangTarget> = withCurrentBuild(configuration, indicator) { active ->
+        reverseLookup(workspace, active, cpp, indicator)
+    }
+
+    private fun reverseLookup(
+        workspace: Path,
+        configuration: ActiveCppConfiguration,
+        cpp: CppLocation,
+        indicator: ProgressIndicator,
+    ): Result<SlangTarget> {
+        if (!cpp.file.isValid) {
+            return Result.Unavailable.STALE
         }
 
-        return try {
-            val projectRoot = Root(workspace, Result.Unavailable.MISSING_SHADER)
-            val buildRoot = Root(configuration.buildDirectory, Result.Unavailable.MISSING_PACK)
-            val path = cpp.file.toNioPath().toAbsolutePath().normalize()
-            val keys = listOf(ReflectionPack.Root.PROJECT to projectRoot, ReflectionPack.Root.BUILD to buildRoot)
-                .mapNotNull { (kind, root) ->
-                    if (path.startsWith(root.path) && path != root.path) {
-                        ReflectionPack.FileKey(kind, root.path.relativize(path).joinToString("/"))
-                    } else {
-                        null
-                    }
+        val projectRoot = Root(workspace, Result.Unavailable.MISSING_SHADER)
+        val buildRoot = Root(configuration.buildDirectory, Result.Unavailable.MISSING_PACK)
+        val path = cpp.file.toNioPath().toAbsolutePath().normalize()
+        val keys = listOf(ReflectionPack.Root.PROJECT to projectRoot, ReflectionPack.Root.BUILD to buildRoot)
+            .mapNotNull { (kind, root) ->
+                if (path.startsWith(root.path) && path != root.path) {
+                    ReflectionPack.FileKey(kind, root.path.relativize(path).joinToString("/"))
+                } else {
+                    null
                 }
-            if (keys.isEmpty()) {
-                return emptyList()
             }
-
-            val identity = configuration.reflectionIdentity
-            val pack = metadataRevision(buildRoot, identity)
-            val reverse = reverseIndex(pack, identity, indicator) ?: return emptyList()
-            val files = Validation(projectRoot, buildRoot, indicator)
-            val targets = linkedSetOf<SlangTarget>()
-            var caretByte: Long? = null
-            for (binding in keys.flatMap { reverse[it].orEmpty() }) {
-                indicator.checkCanceled()
-                val destination = binding.destination
-                val (outputRoot, outputPath) = files.resolve(destination.snapshot.file)
-                val output = files.text(outputRoot, outputPath, destination.snapshot.hash)
-                val byteOffset = caretByte ?: output.byteOffset(cpp.offset)?.toLong() ?: return emptyList()
-                caretByte = byteOffset
-                if (byteOffset < destination.declaration.offset || byteOffset >= destination.declaration.end) {
-                    continue
-                }
-
-                output.checkIdentifier(destination.declaration)
-                val outputLocation = files.location(outputPath, output, output.documentOffset(destination.declaration.offset.toInt()))
-                if (outputLocation.file != cpp.file || outputLocation.stamp != cpp.stamp) {
-                    return emptyList()
-                }
-
-                val sourcePath = projectRoot.path.resolve(binding.shader)
-                val source = files.text(projectRoot, sourcePath, binding.shaderHash)
-                source.checkIdentifier(binding.source)
-                val location = files.location(sourcePath, source, source.documentOffset(binding.source.offset.toInt()))
-                val document = runReadActionBlocking { FileDocumentManager.getInstance().getDocument(location.file) }
-                    ?: return emptyList()
-                val declaration = Declaration(sourcePath, location.offset, binding.source.name, document, location.stamp)
-                val verified = find(workspace, configuration, declaration, indicator) as? Result.Mapped ?: return emptyList()
-                if (verified.matches.none { it.location == outputLocation }) {
-                    return emptyList()
-                }
-                targets.add(SlangTarget(location.file, location.stamp, location.offset, binding.source.name))
-            }
-            if (pack.isCurrent() && ActiveCppConfiguration.isCurrent(project, configuration)) targets.toList() else emptyList()
-        } catch (_: Unavailable) {
-            emptyList()
-        } catch (_: InvalidReflectionMetadata) {
-            emptyList()
-        } catch (_: InvalidPathException) {
-            emptyList()
-        } catch (_: IOException) {
-            emptyList()
+        if (keys.isEmpty()) {
+            return Result.Unavailable.NOT_MAPPED
         }
+
+        val identity = configuration.reflectionIdentity
+        val pack = metadataRevision(buildRoot, identity)
+        val reverse = reverseIndex(pack, identity, indicator) ?: return Result.Unavailable.NOT_MAPPED
+        val files = Validation(projectRoot, buildRoot, indicator)
+        val targets = linkedMapOf<SlangTarget, Result.Mapped<CppDeclaration>>()
+        var caretByte: Long? = null
+        for (binding in keys.flatMap { reverse[it].orEmpty() }) {
+            indicator.checkCanceled()
+            val destination = binding.destination
+            val (outputRoot, outputPath) = files.resolve(destination.snapshot.file)
+            val output = files.text(outputRoot, outputPath, destination.snapshot.hash)
+            val byteOffset = caretByte ?: output.byteOffset(cpp.offset)?.toLong() ?: return Result.Unavailable.NOT_MAPPED
+            caretByte = byteOffset
+            if (byteOffset < destination.declaration.offset || byteOffset >= destination.declaration.end) {
+                continue
+            }
+
+            output.checkIdentifier(destination.declaration)
+            val outputLocation = files.location(outputPath, output, output.documentOffset(destination.declaration.offset.toInt()))
+            if (outputLocation.file != cpp.file || outputLocation.stamp != cpp.stamp) {
+                return Result.Unavailable.STALE
+            }
+
+            val sourcePath = projectRoot.path.resolve(binding.shader)
+            val source = files.text(projectRoot, sourcePath, binding.shaderHash)
+            source.checkIdentifier(binding.source)
+            val location = files.location(sourcePath, source, source.documentOffset(binding.source.offset.toInt()))
+            val document = runReadActionBlocking { FileDocumentManager.getInstance().getDocument(location.file) }
+                ?: return Result.Unavailable.STALE
+            val declaration = Declaration(sourcePath, location.offset, binding.source.name, document, location.stamp)
+            val verified = when (val forward = lookup(workspace, configuration, declaration, indicator)) {
+                is Result.Unavailable -> return forward
+                is Result.Mapped -> forward
+            }
+            if (verified.matches.none { it.location == outputLocation }) {
+                return Result.Unavailable.STALE
+            }
+            targets[SlangTarget(location.file, location.stamp, location.offset, binding.source.name)] = verified
+        }
+        if (!pack.isCurrent()) {
+            return Result.Unavailable.STALE
+        }
+        if (targets.isEmpty()) {
+            return Result.Unavailable.NOT_MAPPED
+        }
+
+        return Result.Mapped(
+            targets.keys.toList(),
+            filesAreCurrent = { pack.isCurrent() && targets.values.all { it.filesAreCurrent() } },
+            documentsAreCurrent = { targets.values.all { it.documentsAreCurrent() } },
+        )
     }
 
     private fun reverseIndex(
@@ -161,7 +178,7 @@ internal class ReflectionMetadataLookup(private val project: Project) {
             }
         }
         if (!pack.isCurrent()) {
-            return null
+            throw Unavailable(Result.Unavailable.STALE)
         }
         if (pack.cacheable) {
             reverseIndexes.put(pack, entries)
@@ -223,17 +240,25 @@ internal class ReflectionMetadataLookup(private val project: Project) {
         configuration: ActiveCppConfiguration?,
         declaration: Declaration,
         indicator: ProgressIndicator,
-    ): Result {
+    ): Result<CppDeclaration> = withCurrentBuild(configuration, indicator) { active ->
+        lookup(workspace, active, declaration, indicator)
+    }
+
+    private inline fun <T> withCurrentBuild(
+        configuration: ActiveCppConfiguration?,
+        indicator: ProgressIndicator,
+        resolve: (ActiveCppConfiguration) -> Result<T>,
+    ): Result<T> {
         if (configuration == null || configuration.targetName.isEmpty()) {
             return Result.Unavailable.NO_ACTIVE_BUILD
         }
         indicator.checkCanceled()
-        if (!ActiveCppConfiguration.isCurrent(project, configuration)) {
+        if (!ActiveCppConfiguration.matchesIdeSelection(project, configuration)) {
             return Result.Unavailable.BUILD_CHANGED
         }
 
         val result = try {
-            lookup(workspace, configuration, declaration, indicator)
+            resolve(configuration)
         } catch (failure: Unavailable) {
             failure.reason
         } catch (_: InvalidReflectionMetadata) {
@@ -244,7 +269,7 @@ internal class ReflectionMetadataLookup(private val project: Project) {
             Result.Unavailable.CONFLICTING
         }
         indicator.checkCanceled()
-        return if (ActiveCppConfiguration.isCurrent(project, configuration)) result else Result.Unavailable.BUILD_CHANGED
+        return if (ActiveCppConfiguration.matchesIdeSelection(project, configuration)) result else Result.Unavailable.BUILD_CHANGED
     }
 
     private fun lookup(
@@ -252,7 +277,7 @@ internal class ReflectionMetadataLookup(private val project: Project) {
         configuration: ActiveCppConfiguration,
         declaration: Declaration,
         indicator: ProgressIndicator,
-    ): Result {
+    ): Result<CppDeclaration> {
         val projectRoot = Root(workspace, Result.Unavailable.MISSING_SHADER)
         val buildRoot = Root(configuration.buildDirectory, Result.Unavailable.MISSING_PACK)
         val sourcePath = declaration.path.toAbsolutePath().normalize()
@@ -312,10 +337,13 @@ internal class ReflectionMetadataLookup(private val project: Project) {
             return Result.Unavailable.STALE
         }
         val fileStamps = runReadActionBlocking { files.documentFiles.associateWith { it.modificationStamp } }
-        val result = Result.Mapped(matches) {
+        val sourceDocument = declaration.document?.let(::WeakReference)
+        val sourceStamp = declaration.stamp
+        val result = Result.Mapped(matches, filesAreCurrent = { revisions.all(Revision::isCurrent) }) {
             runReadActionBlocking {
                 val manager = FileDocumentManager.getInstance()
-                fileStamps.all { (file, stamp) ->
+                val sourceIsCurrent = sourceDocument?.get()?.let { it.modificationStamp == sourceStamp } != false
+                sourceIsCurrent && fileStamps.all { (file, stamp) ->
                     file.isValid && file.modificationStamp == stamp &&
                         manager.getCachedDocument(file)?.let(manager::isDocumentUnsaved) != true
                 } &&
@@ -329,13 +357,13 @@ internal class ReflectionMetadataLookup(private val project: Project) {
             return Result.Unavailable.STALE
         }
         if (revisions.all(Revision::cacheable)) {
-            mappings.put(key, ValidatedMapping(revisions, declaration.document?.let(::WeakReference), declaration.stamp, result))
+            mappings.put(key, ValidatedMapping(revisions, sourceDocument, sourceStamp, result))
         }
         return result
     }
 
     private fun metadataRevision(build: Root, identity: ReflectionBuildIdentity): Revision =
-        build.revision(build.path.resolve(".jb-slanglsp/reflection/v1").resolve(identity.packName()), Result.Unavailable.MISSING_PACK)
+        build.revision(ReflectionPack.path(build.path, identity), Result.Unavailable.MISSING_PACK)
 
     private fun loadRecord(
         pack: Revision,
@@ -592,7 +620,7 @@ internal class ReflectionMetadataLookup(private val project: Project) {
         val revisions: List<Revision>,
         val sourceDocument: WeakReference<Document>?,
         val sourceStamp: Long?,
-        val result: Result.Mapped,
+        val result: Result.Mapped<CppDeclaration>,
     )
 
     private data class RecordKey(val pack: Revision, val path: String)

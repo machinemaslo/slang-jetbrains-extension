@@ -7,12 +7,13 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
-import slanglsp.editor.navigation.cpp.MsBuildReflectionConfiguration
-import slanglsp.editor.navigation.cpp.MsBuildReflectionConfiguration.Association
-import slanglsp.editor.navigation.cpp.MsBuildReflectionConfiguration.Choice
-import slanglsp.editor.navigation.cpp.ReflectionMetadataLookup
 import slanglsp.editor.rename.ReflectionRenameRegistration.Entry
 import slanglsp.editor.rename.ReflectionRenameRegistration.GenerationTask
+import slanglsp.reflection.MsBuildReflectionConfiguration
+import slanglsp.reflection.MsBuildReflectionConfiguration.Association
+import slanglsp.reflection.MsBuildReflectionConfiguration.Choice
+import slanglsp.reflection.ReflectionMetadataLookup
+import slanglsp.reflection.ReflectionPack
 
 /** Resolves each previously built, affected solution mapping without using build recency. */
 internal object MsBuildReflectionProducer {
@@ -96,7 +97,7 @@ internal object MsBuildReflectionProducer {
     }
 
     private fun pack(association: Association.Found): Path = association.configuration.let {
-        it.buildDirectory.resolve(".jb-slanglsp/reflection/v1").resolve(it.reflectionIdentity.packName())
+        ReflectionPack.path(it.buildDirectory, it.reflectionIdentity)
     }
 
     private fun resolve(project: Project, workspace: Path, choice: Choice): Association.Found? =

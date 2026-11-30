@@ -22,11 +22,14 @@ internal class CppViewButtonTest {
     fun matchesTheSlangHeaderRatherThanTheCppHeaderDuringTheReturnHandoff() = runInEdtAndWait {
         val type = SlangBundle.message("symbol.description")
         val cpp = JLabel("<html>Usages of <b>Material</b></html>")
-        val otherSlang = JLabel("<html><b>$type</b>&nbsp;<b>Other</b></html>")
+        val otherSlang = JLabel("<html><b>$type</b>&nbsp;<b>OtherMaterial</b></html>")
+        val unnamedSlang = JLabel("<html><b>$type</b>&nbsp;<b></b></html>")
         val slang = JLabel("<html><b>$type</b>&nbsp;<b>Material</b></html>")
 
         assertNull(CppViewButton.findTitle(sequenceOf(cpp), "Material"))
-        assertSame(slang, CppViewButton.findTitle(sequenceOf(cpp, otherSlang, slang), "Material"))
+        assertNull(CppViewButton.findTitle(sequenceOf(cpp, otherSlang), "Material"))
+        assertSame(unnamedSlang, CppViewButton.findTitle(sequenceOf(cpp, unnamedSlang), "Material"))
+        assertSame(slang, CppViewButton.findTitle(sequenceOf(cpp, unnamedSlang, otherSlang, slang), "Material"))
     }
 
     @Test

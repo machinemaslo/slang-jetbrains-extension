@@ -15,12 +15,12 @@ import slanglsp.discovery.ExecutableLocator.isExecutable
 import slanglsp.server.ServerRecovery
 
 @Service(Service.Level.PROJECT)
-class VcpkgDiscoveryService(project: Project) : Disposable {
+class VcpkgDiscoveryService(private val project: Project) : Disposable {
+    private val discovery = VcpkgDiscovery(ExecutableLocator.slangdName, SystemInfo.OS_NAME, SystemInfo.OS_ARCH)
     private val cache = DiscoveryCache(
         discover = {
             project.basePath?.let { base ->
-                VcpkgDiscovery(ExecutableLocator.slangdName, SystemInfo.OS_NAME, SystemInfo.OS_ARCH)
-                    .find(Path(base), EnvironmentUtil.getEnvironmentMap())
+                discovery.find(Path(base), EnvironmentUtil.getEnvironmentMap())
             }
         },
         lifetime = 1.minutes,

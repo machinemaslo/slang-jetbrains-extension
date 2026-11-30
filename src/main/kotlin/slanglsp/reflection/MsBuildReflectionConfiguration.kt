@@ -1,4 +1,4 @@
-package slanglsp.editor.navigation.cpp
+package slanglsp.reflection
 
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.fileEditor.FileDocumentManager
@@ -12,7 +12,7 @@ import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.util.HexFormat
-import slanglsp.editor.navigation.cpp.ReflectionMetadataLookup.Result.Unavailable
+import slanglsp.reflection.ReflectionMetadataLookup.Result.Unavailable
 
 /** Uses explicit solution mappings and build-published IntDir associations, never build recency. */
 internal object MsBuildReflectionConfiguration {
@@ -24,7 +24,12 @@ internal object MsBuildReflectionConfiguration {
     )
 
     sealed interface Association {
-        data class Found(val configuration: ActiveCppConfiguration, val producer: Producer? = null) : Association
+        data class Found(
+            val configuration: ActiveCppConfiguration,
+            val producer: Producer?,
+            val revision: String,
+        ) : Association
+
         data class Rejected(val reason: Unavailable) : Association
     }
 
@@ -41,16 +46,25 @@ internal object MsBuildReflectionConfiguration {
         }
     }
 
+    /** Refresh a selection by solution and exact project tuple, not by a display label or build recency. */
+    fun refreshChoice(workspace: Path, choice: Choice, indicator: ProgressIndicator): Choice? {
+        val solution = workspace.resolve(choice.solution)
+        if (!Files.isRegularFile(solution, NOFOLLOW_LINKS)) {
+            return null
+        }
+        return parse(choice.solution, read(solution, MAX_SOLUTION_BYTES), indicator)
+            .singleOrNull { it.identity == choice.identity }
+    }
+
     fun resolve(project: Project, workspace: Path, choice: Choice, selection: String? = null): Association = try {
         val solution = workspace.resolve(choice.solution)
         val projectFile = workspace.resolve(choice.identity.target)
-        val solutionKey = hexDigest(choice.solution.encodeToByteArray())
-        val variantKey = choice.identity.packName().removeSuffix(".pack")
-        val file = workspace.resolve(".jb-slanglsp/reflection/msbuild/v1/$solutionKey/$variantKey.assoc")
+        val file = associationPath(workspace, choice)
         val root = workspace.toRealPath()
         requireMetadata(file.toRealPath().startsWith(root) && projectFile.toRealPath().startsWith(root) &&
             solution.toRealPath().startsWith(root))
-        val parts = decodeMetadataText(read(file, MAX_ASSOCIATION_BYTES)).lineSequence().toList()
+        val associationBytes = read(file, MAX_ASSOCIATION_BYTES)
+        val parts = decodeMetadataText(associationBytes).lineSequence().toList()
         requireMetadata(parts.lastOrNull() == "" &&
             ((parts.size == 5 && parts[0] == MAGIC_V1) || (parts.size == 7 && parts[0] == MAGIC_V2)))
         val solutionBytes = read(solution, MAX_SOLUTION_BYTES)
@@ -69,7 +83,7 @@ internal object MsBuildReflectionConfiguration {
             } else {
                 ActiveCppConfiguration.snapshot(project, directory, identity.configuration, identity.target, "msbuild", identity.platform, selection)
             }
-            Association.Found(configuration, producer)
+            Association.Found(configuration, producer, hexDigest(associationBytes))
         }
     } catch (_: NoSuchFileException) {
         Association.Rejected(Unavailable.MISSING_PACK)
@@ -79,6 +93,12 @@ internal object MsBuildReflectionConfiguration {
         Association.Rejected(Unavailable.CONFLICTING)
     } catch (_: IOException) {
         Association.Rejected(Unavailable.CONFLICTING)
+    }
+
+    fun associationPath(workspace: Path, choice: Choice): Path {
+        val solutionKey = hexDigest(choice.solution.encodeToByteArray())
+        val variantKey = choice.identity.packName().removeSuffix(".pack")
+        return workspace.resolve(".jb-slanglsp/reflection/msbuild/v1/$solutionKey/$variantKey.assoc")
     }
 
     private fun producer(target: String, tool: String): Producer? {

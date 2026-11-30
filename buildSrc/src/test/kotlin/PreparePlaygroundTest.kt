@@ -20,6 +20,7 @@ class PreparePlaygroundTest {
         write(templates, "main.slang", "sample")
         val cpp = directory.newFolder("cpp-template").toPath()
         write(cpp, ".idea/misc.xml", "CMake workspace")
+        write(cpp, ".idea/cmake.xml", "Shared CMake profiles")
         val playground = directory.newFolder("staging").toPath()
         write(playground, ".idea/modules.xml", "IDEA module list")
         write(playground, ".idea/playground.iml", "IDEA module")
@@ -32,12 +33,15 @@ class PreparePlaygroundTest {
         assertEquals("CLion user's selected profile", Files.readString(playground.resolve(".idea/workspace.xml")))
         assertTrue(Files.isRegularFile(playground.resolve("main.slang")))
         assertTrue(Files.isRegularFile(playground.resolve(".idea/misc.xml")))
+        assertEquals("Shared CMake profiles", Files.readString(playground.resolve(".idea/cmake.xml")))
 
         write(playground, ".idea/modules.xml", "CLion module list")
         write(playground, ".idea/playground.iml", "CLion module")
+        write(playground, ".idea/cmake.xml", "Edited CMake profiles")
         task.prepare()
         assertEquals("CLion module list", Files.readString(playground.resolve(".idea/modules.xml")))
         assertEquals("CLion module", Files.readString(playground.resolve(".idea/playground.iml")))
+        assertEquals("Edited CMake profiles", Files.readString(playground.resolve(".idea/cmake.xml")))
     }
 
     private fun prepareTask(templates: Path, cpp: Path, playground: Path): PreparePlayground {
