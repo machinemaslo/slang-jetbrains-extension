@@ -15,7 +15,7 @@ import slanglsp.settings.project.ProjectSettings
 internal class InitializerInlayHints : InlayHintsProvider {
     override fun createCollector(file: PsiFile, editor: Editor): OwnBypassCollector = object : OwnBypassCollector {
         override fun collectHintsForFile(file: PsiFile, sink: InlayTreeSink) {
-            if (ProjectSettings.getInstance(file.project).inlayHintsOnControl) {
+            if (!ProjectSettings.getInstance(file.project).showInlaysAlways()) {
                 return
             }
             for (hint in initializerHints(file)) {

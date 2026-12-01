@@ -1,5 +1,7 @@
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption.COPY_ATTRIBUTES
+import kotlin.io.path.invariantSeparatorsPathString
 import org.gradle.testfixtures.ProjectBuilder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -42,6 +44,48 @@ class PreparePlaygroundTest {
         assertEquals("CLion module list", Files.readString(playground.resolve(".idea/modules.xml")))
         assertEquals("CLion module", Files.readString(playground.resolve(".idea/playground.iml")))
         assertEquals("Edited CMake profiles", Files.readString(playground.resolve(".idea/cmake.xml")))
+    }
+
+    @Test
+    fun leavesExternalSlangUnsetAndRemovesOnlyTheOldGeneratedVcpkgPath() {
+        val templates = directory.newFolder("template").toPath()
+        val cpp = directory.newFolder("cpp").toPath()
+        val playground = directory.newFolder("playground").toPath()
+        val task = prepareTask(templates, cpp, playground)
+        val executable = Path.of(task.slangdCandidate.get())
+        val tools = directory.newFolder("vcpkg_installed", "host", "tools", "shader-slang").toPath()
+        val candidate = Files.copy(executable, tools.resolve(executable.fileName), COPY_ATTRIBUTES)
+        task.slangdCandidate.set(candidate.toString())
+        val settings = playground.resolve(".idea/SlangPluginSettings.xml")
+
+        task.prepare()
+
+        assertFalse(Files.readString(settings).contains("explicitSlangdLocation"))
+        assertEquals("$tools".replace('\\', '/') + "\n", Files.readString(playground.resolve(".idea/slang-tools.path")))
+
+        fun savedSettings(external: String): String =
+            """
+            <project version="4">
+              <component name="SlangPersistentStateComponentConfig">
+                <option name="explicitSlangdLocation" value="$external" />
+                <option name="clangFormatLocation" value="custom-formatter" />
+                <option name="enableInlayHints" value="false" />
+              </component>
+            </project>
+            """.trimIndent()
+
+        Files.writeString(settings, savedSettings(playground.relativize(tools).invariantSeparatorsPathString))
+        task.prepare()
+
+        val migrated = Files.readString(settings)
+        assertFalse(migrated.contains("explicitSlangdLocation"))
+        assertTrue(migrated.contains("custom-formatter"))
+        assertTrue(migrated.contains("name=\"enableInlayHints\""))
+
+        val manual = savedSettings("local-slang")
+        Files.writeString(settings, manual)
+        task.prepare()
+        assertEquals(manual, Files.readString(settings))
     }
 
     private fun prepareTask(templates: Path, cpp: Path, playground: Path): PreparePlayground {

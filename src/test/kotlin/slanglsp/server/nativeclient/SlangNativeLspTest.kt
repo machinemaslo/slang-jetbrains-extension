@@ -2,6 +2,7 @@ package slanglsp.server.nativeclient
 
 import com.intellij.codeInsight.CodeInsightSettings
 import com.intellij.codeInsight.hint.ShowParameterInfoHandler
+import com.intellij.codeInsight.lookup.CharFilter
 import com.intellij.codeInsight.lookup.LookupElementPresentation
 import com.intellij.ide.structureView.TreeBasedStructureViewBuilder
 import com.intellij.ide.trustedProjects.TrustedProjects
@@ -49,8 +50,10 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.parallel.Isolated
 import slanglsp.TestDependencies
 import slanglsp.analysis.DocumentSymbolRequests
+import slanglsp.discovery.ExecutableLocator
 import slanglsp.editor.AnnotationRecorder
 import slanglsp.editor.NativeServerSupport
+import slanglsp.editor.completion.CompletionCommitCharacters
 import slanglsp.editor.completion.CompletionPresentation
 import slanglsp.editor.completion.completionDocumentationHtml
 import slanglsp.editor.documentation.NativeHoverDocumentation
@@ -65,6 +68,54 @@ import slanglsp.settings.project.ProjectSettings
 
 @Isolated
 internal class SlangNativeLspTest {
+    @Test
+    fun honorsTheIdeCommitCharacterSettingForServerMemberCompletions() {
+        val fixture = NativeServerSupport.isolatedFixture("SlangCommitCharacters")
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            lateinit var file: PsiFile
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                    file = fixture.addFileToProject(
+                        "members.slang",
+                        """
+                        struct Material { float roughness; float roundness; };
+                        float shade(Material material) { return material.ro<caret> + 1.0; }
+                        """.trimIndent(),
+                    )
+                    file.virtualFile.parent.path
+                }
+                FileEditorManager.getInstance(fixture.project).openFile(file.virtualFile, true)
+            }
+            NativeServerSupport.awaitLiveSymbols(file)
+
+            runInEdtAndWait {
+                fixture.configureFromExistingVirtualFile(file.virtualFile)
+                val member = fixture.completeBasic().orEmpty().single { it.lookupString == "roughness" }
+                val lookup = fixture.lookup
+                lookup.setCurrentItem(member)
+                val editorSettings = CodeInsightSettings.getInstance()
+                val original = editorSettings.isSelectAutopopupSuggestionsByChars
+                val filter = CompletionCommitCharacters()
+                try {
+                    editorSettings.isSelectAutopopupSuggestionsByChars = false
+                    assertEquals(CharFilter.Result.HIDE_LOOKUP, filter.acceptChar(';', 2, lookup))
+                    editorSettings.isSelectAutopopupSuggestionsByChars = true
+                    assertEquals(CharFilter.Result.SELECT_ITEM_AND_FINISH_LOOKUP, filter.acceptChar(';', 2, lookup))
+                    assertEquals(CharFilter.Result.HIDE_LOOKUP, filter.acceptChar(' ', 2, lookup))
+                } finally {
+                    editorSettings.isSelectAutopopupSuggestionsByChars = original
+                }
+            }
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
     @Test
     fun supportsNativeEditorFeaturesIncludingVerifiedRenameAndUnusedWarnings() {
         val fixture = NativeServerSupport.isolatedFixture("SlangNativeLsp")
@@ -146,6 +197,10 @@ internal class SlangNativeLspTest {
             }
 
             val client = checkNotNull(runningSlangClient(fixture.project))
+            val active = checkNotNull(activeSlangServer(fixture.project))
+            assertEquals(client.initializeResult?.serverInfo?.version, active.version)
+            assertEquals(ExecutableLocator.Source.CONFIGURED, active.executable.source)
+            assertEquals(Path.of(TestDependencies.slangd()).toRealPath(), Path.of(active.executable.path).toRealPath())
             val completionOffset = source.lastIndexOf("evaluate") + "eval".length
             val completion = client.sendRequestSync {
                 it.textDocumentService.completion(

@@ -134,6 +134,9 @@ class SlangCodeStyleSettings(container: CodeStyleSettings) :
     @JvmField var READ_CLANG_FORMAT: Boolean = false
     @JvmField var USE_CUSTOM_CLANG_FORMAT: Boolean = false
     @JvmField var CLANG_FORMAT_PATH: String = ""
+    @JvmField var SELECTION_LINE_BREAKS: SelectionLineBreaks = SelectionLineBreaks.PROJECT_DEFAULT
+
+    enum class SelectionLineBreaks { PROJECT_DEFAULT, PRESERVE, ALLOW }
 
     fun clangFormatExecutable(): String? {
         val bundled = BundledClangFormat.executable()

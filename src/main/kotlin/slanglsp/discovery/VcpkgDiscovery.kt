@@ -4,6 +4,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Path
 import kotlin.io.path.absolute
+import kotlin.io.path.isDirectory
 import kotlin.io.path.isRegularFile
 import kotlin.io.path.name
 import kotlin.io.path.useDirectoryEntries
@@ -16,9 +17,38 @@ internal class VcpkgDiscovery(
     arch: String,
 ) {
     private val hostTriplet = "${hostCpu(arch)}-${hostSystem(os)}"
+    private val vcpkgExecutable = if (executableName.endsWith(".exe")) "vcpkg.exe" else "vcpkg"
 
     fun find(projectRoot: Path, environment: Map<String, String> = emptyMap()): String? {
         return findTool(DiscoveryContext(projectRoot, environment))?.toString()
+    }
+
+    fun importManifest(projectRoot: Path, source: Path?, environment: Map<String, String>): Path? {
+        val context = DiscoveryContext(projectRoot, environment)
+        val root = context.root
+        val sourceDirectory = source?.toAbsolutePath()?.normalize()?.parent?.takeIf { it.startsWith(root) }
+        generateSequence(sourceDirectory) { it.parent?.takeIf { parent -> parent.startsWith(root) } }
+            .map { it.resolve("vcpkg.json") }
+            .firstOrNull { it.isRegularFile() }
+            ?.let { return it }
+
+        val rootManifest = root.resolve("vcpkg.json")
+        if (rootManifest.isRegularFile()) {
+            return rootManifest
+        }
+
+        BuildSystemDiscovery.discover(context)
+        findFallbackInstallations(context)
+        context.manifestDirectories.asSequence().filter { it.startsWith(root) }
+            .map { it.resolve("vcpkg.json") }.firstOrNull { it.isRegularFile() }?.let { return it }
+
+        val vcpkgDetected = root.resolve("vcpkg-configuration.json").isRegularFile() ||
+            conventionalInstallations.any { root.resolve(it).isDirectory() } ||
+            context.installations.keys.any { it.isDirectory() } ||
+            context.vcpkgRoots.any {
+                it.resolve(".vcpkg-root").isRegularFile() || ExecutableLocator.isExecutable(it.resolve(vcpkgExecutable))
+            }
+        return rootManifest.takeIf { vcpkgDetected }
     }
 
     private fun findTool(context: DiscoveryContext): Path? {
@@ -64,8 +94,6 @@ internal class VcpkgDiscovery(
 
     private fun findOnPath(context: DiscoveryContext) {
         val path = context.environment["PATH"] ?: return
-        val vcpkgExecutable = if (executableName.endsWith(".exe")) "vcpkg.exe" else "vcpkg"
-
         for (entry in path.splitToSequence(File.pathSeparatorChar).take(128)) {
             val directory = context.resolve(context.root, entry) ?: continue
             val executable = directory.resolve(vcpkgExecutable)

@@ -3,6 +3,7 @@ package slanglsp.editor.inlay
 import com.intellij.codeInsight.hints.InlayHintsSettings
 import com.intellij.codeInsight.hints.SettingsKey
 import com.intellij.codeInsight.hints.declarative.DeclarativeInlayHintsSettings
+import com.intellij.ide.IdeEventQueue
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.readAction
@@ -20,6 +21,7 @@ import com.intellij.openapi.editor.event.DocumentEvent
 import com.intellij.openapi.editor.event.DocumentListener
 import com.intellij.openapi.editor.ex.EditorSettingsExternalizable
 import com.intellij.openapi.editor.markup.TextAttributes
+import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.startup.ProjectActivity
@@ -29,9 +31,9 @@ import com.intellij.platform.lsp.util.getLsp4jPosition
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
+import java.awt.AWTEvent
 import java.awt.Font
 import java.awt.Graphics2D
-import java.awt.KeyEventDispatcher
 import java.awt.KeyboardFocusManager
 import java.awt.event.InputEvent
 import java.awt.event.KeyEvent
@@ -53,6 +55,7 @@ import org.eclipse.lsp4j.Position
 import org.eclipse.lsp4j.Range
 import slanglsp.editor.initializers.INITIALIZER_HINT_PROVIDER_ID
 import slanglsp.editor.initializers.initializerHints
+import slanglsp.language.SlangFileType
 import slanglsp.language.SlangLanguage
 import slanglsp.server.nativeclient.labelText
 import slanglsp.server.nativeclient.runningSlangClient
@@ -62,7 +65,7 @@ import slanglsp.settings.project.ProjectSettings
 
 internal class PushToHintStartup : ProjectActivity, DumbAware {
     override suspend fun execute(project: Project) {
-        if (ProjectSettings.getInstance(project).inlayHintsOnControl) {
+        if (ProjectSettings.getInstance(project).pushToHintEnabled()) {
             project.service<PushToHint>()
         }
     }
@@ -72,15 +75,8 @@ internal class PushToHintStartup : ProjectActivity, DumbAware {
 @Service(Service.Level.PROJECT)
 internal class PushToHint(private val project: Project, private val scope: CoroutineScope) : Disposable {
     private val keyboard = KeyboardFocusManager.getCurrentKeyboardFocusManager()
-    private val dispatcher = KeyEventDispatcher { event ->
-        if (!project.isDisposed) {
-            onKeyEvent(event)
-        }
-        false // Never consume an editor shortcut.
-    }
     private val focusListener = PropertyChangeListener {
-        keys.reset()
-        hide()
+        settingsChanged()
     }
     private val keys = HintModifier()
     private val inlays = mutableListOf<Inlay<*>>()
@@ -98,27 +94,40 @@ internal class PushToHint(private val project: Project, private val scope: Corou
     }
 
     init {
-        keyboard.addKeyEventDispatcher(dispatcher)
+        IdeEventQueue.getInstance().addDispatcher(object : IdeEventQueue.NonLockedEventDispatcher {
+            override fun dispatch(e: AWTEvent): Boolean =
+                e is KeyEvent && !project.isDisposed && onKeyEvent(e)
+        }, this)
         keyboard.addPropertyChangeListener("focusOwner", focusListener)
     }
 
-    private fun onKeyEvent(event: KeyEvent) {
-        if (!ProjectSettings.getInstance(project).inlayHintsOnControl) {
-            keys.reset()
-            return
+    private fun onKeyEvent(event: KeyEvent): Boolean {
+        if (!ProjectSettings.getInstance(project).pushToHintEnabled()) {
+            return false
         }
-        when (keys.update(event.id, event.keyCode, event.modifiersEx)) {
+        return when (keys.update(event.id, event.keyCode, event.modifiersEx, event.`when`)) {
             HintModifier.Change.SHOW -> {
-                val focus = keyboard.focusOwner ?: return
+                val focus = keyboard.focusOwner ?: return false
                 val target = EditorFactory.getInstance().editorList.firstOrNull {
                     it.project === project && !it.isDisposed && it.editorKind == EditorKind.MAIN_EDITOR &&
+                        FileDocumentManager.getInstance().getFile(it.document)?.fileType === SlangFileType &&
                         SwingUtilities.isDescendingFrom(focus, it.contentComponent)
-                } ?: return
+                } ?: return false
                 show(target)
+                true
             }
-            HintModifier.Change.HIDE -> hide()
-            null -> Unit
+            HintModifier.Change.HIDE -> {
+                val reservedRelease = editor != null && event.keyCode == KeyEvent.VK_CONTROL
+                hide()
+                reservedRelease
+            }
+            null -> false
         }
+    }
+
+    fun settingsChanged() {
+        keys.reset()
+        hide()
     }
 
     fun show(target: Editor) {
@@ -222,7 +231,6 @@ internal class PushToHint(private val project: Project, private val scope: Corou
     }
 
     override fun dispose() {
-        keyboard.removeKeyEventDispatcher(dispatcher)
         keyboard.removePropertyChangeListener("focusOwner", focusListener)
         if (SwingUtilities.isEventDispatchThread()) {
             hide()
@@ -297,29 +305,53 @@ internal class HintModifier {
     enum class Change { SHOW, HIDE }
 
     private var controlDown = false
+    private var pressedAt: Long? = null
+    private var releasedAt: Long? = null
+    private var showing = false
 
-    fun update(event: Int, key: Int, modifiers: Int): Change? {
+    fun update(event: Int, key: Int, modifiers: Int, time: Long): Change? {
+        if (event == KeyEvent.KEY_PRESSED && (key != KeyEvent.VK_CONTROL || modifiers and otherModifiers != 0)) {
+            pressedAt = null
+            releasedAt = null
+            return stopShowing()
+        }
         if (key != KeyEvent.VK_CONTROL) {
-            return Change.HIDE.takeIf { event == KeyEvent.KEY_PRESSED && controlDown }
+            return null
         }
         if (event == KeyEvent.KEY_RELEASED && controlDown) {
-            reset()
-            return Change.HIDE
+            controlDown = false
+            releasedAt = pressedAt?.takeIf { time - it in 0..doublePressMillis }?.let { time }
+            pressedAt = null
+            return stopShowing()
         }
         if (event == KeyEvent.KEY_PRESSED && !controlDown) {
             controlDown = true
-            if (modifiers and otherModifiers == 0) {
+            val firstRelease = releasedAt
+            releasedAt = null
+            if (firstRelease != null && time - firstRelease in 0..doublePressMillis) {
+                showing = true
                 return Change.SHOW
             }
+            pressedAt = time
         }
         return null
     }
 
+    private fun stopShowing(): Change? {
+        val change = Change.HIDE.takeIf { showing }
+        showing = false
+        return change
+    }
+
     fun reset() {
         controlDown = false
+        pressedAt = null
+        releasedAt = null
+        showing = false
     }
 
     private companion object {
+        const val doublePressMillis = 500L
         const val otherModifiers = InputEvent.ALT_DOWN_MASK or InputEvent.ALT_GRAPH_DOWN_MASK or
             InputEvent.META_DOWN_MASK or InputEvent.SHIFT_DOWN_MASK
     }

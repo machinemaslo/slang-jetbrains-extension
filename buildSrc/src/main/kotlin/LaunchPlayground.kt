@@ -4,6 +4,7 @@ import java.nio.file.Path
 import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
 import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.MapProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Input
@@ -19,6 +20,7 @@ abstract class LaunchPlayground : DefaultTask() {
     @get:Internal abstract val pluginsDirectory: DirectoryProperty
     @get:Internal abstract val systemDirectory: DirectoryProperty
     @get:Internal abstract val logDirectory: DirectoryProperty
+    @get:Internal abstract val vcpkgSlangd: RegularFileProperty
 
     @get:Input abstract val ideName: Property<String>
     @get:Input abstract val configureCMake: Property<Boolean>
@@ -66,7 +68,14 @@ abstract class LaunchPlayground : DefaultTask() {
             .directory(playground.toFile())
             .redirectErrorStream(true)
             .redirectOutput(ProcessBuilder.Redirect.appendTo(console.toFile()))
-            .also { it.environment()[vmOptionsVariable.get()] = vmOptions.toString() }
+            .also {
+                val environment = it.environment()
+                environment[vmOptionsVariable.get()] = vmOptions.toString()
+                vcpkgSlangd.orNull?.asFile?.toPath()?.takeIf(Files::isExecutable)?.let { executable ->
+                    // The executable is under <install root>/<triplet>/tools/shader-slang.
+                    environment["VCPKG_INSTALLED_DIR"] = executable.parent.parent.parent.parent.toString()
+                }
+            }
             .start()
             .outputStream.close()
         logger.lifecycle("Launched the {} playground. Slang log task: {}. Full IDE logs: {}", ideName.get(), logTask.get(), logs)

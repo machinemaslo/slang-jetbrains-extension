@@ -81,6 +81,7 @@
     <depends>com.intellij.modules.platform</depends>
     <depends>com.intellij.modules.lang</depends>
     <depends>com.intellij.modules.lsp</depends>
+    <depends>com.intellij.modules.json</depends>
     <depends optional="true" config-file="slang-mcp.xml">com.intellij.mcpServer</depends>
     <content>
         <module name="slanglsp.mcp.skills" loading="optional"/>
@@ -173,6 +174,7 @@
                 group="PARAMETERS_GROUP" isEnabledByDefault="true" bundle="messages.SlangBundle"
                 nameKey="inlay.initializer.fields" descriptionKey="inlay.initializer.fields.description"/>
         <postStartupActivity implementation="slanglsp.editor.inlay.PushToHintStartup"/>
+        <postStartupActivity implementation="slanglsp.editor.inspections.unused.UnusedInspectionMigration"/>
         <postStartupActivity implementation="slanglsp.playground.UiPreviewStartup"/>
         <completion.contributor language="Slang" id="SlangDocumentationCompletion" order="first"
                                 implementationClass="slanglsp.editor.documentation.DocumentationCompletionContributor"/>
@@ -181,7 +183,8 @@
         <weigher id="SlangCompletionSortWeigher" key="completion" order="after LspCompletionWeigher, before prefix"
                  implementationClass="slanglsp.editor.completion.CompletionSortWeigher"/>
         <completion.confidence language="Slang" order="first"
-                               implementationClass="slanglsp.editor.documentation.DocumentationCompletionConfidence"/>
+                                implementationClass="slanglsp.editor.documentation.DocumentationCompletionConfidence"/>
+        <lookup.charFilter implementation="slanglsp.editor.completion.CompletionCommitCharacters" order="first"/>
 
         <colorSettingsPage implementation="slanglsp.highlighting.HighlightingSettingsPage"/>
         <additionalTextAttributes scheme="Darcula" file="colorSchemes/SlangRiderDark.xml"/>
@@ -203,12 +206,29 @@
         <notificationGroup id="Slang LSP"
                            key="notification.group.slang"
                            displayType="BALLOON"/>
+        <notificationGroup id="Slang Updates"
+                           key="notification.group.slang.updates"
+                           displayType="STICKY_BALLOON"/>
         <projectConfigurable
                 parentId="tools"
                 instance="slanglsp.settings.project.SettingsConfigurable"
                 id="slanglsp.SlangConfigurable"
                 bundle="messages.SlangBundle"
                 key="settings.slang.display.name"
+                nonDefaultProject="true"/>
+        <projectConfigurable
+                parentId="inlay.hints"
+                instance="slanglsp.editor.inlay.InlaySettingsConfigurable"
+                id="slanglsp.InlayHints"
+                bundle="messages.SlangBundle"
+                key="settings.slang.display.name"
+                nonDefaultProject="true"/>
+        <projectConfigurable
+                parentId="slanglsp.InlayHints"
+                instance="slanglsp.editor.inlay.InlayHintTypesConfigurable"
+                id="slanglsp.InlayHintTypes"
+                bundle="messages.SlangBundle"
+                key="settings.inlay.types"
                 nonDefaultProject="true"/>
     </extensions>
 

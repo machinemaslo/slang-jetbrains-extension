@@ -24,7 +24,13 @@ If you want any additional features, please open an issue on GitHub and I will t
 ---
 
 ### Language server
-Use a current `slangd` installation. Configure the server directory in Settings → Tools → Slang → General, or make it available through vcpkg or PATH.
+**Settings → Tools → Slang** shows the language server status and lets you reorder its sources. By default, it tries a discovered vcpkg package first, then the **External Slang directory**, then PATH, then the plugin-managed installation. If no server is found, choose **Use bundled Slang** to download the latest stable release from GitHub into a directory shared by JetBrains IDEs. When vcpkg is detected, **Import vcpkg package** adds `shader-slang` to the manifest and opens it for you.
+
+The **External Slang directory** is an IDE-wide default. Existing project-specific directories still take precedence when available; clear **Project override** to use the default. Source order and server status are per project.
+
+While bundled Slang is active, the plugin checks for updates every four hours. You can also use **Check for update** next to **Status** in settings. Install an available release with **Update** in settings or **Update Slang** in the notification. Managed servers in the current IDE restart after installation; other IDEs use the new version the next time they start `slangd`.
+
+In **Settings → Editor → Inlay Hints → Slang**, hints default to **Show Always**. In **Push-to-Hint** mode, press Ctrl twice and hold the second press to reveal hints. Choose which hints appear under **Hint Types**.
 
 ---
 
@@ -44,8 +50,6 @@ Other tabs control indentation, naming, braces, blank lines, wrapping, spacing, 
 
 **Inconsistent Naming** checks the first matching rule and offers a reference-aware, undoable **Rename to ‘suggested_name’** action. Rules can match multiple kinds of Slang elements and accept multiple styles. The first style is used for suggestions when none of the styles match. 
 Use **Reformat Code** for a file or selection. The native formatter preserves Slang-specific layouts; optional live checks use **Incorrect formatting**.
-
-New projects have no predefined macros. Edit project macros under **General**.
 
 ### Playground
 
@@ -155,7 +159,7 @@ Use **Refactor → Rename**. The plugin uses `slangd`, with a reference-verified
 
 ### Unused symbols
 
-Unreferenced declarations are marked automatically, excluding entry points, exports, and uncertain cases. Disable under **Settings → Tools → Slang → General → Check unused symbols**; server diagnostics stay enabled. Checks cover project Slang references only.
+Unreferenced declarations are marked automatically, excluding entry points, exports, and uncertain cases. Disable **Unused symbols** under **Settings → Editor → Inspections → Slang**; server diagnostics stay enabled. Checks cover project Slang references only.
 
 Supported declarations offer an undoable **Remove unused** action after references are rechecked. Shared variable declarations and potentially side-effecting initializers are excluded from removal. Unused messages take precedence in hover tooltips while naming underlines and rename actions remain available.
 

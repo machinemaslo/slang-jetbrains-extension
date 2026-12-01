@@ -1,295 +1,261 @@
 package slanglsp.settings.project
 
-import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer
 import com.intellij.ide.setToolTipText
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.service
+import com.intellij.openapi.fileChooser.FileChooserDescriptor
+import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
+import com.intellij.openapi.options.ConfigurationException
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.ui.ComboBox
+import com.intellij.openapi.ui.TextFieldWithBrowseButton
+import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.text.HtmlChunk
-import com.intellij.openapi.wm.IdeFocusManager
-import com.intellij.ui.ColorUtil
-import com.intellij.ui.components.JBScrollPane
-import com.intellij.ui.components.JBTabbedPane
+import com.intellij.ui.CollectionListModel
+import com.intellij.ui.ToolbarDecorator
+import com.intellij.ui.components.JBList
+import com.intellij.ui.components.textFieldWithBrowseButton
 import com.intellij.ui.dsl.builder.AlignX
+import com.intellij.ui.dsl.builder.COLUMNS_SHORT
+import com.intellij.ui.dsl.builder.Cell
+import com.intellij.ui.dsl.builder.LabelPosition
+import com.intellij.ui.dsl.builder.RightGap
+import com.intellij.ui.dsl.builder.Row
+import com.intellij.ui.dsl.builder.RowLayout
+import com.intellij.ui.dsl.builder.bindText
+import com.intellij.ui.dsl.builder.columns
 import com.intellij.ui.dsl.builder.panel
-import com.intellij.util.ui.JBUI
-import com.intellij.util.ui.UIUtil
-import java.awt.*
-import java.awt.event.HierarchyEvent
-import javax.swing.*
-import slanglsp.SlangBundle
+import com.intellij.ui.dsl.listCellRenderer.textListCellRenderer
+import java.nio.file.InvalidPathException
+import java.nio.file.Path
+import javax.swing.JButton
+import javax.swing.JLabel
+import javax.swing.ListSelectionModel
+import javax.swing.SwingUtilities
+import slanglsp.SlangBundle.message
+import slanglsp.discovery.ExecutableLocator.Executable
+import slanglsp.discovery.ExecutableLocator.Source
 import slanglsp.discovery.VcpkgDiscoveryService
-import slanglsp.editor.inlay.PushToHint
-import slanglsp.server.ServerSettings
+import slanglsp.discovery.managed.SlangVersion
+import slanglsp.discovery.managed.managedSlang
+import slanglsp.discovery.managed.managedSlangUpdateChanged
+import slanglsp.discovery.managed.managedVersion
+import slanglsp.server.ServerConnection
+import slanglsp.server.nativeclient.activeSlangServer
 import slanglsp.server.nativeclient.restartSlangClient
+import slanglsp.server.nativeclient.serverStatusChanged
+import slanglsp.settings.ExternalSlangSettings
 
-internal class SettingsPanel {
-    private var config: ProjectSettings? = null
-    private var project: Project? = null
-    val rootPanel: JPanel = JPanel(BorderLayout())
-    private val includePaths: JPanel = listPanel()
-    private val macros: JPanel = listPanel()
-    private val includePathsHelp = tooltip(SlangBundle.message("settings.path.to.an.include.directory"))
-    private val macrosHelp = tooltip(SlangBundle.message("settings.examples.my.macro.or.my.value.1"))
-    private val slangdDirectory = JTextField(30)
-    private val tabs = JBTabbedPane()
-    private var revealSlangdDirectoryWhenShown = false
-    private val slangdDirectoryHighlight = Timer(2000) {
-        slangdDirectory.background = UIUtil.getTextFieldBackground()
-    }.apply { isRepeats = false }
-    private val useVcpkg = JCheckBox(SlangBundle.message("settings.use.local.vcpkg.slangd.package.if.found"))
-    private val commitCharacters = ComboBox<String?>(arrayOf("off", "membersOnly", "on"))
-    private val deducedTypes = JCheckBox(SlangBundle.message("settings.show.inlay.hints.for.deduced.types"))
-    private val parameterNames = JCheckBox(SlangBundle.message("settings.show.inlay.hints.for.parameter.names"))
-    private val inlayHintsOnControl = JCheckBox(SlangBundle.message("settings.inlay.hints.on.control"))
-    private val searchWorkspace =
-        JCheckBox(SlangBundle.message("settings.search.workspace.subdirectories.for.imports.and.includes"))
-    private val checkUnusedSymbols = JCheckBox(SlangBundle.message("settings.check.unused.symbols"))
-    private val formatOnType = JCheckBox(SlangBundle.message("settings.enable.formatting.while.typing"))
-    private var initialState = ProjectSettings.State()
-    private val onTypeLineBreaks =
-        JCheckBox(SlangBundle.message("settings.allow.line.break.changes.while.formatting.on.type"))
-    private val rangeLineBreaks =
-        JCheckBox(SlangBundle.message("settings.allow.line.break.changes.while.formatting.a.selection"))
+internal class SettingsPanel(private val project: Project) {
+    private val config = ProjectSettings.getInstance(project)
+    private val externalSlang = ExternalSlangSettings.getInstance()
+    private val managed = managedSlang()
+    private val lifetime = Disposer.newCheckedDisposable("Slang project settings")
+    private var edited = ProjectSettings.State()
+    private var originalDefaultDirectory = ""
+    private lateinit var defaultDirectoryField: TextFieldWithBrowseButton
+    private lateinit var projectOverrideRow: Row
+    private val sources = CollectionListModel<Source>()
+    private lateinit var activeServer: JLabel
+    private lateinit var updateButton: Cell<JButton>
+    private lateinit var updateMessage: Cell<JLabel>
+    private var checkedServer: Executable? = null
+    private var checkResult: Result<SlangVersion?>? = null
+    private var pendingCheck: Any? = null
 
-    init {
-        commitCharacters.renderer =
-            object : DefaultListCellRenderer() {
-                override fun getListCellRendererComponent(
-                    list: JList<*>?,
-                    value: Any?,
-                    index: Int,
-                    selected: Boolean,
-                    focus: Boolean
-                ): Component {
-                    super.getListCellRendererComponent(list, value, index, selected, focus)
-
-                    if (value is String) {
-                        text =
-                            when (value) {
-                                "off" -> SlangBundle.message("settings.commit.off")
-                                "membersOnly" -> SlangBundle.message("settings.commit.members.only")
-                                "on" -> SlangBundle.message("settings.commit.on")
-                                else -> value
-                            }
+    val rootPanel = panel {
+        row(message("settings.server.active")) {
+            activeServer = label("").gap(RightGap.SMALL).component
+            updateButton = button(message("settings.server.update.check")) { checkOrUpdate() }.visible(false)
+            updateMessage = label("").visible(false)
+        }.layout(RowLayout.INDEPENDENT)
+        row {
+            val list = JBList(sources).apply {
+                selectionMode = ListSelectionModel.SINGLE_SELECTION
+                cellRenderer = textListCellRenderer { source: Source? ->
+                    when (source) {
+                        Source.CONFIGURED -> message("settings.server.priority.external")
+                        Source.VCPKG -> message("settings.server.priority.vcpkg")
+                        Source.PATH -> message("settings.server.priority.path")
+                        Source.BUNDLED -> message("settings.server.priority.managed")
+                        null -> null
                     }
-
-                    return this
                 }
             }
-        slangdDirectory.setToolTipText(
-            tooltip(
-                SlangBundle.message(
-                    "settings.optional.directory.containing.slangd.takes.priority.over.vcpkg.and.path")))
-        checkUnusedSymbols.setToolTipText(tooltip(SlangBundle.message("settings.check.unused.symbols.help")))
-        val general = panel {
-            row(SlangBundle.message("settings.additional.include.import.paths")) {
-                cell(listEditor(includePaths, includePathsHelp)).align(AlignX.FILL)
-            }
-            row(SlangBundle.message("settings.predefined.macros")) {
-                cell(listEditor(macros, macrosHelp)).align(AlignX.FILL)
-            }
-            row(SlangBundle.message("settings.slangd.directory")) {
-                cell(slangdDirectory).align(AlignX.FILL)
-            }
-            row { cell(useVcpkg) }
-            row(SlangBundle.message("settings.completion.commit.characters")) {
-                cell(commitCharacters)
-            }
-            row { cell(deducedTypes) }
-            row { cell(parameterNames) }
-            row { cell(inlayHintsOnControl) }
-            row { cell(searchWorkspace) }
-            row { cell(checkUnusedSymbols) }
+            val priority = ToolbarDecorator.createDecorator(list, sources)
+                .disableAddAction()
+                .disableRemoveAction()
+                .setVisibleRowCount(Source.entries.size)
+                .createPanel()
+            cell(priority).align(AlignX.FILL).resizableColumn()
+                .label(message("settings.server.priority"), LabelPosition.TOP)
         }
-        val formatting = panel {
-            row { cell(formatOnType) }
-            row { cell(onTypeLineBreaks) }
-            row { cell(rangeLineBreaks) }
-            row { label(SlangBundle.message("settings.formatter.settings.location")) }
+        val descriptor = FileChooserDescriptorFactory.createSingleFolderDescriptor()
+            .withTitle(message("settings.slangd.browse"))
+        row(message("settings.slangd.directory")) {
+            defaultDirectoryField = directoryField(descriptor)
+                .comment(message("settings.slangd.directory.default"))
+                .resizableColumn()
+                .align(AlignX.FILL)
+                .component
         }
-
-        tabs.addTab(SlangBundle.message("settings.general"), scrollable(general))
-        tabs.addTab(SlangBundle.message("settings.formatting"), scrollable(formatting))
-        rootPanel.add(tabs, BorderLayout.CENTER)
-
-        slangdDirectory.addHierarchyListener { event ->
-            if (event.changeFlags and HierarchyEvent.SHOWING_CHANGED.toLong() != 0L) {
-                focusSlangdDirectoryIfShown()
-            }
+        projectOverrideRow = row(message("settings.slangd.directory.override")) {
+            directoryField(descriptor)
+                .bindText({ edited.explicitSlangdLocation }, { edited.explicitSlangdLocation = it.trim() })
+                .comment(message("settings.slangd.directory.override.help"))
+                .resizableColumn()
+                .align(AlignX.FILL)
+        }.visible(false)
+        onIsModified {
+            sources.items != edited.serverSourceOrder || defaultDirectoryField.text.trim() != originalDefaultDirectory
         }
     }
 
-    fun revealSlangdDirectory() {
-        revealSlangdDirectoryWhenShown = true
-        tabs.selectedIndex = 0
-        focusSlangdDirectoryIfShown()
-    }
-
-    private fun focusSlangdDirectoryIfShown() {
-        if (!revealSlangdDirectoryWhenShown || !slangdDirectory.isShowing) {
-            return
-        }
-
-        SwingUtilities.invokeLater {
-            if (revealSlangdDirectoryWhenShown && slangdDirectory.isShowing) {
-                revealSlangdDirectoryWhenShown = false
-                slangdDirectory.scrollRectToVisible(Rectangle(slangdDirectory.size))
-                slangdDirectory.background = ColorUtil.mix(
-                    UIUtil.getTextFieldBackground(),
-                    JBUI.CurrentTheme.Focus.focusColor(),
-                    0.25,
-                )
-                slangdDirectoryHighlight.restart()
-                IdeFocusManager.findInstanceByComponent(slangdDirectory).requestFocus(slangdDirectory, true)
+    init {
+        project.messageBus.connect(lifetime).subscribe(serverStatusChanged, Runnable {
+            SwingUtilities.invokeLater {
+                if (!project.isDisposed && !lifetime.isDisposed) {
+                    refreshServerStatus()
+                }
             }
-        }
+        })
+        ApplicationManager.getApplication().messageBus.connect(lifetime).subscribe(managedSlangUpdateChanged, Runnable {
+            SwingUtilities.invokeLater {
+                if (!project.isDisposed && !lifetime.isDisposed) {
+                    refreshUpdateButton()
+                }
+            }
+        })
     }
 
-    fun createUI(project: Project) {
-        this.project = project
-        config = ProjectSettings.getInstance(project)
+    @Throws(ConfigurationException::class)
+    fun apply() {
+        val directory = defaultDirectoryField.text.trim()
+        val defaultChanged = directory != originalDefaultDirectory
+        if (defaultChanged && directory.isNotEmpty() && !isAbsoluteDirectory(directory)) {
+            throw ConfigurationException(message("settings.slangd.directory.absolute"))
+        }
+
+        val originalOverride = edited.explicitSlangdLocation
+        rootPanel.apply()
+        val previous = config.getState()
+        val orderChanged = sources.items != edited.serverSourceOrder
+        val overrideChanged = originalOverride != edited.explicitSlangdLocation
+        val next = previous.copy(
+            explicitSlangdLocation = if (overrideChanged) edited.explicitSlangdLocation else previous.explicitSlangdLocation,
+            serverSourceOrder = if (orderChanged) sources.items.toList() else previous.serverSourceOrder,
+            useLocalVcpkgSlangd = orderChanged || previous.useLocalVcpkgSlangd,
+        )
+        val projectChanged = next != previous
+        if (projectChanged) {
+            config.setState(next)
+            project.service<VcpkgDiscoveryService>().invalidate()
+        }
+        if (defaultChanged) {
+            ServerConnection.setDefaultExternalDirectory(project, directory)
+        } else if (projectChanged) {
+            restartSlangClient(project)
+        }
         reset()
     }
 
-    fun deriveStateFromGUI(): ProjectSettings.State =
-        initialState.copy(
-            additionalIncludePaths = readRows(includePaths),
-            predefinedMacros = readRows(macros),
-            explicitSlangdLocation = slangdDirectory.text.trim { it <= ' ' },
-            useLocalVcpkgSlangd = useVcpkg.isSelected,
-            enableCommitCharactersInAutoCompletion =
-                commitCharacters.selectedItem as? String ?: initialState.enableCommitCharactersInAutoCompletion,
-            enableInlayHintsForDeducedTypes = deducedTypes.isSelected,
-            enableInlayHintsForParameterNames = parameterNames.isSelected,
-            inlayHintsOnControl = inlayHintsOnControl.isSelected,
-            enableSearchingSubDirectoriesOfWorkspace = searchWorkspace.isSelected,
-            useSlangdUnusedDiagnosticsOnly = !checkUnusedSymbols.isSelected,
-            enableFormatOnType = formatOnType.isSelected,
-            allowLineBreakChangesInOnTypeFormatting = onTypeLineBreaks.isSelected,
-            allowLineBreakChangesInRangeFormatting = rangeLineBreaks.isSelected)
-
-    fun setGUIStateWithState(state: ProjectSettings.State) {
-        initialState = state.snapshot()
-        setRows(includePaths, state.additionalIncludePaths, includePathsHelp)
-        setRows(macros, state.predefinedMacros, macrosHelp)
-        slangdDirectory.text = state.explicitSlangdLocation
-        useVcpkg.isSelected = state.useLocalVcpkgSlangd
-        commitCharacters.selectedItem = state.enableCommitCharactersInAutoCompletion
-        deducedTypes.isSelected = state.enableInlayHintsForDeducedTypes
-        parameterNames.isSelected = state.enableInlayHintsForParameterNames
-        inlayHintsOnControl.isSelected = state.inlayHintsOnControl
-        searchWorkspace.isSelected = state.enableSearchingSubDirectoriesOfWorkspace
-        checkUnusedSymbols.isSelected = !state.useSlangdUnusedDiagnosticsOnly
-        formatOnType.isSelected = state.enableFormatOnType
-        onTypeLineBreaks.isSelected = state.allowLineBreakChangesInOnTypeFormatting
-        rangeLineBreaks.isSelected = state.allowLineBreakChangesInRangeFormatting
-    }
-
-    fun apply() {
-        val project = checkNotNull(project)
-        val next = deriveStateFromGUI()
-        val previous = config!!.getState()
-        val executableChanged =
-            next.useLocalVcpkgSlangd != previous.useLocalVcpkgSlangd ||
-                next.explicitSlangdLocation != previous.explicitSlangdLocation
-        config!!.setState(next)
-        if (next.inlayHintsOnControl) {
-            project.service<PushToHint>()
-        } else {
-            project.getServiceIfCreated(PushToHint::class.java)?.hide()
-        }
-
-        if (executableChanged) {
-            project.service<VcpkgDiscoveryService>().invalidate()
-            restartSlangClient(project)
-        }
-
-        ServerSettings.notifySettingsChanged(project)
-        DaemonCodeAnalyzer.getInstance(project).settingsChanged()
-    }
-
     fun reset() {
-        setGUIStateWithState(config!!.getState())
+        edited = config.getState()
+        originalDefaultDirectory = externalSlang.directory
+        defaultDirectoryField.text = originalDefaultDirectory
+        projectOverrideRow.visible(edited.explicitSlangdLocation.isNotBlank())
+        sources.replaceAll(edited.serverSourceOrder)
+        rootPanel.reset()
+        refreshServerStatus()
     }
 
     val isModified: Boolean
-        get() = config!!.getState() != deriveStateFromGUI()
+        get() = rootPanel.isModified()
 
-    companion object {
-        private fun scrollable(form: JPanel): JComponent {
-            val wrapper = JPanel(BorderLayout())
-            wrapper.add(form, BorderLayout.NORTH)
-            val scroll = JBScrollPane(wrapper)
-            scroll.setBorder(JBUI.Borders.empty())
+    private fun Row.directoryField(descriptor: FileChooserDescriptor): Cell<TextFieldWithBrowseButton> =
+        cell(textFieldWithBrowseButton(project, descriptor)).applyToComponent {
+            isOpaque = false
+            textField.isOpaque = false
+        }.columns(COLUMNS_SHORT)
 
-            return scroll
+    private fun isAbsoluteDirectory(directory: String): Boolean = try {
+        Path.of(directory).isAbsolute
+    } catch (_: InvalidPathException) {
+        false
+    }
+
+    private fun refreshServerStatus() {
+        val server = activeSlangServer(project)
+        val running = server?.executable?.takeIf { it.source == Source.BUNDLED }
+        if (checkedServer != running) {
+            checkedServer = running
+            checkResult = null
+            pendingCheck = null
         }
-
-        private fun listPanel(): JPanel {
-            val panel = JPanel()
-            panel.setLayout(BoxLayout(panel, BoxLayout.Y_AXIS))
-
-            return panel
-        }
-
-        private fun tooltip(text: String): HtmlChunk = HtmlChunk.text(text).wrapWith("html")
-
-        private fun listEditor(rows: JPanel, help: HtmlChunk): JPanel {
-            val editor = JPanel(BorderLayout(0, JBUI.scale(4)))
-            val add = JButton(SlangBundle.message("settings.add"))
-            add.setToolTipText(help)
-            add.addActionListener { addRow(rows, "", help) }
-            val toolbar = JPanel(FlowLayout(FlowLayout.LEFT, 0, 0))
-            toolbar.add(add)
-            editor.add(rows, BorderLayout.CENTER)
-            editor.add(toolbar, BorderLayout.SOUTH)
-            rows.setToolTipText(help)
-
-            return editor
-        }
-
-        private fun addRow(rows: JPanel, value: String, help: HtmlChunk) {
-            val row = JPanel(BorderLayout(JBUI.scale(4), 0))
-            val field = JTextField(value, 25)
-            field.setToolTipText(help)
-            val remove = JButton(SlangBundle.message("settings.remove"))
-            remove.addActionListener {
-                rows.remove(row)
-                rows.revalidate()
-                rows.repaint()
+        activeServer.text = if (server == null) {
+            message("settings.server.not.running")
+        } else {
+            val managedVersion = server.executable.managedVersion()
+            val source = when (server.executable.source) {
+                Source.CONFIGURED -> message("settings.server.source.configured")
+                Source.VCPKG -> message("settings.server.source.vcpkg")
+                Source.PATH -> message("settings.server.source.path")
+                Source.BUNDLED -> message("settings.server.source.managed")
             }
-            row.add(field, BorderLayout.CENTER)
-            row.add(remove, BorderLayout.EAST)
-            rows.add(row)
-            rows.revalidate()
-            rows.repaint()
-        }
-
-        private fun readRows(rows: JPanel): MutableList<String?> {
-            val values: MutableList<String?> = ArrayList()
-
-            for (component in rows.components) {
-                val row = component as JPanel
-                val field = (row.layout as BorderLayout).getLayoutComponent(BorderLayout.CENTER) as JTextField
-                val value = field.text.trim { it <= ' ' }
-
-                if (value.isNotEmpty()) {
-                    values.add(value)
-                }
+            when {
+                managedVersion != null -> message("settings.server.running.managed", managedVersion.text)
+                server.version != null -> message("settings.server.running.version", server.version, source)
+                else -> message("settings.server.running", source)
             }
-
-            return values
         }
+        refreshUpdateButton()
+    }
 
-        private fun setRows(rows: JPanel, values: MutableList<String?>, help: HtmlChunk) {
-            rows.removeAll()
+    private fun refreshUpdateButton() {
+        val active = checkedServer != null && managed != null
+        val version = checkResult?.getOrNull()
+        val upToDate = checkResult?.isSuccess == true && version == null
+        val failed = checkResult?.isFailure == true
+        val checkingForUpdate = pendingCheck != null
+        updateButton.visible(active && !upToDate).enabled(!checkingForUpdate && managed?.isUpdating == false)
+        updateButton.component.text = when {
+            checkingForUpdate -> message("settings.server.update.checking")
+            version != null -> message("settings.server.update.install")
+            else -> message("settings.server.update.check")
+        }
+        updateButton.component.setToolTipText(version?.let { HtmlChunk.text(message("server.managed.update.tooltip", it.text)) })
+        updateMessage.visible(active && (upToDate || failed))
+        updateMessage.component.text = when {
+            upToDate -> message("settings.server.update.current")
+            failed -> message("settings.server.update.check.failed")
+            else -> ""
+        }
+    }
 
-            for (value in values) {
-                addRow(rows, value!!, help)
+    private fun checkOrUpdate() {
+        val service = managed ?: return
+        val running = checkedServer ?: return
+        if (activeSlangServer(project)?.executable != running) {
+            refreshServerStatus()
+            return
+        }
+        checkResult?.getOrNull()?.let { version ->
+            service.update(version, project)
+            return
+        }
+        checkResult = null
+        val request = Any()
+        pendingCheck = request
+        refreshUpdateButton()
+        service.checkForUpdate(project, running) { result ->
+            if (!lifetime.isDisposed && pendingCheck === request) {
+                checkResult = result
+                pendingCheck = null
+                refreshUpdateButton()
             }
-            rows.revalidate()
-            rows.repaint()
         }
+    }
+
+    fun dispose() {
+        Disposer.dispose(lifetime)
     }
 }

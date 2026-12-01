@@ -12,10 +12,10 @@ import slanglsp.settings.project.ProjectSettings
 
 internal class SlangInlayHints(private val project: Project) : LspInlayHintSupport() {
     override fun shouldAskServerForInlayHints(file: VirtualFile): Boolean =
-        !ProjectSettings.getInstance(project).inlayHintsOnControl && super.shouldAskServerForInlayHints(file)
+        ProjectSettings.getInstance(project).showInlaysAlways() && super.shouldAskServerForInlayHints(file)
 
     override fun shouldDisplayInlayHint(file: VirtualFile, inlayHint: InlayHint): Boolean {
-        if (ProjectSettings.getInstance(project).inlayHintsOnControl) {
+        if (!ProjectSettings.getInstance(project).showInlaysAlways()) {
             return false
         }
         val document = FileDocumentManager.getInstance().getCachedDocument(file) ?: return true

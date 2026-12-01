@@ -1,6 +1,7 @@
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
@@ -64,29 +65,49 @@ abstract class PreparePlayground : DefaultTask() {
     }
 
     private fun configureNativeTools(target: Path, configureCMake: Boolean) {
-        val settings = target.resolve(".idea/SlangPluginSettings.xml")
         val slangd = findExecutable(slangdCandidate.get(), "slangd")
-        val clang = findExecutable(clangFormatCandidate.get(), "clang-format")
         check(slangd.isNotEmpty()) {
             "Playground requires installed slangd on PATH or in vcpkg_installed. " +
                 "Install/configure it and rerun Run Plugin; no native tools are installed by this task."
         }
-        Files.createDirectories(settings.parent)
-        Files.writeString(
-            settings,
-            """
-                <project version="4">
-                  <component name="SlangPersistentStateComponentConfig">
-                    <option name="explicitSlangdLocation" value="${xml(slangdDirectory(target, slangd))}" />
-                    <option name="clangFormatLocation" value="${xml(clang)}" />
-                  </component>
-                </project>
-                """.trimIndent() + "\n",
-        )
+        configurePluginSettings(target)
         if (configureCMake) {
             val tools = Path.of(slangd).toAbsolutePath().normalize().parent.toString().replace('\\', '/')
+            Files.createDirectories(target.resolve(".idea"))
             Files.writeString(target.resolve(".idea/slang-tools.path"), "$tools\n")
         }
+    }
+
+    private fun configurePluginSettings(target: Path) {
+        val settings = target.resolve(".idea/SlangPluginSettings.xml")
+        val vcpkgTools = Path.of(slangdCandidate.get()).toAbsolutePath().normalize().parent
+        val clang = findExecutable(clangFormatCandidate.get(), "clang-format")
+        updateXml(settings, "project") { root ->
+            val component = root.child("component", "name", "SlangPersistentStateComponentConfig")
+            val external = component?.child("option", "name", "explicitSlangdLocation")
+            var changed = false
+            // Earlier playground launches wrote the repository's vcpkg tools into the external field.
+            if (external != null && resolvesTo(target, external.getAttribute("value"), vcpkgTools)) {
+                external.parentNode.removeChild(external)
+                changed = true
+            }
+            if (clang.isNotEmpty() && component?.child("option", "name", "clangFormatLocation") == null) {
+                if (!root.hasAttribute("version")) {
+                    root.setAttribute("version", "4")
+                }
+                root.ensure("component", "name", "SlangPersistentStateComponentConfig")
+                    .ensure("option", "name", "clangFormatLocation")
+                    .setAttribute("value", clang)
+                changed = true
+            }
+            changed
+        }
+    }
+
+    private fun resolvesTo(project: Path, value: String, directory: Path): Boolean = try {
+        value.isNotEmpty() && project.resolve(value).toAbsolutePath().normalize() == directory
+    } catch (_: InvalidPathException) {
+        false
     }
 
     private fun copyTemplates(
@@ -131,15 +152,6 @@ abstract class PreparePlayground : DefaultTask() {
     private fun isTemplateCopy(source: Path, copy: Path): Boolean =
         Files.isRegularFile(source) && Files.isRegularFile(copy, NOFOLLOW_LINKS) && Files.mismatch(source, copy) == -1L
 
-    private fun slangdDirectory(project: Path, executable: String): String {
-        val executablePath = Path.of(executable)
-        val directory = executablePath.toAbsolutePath().normalize().parent
-        if (executablePath == Path.of(slangdCandidate.get())) {
-            return project.toAbsolutePath().normalize().relativize(directory).toString().replace('\\', '/')
-        }
-        return directory.toString()
-    }
-
     private fun findExecutable(candidate: String, name: String): String {
         if (Files.isExecutable(Path.of(candidate))) {
             return candidate
@@ -155,10 +167,6 @@ abstract class PreparePlayground : DefaultTask() {
             }
         }
         return ""
-    }
-
-    private fun xml(text: String): String {
-        return text.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;")
     }
 
     private companion object {

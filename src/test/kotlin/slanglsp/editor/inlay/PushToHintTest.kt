@@ -19,19 +19,31 @@ import slanglsp.settings.project.ProjectSettings
 
 internal class PushToHintTest {
     @Test
-    fun controlAloneShowsHintsButAChordHidesThem() {
+    fun doublePressShowsHintsUntilReleaseOrAChord() {
         val modifier = HintModifier()
         val control = InputEvent.CTRL_DOWN_MASK
-        assertEquals(HintModifier.Change.SHOW, modifier.update(KeyEvent.KEY_PRESSED, KeyEvent.VK_CONTROL, control))
-        assertNull(modifier.update(KeyEvent.KEY_PRESSED, KeyEvent.VK_CONTROL, control))
-        assertEquals(HintModifier.Change.HIDE, modifier.update(KeyEvent.KEY_PRESSED, KeyEvent.VK_P, control))
-        assertNull(modifier.update(KeyEvent.KEY_RELEASED, KeyEvent.VK_P, control))
-        assertEquals(HintModifier.Change.HIDE, modifier.update(KeyEvent.KEY_RELEASED, KeyEvent.VK_CONTROL, 0))
+        fun press(time: Long, modifiers: Int = control) =
+            modifier.update(KeyEvent.KEY_PRESSED, KeyEvent.VK_CONTROL, modifiers, time)
+        fun release(time: Long) =
+            modifier.update(KeyEvent.KEY_RELEASED, KeyEvent.VK_CONTROL, 0, time)
 
-        val shifted = control or InputEvent.SHIFT_DOWN_MASK
-        assertNull(modifier.update(KeyEvent.KEY_PRESSED, KeyEvent.VK_CONTROL, shifted))
-        modifier.reset()
-        assertEquals(HintModifier.Change.SHOW, modifier.update(KeyEvent.KEY_PRESSED, KeyEvent.VK_CONTROL, control))
+        assertNull(press(0))
+        assertNull(press(10))
+        assertNull(release(20))
+        assertEquals(HintModifier.Change.SHOW, press(100))
+        assertEquals(HintModifier.Change.HIDE, release(150))
+
+        assertNull(press(200))
+        assertNull(release(250))
+        assertNull(press(1000, control or InputEvent.SHIFT_DOWN_MASK))
+        assertNull(release(1050))
+        assertNull(press(1100))
+        assertNull(release(1150))
+        assertNull(press(2000))
+        assertNull(release(2050))
+        assertEquals(HintModifier.Change.SHOW, press(2100))
+        assertEquals(HintModifier.Change.HIDE, modifier.update(KeyEvent.KEY_PRESSED, KeyEvent.VK_P, control, 2150))
+        assertNull(release(2200))
     }
 
     @Test

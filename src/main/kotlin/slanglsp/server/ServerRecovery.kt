@@ -25,7 +25,7 @@ class ServerRecovery(private val project: Project) : Disposable, ApplicationActi
 
     private class MissingAttempt {
         var latestCheck: Any? = null
-        var dialogShown = false
+        var popupShown = false
     }
 
     private var missingAttempt: MissingAttempt? = null
@@ -53,7 +53,7 @@ class ServerRecovery(private val project: Project) : Disposable, ApplicationActi
     fun missingExecutable() {
         if (missingAttempt == null && !project.isDisposed) {
             missingAttempt = MissingAttempt()
-            // Startup can have seen a cached miss. Try discovery again before considering the dialog.
+            // Startup can have seen a cached miss. Try discovery again before showing recovery options.
             retry()
         }
     }
@@ -80,6 +80,12 @@ class ServerRecovery(private val project: Project) : Disposable, ApplicationActi
         }
         vcpkg.invalidate()
         val found = ServerConnection.findExecutable(project) != null
+        val manifest = if (found) {
+            null
+        } else {
+            val file = FileEditorManager.getInstance(project).selectedFiles.firstOrNull()
+            vcpkg.importManifest(file?.takeIf { it.isInLocalFileSystem }?.toNioPath())
+        }
         ApplicationManager.getApplication()
             .invokeLater(
                 Runnable {
@@ -89,7 +95,7 @@ class ServerRecovery(private val project: Project) : Disposable, ApplicationActi
                     if (found) {
                         restartSlangClient(project)
                     } else {
-                        showMissingDaemonDialog(project)
+                        showMissingDaemonPopup(project, manifest)
                     }
                 },
                 ModalityState.nonModal(),
@@ -108,10 +114,10 @@ class ServerRecovery(private val project: Project) : Disposable, ApplicationActi
         }
         if (found) {
             missingAttempt = null
-        } else if (attempt.dialogShown) {
+        } else if (attempt.popupShown) {
             return false
         } else {
-            attempt.dialogShown = true
+            attempt.popupShown = true
         }
         return true
     }

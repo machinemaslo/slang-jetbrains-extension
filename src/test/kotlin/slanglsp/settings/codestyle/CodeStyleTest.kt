@@ -20,7 +20,9 @@ import slanglsp.formatting.clang.ClangFormatSettingsImporter.Options.parse
 import slanglsp.formatting.clang.ClangFormatStyle
 import slanglsp.formatting.clang.ClangFormatStyle.export
 import slanglsp.language.SlangLanguage
+import slanglsp.server.ServerSettings
 import slanglsp.settings.codestyle.CodeStylePresets.Slang
+import slanglsp.settings.codestyle.SlangCodeStyleSettings.SelectionLineBreaks
 import slanglsp.settings.project.ProjectSettings
 
 internal class CodeStyleTest {
@@ -121,6 +123,7 @@ internal class CodeStyleTest {
                         SPACE_WITHIN_GENERIC_ANGLES = true
                         KEEP_BLANK_LINES_AFTER_LBRACE = false
                         DISABLE_FORMAT = true
+                        SELECTION_LINE_BREAKS = SelectionLineBreaks.PRESERVE
                     }
                 val xml = Element("code_scheme")
                 settings.writeExternal(xml, defaults)
@@ -133,8 +136,27 @@ internal class CodeStyleTest {
                 Assertions.assertTrue(loaded.SPACE_WITHIN_GENERIC_ANGLES)
                 Assertions.assertFalse(loaded.KEEP_BLANK_LINES_AFTER_LBRACE)
                 Assertions.assertTrue(loaded.DISABLE_FORMAT)
+                Assertions.assertEquals(SelectionLineBreaks.PRESERVE, loaded.SELECTION_LINE_BREAKS)
                 Assertions.assertEquals(settings, loaded)
                 Assertions.assertNotEquals(defaults, loaded)
+
+                val project = fixture.project
+                val projectSettings = ProjectSettings.getInstance(project)
+                val original = projectSettings.getState()
+                try {
+                    projectSettings.setState(original.copy(allowLineBreakChangesInRangeFormatting = true))
+                    val scheme = manager.createSettings()
+                    val clang = scheme.getCustomSettings(SlangCodeStyleSettings::class.java)
+                    clang.USE_CLANG_FORMAT = true
+                    val option = "slang.format.allowLineBreakChangesInRangeFormatting"
+                    Assertions.assertEquals(true, ServerSettings.settings(project, scheme)[option])
+                    clang.SELECTION_LINE_BREAKS = loaded.SELECTION_LINE_BREAKS
+                    Assertions.assertEquals(false, ServerSettings.settings(project, scheme)[option])
+                    clang.SELECTION_LINE_BREAKS = SelectionLineBreaks.ALLOW
+                    Assertions.assertEquals(true, ServerSettings.settings(project, scheme)[option])
+                } finally {
+                    projectSettings.setState(original)
+                }
             }
         } finally {
             runInEdtAndWait { fixture.tearDown() }

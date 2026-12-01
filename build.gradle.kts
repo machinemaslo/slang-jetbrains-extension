@@ -51,6 +51,7 @@ dependencies {
         zipSigner()
 
         bundledModule("intellij.platform.lsp")
+        bundledPlugin("com.intellij.modules.json")
         bundledPlugin("com.intellij.mcpServer") // The plugin descriptor keeps MCP optional at runtime.
         bundledModule("intellij.platform.vcs.impl") // Exercise the real pre-commit analysis service in tests.
         bundledModule("intellij.spellchecker")
@@ -143,6 +144,7 @@ fun registerPluginPlayground(
     val sandbox = intellijPlatform.sandboxContainer.dir("${project.name}/IU-$minimumIdeaVersion")
     val logTaskName = "playgroundLog$suffix"
     val sandboxRegistration = "${taskName}Sandbox"
+    val installedSlangd = testSlangd
     val stopPlayground = tasks.register<StopPlayground>("stopPlayground$suffix") {
         configDirectory.set(sandbox.map { it.dir("config_$taskName") })
         systemDirectory.set(sandbox.map { it.dir("system_$taskName") })
@@ -154,7 +156,7 @@ fun registerPluginPlayground(
             description = "Refresh the project templates for the ${ide.displayName} playground."
             templateDirectory.set(layout.projectDirectory.dir("dev/playground"))
             playgroundDirectory.set(playground)
-            slangdCandidate.set(testSlangd.asFile.absolutePath)
+            slangdCandidate.set(installedSlangd.asFile.absolutePath)
             clangFormatCandidate.set(testClangFormat.asFile.absolutePath)
             searchPath.set(providers.environmentVariable("PATH").getOrElse(""))
             outputs.upToDateWhen { false }
@@ -213,6 +215,9 @@ fun registerPluginPlayground(
         pluginsDirectory.set(stageSandbox.flatMap { it.sandboxPluginsDirectory })
         systemDirectory.set(stageSandbox.flatMap { it.sandboxSystemDirectory })
         logDirectory.set(stageSandbox.flatMap { it.sandboxLogDirectory })
+        vcpkgSlangd.set(preparePlayground.flatMap { it.connectNativeTools }.map { enabled ->
+            if (enabled) installedSlangd else null
+        })
         ideName.set(ide.displayName)
         configureCMake.set(ide == PlaygroundIde.CLION)
         hostOs.set(platformOs)

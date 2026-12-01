@@ -12,70 +12,75 @@ import kotlin.io.path.Path
 import kotlin.io.path.absolute
 import kotlin.io.path.isExecutable as hasExecutePermission
 import kotlin.io.path.isRegularFile
+import slanglsp.discovery.managed.managedSlang
+import slanglsp.settings.ExternalSlangSettings
 import slanglsp.settings.project.ProjectSettings
 
 object ExecutableLocator {
+    // BUNDLED is the saved ID for the now-managed distribution.
+    enum class Source { VCPKG, CONFIGURED, PATH, BUNDLED }
+
+    internal data class Executable(val path: String, val source: Source)
+
     internal val slangdName: String
         get() = if (SystemInfo.isWindows) "slangd.exe" else "slangd"
 
-    internal fun findSlangd(project: Project, settings: ProjectSettings.State): String? {
-        return find(
+    internal fun findSlangd(project: Project, settings: ProjectSettings.State): String? =
+        locateSlangd(project, settings)?.path
+
+    internal fun locateSlangd(project: Project, settings: ProjectSettings.State): Executable? =
+        locate(
+            order = settings.serverSourceOrder,
             explicitDirectory = settings.explicitSlangdLocation,
-            useVcpkg = settings.useLocalVcpkgSlangd,
-            vcpkg = { project.service<VcpkgDiscoveryService>().findExecutable() },
+            vcpkg = {
+                if (settings.useLocalVcpkgSlangd) project.service<VcpkgDiscoveryService>().findExecutable() else null
+            },
             path = EnvironmentUtil.getValue("PATH"),
-            vulkanSdk = EnvironmentUtil.getValue("VULKAN_SDK"),
             executableName = slangdName,
             projectBasePath = project.basePath,
+            defaultDirectory = ExternalSlangSettings.getInstance().directory,
+            managed = { managedSlang()?.installed()?.toString() },
         )
-    }
 
-    fun find(
+    internal fun locate(
+        order: List<Source>,
         explicitDirectory: String?,
-        useVcpkg: Boolean,
         vcpkg: () -> String?,
         path: String?,
-        vulkanSdk: String?,
         executableName: String,
         projectBasePath: String? = null,
-    ): String? {
-        val explicit =
-            explicitDirectory?.takeUnless(String::isBlankPath)?.let {
-                resolveAgainstProject(it, projectBasePath)
+        defaultDirectory: String? = null,
+        managed: () -> String? = { null },
+    ): Executable? =
+        order.firstNotNullOfOrNull { source ->
+            val candidate = when (source) {
+                Source.CONFIGURED -> {
+                    val directory = explicitDirectory?.takeUnless(String::isBlankPath)?.let {
+                        resolveAgainstProject(it, projectBasePath)
+                    }
+                    (inDirectory(directory, executableName) ?: inDirectory(defaultDirectory, executableName))?.toString()
+                }
+                Source.VCPKG -> vcpkg()
+                Source.PATH -> onPath(path, executableName)?.toString()
+                Source.BUNDLED -> managed()
             }
-
-        inDirectory(explicit, executableName)?.let {
-            return it.toString()
+            candidate?.let { Executable(it, source) }
         }
 
-        if (useVcpkg) {
-            vcpkg()?.let {
-                return it
-            }
-        }
-
-        val windowsExecutable = executableName.endsWith(".exe")
-        val sdkBin = if (windowsExecutable) "Bin" else "bin"
-
-        inDirectory(vulkanSdk, "$sdkBin/$executableName")?.let {
-            return it.toString()
-        }
-
+    private fun onPath(path: String?, executableName: String): Path? {
         val entries = path?.split(File.pathSeparatorChar).orEmpty()
         val direct = entries.firstNotNullOfOrNull { inDirectory(it, executableName) }
 
         if (direct != null) {
-            return direct.toString()
+            return direct
         }
 
         // A PATH entry can expose only the compiler symlink from a full SDK.
-        val compilerName = if (windowsExecutable) "slangc.exe" else "slangc"
-        val alongsideCompiler = entries.firstNotNullOfOrNull { entry ->
+        val compilerName = if (executableName.endsWith(".exe")) "slangc.exe" else "slangc"
+        return entries.firstNotNullOfOrNull { entry ->
             val compiler = inDirectory(entry, compilerName) ?: return@firstNotNullOfOrNull null
             inDirectory(realParent(compiler)?.toString(), executableName)
         }
-
-        return alongsideCompiler?.toString()
     }
 
     private fun resolveAgainstProject(directory: String, projectBasePath: String?): String {

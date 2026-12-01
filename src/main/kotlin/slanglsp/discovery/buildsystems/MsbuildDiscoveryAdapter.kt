@@ -77,6 +77,7 @@ internal class MsbuildDiscoveryAdapter : DiscoveryAdapter() {
         context.installed(directory, expanded("VcpkgManifestInstalledBaseDir"), host)
 
         context.resolve(directory, expanded("VcpkgManifestRoot"))?.let { manifest ->
+            context.manifestDirectories.add(manifest)
             context.registerDefaultVcpkgInstallation(manifest, host)
         }
 

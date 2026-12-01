@@ -15,7 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import slanglsp.SlangBundle.message
 import slanglsp.editor.navigation.cpp.ReflectionHeaderSetup
-import slanglsp.server.showMissingDaemonDialog
+import slanglsp.server.showMissingDaemonPopup
 
 internal class UiPreviewStartup : ProjectActivity, DumbAware {
     override suspend fun execute(project: Project) {
@@ -39,7 +39,7 @@ private class UiPreviewPanel(project: Project) : JPanel(VerticalLayout(8, SwingC
         add(JBLabel(message("playground.preview.popups")))
 
         val daemonButton = JButton(message("playground.preview.missing.daemon"))
-        daemonButton.addActionListener { showMissingDaemonDialog(project) }
+        daemonButton.addActionListener { showMissingDaemonPopup(project) }
         add(daemonButton)
 
         val reflectionButton = JButton(message("playground.preview.missing.reflection.header"))

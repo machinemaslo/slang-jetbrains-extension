@@ -5,12 +5,15 @@ import com.intellij.openapi.fileChooser.FileChooserDescriptor
 import com.intellij.openapi.fileChooser.FileChooserFactory
 import com.intellij.openapi.fileChooser.FileSaverDescriptor
 import com.intellij.openapi.options.ConfigurationException
+import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.psi.codeStyle.CodeStyleSettings
 import com.intellij.ui.TitledSeparator
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBTextField
+import com.intellij.ui.dsl.builder.panel
+import com.intellij.ui.dsl.listCellRenderer.textListCellRenderer
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import java.awt.BorderLayout
@@ -29,6 +32,7 @@ import slanglsp.SlangBundle.message
 import slanglsp.formatting.clang.BundledClangFormat
 import slanglsp.formatting.clang.ClangFormatStyle
 import slanglsp.settings.codestyle.SlangCodeStyleSettings
+import slanglsp.settings.codestyle.SlangCodeStyleSettings.SelectionLineBreaks
 
 internal class FormatterPanel
 @JvmOverloads
@@ -44,6 +48,20 @@ constructor(
     private val executable = JBTextField()
     private val browse = JButton(message("settings.formatter.browse"))
     private val bundledAvailable = bundledExecutable != null
+    private val selectionLineBreaks = ComboBox(SelectionLineBreaks.entries.toTypedArray()).apply {
+        renderer = textListCellRenderer("") {
+            when (it) {
+                SelectionLineBreaks.PROJECT_DEFAULT -> message("settings.formatter.selection.default")
+                SelectionLineBreaks.PRESERVE -> message("settings.formatter.selection.preserve")
+                SelectionLineBreaks.ALLOW -> message("settings.formatter.selection.allow")
+            }
+        }
+    }
+    private val selectionOptions = panel {
+        row(message("settings.formatter.selection.line.breaks")) {
+            cell(selectionLineBreaks)
+        }
+    }
 
     init {
         controls.border = JBUI.Borders.empty(12, 16)
@@ -78,6 +96,7 @@ constructor(
             },
             26,
             10)
+        row(selectionOptions, 26, 10)
 
         row(TitledSeparator(message("settings.formatter.export")), 0, 16)
         val export = JButton(message("settings.formatter.export.button"))
@@ -168,6 +187,7 @@ constructor(
         val useExternal = clang.isSelected && (!bundledAvailable || external.isSelected)
         executable.isEnabled = useExternal
         browse.isEnabled = useExternal
+        selectionOptions.isVisible = clang.isSelected
     }
 
     @Throws(ConfigurationException::class)
@@ -183,6 +203,7 @@ constructor(
         state.READ_CLANG_FORMAT = readConfig.isSelected
         state.USE_CUSTOM_CLANG_FORMAT = external.isSelected
         state.CLANG_FORMAT_PATH = path
+        state.SELECTION_LINE_BREAKS = selectionLineBreaks.selectedItem as SelectionLineBreaks
     }
 
     override fun resetImpl(settings: CodeStyleSettings) {
@@ -192,6 +213,7 @@ constructor(
         readConfig.isSelected = state.READ_CLANG_FORMAT
         external.isSelected = state.USE_CUSTOM_CLANG_FORMAT
         executable.text = state.CLANG_FORMAT_PATH
+        selectionLineBreaks.selectedItem = state.SELECTION_LINE_BREAKS
         updateEnabled()
         clearExample()
     }
@@ -201,7 +223,8 @@ constructor(
         return state.USE_CLANG_FORMAT != clang.isSelected ||
             state.READ_CLANG_FORMAT != readConfig.isSelected ||
             state.USE_CUSTOM_CLANG_FORMAT != external.isSelected ||
-            state.CLANG_FORMAT_PATH != executable.text.trim()
+            state.CLANG_FORMAT_PATH != executable.text.trim() ||
+            state.SELECTION_LINE_BREAKS != selectionLineBreaks.selectedItem
     }
 
     override fun getTabTitle() = message("settings.general")
