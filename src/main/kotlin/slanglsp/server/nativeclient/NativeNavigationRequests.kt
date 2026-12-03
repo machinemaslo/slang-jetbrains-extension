@@ -11,10 +11,12 @@ import com.intellij.platform.lsp.api.LspClient
 import com.intellij.platform.lsp.util.getLsp4jPosition
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.future.await
 import kotlinx.coroutines.future.future
+import kotlinx.coroutines.withTimeoutOrNull
 import org.eclipse.lsp4j.DefinitionParams
 import org.eclipse.lsp4j.DocumentSymbol
 import org.eclipse.lsp4j.DocumentSymbolParams
@@ -45,10 +47,19 @@ internal class NativeNavigationRequests(private val project: Project, private va
     fun definitionsInEditor(file: VirtualFile, document: Document, offset: Int, timeoutMillis: Int): List<Location>? =
         definitionLocations(requestLiveDocumentSync(project, file, document, offset, timeoutMillis, ::sendDefinitionRequest))
 
-    fun definitionsInSnapshot(file: VirtualFile, document: Document, offset: Int, timeoutMillis: Int): List<Location>? {
-        val request = definitions(file, document, offset, verify = true)
+    fun definitionsInSnapshot(
+        file: VirtualFile,
+        document: Document,
+        offset: Int,
+        responseTimeoutMillis: Int,
+    ): List<Location>? {
+        val request = request(
+            file, document, offset, verify = true, snapshotResponseTimeout = responseTimeoutMillis.milliseconds,
+            send = ::sendDefinitionRequest, convert = ::definitionLocations,
+        )
         return try {
-            AnalysisDeadline.open(timeoutMillis.milliseconds).use { AnalysisDeadline.await(request) }
+            // The verification server has its own startup deadline. Bound the total wait as well.
+            AnalysisDeadline.open().use { AnalysisDeadline.await(request) }
         } catch (failure: CompletionException) {
             log.debug("Snapshot definition unavailable", failure)
             null
@@ -110,6 +121,7 @@ internal class NativeNavigationRequests(private val project: Project, private va
         offset: Int,
         verify: Boolean = false,
         supported: (LspClient) -> Boolean = { true },
+        snapshotResponseTimeout: Duration? = null,
         send: (LanguageServer, TextDocumentIdentifier, Position) -> CompletableFuture<Wire>,
         convert: (Wire?) -> T?,
     ): CompletableFuture<T?> {
@@ -125,7 +137,12 @@ internal class NativeNavigationRequests(private val project: Project, private va
 
             if (verify) {
                 return@future project.service<NativeVerification>().request(file, document, stamp) { server, identifier ->
-                    convert(send(server, identifier, position).await())
+                    val response = if (snapshotResponseTimeout == null) {
+                        send(server, identifier, position).await()
+                    } else {
+                        withTimeoutOrNull(snapshotResponseTimeout) { send(server, identifier, position).await() }
+                    }
+                    convert(response)
                 }
             }
 

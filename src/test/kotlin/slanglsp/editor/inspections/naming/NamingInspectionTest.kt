@@ -223,6 +223,9 @@ internal class NamingInspectionTest {
                     EmptyProgressIndicator())
             runInEdtAndWait {
                 fixture.configureFromExistingVirtualFile(files[0]!!.virtualFile)
+            }
+            NativeServerSupport.awaitLiveSymbols(files[0]!!)
+            runInEdtAndWait {
                 input[0] = annotator.collectInformation(files[0]!!, fixture.editor, false)
             }
             val result = arrayOfNulls<NamingAnnotator.Result>(1)
