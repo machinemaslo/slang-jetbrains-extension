@@ -17,72 +17,50 @@ import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.util.concurrency.AppExecutorUtil
 import java.io.IOException
 import javax.swing.Icon
-import org.jetbrains.annotations.Nls
 import slanglsp.SlangBundle
 import slanglsp.reflection.ReflectionHeaderRegistry
-import slanglsp.reflection.ReflectionMetadataLookup.Result.Unavailable
 
 internal object ReflectionHeaderSetup {
     private val logger = Logger.getInstance(ReflectionHeaderSetup::class.java)
 
-    fun isHeaderMissing(project: Project): Boolean = runReadActionBlocking {
-        val root = projectRoot(project) ?: return@runReadActionBlocking false
-        project.service<ReflectionHeaderRegistry>().find(root) == ReflectionHeaderRegistry.Lookup.Missing
-    }
-
-    fun open(project: Project, @Nls reason: String, lookupFinished: () -> Unit) {
+    fun open(project: Project) {
         if (project.isDisposed) {
             return
         }
 
-        val root = projectRoot(project)
-        if (root == null) {
-            lookupFinished()
-            notify(project, reason)
-            return
-        }
+        val root = projectRoot(project) ?: return
         val registry = project.service<ReflectionHeaderRegistry>()
 
-        inspect(project, { registry.find(root) }) { result ->
-            lookupFinished()
-            when (result) {
+        inspect(project, {
+            val header = registry.find(root)
+            val update = (header as? ReflectionHeaderRegistry.Lookup.Found)?.let { registry.outdated(root, it.file) }
+            header to update
+        }) { (header, update) ->
+            when (header) {
                 is ReflectionHeaderRegistry.Lookup.Found -> {
-                    if (registry.canUpgrade(root, result.file)) {
-                        offerUpgrade(project, root, registry, result.file, reason)
+                    if (update != null) {
+                        offerReplacement(project, root, registry, update)
                     } else {
-                        notify(project, reason)
+                        notify(project, SlangBundle.message("cpp.usages.header.found", header.file.presentableUrl))
                     }
                 }
-                ReflectionHeaderRegistry.Lookup.Missing -> offerHeader(project, root, registry, reason)
+                ReflectionHeaderRegistry.Lookup.Missing -> offerHeader(project, root, registry)
                 ReflectionHeaderRegistry.Lookup.Ambiguous -> notify(
                     project,
-                    reason + "\n" + SlangBundle.message("cpp.usages.header.ambiguous", ReflectionHeaderRegistry.HEADER_NAME),
+                    SlangBundle.message("cpp.usages.header.ambiguous", ReflectionHeaderRegistry.HEADER_NAME),
                 )
             }
         }
     }
 
-    fun checkVersion(project: Project, finished: (replaced: Boolean) -> Unit) {
-        if (project.isDisposed) {
-            return
-        }
-        val root = projectRoot(project)
-        if (root == null) {
-            finished(false)
-            return
-        }
-        val registry = project.service<ReflectionHeaderRegistry>()
-        inspect(project, {
-            val file = (registry.find(root) as? ReflectionHeaderRegistry.Lookup.Found)?.file
-            file?.let { registry.outdated(root, it) }
-        }) { update ->
-            finished(update != null && offerReplacement(project, root, registry, update))
-        }
+    fun canOfferInstall(project: Project, source: VirtualFile): Boolean = runReadActionBlocking {
+        val root = projectRoot(project) ?: return@runReadActionBlocking false
+        project.service<ReflectionHeaderRegistry>().canOfferInstall(root, source)
     }
 
-    fun previewMissingHeader(project: Project) {
+    fun offerInstall(project: Project) {
         val root = projectRoot(project) ?: return
-        offerHeader(project, root, project.service<ReflectionHeaderRegistry>(), Unavailable.MISSING_PACK.message())
+        offerHeader(project, root, project.service<ReflectionHeaderRegistry>())
     }
 
     private fun projectRoot(project: Project): VirtualFile? =
@@ -104,7 +82,7 @@ internal object ReflectionHeaderSetup {
         root: VirtualFile,
         registry: ReflectionHeaderRegistry,
         update: ReflectionHeaderRegistry.Update,
-    ): Boolean {
+    ) {
         val file = update.file
         val label = SlangBundle.message("cpp.usages.header.replace")
         val content = SlangBundle.message("cpp.usages.header.outdated", file.name, update.installedVersion, update.bundledVersion)
@@ -115,21 +93,20 @@ internal object ReflectionHeaderSetup {
             Messages.getWarningIcon(),
         )
         if (!confirmed) {
-            return false
+            return
         }
 
-        val replaced = install(project, label, file) { registry.replaceOutdated(root, update) } ?: return false
+        val replaced = install(project, label, file) { registry.replaceOutdated(root, update) } ?: return
         notify(
             project,
             SlangBundle.message(if (replaced) "cpp.usages.header.replaced" else "cpp.usages.header.replace.changed", file.name),
         )
-        return replaced
     }
 
-    private fun offerHeader(project: Project, root: VirtualFile, registry: ReflectionHeaderRegistry, @Nls reason: String) {
+    private fun offerHeader(project: Project, root: VirtualFile, registry: ReflectionHeaderRegistry) {
         val name = ReflectionHeaderRegistry.HEADER_NAME
         val add = SlangBundle.message("cpp.usages.header.add")
-        val content = reason + "\n\n" + SlangBundle.message("cpp.usages.header.setup", name)
+        val content = SlangBundle.message("cpp.usages.header.setup", name)
         if (!confirm(project, content, add) || project.isDisposed) {
             return
         }
@@ -142,25 +119,12 @@ internal object ReflectionHeaderSetup {
         }
     }
 
-    private fun offerUpgrade(
-        project: Project,
-        root: VirtualFile,
-        registry: ReflectionHeaderRegistry,
-        file: VirtualFile,
-        @Nls reason: String,
-    ) {
-        val upgrade = SlangBundle.message("cpp.usages.header.install")
-        if (confirm(project, reason + "\n\n" + SlangBundle.message("cpp.usages.header.upgrade", file.name), upgrade)) {
-            install(project, upgrade, file) { registry.upgradeEmpty(root, file) }
-        }
-    }
-
     private fun confirm(
         project: Project,
         @NlsContexts.DialogMessage content: String,
         @NlsContexts.Button action: String,
         icon: Icon = Messages.getInformationIcon(),
-    ): Boolean = MessageDialogBuilder.okCancel(SlangBundle.message("cpp.usages.quick.view"), content)
+    ): Boolean = MessageDialogBuilder.okCancel(SlangBundle.message("cpp.usages.header.title"), content)
         .yesText(action)
         .icon(icon)
         .ask(project)

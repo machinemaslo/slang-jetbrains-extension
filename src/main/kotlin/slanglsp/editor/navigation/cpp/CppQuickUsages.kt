@@ -28,7 +28,7 @@ import javax.swing.SwingUtilities
 import javax.swing.Timer
 import slanglsp.SlangBundle
 import slanglsp.editor.navigation.UsagePopup
-import slanglsp.reflection.CppLocation
+import slanglsp.reflection.ReflectionLocation
 import slanglsp.reflection.ReflectionMetadataLookup.Result.Unavailable
 import slanglsp.reflection.ReflectionNavigation
 import slanglsp.reflection.ReflectionNavigation.Lookup
@@ -41,12 +41,12 @@ internal object CppQuickUsages {
 
     fun show(
         source: Editor,
-        slangPopup: JBPopup,
+        slangPopup: JBPopup?,
         fallbackPosition: Point,
-        location: CppLocation,
+        location: ReflectionLocation,
         mapping: Lookup.Mapped<*>,
         current: () -> Boolean,
-        finished: () -> Unit,
+        finished: () -> Unit = {},
     ) {
         val project = source.project
         val root = SwingUtilities.getRootPane(source.contentComponent)
@@ -100,7 +100,7 @@ internal object CppQuickUsages {
                 return
             }
 
-            val position = if (slangPopup.isVisible) slangPopup.locationOnScreen else fallbackPosition
+            val position = slangPopup?.takeIf { it.isVisible }?.locationOnScreen ?: fallbackPosition
             val restore = hostPopupEditor(target, root.layeredPane, position)
             if (restore == null || !target.contentComponent.isShowing) {
                 restore?.invoke()
@@ -168,7 +168,7 @@ internal object CppQuickUsages {
                 }
             })
 
-            if (slangPopup.isVisible) {
+            if (slangPopup?.isVisible == true) {
                 slangPopup.cancel()
             }
             fun dispatch(retryOnRejection: Boolean) {

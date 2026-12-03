@@ -1,12 +1,15 @@
 package slanglsp.editor.navigation.cpp
 
 import com.intellij.openapi.components.service
+import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.progress.Task
 import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.IndexNotReadyException
 import com.intellij.openapi.project.Project
 import slanglsp.SlangBundle
+import slanglsp.reflection.ReflectionLocation
 import slanglsp.reflection.ReflectionMetadataLookup.Result.Unavailable
 import slanglsp.reflection.ReflectionNavigation
 
@@ -50,4 +53,12 @@ internal fun withCurrentReflection(
             declined(null)
         }
     }.queue()
+}
+
+internal fun ReflectionLocation.navigateToRange(project: Project) {
+    val descriptor = OpenFileDescriptor(project, file, offset)
+    val editor = FileEditorManager.getInstance(project).openTextEditor(descriptor, true) ?: return
+    if (editor.document.modificationStamp == stamp) {
+        editor.selectionModel.setSelection(offset, endOffset)
+    }
 }

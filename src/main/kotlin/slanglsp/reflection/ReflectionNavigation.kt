@@ -43,15 +43,15 @@ internal class ReflectionNavigation(private val project: Project) {
     }
 
     fun findCpp(
-        declaration: ReflectionMetadataLookup.Declaration,
+        position: ReflectionMetadataLookup.SourcePosition,
         indicator: ProgressIndicator,
         choice: BuildChoice? = null,
-    ): Lookup<CppDeclaration> = lookup(choice, indicator) { builds, build ->
-        builds.find(build.workspace, build.configuration, declaration, indicator)
+    ): Lookup<CppTarget> = lookup(choice, indicator) { builds, build ->
+        builds.find(build.workspace, build.configuration, position, indicator)
     }
 
     fun findSlang(
-        cpp: CppLocation,
+        cpp: ReflectionLocation,
         indicator: ProgressIndicator,
         choice: BuildChoice? = null,
     ): Lookup<SlangTarget> = lookup(choice, indicator) { builds, build ->

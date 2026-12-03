@@ -96,9 +96,14 @@ Use the IDE's **Parameter Info** action to reopen the popup.
 
 #### Find C++ Usages in CLion (experimental)
 
-Right-click a Slang **struct declaration** and choose **Find C++ Usages** to open CLion’s Find tool window
-while keeping the Slang tab selected.
-If Ctrl-click (Cmd-click on macOS) opens the stock **Show Usages** popup instead, click **C++ View** beside its title
+Right-click a mapped Slang symbol and choose **Find C++ Usages** to open CLion’s Find tool window
+while keeping the Slang tab selected. **Alt+Shift+W** (**Cmd+Option+Shift+Y** on macOS) opens the same tool window.
+**Ctrl+Middle Click** (**Cmd+Middle Click** on macOS) shows C++ usages next to the clicked symbol, like the IDE's
+Show Usages action. Sublime Text keymaps keep their existing middle-click action.
+Choose **Go to Generated C++** to jump to a generated declaration or value (**Alt+Shift+N**,
+or **Cmd+Option+Shift+D** on macOS). Both actions can be reassigned in **Settings → Keymap**.
+
+If Ctrl-click (Cmd-click on macOS) opens the stock **Show Usages** popup, click **C++ View** beside its title
 to show native C++ usages at the popup without switching away from the Slang editor. CLion uses a background
 editor for the mapped C++ declaration.
 
@@ -107,10 +112,9 @@ active build’s reflection metadata to find the corresponding Slang struct and 
 at the same popup position. **C++ View** returns to the same C++ declaration. If more than one Slang
 struct maps to the declaration, choose which one to search.
 
-Both actions use only the [reflection metadata pack](docs/reflection-metadata-v1.md) for the selected CLion
+These actions use the [reflection metadata pack](docs/reflection-metadata-v1.md) for the selected CLion
 CMake target and configuration. They report missing, stale, and invalid or conflicting metadata separately.
-If the generator recorded several C++ types for one declaration, choose a type before searching. Neither
-action guesses from names or source maps, searches another build, or runs a build or generator.
+If the generator recorded several C++ declarations for one Slang symbol, choose which one to search.
 
 Use **C++ View → Add a header** to install the documented `jb-slanglsp-reflection-meta.hpp` helper in a
 project folder. Include it in your generator, then build the selected configuration to publish its pack.
@@ -131,14 +135,15 @@ With JetBrains' MCP Server enabled, the plugin contributes three read-only tools
 
 Search Settings for **MCP Server** to enable it and configure clients. Newer IDEs also list the tools under **Exposed Tools**. For standalone Air connected to a running IDE, use **Clients Auto-Configuration**. Keep the IDE server disabled if you don't want to expose tools to MCP clients.
 
-Slang marks its tools as always included. The IDE's MCP exposure settings still control which tools a client sees directly in router mode.
+Air can discover the Slang tools and their usage guidance from `jetbrains_air_ide`. On the 2026.3 MCP Server, the tools
+are exposed directly by default, including in sessions that use the router for other tools. This needs no project skill
+or separate MCP server. The IDE's exposure settings still apply. The 2026.2.5 server exposes the tools in direct mode.
 
-On IDEs with JetBrains’ bundled skill support, the plugin automatically registers a short **Slang tools** skill for Air
-with router syntax for all three tools. IDEA 2026.2.5 exposes the tools directly but does not load the optional skill module.
+OpenCode in Air discovers these tools through its Code Mode tool catalog. If it reports that no Slang tools are
+available, ask it to search that catalog for `slang_lookup`. The IDE's `execute_tool` router does not list tools.
 
-Gradle may download the minimum IDEA SDK to compile the core plugin and MCP tools. The skill module and default Plugin
-Verifier target use the newest CLion already installed through Toolbox; Gradle never downloads CLion. For builds without
-Toolbox CLion, use `-PcoreOnly=true` to omit the skill module and verify against the compilation SDK, as CI does.
+Gradle may download the minimum IDEA SDK to compile the plugin and MCP tools. Plugin Verifier uses the compilation
+SDK by default; pass `-PverificationIdePath=/path/to/ide` to verify against a different local IDE.
 Run `./gradlew test -PmcpSmokeTest=true` to check that the server discovers and invokes all three tools on the minimum SDK.
 
 To diagnose slow inspections or generic-bracket typing on large files, add `#slanglsp.editor.AnalysisTiming` to **Help → Diagnostic Tools → Debug Log Settings**. The IDE log reports analysis duration and the count and combined wait time of unused-symbol reference checks.

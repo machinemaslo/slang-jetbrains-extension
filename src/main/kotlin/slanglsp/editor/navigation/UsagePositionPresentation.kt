@@ -1,5 +1,6 @@
 package slanglsp.editor.navigation
 
+import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.usages.TextChunk
 import com.intellij.usages.UsageInfo2UsageAdapter
@@ -24,6 +25,15 @@ internal class UsagePositionPresentation(usage: UsageInfo) : UsageInfo2UsageAdap
         val attributes = chunks[0].attributes.clone()
         attributes.fontType = attributes.fontType or Font.ITALIC
         chunks[0] = TextChunk(attributes, position)
+
+        // The platform marks the usage ranges in bold, including merged matches on the same line.
+        val plain = TextAttributes()
+        val bold = TextAttributes().apply { fontType = Font.BOLD }
+        for (index in 1 until chunks.size) {
+            val chunk = chunks[index]
+            val style = if (chunk.attributes.fontType and Font.BOLD != 0) bold else plain
+            chunks[index] = TextChunk(style, chunk.text)
+        }
         return chunks
     }
 }

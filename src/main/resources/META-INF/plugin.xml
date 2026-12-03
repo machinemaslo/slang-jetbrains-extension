@@ -83,9 +83,6 @@
     <depends>com.intellij.modules.lsp</depends>
     <depends>com.intellij.modules.json</depends>
     <depends optional="true" config-file="slang-mcp.xml">com.intellij.mcpServer</depends>
-    <content>
-        <module name="slanglsp.mcp.skills" loading="optional"/>
-    </content>
 
     <extensions defaultExtensionNs="com.intellij">
         <editorFactoryMouseListener implementation="slanglsp.editor.navigation.cpp.CppUsagePopupListener"/>
@@ -247,6 +244,26 @@
     <actions>
         <action id="Slang.FindCppUsages" class="slanglsp.editor.navigation.cpp.FindCppUsagesAction">
             <add-to-group group-id="EditorPopupMenu1.FindRefactor" anchor="after" relative-to-action="FindUsages"/>
+            <keyboard-shortcut keymap="$default" first-keystroke="alt shift W"/>
+            <mouse-shortcut keymap="$default" keystroke="control button2"/>
+            <keyboard-shortcut keymap="Mac OS X" first-keystroke="meta alt shift Y" replace-all="true"/>
+            <mouse-shortcut keymap="Mac OS X" keystroke="meta button2"/>
+            <keyboard-shortcut keymap="Mac OS X 10.5+" first-keystroke="meta alt shift Y" replace-all="true"/>
+            <mouse-shortcut keymap="Mac OS X 10.5+" keystroke="meta button2"/>
+            <mouse-shortcut keymap="Sublime Text" keystroke="control button2" remove="true"/>
+            <mouse-shortcut keymap="Sublime Text (Mac OS X)" keystroke="meta button2" remove="true"/>
+        </action>
+        <action id="Slang.GotoGeneratedCpp" class="slanglsp.editor.navigation.cpp.GotoGeneratedCppAction">
+            <add-to-group group-id="EditorPopupMenu1.FindRefactor" anchor="after" relative-to-action="Slang.FindCppUsages"/>
+            <keyboard-shortcut keymap="$default" first-keystroke="alt shift N"/>
+            <keyboard-shortcut keymap="Mac OS X" first-keystroke="meta alt shift D" replace-all="true"/>
+            <keyboard-shortcut keymap="Mac OS X 10.5+" first-keystroke="meta alt shift D" replace-all="true"/>
+        </action>
+        <action id="Slang.GotoSlangSource" class="slanglsp.editor.navigation.cpp.GotoSlangSourceAction">
+            <add-to-group group-id="EditorPopupMenu1.FindRefactor" anchor="after" relative-to-action="Slang.GotoGeneratedCpp"/>
+        </action>
+        <action id="Slang.ManageReflectionHelper" class="slanglsp.editor.navigation.cpp.ManageReflectionHelperAction">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
         </action>
     </actions>
 

@@ -60,7 +60,7 @@ internal class MsBuildReflectionTest {
             val lookup = ReflectionMetadataLookup(project)
             val shader = root.resolve("reflection.slang")
             val name = "PlaygroundMaterial"
-            val declaration = ReflectionMetadataLookup.Declaration(shader, Files.readString(shader).indexOf(name), name)
+            val declaration = ReflectionMetadataLookup.SourcePosition(shader, Files.readString(shader).indexOf(name))
             fun plan(changed: Path = shader) = MsBuildReflectionProducer.plan(project, root, setOf(changed), lookup, indicator)
             assertTrue(plan().isEmpty(), "An unbuilt solution must not queue regeneration")
             for ((index, choice) in choices.withIndex()) {
@@ -88,12 +88,12 @@ internal class MsBuildReflectionTest {
                 command(temporary.resolve("host-$solutionConfiguration.log"),
                     root.resolve("host/artifacts/bin/$config/x64/ReflectionHost.exe").toString())
 
-                val mapped = ProgressManager.getInstance().runProcess<Result<CppDeclaration>>({
+                val mapped = ProgressManager.getInstance().runProcess<Result<CppTarget>>({
                     lookup.find(root, active, declaration, indicator)
                 }, indicator)
                 assertTrue(mapped is Result.Mapped, "Expected metadata from the mapped project configuration, got $mapped")
                 val match = (mapped as Result.Mapped).matches.single()
-                assertEquals("${config}Material", match.type)
+                assertEquals("${config}Material", match.text)
                 assertEquals(intermediate.resolve("generated/bindings.hpp"), match.location.file.toNioPath())
                 assertFalse(Files.readString(match.location.file.toNioPath()).contains("#line"))
                 if (index == 0) {
@@ -106,15 +106,15 @@ internal class MsBuildReflectionTest {
             val renamed = "RenamedPlaygroundMaterial"
             val renamedText = original.replace(name, renamed)
             Files.writeString(shader, renamedText)
-            val renamedDeclaration = ReflectionMetadataLookup.Declaration(shader, renamedText.indexOf(renamed), renamed)
+            val renamedDeclaration = ReflectionMetadataLookup.SourcePosition(shader, renamedText.indexOf(renamed))
             val requests = plan()
             assertEquals(choices, requests.map { it.choice })
             val variants = choices.associateWith { choice ->
                 assertInstanceOf(MsBuildReflectionConfiguration.Association.Found::class.java,
                     MsBuildReflectionConfiguration.resolve(project, root, choice)).configuration
             }
-            fun lookupRenamed(configuration: ActiveCppConfiguration): Result<CppDeclaration> =
-                ProgressManager.getInstance().runProcess<Result<CppDeclaration>>({
+            fun lookupRenamed(configuration: ActiveCppConfiguration): Result<CppTarget> =
+                ProgressManager.getInstance().runProcess<Result<CppTarget>>({
                     lookup.find(root, configuration, renamedDeclaration, indicator)
                 }, indicator)
             assertTrue(variants.values.all { lookupRenamed(it) == Result.Unavailable.STALE })
@@ -145,7 +145,7 @@ internal class MsBuildReflectionTest {
                 val result = lookupRenamed(variants.getValue(choice))
                 assertTrue(result is Result.Mapped)
                 val mapped = result as Result.Mapped
-                assertEquals("${configuration}Material", mapped.matches.single().type)
+                assertEquals("${configuration}Material", mapped.matches.single().text)
                 assertEquals(hostTime, Files.getLastModifiedTime(host), "Rename must not rebuild the C++ host")
             }
             assertTrue(variants.values.all { lookupRenamed(it) is Result.Mapped })
@@ -166,7 +166,7 @@ internal class MsBuildReflectionTest {
         project: Project,
         root: Path,
         choice: MsBuildReflectionConfiguration.Choice,
-        declaration: ReflectionMetadataLookup.Declaration,
+        declaration: ReflectionMetadataLookup.SourcePosition,
     ) {
         val navigation = project.service<ReflectionNavigation>()
         val indicator = EmptyProgressIndicator()

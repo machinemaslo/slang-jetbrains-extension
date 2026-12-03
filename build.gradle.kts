@@ -1,6 +1,4 @@
 import java.util.Properties
-import org.jetbrains.intellij.platform.gradle.tasks.BuildPluginTask
-import org.jetbrains.intellij.platform.gradle.tasks.PatchPluginXmlTask
 import org.jetbrains.intellij.platform.gradle.tasks.PrepareSandboxTask
 import org.jetbrains.intellij.platform.gradle.tasks.VerifyPluginTask
 
@@ -17,7 +15,6 @@ plugins {
 
 val minimumIdeaVersion = "2026.2.5"
 val minimumIdeaBuild = "262.12573.28"
-val coreOnly = providers.gradleProperty("coreOnly").map(String::toBoolean).getOrElse(false)
 val toolboxInventory = ToolboxInstallations.inventory(providers, layout)
 
 idea {
@@ -36,9 +33,6 @@ repositories {
 }
 
 dependencies {
-    if (!coreOnly) {
-        runtimeOnly(project(":mcp-skills"))
-    }
     intellijPlatform {
         // Local IDEs are opt-in; release builds always use the pinned baseline.
         val localIdePath = providers.gradleProperty("localIdePath").orNull
@@ -243,6 +237,7 @@ registerPluginPlayground("runPlugin", PlaygroundIde.IDEA)
 
 registerPluginPlayground("runPluginCLion", PlaygroundIde.CLION, prepareProject = {
     cppTemplateDirectory.set(layout.projectDirectory.dir("dev/playground-clion"))
+    reflectionHelperFile.set(layout.projectDirectory.file("src/main/resources/reflection/jb-slanglsp-reflection-meta.hpp"))
 })
 
 registerPluginPlayground(
@@ -267,25 +262,6 @@ if (windowsHost) {
             projectFile.set("Reflection.sln")
         },
     )
-}
-
-tasks.named<PatchPluginXmlTask>("patchPluginXml") {
-    inputs.property("coreOnly", coreOnly)
-    if (coreOnly) {
-        doLast {
-            val descriptor = outputFile.get().asFile
-            val xml = descriptor.readText()
-            val skillsModule = Regex("""<content>\s*<module name="slanglsp\.mcp\.skills" loading="optional"\s*/>\s*</content>""")
-            check(skillsModule.containsMatchIn(xml)) { "Could not remove the optional skill module from plugin.xml" }
-            descriptor.writeText(xml.replace(skillsModule, ""))
-        }
-    }
-}
-
-if (coreOnly) {
-    tasks.named<BuildPluginTask>("buildPlugin") {
-        archiveClassifier.set("core-only")
-    }
 }
 
 tasks {
@@ -366,10 +342,10 @@ intellijPlatform {
             )
         ides {
             val verificationIdePath = providers.gradleProperty("verificationIdePath").orNull
-            when {
-                verificationIdePath != null -> local(file(verificationIdePath))
-                coreOnly -> current()
-                else -> local(toolboxInventory.map { ToolboxInstallations.find(it, "CLion", listOf("CL")) })
+            if (verificationIdePath == null) {
+                current()
+            } else {
+                local(file(verificationIdePath))
             }
         }
     }

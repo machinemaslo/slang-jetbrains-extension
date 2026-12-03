@@ -198,7 +198,16 @@ internal class UsageTargetTest {
                     val text = usage.computeText()
                     Assertions.assertEquals(position, text.first().text)
                     Assertions.assertTrue(text.first().attributes.fontType and Font.ITALIC != 0)
-                    Assertions.assertTrue(text.drop(1).joinToString("") { it.text }.contains(name))
+                    val snippet = text.drop(1)
+                    val highlighted = snippet.filter { it.attributes.fontType == Font.BOLD }
+                    Assertions.assertEquals(name, highlighted.joinToString("") { it.text })
+                    for (chunk in snippet) {
+                        val attributes = chunk.attributes
+                        Assertions.assertNull(attributes.foregroundColor)
+                        Assertions.assertNull(attributes.backgroundColor)
+                        Assertions.assertNull(attributes.effectColor)
+                        Assertions.assertTrue(attributes.fontType == Font.PLAIN || attributes.fontType == Font.BOLD)
+                    }
                 }
 
                 for (code in

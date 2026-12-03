@@ -9,9 +9,6 @@ on:
 permissions:
   contents: read
 
-env:
-  ORG_GRADLE_PROJECT_coreOnly: 'true'
-
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -102,7 +99,7 @@ jobs:
             buildSrc/build/test-results/
       - uses: actions/upload-artifact@v7
         with:
-          name: plugin-core-distribution-${{ matrix.os }}
+          name: plugin-distribution-${{ matrix.os }}
           path: build/distributions/*.zip
           if-no-files-found: error
 

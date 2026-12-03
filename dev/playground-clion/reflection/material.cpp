@@ -1,4 +1,4 @@
-#include "bindings.hpp"
+#include <bindings.hpp>
 
 float materialWeight(const MaterialConstants& material)
 {

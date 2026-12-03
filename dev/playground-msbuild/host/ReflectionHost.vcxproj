@@ -59,7 +59,7 @@
     <MSBuild Projects="$(FixtureRoot)tool\ReflectionTool.vcxproj" Targets="Build"
       Properties="Configuration=$(Configuration);Platform=$(Platform);SlangSdk=$(SlangSdk);FixtureSources=$(FixtureSources);ReflectionHelper=$(ReflectionHelper)" />
     <MakeDir Directories="$(ReflectionIntDir)" />
-    <Exec Command="set &quot;PATH=$(SlangSdk)\tools\shader-slang;$(SlangSdk)\bin;%PATH%&quot; &amp;&amp; &quot;$(Generator)&quot; &quot;$(FixtureRoot).&quot; &quot;$(ReflectionIntDir).&quot; msbuild &quot;$(ProjectIdentity)&quot; &quot;$(Configuration)&quot; &quot;$(Platform)&quot; &quot;$(Shader)&quot; &quot;$(Generated)\bindings.hpp&quot; &quot;$(CppType)&quot; &quot;$(SolutionFile)&quot; &quot;$(MSBuildProjectFullPath)&quot;" />
+    <Exec Command="set &quot;PATH=$(SlangSdk)\tools\shader-slang;$(SlangSdk)\bin;%PATH%&quot; &amp;&amp; &quot;$(Generator)&quot; msbuild &quot;$(FixtureRoot).&quot; &quot;$(ReflectionIntDir).&quot; &quot;$(MSBuildProjectFullPath)&quot; &quot;$(Configuration)&quot; &quot;$(Shader)&quot; &quot;$(Generated)\bindings.hpp&quot; &quot;$(CppType)&quot; &quot;$(Platform)&quot; &quot;$(SolutionFile)&quot;" />
     <Exec Command="powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(FixtureRoot)PublishAssociation.ps1&quot; -Workspace &quot;$(FixtureRoot).&quot; -SolutionFile &quot;$(SolutionFile)&quot; -ProjectFile &quot;$(MSBuildProjectFullPath)&quot; -ProjectIdentity &quot;$(ProjectIdentity)&quot; -Configuration &quot;$(Configuration)&quot; -Platform &quot;$(Platform)&quot; -IntDir &quot;$(ReflectionIntDir).&quot; -GenerationTarget &quot;$(JbSlangLspReflectionTarget)&quot; -MSBuildDirectory &quot;$(MSBuildBinPath)&quot;" />
   </Target>
 </Project>

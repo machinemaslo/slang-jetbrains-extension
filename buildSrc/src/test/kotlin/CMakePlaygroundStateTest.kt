@@ -1,5 +1,6 @@
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.FileTime
 import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.io.path.invariantSeparatorsPathString
 import org.junit.Assert.assertEquals
@@ -14,7 +15,7 @@ class CMakePlaygroundStateTest {
     @get:Rule val directory = TemporaryFolder()
 
     @Test
-    fun changesOnlyTheSandboxCmakeWizardSetting() {
+    fun usesSharedRunsWithoutChangingUnrelatedSandboxSettings() {
         val sandbox = directory.newFolder("sandbox").toPath()
         val advanced = sandbox.resolve("options/advancedSettings.xml")
         Files.createDirectories(advanced.parent)
@@ -24,77 +25,20 @@ class CMakePlaygroundStateTest {
               <entry key="cmake.initial.project.configuration" value="true"/>
             </map></option></component></application>
         """.trimIndent())
-        CMakePlaygroundState.disableWizard(sandbox)
-        assertEquals(mapOf("unrelated" to "true", "cmake.initial.project.configuration" to "false"),
-            elements(advanced, "entry").associate { it.getAttribute("key") to it.getAttribute("value") })
-    }
-
-    @Test
-    fun renamesTheSavedProjectWithoutResettingProfiles() {
-        val idea = directory.newFolder("existing-playground").toPath().resolve(".idea")
-        Files.createDirectories(idea)
-        val oldName = "SlangReflectionPlayground"
-        Files.writeString(idea.resolve(".name"), oldName)
-        Files.writeString(idea.resolve("$oldName.iml"), "existing module settings")
-        val modulePath = "\$PROJECT_DIR\$/.idea/$oldName.iml"
-        val modules = idea.resolve("modules.xml")
-        Files.writeString(modules, """
-            <project><component name="ProjectModuleManager"><modules>
-              <module filepath="$modulePath" fileurl="file://$modulePath"/>
-            </modules></component></project>
-        """.trimIndent())
-        val workspace = idea.resolve("workspace.xml")
-        Files.writeString(workspace, """
-            <project><component name="CMakeSettings"><configurations>
-              <configuration PROFILE_NAME="playground" FROM_PRESET="true" PROFILE_DISPLAY_NAME="Reflection Playground" ENABLED="false"/>
-            </configurations></component></project>
-        """.trimIndent())
-
-        CMakePlaygroundState.migrateProjectName(idea.parent)
-
-        assertEquals("Playground", Files.readString(idea.resolve(".name")).trim())
-        assertEquals("existing module settings", Files.readString(idea.resolve("Playground.iml")))
-        assertFalse(Files.exists(idea.resolve("$oldName.iml")))
-        assertEquals("\$PROJECT_DIR\$/.idea/Playground.iml", elements(modules, "module").single().getAttribute("filepath"))
-        val profile = elements(workspace, "configuration").single()
-        assertEquals("Playground", profile.getAttribute("PROFILE_DISPLAY_NAME"))
-        assertEquals("false", profile.getAttribute("ENABLED"))
-    }
-
-    @Test
-    fun hidesBuildOnlyTargetsWithoutRemovingRunnableOrCustomEntries() {
-        val project = projectWithPresets()
-        val workspace = project.resolve(".idea/workspace.xml")
-        Files.createDirectories(workspace.parent)
-        Files.writeString(workspace, """
-            <project version="4">
-              <component name="RunManager" selected="CMake Application.playground_generator">
-                <configuration name="playground" type="CMakeRunConfiguration" PROJECT_NAME="Playground" TARGET_NAME="playground"/>
-                <configuration name="reflection_preview" type="CMakeRunConfiguration" PROJECT_NAME="Playground" TARGET_NAME="reflection_preview"/>
-                <configuration name="playground_generator" type="CMakeRunConfiguration" PROJECT_NAME="Playground" TARGET_NAME="playground_generator"/>
-                <configuration name="My generator" type="CMakeRunConfiguration" PROJECT_NAME="Playground" TARGET_NAME="playground_generator"/>
-                <list><item itemvalue="CMake Application.playground_generator"/></list>
-              </component>
-            </project>
-        """.trimIndent())
-
-        CMakePlaygroundState.hideBuildOnlyTargets(project)
-
-        assertEquals(listOf("playground", "reflection_preview", "My generator"),
-            elements(workspace, "configuration").map { it.getAttribute("name") })
-        assertEquals(setOf("playground_generator", "playground_bindings", "reflection_preview_bindings"),
-            elements(workspace, "config").map { it.getAttribute("targetName") }.toSet())
-        val runs = elements(workspace, "component").single { it.getAttribute("name") == "RunManager" }
-        assertEquals("CMake Application.playground", runs.getAttribute("selected"))
-        assertTrue(elements(workspace, "item").isEmpty())
-        val saved = Files.readString(workspace)
-        CMakePlaygroundState.hideBuildOnlyTargets(project)
-        assertEquals(saved, Files.readString(workspace))
+        CMakePlaygroundState.configureSandbox(sandbox, useSharedRunConfigurations = true)
+        assertEquals(
+            mapOf(
+                "unrelated" to "true",
+                "cmake.initial.project.configuration" to "false",
+                "run.shouldGenerateConfigs" to "false",
+            ),
+            elements(advanced, "entry").associate { it.getAttribute("key") to it.getAttribute("value") },
+        )
     }
 
     @Test
     fun invalidatesOnlyTheSandboxCmakeModelForMissingEnabledBuildDirectories() {
-        val project = projectWithPresets()
+        val project = directory.newFolder("playground").toPath()
         val shared = project.resolve(".idea/cmake.xml")
         Files.createDirectories(shared.parent)
         Files.writeString(shared, """
@@ -103,10 +47,6 @@ class CMakePlaygroundStateTest {
               <configuration PROFILE_NAME="Playground Release" ENABLED="false" GENERATION_DIR="${'$'}PROJECT_DIR${'$'}/release"/>
             </configurations></component></project>
         """.trimIndent())
-
-        CMakePlaygroundState.hideBuildOnlyTargets(project)
-        val workspace = project.resolve(".idea/workspace.xml")
-        assertTrue(elements(workspace, "config").any { it.getAttribute("targetName") == "playground_generator" })
 
         val system = directory.newFolder("system").toPath()
         val hash = Integer.toHexString(project.invariantSeparatorsPathString.hashCode())
@@ -121,26 +61,17 @@ class CMakePlaygroundStateTest {
         CMakePlaygroundState.invalidateStaleModel(project, system)
         assertTrue(Files.isRegularFile(model))
 
+        Files.setLastModifiedTime(shared, FileTime.fromMillis(Files.getLastModifiedTime(model).toMillis() + 2000))
+        CMakePlaygroundState.invalidateStaleModel(project, system)
+        assertFalse(Files.exists(model))
+        Files.createFile(model)
+        Files.setLastModifiedTime(model, Files.getLastModifiedTime(shared))
+
         Files.delete(cache)
-        val savedWorkspace = Files.readString(workspace)
         CMakePlaygroundState.invalidateStaleModel(project, system)
         assertFalse(Files.exists(model))
         assertTrue(Files.isRegularFile(otherModel))
-        assertEquals(savedWorkspace, Files.readString(workspace))
-    }
-
-    private fun projectWithPresets(): Path {
-        val project = directory.newFolder("playground").toPath()
-        Files.writeString(project.resolve("CMakePresets.json"), """
-            {
-              "version": 2,
-              "configurePresets": [
-                {"name": "playground", "binaryDir": "${'$'}{sourceDir}/cmake-build-playground"},
-                {"name": "playground-release", "binaryDir": "${'$'}{sourceDir}/cmake-build-playground-release"}
-              ]
-            }
-        """.trimIndent())
-        return project
+        assertFalse(Files.exists(project.resolve(".idea/workspace.xml")))
     }
 
     private fun elements(path: Path, tag: String): List<Element> {

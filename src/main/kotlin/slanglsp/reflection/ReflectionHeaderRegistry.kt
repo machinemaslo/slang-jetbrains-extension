@@ -41,6 +41,12 @@ internal class ReflectionHeaderRegistry(private val project: Project) {
     fun isHeaderFolder(root: VirtualFile, folder: VirtualFile): Boolean =
         folder.isValid && folder.isDirectory && isProjectContent(root, folder)
 
+    /** A helper can be visible through an indexed library as well as a project copy. */
+    fun canOfferInstall(root: VirtualFile, source: VirtualFile): Boolean =
+        source.isValid && isProjectContent(root, source) && cached?.let { isHeader(root, it) } != true &&
+            FilenameIndex.getVirtualFilesByName(HEADER_NAME, GlobalSearchScope.allScope(project))
+                .none { it.isValid && !it.isDirectory }
+
     @Throws(IOException::class)
     fun create(root: VirtualFile, folder: VirtualFile): VirtualFile {
         if (!isHeaderFolder(root, folder)) {
@@ -55,24 +61,6 @@ internal class ReflectionHeaderRegistry(private val project: Project) {
 
         cached = file
         return file
-    }
-
-    /** The setup-only version left an empty file. Upgrade it only with explicit consent. */
-    fun canUpgrade(root: VirtualFile, file: VirtualFile): Boolean {
-        if (!isHeader(root, file) || file.length != 0L) {
-            return false
-        }
-        val documents = FileDocumentManager.getInstance()
-        val document = documents.getCachedDocument(file)
-        return document == null || (document.textLength == 0 && !documents.isDocumentUnsaved(document))
-    }
-
-    @Throws(IOException::class)
-    fun upgradeEmpty(root: VirtualFile, file: VirtualFile) {
-        if (!canUpgrade(root, file)) {
-            throw IOException("The reflection header is no longer empty.")
-        }
-        file.setBinaryContent(templateBytes())
     }
 
     fun outdated(root: VirtualFile, file: VirtualFile): Update? {
@@ -93,8 +81,7 @@ internal class ReflectionHeaderRegistry(private val project: Project) {
         }
 
         val text = bytes.decodeToString().removePrefix("\uFEFF")
-        val installed = versionIn(text) ?: legacyVersions[digest(text.replace("\r\n", "\n").encodeToByteArray())]
-            ?: return null
+        val installed = versionIn(text) ?: return null
         val bundled = bundledVersion
         return if (installed < bundled) Update(file, installed, bundled, digest(bytes)) else null
     }
@@ -140,11 +127,6 @@ internal class ReflectionHeaderRegistry(private val project: Project) {
         private val versionMarker = Regex(
             """^[ \t]*#[ \t]*define[ \t]+JB_SLANGLSP_REFLECTION_META_VERSION[ \t]+([0-9]+)[ \t]*\r?$""",
             RegexOption.MULTILINE,
-        )
-        // Only recognize exact unversioned drafts the installer previously shipped. Unknown custom headers stay untouched.
-        private val legacyVersions = mapOf(
-            "6e7504f2bb75d121a27fa4d502bfee857af9eddd37583bd5510d3381a65e4106" to 1,
-            "bbe8ed133eb5bb7b9e144d6e63ce147d0b85292be13dd36f1e8b08e8f5ff22ba" to 2,
         )
         private val bundledVersion by lazy {
             checkNotNull(versionIn(templateBytes().decodeToString())) { "Bundled reflection helper has no version" }

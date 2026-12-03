@@ -2,6 +2,7 @@ package slanglsp.editor.navigation.cpp
 
 import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.ui.popup.JBPopup
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.psi.PsiElement
@@ -12,17 +13,16 @@ import java.awt.event.KeyEvent
 import javax.swing.JButton
 import javax.swing.JLabel
 import slanglsp.SlangBundle
+import slanglsp.reflection.CppTarget
 import slanglsp.reflection.ReflectionMetadataLookup.Result.Unavailable
 import slanglsp.reflection.ReflectionNavigation
 import slanglsp.reflection.ReflectionNavigation.Lookup
+import slanglsp.reflection.ReflectionRelationship
 import slanglsp.reflection.supportsCppReflection
 
 /** Adds C++ View beside the native Show Usages title. */
 internal object CppViewButton {
-    private sealed interface Link {
-        data object Switch : Link
-        data class Setup(val reason: Unavailable) : Link
-    }
+    enum class Link { NAVIGATE, ADD_HEADER }
 
     fun prepare(editor: Editor, target: PsiElement): ((JBPopup) -> Unit)? {
         if (!supportsCppReflection() || !editor.contentComponent.isShowing) {
@@ -32,106 +32,106 @@ internal object CppViewButton {
         val file = target.containingFile ?: return null
         val project = file.project
         val offset = target.textOffset
-        val declaration = CppUsageSearch.captureDeclaration(file, editor, offset) ?: return null
+        val declaration = CppUsageSearch.captureSource(file, editor, offset) ?: return null
+        val name = target.text
         val navigation = project.service<ReflectionNavigation>()
         val stamp = editor.document.modificationStamp
+        val source = file.virtualFile ?: return null
+
+        fun current(): Boolean =
+            !editor.isDisposed && file.isValid && editor.document.modificationStamp == stamp && declaration.isCurrent()
+
+        fun lookupLink(indicator: ProgressIndicator): Link? {
+            val result = navigation.findCpp(declaration, indicator)
+            val results = if (result is Lookup.ChooseBuild) {
+                result.choices.asSequence().map { choice -> navigation.findCpp(declaration, indicator, choice) }
+            } else {
+                sequenceOf(result)
+            }
+            return chooseLink(results) { ReflectionHeaderSetup.canOfferInstall(project, source) }
+        }
 
         return attach@{ stock ->
-            if (!file.isValid) {
+            if (!current()) {
                 return@attach
             }
 
-            val title = title(stock, declaration.name) ?: return@attach
-            computeForUsagePopup(project, stock, { indicator ->
-                val result = navigation.findCpp(declaration, indicator)
-                val mapped = when (result) {
-                    is Lookup.Mapped -> result.targets.isNotEmpty()
-                    is Lookup.ChooseBuild -> result.choices.any { choice ->
-                        navigation.findCpp(declaration, indicator, choice) is Lookup.Mapped
-                    }
-                    is Lookup.Rejected -> false
-                }
-                when {
-                    mapped -> Link.Switch
-                    ReflectionHeaderSetup.isHeaderMissing(project) ->
-                        Link.Setup((result as? Lookup.Rejected)?.reason ?: Unavailable.MISSING_PACK)
-                    else -> null
-                }
-            }) ready@{ link ->
-                if (editor.isDisposed || editor.document.modificationStamp != stamp || !declaration.isCurrent()) {
+            val title = title(stock, name) ?: return@attach
+            computeForUsagePopup(project, stock, ::lookupLink) ready@{ link ->
+                if (link == null || !current()) {
                     return@ready
                 }
-                when (link) {
-                    Link.Switch -> installSwitch(stock, title, editor, file, offset, stamp)
-                    is Link.Setup -> show(stock, title) { button ->
-                        button.setCppViewSearching(true)
-                        ReflectionHeaderSetup.open(project, link.reason.message()) { button.setCppViewSearching(false) }
+                show(stock, title) activate@{ button ->
+                    if (editor.isDisposed || !editor.contentComponent.isShowing || !stock.isVisible) {
+                        return@activate
                     }
-                    null -> Unit
+                    if (!current()) {
+                        notify(project, Unavailable.STALE.message())
+                        return@activate
+                    }
+                    button.setCppViewSearching(true)
+                    if (link == Link.NAVIGATE) {
+                        openUsages(stock, editor, file, offset, button)
+                        return@activate
+                    }
+
+                    computeForUsagePopup(project, stock, ::lookupLink) rechecked@{ fresh ->
+                        if (!current() || fresh == null) {
+                            button.setCppViewSearching(false)
+                            return@rechecked
+                        }
+                        when (fresh) {
+                            Link.NAVIGATE -> openUsages(stock, editor, file, offset, button)
+                            Link.ADD_HEADER -> {
+                                button.setCppViewSearching(false)
+                                ReflectionHeaderSetup.offerInstall(project)
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    private fun installSwitch(
+    internal fun chooseLink(results: Sequence<Lookup<CppTarget>>, canAddHeader: () -> Boolean): Link? {
+        var allMissing = true
+        var hasBuild = false
+        for (result in results) {
+            if (result is Lookup.Mapped && result.targets.any { it.relationship == ReflectionRelationship.DECLARATION }) {
+                return Link.NAVIGATE
+            }
+            hasBuild = true
+            allMissing = allMissing && result == Lookup.Rejected(Unavailable.MISSING_PACK)
+        }
+        return if (hasBuild && allMissing && canAddHeader()) Link.ADD_HEADER else null
+    }
+
+    private fun openUsages(
         stock: JBPopup,
-        title: JLabel,
         editor: Editor,
         file: PsiFile,
         offset: Int,
-        stamp: Long,
+        button: JButton,
     ) {
-        val project = file.project
-        show(stock, title) { button ->
-            if (editor.isDisposed || editor.document.modificationStamp != stamp) {
-                notify(project, Unavailable.STALE.message())
-                return@show
-            }
-
-            val position = stock.locationOnScreen
-            button.setCppViewSearching(true)
-            ReflectionHeaderSetup.checkVersion(project) { replaced ->
-                if (replaced || editor.isDisposed || !editor.contentComponent.isShowing || !stock.isVisible) {
-                    button.setCppViewSearching(false)
-                    return@checkVersion
-                }
-                if (editor.document.modificationStamp != stamp) {
-                    button.setCppViewSearching(false)
-                    notify(project, Unavailable.STALE.message())
-                    return@checkVersion
-                }
-
-                var openingSetup = false
-                var handingOff = false
-                val started = CppUsageSearch.start(
-                    file, editor, offset,
-                    unavailable = { reason ->
-                        if (stock.isVisible && (reason == Unavailable.MISSING_PACK || reason == Unavailable.NO_ACTIVE_BUILD)) {
-                            openingSetup = true
-                            ReflectionHeaderSetup.open(project, reason.message()) {
-                                button.setCppViewSearching(false)
-                            }
-                        } else {
-                            notify(project, reason.message())
-                        }
-                    },
-                    showUsages = { location, mapping, current ->
-                        handingOff = true
-                        CppQuickUsages.show(editor, stock, position, location, mapping, current) {
-                            handingOff = false
-                            button.setCppViewSearching(false)
-                        }
-                    },
-                    finished = {
-                        if (!openingSetup && !handingOff) {
-                            button.setCppViewSearching(false)
-                        }
-                    },
-                )
-                if (!started) {
+        val position = stock.locationOnScreen
+        var handingOff = false
+        val started = CppUsageSearch.start(
+            file, editor, offset,
+            showUsages = { location, mapping, current ->
+                handingOff = true
+                CppQuickUsages.show(editor, stock, position, location, mapping, current) {
+                    handingOff = false
                     button.setCppViewSearching(false)
                 }
-            }
+            },
+            finished = {
+                if (!handingOff) {
+                    button.setCppViewSearching(false)
+                }
+            },
+        )
+        if (!started) {
+            button.setCppViewSearching(false)
         }
     }
 

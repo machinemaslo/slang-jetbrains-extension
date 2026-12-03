@@ -16,8 +16,23 @@ import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import slanglsp.SlangBundle
+import slanglsp.reflection.ReflectionMetadataLookup.Result.Unavailable
+import slanglsp.reflection.ReflectionNavigation.Lookup
 
 internal class CppViewButtonTest {
+    @Test
+    fun offersHeaderOnlyWhenEveryCandidateBuildIsMissingMetadataAndNoHelperIsFound() {
+        val missing = Lookup.Rejected(Unavailable.MISSING_PACK)
+        assertEquals(CppViewButton.Link.ADD_HEADER, CppViewButton.chooseLink(sequenceOf(missing)) { true })
+        assertNull(CppViewButton.chooseLink(sequenceOf(missing)) { false })
+        assertNull(CppViewButton.chooseLink(emptySequence()) { error("Unexpected header lookup") })
+
+        for (reason in Unavailable.entries - Unavailable.MISSING_PACK) {
+            val results = sequenceOf(missing, Lookup.Rejected(reason))
+            assertNull(CppViewButton.chooseLink(results) { error("Unexpected header lookup for $reason") })
+        }
+    }
+
     @Test
     fun matchesTheSlangHeaderRatherThanTheCppHeaderDuringTheReturnHandoff() = runInEdtAndWait {
         val type = SlangBundle.message("symbol.description")

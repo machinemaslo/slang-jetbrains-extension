@@ -6,7 +6,7 @@
 #include <string>
 #include <string_view>
 
-// Independent encoder for the fixture's one shader, one binding and one destination.
+// Independent encoder for the fixture's range links.
 static void number(std::ostream& out, std::uint64_t value, unsigned width) {
     for (unsigned i = 0; i < width; ++i) {
         out.put(static_cast<char>(value & 0xff));
@@ -39,6 +39,23 @@ static std::size_t fixture_offset(const char* path, std::string_view name) {
     return offset;
 }
 
+static void range(std::ostream& out, std::size_t offset, std::size_t length) {
+    number(out, offset, 8);
+    number(out, offset + length, 8);
+}
+
+static void destination(std::ostream& out, std::size_t offset, std::size_t length, int relationship) {
+    number(out, 2, 4); // Output file ID
+    range(out, offset, length);
+    number(out, relationship, 1);
+}
+
+static void snapshot(std::ostream& out, int root, const char* path, const char* hash) {
+    number(out, root, 1);
+    text(out, path);
+    digest(out, hash);
+}
+
 int main(int argc, char** argv) {
     if (argc != 14) {
         return 2;
@@ -52,23 +69,33 @@ int main(int argc, char** argv) {
     text(preamble, argv[2]); // Configuration
     text(preamble, "");
 
-    std::ostringstream record;
-    text(record, argv[4]);   // Source path
-    digest(record, argv[5]); // Source hash
-    number(record, 1, 4);
-    number(record, 0, 1);   // Project root
-    text(record, argv[12]);  // Additional generator input
-    digest(record, argv[13]);
-    number(record, 1, 4);
-    number(record, fixture_offset(argv[6], argv[7]), 8);
-    text(record, argv[7]);   // Slang declaration
-    number(record, 1, 4);
-    number(record, 1, 1);   // Build root
-    text(record, argv[8]);   // Destination path
-    digest(record, argv[9]); // Destination hash
-    number(record, fixture_offset(argv[10], argv[11]), 8);
+    std::ostringstream files;
+    number(files, 3, 4);
+    snapshot(files, 0, argv[4], argv[5]);
+    snapshot(files, 0, argv[12], argv[13]);
+    snapshot(files, 1, argv[8], argv[9]);
+    const auto table = files.str();
+    number(preamble, table.size(), 4);
+    preamble << table;
+    number(preamble, 1, 4);
+    number(preamble, 1, 4); // Input file ID
 
-    text(record, argv[11]); // C++ declaration
+    std::ostringstream record;
+    number(record, 0, 4); // Slang file ID
+    number(record, 3, 4);
+    range(record, fixture_offset(argv[6], argv[7]), std::string_view(argv[7]).size());
+    number(record, 1, 4);
+    destination(record, fixture_offset(argv[10], argv[11]), std::string_view(argv[11]).size(), 0);
+
+    constexpr std::string_view descriptor = "{\r\n    16, 4\r\n}";
+    const auto generated = fixture_offset(argv[10], descriptor);
+    range(record, fixture_offset(argv[6], "roughness;"), std::string_view("roughness").size());
+    number(record, 2, 4);
+    destination(record, fixture_offset(argv[10], "roughness;"), std::string_view("roughness").size(), 0);
+    destination(record, generated, descriptor.size(), 1);
+    range(record, fixture_offset(argv[6], " material;") + 1, std::string_view("material").size());
+    number(record, 1, 4);
+    destination(record, generated, descriptor.size(), 1);
 
     const auto prefix = preamble.str();
     const auto body = record.str();

@@ -1,107 +1,32 @@
 import java.nio.file.Files
+import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import kotlin.io.path.invariantSeparatorsPathString
 
 internal object CMakePlaygroundState {
-    fun migrateProjectName(project: Path) {
-        val idea = project.resolve(".idea")
-        val name = idea.resolve(".name")
-        if (Files.notExists(name) || Files.isRegularFile(name) && Files.readString(name).trim() == OLD_PROJECT) {
-            Files.createDirectories(idea)
-            Files.writeString(name, "Playground\n")
+    fun buildDirectories(project: Path): Set<Path> {
+        val root = project.toAbsolutePath().normalize()
+        val shared = root.resolve(".idea/cmake.xml")
+        if (!Files.isDirectory(root, NOFOLLOW_LINKS) || !Files.isDirectory(shared.parent, NOFOLLOW_LINKS) ||
+            !Files.isRegularFile(shared, NOFOLLOW_LINKS)) {
+            return emptySet()
         }
 
-        val modules = idea.resolve("modules.xml")
-        val oldModule = idea.resolve("$OLD_PROJECT.iml")
-        val newModule = idea.resolve("Playground.iml")
-        if (Files.isRegularFile(oldModule) && Files.notExists(newModule) &&
-            Files.isRegularFile(modules) && OLD_PROJECT in Files.readString(modules)) {
-            updateXml(modules, "project") { root ->
-                val path = "\$PROJECT_DIR\$/.idea/$OLD_PROJECT.iml"
-                val module = root.child("component", "name", "ProjectModuleManager")?.child("modules")
-                    ?.child("module", "filepath", path)
-                if (module == null || module.getAttribute("fileurl") != "file://$path") {
-                    false
-                } else {
-                    Files.move(oldModule, newModule)
-                    module.setAttribute("filepath", "\$PROJECT_DIR\$/.idea/Playground.iml")
-                    module.setAttribute("fileurl", "file://\$PROJECT_DIR\$/.idea/Playground.iml")
-                    true
+        val profiles = readXml(shared).documentElement?.child("component", "name", "CMakeSharedSettings")
+            ?.child("configurations")?.elements("configuration").orEmpty()
+        return profiles.filter { it.getAttribute("ENABLED") == "true" }
+            .mapNotNull { profile ->
+                val value = profile.getAttribute("GENERATION_DIR").removePrefix("\$PROJECT_DIR\$/")
+                if (value.isBlank() || '$' in value) {
+                    return@mapNotNull null
                 }
-            }
-        }
-
-        val workspace = idea.resolve("workspace.xml")
-        if (Files.isRegularFile(workspace) && "Reflection Playground" in Files.readString(workspace)) {
-            updateXml(workspace, "project") { root ->
-                val configs = root.child("component", "name", "CMakeSettings")?.child("configurations")
-                var changed = false
-                for ((preset, label) in listOf("playground" to "Playground", "playground-release" to "Playground Release")) {
-                    val profile = configs?.child("configuration", "PROFILE_NAME", preset) ?: continue
-                    if (profile.getAttribute("FROM_PRESET") == "true" && profile.getAttribute("PROFILE_DISPLAY_NAME") == "Reflection $label") {
-                        profile.setAttribute("PROFILE_DISPLAY_NAME", label)
-                        changed = true
-                    }
+                try {
+                    root.resolve(value).normalize().takeIf { it != root && it.startsWith(root) }
+                } catch (_: InvalidPathException) {
+                    null
                 }
-                changed
-            }
-        }
-    }
-
-    fun hideBuildOnlyTargets(project: Path) {
-        val workspace = project.resolve(".idea/workspace.xml")
-        if (!Files.isRegularFile(project.resolve("CMakePresets.json"))) {
-            return
-        }
-        updateXml(workspace, "project") { root ->
-            // CLion remembers generated configurations even after they are removed from the menu.
-            // Seed that history for the helpers so a CMake reload does not recreate them.
-            val generated = root.ensure("component", "name", "CMakeRunConfigurationManager").ensure("generated")
-            var changed = false
-            for (target in buildOnlyTargets) {
-                if (generated.elements("config").none {
-                        it.getAttribute("projectName") == "Playground" && it.getAttribute("targetName") == target
-                    }) {
-                    generated.appendChild(generated.ownerDocument.createElement("config").apply {
-                        setAttribute("projectName", "Playground")
-                        setAttribute("targetName", target)
-                    })
-                    changed = true
-                }
-            }
-            if (!root.hasAttribute("version")) {
-                root.setAttribute("version", "4")
-                changed = true
-            }
-            val runs = root.child("component", "name", "RunManager") ?: return@updateXml changed
-            val removedNames = runs.elements("configuration").filter {
-                val target = it.getAttribute("TARGET_NAME")
-                it.getAttribute("type") == "CMakeRunConfiguration" &&
-                    it.getAttribute("PROJECT_NAME") in setOf("Playground", OLD_PROJECT) &&
-                    it.getAttribute("name") == target &&
-                    (target in buildOnlyTargets || target == "reflection_playground_bindings")
-            }.map {
-                runs.removeChild(it)
-                "CMake Application.${it.getAttribute("name")}"
             }.toSet()
-            if (removedNames.isEmpty()) {
-                return@updateXml changed
-            }
-            runs.child("list")?.let { list ->
-                list.elements("item").filter { it.getAttribute("itemvalue") in removedNames }.forEach(list::removeChild)
-            }
-            if (runs.getAttribute("selected") in removedNames) {
-                if (runs.elements("configuration").any {
-                        it.getAttribute("name") == "playground" && it.getAttribute("type") == "CMakeRunConfiguration"
-                    }) {
-                    runs.setAttribute("selected", "CMake Application.playground")
-                } else {
-                    runs.removeAttribute("selected")
-                }
-            }
-            true
-        }
     }
 
     fun invalidateStaleModel(project: Path, sandboxSystem: Path) {
@@ -115,32 +40,26 @@ internal object CMakePlaygroundState {
             return
         }
 
-        // CLion can reuse this model after a build directory is cleaned, skipping CMake generation.
-        val projectPrefix = "\$PROJECT_DIR\$/"
-        val profiles = readXml(shared).documentElement.child("component", "name", "CMakeSharedSettings")
-            ?.child("configurations")?.elements("configuration").orEmpty()
-        val missingCache = profiles.filter { it.getAttribute("ENABLED") == "true" }
-            .map { it.getAttribute("GENERATION_DIR") }
-            .filter { it.startsWith(projectPrefix) }
-            .any { !Files.isRegularFile(projectPath.resolve(it.removePrefix(projectPrefix)).resolve("CMakeCache.txt")) }
-        if (missingCache) {
+        // CLion can reuse a model after a build directory is cleaned or shared profiles change.
+        val missingCache = buildDirectories(projectPath).any { !Files.isRegularFile(it.resolve("CMakeCache.txt")) }
+        val profilesChanged = Files.getLastModifiedTime(shared) > Files.getLastModifiedTime(model)
+        if (missingCache || profilesChanged) {
             Files.deleteIfExists(model)
         }
     }
 
-    fun disableWizard(sandboxConfig: Path) {
+    fun configureSandbox(sandboxConfig: Path, useSharedRunConfigurations: Boolean) {
         updateXml(sandboxConfig.resolve("options/advancedSettings.xml"), "application") { root ->
             val settings = root.ensure("component", "name", "AdvancedSettings").ensure("option", "name", "settings").ensure("map")
-            val wizard = settings.ensure("entry", "key", "cmake.initial.project.configuration")
-            if (wizard.getAttribute("value") == "false") {
-                false
-            } else {
-                wizard.setAttribute("value", "false")
-                true
+            val disabled = mutableListOf("cmake.initial.project.configuration")
+            if (useSharedRunConfigurations) {
+                disabled.add("run.shouldGenerateConfigs")
             }
+            val changes = disabled.filter { settings.child("entry", "key", it)?.getAttribute("value") != "false" }
+            for (key in changes) {
+                settings.ensure("entry", "key", key).setAttribute("value", "false")
+            }
+            changes.isNotEmpty()
         }
     }
-
-    private const val OLD_PROJECT = "SlangReflectionPlayground"
-    private val buildOnlyTargets = setOf("playground_generator", "playground_bindings", "reflection_preview_bindings")
 }

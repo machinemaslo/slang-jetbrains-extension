@@ -94,6 +94,29 @@ internal class ReflectionMetadataContractTest {
     }
 
     @Test
+    fun navigatesANonStructDeclarationAndAMultilineValueWithTwoOrigins(@TempDir temporary: Path) = withWorkspace(temporary) {
+        configure()
+        build("Debug")
+        val source = document(shader)
+        val fieldOffset = source.text.indexOf("roughness;")
+        val field = read("Debug", source = source, offset = fieldOffset + 2) as Result.Mapped
+        val member = field.matches.single { it.relationship == ReflectionRelationship.DECLARATION }
+        val value = field.matches.single { it.relationship == ReflectionRelationship.DERIVED_VALUE }
+        assertEquals("roughness", member.text)
+        assertEquals("", value.text)
+        val output = document(output("Debug"))
+        assertEquals("{\n    16, 4\n}", output.text.substring(value.location.offset, value.location.endOffset))
+
+        val origins = reverse("Debug", value.location.copy(offset = output.text.indexOf("16, 4")))
+        assertEquals(listOf("roughness", "material"), origins.map { it.name })
+        assertEquals(fieldOffset, origins.first().offset)
+        assertEquals(source.text.indexOf(" material;") + 1, origins.last().offset)
+        assertTrue(origins.all { it.relationship == ReflectionRelationship.DERIVED_VALUE })
+        assertTrue(reverse("Debug", value.location.copy(offset = value.location.endOffset)).isEmpty())
+        assertEquals(Unavailable.NOT_MAPPED, read("Debug", source = source, offset = source.text.lastIndexOf("roughness")))
+    }
+
+    @Test
     fun bothDirectionsRevalidateTheResolvedBuildAndPackBeforeHandoff(@TempDir temporary: Path) = withWorkspace(temporary) {
         configure()
         build("Debug")
@@ -111,9 +134,9 @@ internal class ReflectionMetadataContractTest {
         val indicator = EmptyProgressIndicator()
         val name = "PlaygroundMaterial"
         val source = document(shader)
-        val declaration = ReflectionMetadataLookup.Declaration(shader, source.text.indexOf(name), name, source)
+        val declaration = ReflectionMetadataLookup.SourcePosition(shader, source.text.indexOf(name), source)
         val debug = navigation.findCpp(declaration, indicator) as Lookup.Mapped
-        assertEquals("DebugPayload", debug.targets.single().type)
+        assertEquals("DebugPayload", debug.targets.single().text)
         val cpp = debug.targets.single().location
         val backFromDebug = navigation.findSlang(cpp, indicator) as Lookup.Mapped
         assertEquals(name, backFromDebug.targets.single().name)
@@ -128,7 +151,7 @@ internal class ReflectionMetadataContractTest {
         assertEquals(Lookup.Rejected(Unavailable.NOT_MAPPED), navigation.findSlang(cpp, indicator))
 
         val release = navigation.findCpp(declaration, indicator) as Lookup.Mapped
-        assertEquals("ReleasePayload", release.targets.single().type)
+        assertEquals("ReleasePayload", release.targets.single().text)
         val backFromRelease = navigation.findSlang(release.targets.single().location, indicator) as Lookup.Mapped
         assertEquals(name, backFromRelease.targets.single().name)
         Files.delete(packPath("Release"))
@@ -150,6 +173,9 @@ internal class ReflectionMetadataContractTest {
                 InvalidMetadata.DUPLICATE_BINDING -> duplicateBinding("Debug")
                 InvalidMetadata.WRONG_VARIANT -> replaceVariant("Debug", "Other")
                 InvalidMetadata.CORRUPT_INDEX -> corruptIndex("Debug")
+                InvalidMetadata.UNKNOWN_OUTPUT_ID -> corruptFirstDestination("Debug") { it.putInt(Int.MAX_VALUE) }
+                InvalidMetadata.UNKNOWN_RELATIONSHIP -> corruptFirstDestination("Debug") { it.put(it.position() + 20, 2) }
+                InvalidMetadata.RANGE_OUTSIDE_FILE -> corruptFirstDestination("Debug") { it.putLong(it.position() + 12, Long.MAX_VALUE) }
                 InvalidMetadata.ESCAPED_OUTPUT -> escapeOutput("Debug")
             }
 
@@ -174,7 +200,7 @@ internal class ReflectionMetadataContractTest {
         build("Debug")
         val alternate = addDestination("Debug")
         val result = read("Debug") as Result.Mapped
-        assertEquals(listOf("DebugPayload", "AlternatePayload"), result.matches.map { it.type })
+        assertEquals(listOf("DebugPayload", "AlternatePayload"), result.matches.map { it.text })
         assertSame(result, read("Debug"))
 
         Files.writeString(alternate, "// stale\n")
@@ -268,6 +294,9 @@ internal class ReflectionMetadataContractTest {
         DUPLICATE_BINDING(Unavailable.CONFLICTING),
         WRONG_VARIANT(Unavailable.CONFLICTING),
         CORRUPT_INDEX(Unavailable.CONFLICTING),
+        UNKNOWN_OUTPUT_ID(Unavailable.CONFLICTING),
+        UNKNOWN_RELATIONSHIP(Unavailable.CONFLICTING),
+        RANGE_OUTSIDE_FILE(Unavailable.CONFLICTING),
         ESCAPED_OUTPUT(Unavailable.CONFLICTING),
     }
 
@@ -320,7 +349,7 @@ internal class ReflectionMetadataContractTest {
             val active = configuration("Debug")
             val missing = configuration("Release")
             val name = "PlaygroundMaterial"
-            val request = ReflectionMetadataLookup.Declaration(shader, editorText(shader).indexOf(name), name)
+            val request = ReflectionMetadataLookup.SourcePosition(shader, editorText(shader).indexOf(name))
             val warm = ReflectionMetadataLookup(project)
             val indicator = EmptyProgressIndicator()
             ProgressManager.getInstance().runProcess({
@@ -352,14 +381,14 @@ internal class ReflectionMetadataContractTest {
             source: Document? = null,
             name: String = "PlaygroundMaterial",
             offset: Int = editorText(shader).indexOf(name),
-        ): Result<CppDeclaration> {
-            val request = ReflectionMetadataLookup.Declaration(shader, offset, name, source)
-            return ProgressManager.getInstance().runProcess<Result<CppDeclaration>>({
+        ): Result<CppTarget> {
+            val request = ReflectionMetadataLookup.SourcePosition(shader, offset, source)
+            return ProgressManager.getInstance().runProcess<Result<CppTarget>>({
                 project.service<ReflectionMetadataLookup>().find(root, config, request, indicator)
             }, indicator)
         }
 
-        fun reverse(variant: String, location: CppLocation): List<ReflectionMetadataLookup.SlangTarget> {
+        fun reverse(variant: String, location: ReflectionLocation): List<ReflectionMetadataLookup.SlangTarget> {
             val active = configuration(variant)
             val indicator = EmptyProgressIndicator()
             return ProgressManager.getInstance().runProcess<List<ReflectionMetadataLookup.SlangTarget>>({
@@ -370,11 +399,11 @@ internal class ReflectionMetadataContractTest {
             }, indicator)
         }
 
-        fun assertBinding(variant: String, result: Result<CppDeclaration>) {
+        fun assertBinding(variant: String, result: Result<CppTarget>) {
             val name = "${variant}Payload"
             assertTrue(result is Result.Mapped, "Expected $name from the pack, got $result")
             val matches = (result as Result.Mapped).matches
-            assertEquals(listOf(name), matches.map { it.type }, "$variant should use its v1 pack, not the legacy decoy")
+            assertEquals(listOf(name), matches.map { it.text }, "$variant should use its v1 pack, not the legacy decoy")
             val match = matches.single()
             assertEquals(output(variant), match.location.file.toNioPath())
             assertEquals(editorText(output(variant)).indexOf(name), match.location.offset, "IDE offsets are not byte offsets")
@@ -418,9 +447,9 @@ internal class ReflectionMetadataContractTest {
             val pack = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
             val lengthField = pack.seekBindingCount()
             val countField = pack.position()
-            assertEquals(1, pack.int, "The fixture has one binding to duplicate")
-            val binding = bytes.copyOfRange(pack.position(), bytes.size)
-            pack.putInt(countField, 2)
+            assertEquals(3, pack.int)
+            val binding = bytes.copyOfRange(pack.position(), pack.position() + 16 + 4 + 21)
+            pack.putInt(countField, 4)
             pack.putLong(lengthField, pack.getLong(lengthField) + binding.size)
             Files.write(path, bytes + binding)
         }
@@ -434,37 +463,40 @@ internal class ReflectionMetadataContractTest {
             val bytes = Files.readAllBytes(path)
             val pack = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
             val lengthField = pack.seekBindingCount()
-            assertEquals(1, pack.int)
-            pack.position(pack.position() + 8)
-            pack.skipText()
+            assertEquals(3, pack.int)
+            pack.position(pack.position() + 16)
             val countField = pack.position()
             assertEquals(1, pack.int)
 
-            val destination = ByteBuffer.allocate(1 + 4 + relative.length + 32 + 8 + 4 + name.length)
+            val insert = pack.position() + 21
+            val snapshot = ByteBuffer.allocate(1 + 4 + relative.length + 32)
                 .order(ByteOrder.LITTLE_ENDIAN)
                 .put(1).putInt(relative.length).put(relative.encodeToByteArray())
                 .put(MessageDigest.getInstance("SHA-256").digest(contents))
-                .putLong("struct ".length.toLong()).putInt(name.length).put(name.encodeToByteArray()).array()
+                .array()
+            val destination = ByteBuffer.allocate(21).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(3).putLong(7).putLong(7L + name.length).put(0).array()
             pack.putInt(countField, 2)
             pack.putLong(lengthField, pack.getLong(lengthField) + destination.size)
-            Files.write(path, bytes + destination)
+            pack.putLong(lengthField - 8, pack.getLong(lengthField - 8) + snapshot.size)
+            pack.seekFileTable()
+            val tableLengthField = pack.position()
+            val tableEnd = tableLengthField + 4 + pack.int
+            assertEquals(3, pack.getInt(pack.position()))
+            pack.putInt(pack.position(), 4)
+            pack.putInt(tableLengthField, pack.getInt(tableLengthField) + snapshot.size)
+            Files.write(path, bytes.copyOfRange(0, tableEnd) + snapshot + bytes.copyOfRange(tableEnd, insert) +
+                destination + bytes.copyOfRange(insert, bytes.size))
             return output
         }
 
         private fun ByteBuffer.seekBindingCount(): Int {
             val pack = this
             assertEquals(1, pack.getInt(12), "The fixture has one index entry")
-            pack.position(16)
-            repeat(4) { pack.skipText() }
+            pack.seekIndex()
             val offset = pack.getLong(pack.position() + 32).toInt()
             val lengthField = pack.position() + 40
-            pack.position(offset)
-            pack.skipText()
-            pack.position(pack.position() + 32)
-            assertEquals(1, pack.int, "The fixture has one additional input")
-            assertEquals(0, pack.get().toInt(), "The fixture input is relative to the project")
-            pack.skipText()
-            pack.position(pack.position() + 32)
+            pack.position(offset + 4)
             return lengthField
         }
 
@@ -486,10 +518,32 @@ internal class ReflectionMetadataContractTest {
             val path = packPath(variant)
             val bytes = Files.readAllBytes(path)
             val pack = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-            pack.position(16)
-            repeat(4) { pack.skipText() }
+            pack.seekIndex()
             pack.putLong(pack.position() + 40, Long.MAX_VALUE)
             Files.write(path, bytes)
+        }
+
+        fun corruptFirstDestination(variant: String, edit: (ByteBuffer) -> Unit) {
+            val path = packPath(variant)
+            val bytes = Files.readAllBytes(path)
+            val pack = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            pack.seekBindingCount()
+            pack.position(pack.position() + 4 + 16 + 4)
+            edit(pack)
+            Files.write(path, bytes)
+        }
+
+        private fun ByteBuffer.seekFileTable() {
+            position(16)
+            repeat(4) { skipText() }
+        }
+
+        private fun ByteBuffer.seekIndex() {
+            seekFileTable()
+            val tableSize = int
+            position(position() + tableSize)
+            val inputs = int
+            position(position() + inputs * 4)
         }
 
         private fun ByteBuffer.skipText() {

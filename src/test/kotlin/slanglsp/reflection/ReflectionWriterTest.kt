@@ -19,6 +19,7 @@ import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
+import slanglsp.TestDependencies
 
 @EnabledOnOs(OS.LINUX) // Runs a native generator and creates a filesystem symlink.
 internal class ReflectionWriterTest {
@@ -32,9 +33,12 @@ internal class ReflectionWriterTest {
         val generator = root.resolve("generator.cpp")
         copyResource("/reflection-writer/generator.cpp", generator)
         val executable = root.resolve("generator")
+        val sdk = Path.of(TestDependencies.slangd()).parent.parent.parent
+        val libraries = sdk.resolve("lib")
         command(
             root.resolve("compile.log"), "c++", "-std=$standard", "-Wall", "-Wextra", "-Werror", "-pedantic",
-            generator.toString(), "-o", executable.toString(),
+            "-isystem", sdk.resolve("include").toString(), generator.toString(),
+            "-L", libraries.toString(), "-Wl,-rpath,$libraries", "-lslang-compiler", "-o", executable.toString(),
         )
         command(root.resolve("run.log"), executable.toString(), workspace.toString(), build.toString())
 
@@ -43,36 +47,35 @@ internal class ReflectionWriterTest {
         val paths = Files.list(debug.parent).use { files -> files.toList().toSet() }
         assertEquals(setOf(debug, release), paths, "Exactly one file per variant and no temporary files")
         val pack = Index(debug, "Debug")
-        assertEquals(2, pack.count)
+        assertEquals(1, pack.count)
         assertEquals(0, Index(release, "Release").count)
         assertNull(pack.record("retired.slang"), "Full replacement must remove omitted shaders")
 
-        val unusedPath = "café no output.slang"
-        val noOutput = checkNotNull(pack.record(unusedPath))
-        assertEquals(unusedPath, noOutput.text())
-        assertArrayEquals(sha256(Files.readAllBytes(workspace.resolve(unusedPath))), noOutput.bytes(32))
-        assertEquals(0, noOutput.int, "No additional inputs")
-        assertEquals(0, noOutput.int, "No bindings")
-        assertEquals(0, noOutput.remaining())
-
-        val material = checkNotNull(pack.record("material.slang"))
-        assertEquals("material.slang", material.text())
-        val sourceBytes = Files.readAllBytes(workspace.resolve("material.slang"))
-        assertArrayEquals(sha256(sourceBytes), material.bytes(32))
-        assertEquals(1, material.int, "One additional input")
-        assertEquals(0, material.get().toInt(), "Project root")
-        assertEquals("build receipt.bin", material.text())
-        assertArrayEquals(sha256(ByteArray(130)), material.bytes(32))
+        val sourcePath = "café material.slang"
+        val material = checkNotNull(pack.record(sourcePath))
+        val source = pack.files[material.int]
+        assertEquals(sourcePath, source.path)
+        val sourceBytes = Files.readAllBytes(workspace.resolve(sourcePath))
+        assertArrayEquals(sha256(sourceBytes), source.hash)
+        val input = pack.inputs.single { it.path == "build receipt.bin" }
+        assertEquals(0, input.root)
+        assertEquals("build receipt.bin", input.path)
+        assertArrayEquals(sha256(ByteArray(130)), input.hash)
 
         assertEquals(1, material.int, "One binding")
-        assertIdentifier(sourceBytes, material, "Paint")
+        assertRange(sourceBytes, material, "Paint")
         assertEquals(2, material.int, "Two destinations")
         val cppBytes = Files.readAllBytes(build.resolve("bindings.hpp"))
+        val outputId = pack.files.indexOfFirst { it.path == "bindings.hpp" }
+        val output = pack.files[outputId]
+        assertEquals(1, output.root)
+        assertArrayEquals(sha256(cppBytes), output.hash)
+        assertEquals(3, pack.files.size, "The two destinations share one file table entry")
+        assertTrue(source in pack.inputs, "A declaration file and compiler input share one file table entry")
         for (name in listOf("HostPaint", "HostPaintView")) {
-            assertEquals(1, material.get().toInt(), "Build root")
-            assertEquals("bindings.hpp", material.text())
-            assertArrayEquals(sha256(cppBytes), material.bytes(32))
-            assertIdentifier(cppBytes, material, name)
+            assertEquals(outputId, material.int)
+            assertRange(cppBytes, material, name)
+            assertEquals(0, material.get().toInt(), "Declaration relationship")
         }
         assertEquals(0, material.remaining())
         assertTrue("\r\n" in cppBytes.decodeToString(), "The writer must not normalize the generated file")
@@ -81,27 +84,103 @@ internal class ReflectionWriterTest {
             val indicator = EmptyProgressIndicator()
             val identity = ReflectionBuildIdentity("cmake", "render target", "Debug", "")
             val index = ReflectionPack.index(channel, identity, indicator)
-            assertNull(index.find("retired.slang"))
-            val unused = ReflectionPack.shader(channel, checkNotNull(index.find(unusedPath)), unusedPath, indicator)
-            assertTrue(unused.bindings.isEmpty())
-            val path = "material.slang"
-            val mapped = ReflectionPack.shader(channel, checkNotNull(index.find(path)), path, indicator)
-            assertEquals(listOf("HostPaint", "HostPaintView"), mapped.bindings.single().destinations.map { it.declaration.name })
+            assertNull(index.shader(channel, "retired.slang", indicator))
+            val mapped = checkNotNull(index.shader(channel, sourcePath, indicator))
+            assertEquals(listOf("HostPaint", "HostPaintView"), mapped.bindings.single().destinations.map { cppBytes.text(it.range) })
+        }
+
+        val projectIdentity = ReflectionBuildIdentity("msbuild", "host/Renderer.vcxproj", "Checked", "x64")
+        val projectPack = ReflectionPack.path(build.resolve("project-build"), projectIdentity)
+        FileChannel.open(projectPack).use { channel ->
+            ReflectionPack.index(channel, projectIdentity, EmptyProgressIndicator())
+        }
+
+        val recorderIdentity = ReflectionBuildIdentity("cmake", "render target", "Recorder", "")
+        val recorderPack = ReflectionPack.path(build.resolve("recorder"), recorderIdentity)
+        FileChannel.open(recorderPack).use { channel ->
+            val indicator = EmptyProgressIndicator()
+            val index = ReflectionPack.index(channel, recorderIdentity, indicator)
+            val dependency = index.inputs.single { it.file.path == "recorder_entry.slang" }
+            assertArrayEquals(sha256(Files.readAllBytes(workspace.resolve(dependency.file.path))), dependency.hash)
+            val derived = mutableListOf<ReflectionPack.Destination>()
+            for ((path, sourceName, generatedName) in listOf(
+                Triple("recorder_shared.slang", "RecordedPaint", "HostPaint"),
+                Triple("recorder_memory.slang", "MemoryPaint", "HostPaintView"),
+            )) {
+                val mapped = checkNotNull(index.shader(channel, path, indicator))
+                val mapping = mapped.bindings.single()
+                assertEquals(sourceName, Files.readAllBytes(workspace.resolve(path)).text(mapping.source))
+                val declaration = mapping.destinations.single { it.relationship == ReflectionRelationship.DECLARATION }
+                assertEquals(generatedName, cppBytes.text(declaration.range))
+                val descriptor = mapping.destinations.single { it.relationship == ReflectionRelationship.DERIVED_VALUE }
+                assertEquals("{\r\n    16, 4\r\n}", cppBytes.text(descriptor.range))
+                derived += descriptor
+            }
+            assertEquals(derived.first(), derived.last(), "Both source files share the same output range and snapshot")
+        }
+
+        assertTypedOrigins(workspace, build.resolve("recorder"))
+    }
+
+    private fun assertTypedOrigins(workspace: Path, build: Path) {
+        val identity = ReflectionBuildIdentity("cmake", "render target", "Typed", "")
+        val path = "typed-origins.slang"
+        val source = Files.readAllBytes(workspace.resolve(path))
+        val generated = Files.readAllBytes(build.resolve("typed-origins.hpp"))
+        FileChannel.open(ReflectionPack.path(build, identity)).use { channel ->
+            val indicator = EmptyProgressIndicator()
+            val index = ReflectionPack.index(channel, identity, indicator)
+            assertNull(index.shader(channel, "remapped.slang", indicator))
+            assertNull(index.shader(channel, "macro-origin.slang", indicator))
+            val mapped = checkNotNull(index.shader(channel, path, indicator))
+            val expected = listOf(
+                Triple("CppLeft", "Twin", "Twin { float shade"),
+                Triple("CppRight", "Twin", "Twin { int shade"),
+                Triple("CppBox", "Box", "Box<T>"),
+                Triple("cppFloatBoxField", "item", "item;"),
+                Triple("cppIntBoxField", "item", "item;"),
+                Triple("CppKind", "PaintKind", "PaintKind {"),
+                Triple("cppKindMember", "Flat", "Flat, Glossy"),
+                Triple("cppParameter", "paintParameters", "paintParameters;"),
+                Triple("cppField", "shade", "shade;"),
+                Triple("cppFunction", "shade", "shade(int value)"),
+                Triple("cppLeftIdentity", "identity", "identity<T>"),
+                Triple("cppRightIdentity", "identity", "identity<T>"),
+                Triple("cppEntry", "paintMain", "paintMain()"),
+            )
+            val mappings = mapped.bindings.flatMap { binding ->
+                binding.destinations.map { destination ->
+                    val name = generated.text(destination.range)
+                    assertEquals(ReflectionRelationship.DECLARATION, destination.relationship, name)
+                    name to binding.source
+                }
+            }
+            assertEquals(expected.size, mappings.size)
+            val byDestination = mappings.toMap()
+            assertEquals(expected.map { it.first }.toSet(), byDestination.keys)
+            for ((generatedName, sourceName, sourcePrefix) in expected) {
+                val declaration = byDestination.getValue(generatedName)
+                assertEquals(sourceName, source.text(declaration))
+                assertEquals(source.decodeToString().indexOf(sourcePrefix).toLong(), declaration.begin, generatedName)
+            }
         }
     }
 
-    private fun assertIdentifier(bytes: ByteArray, declaration: ByteBuffer, expected: String) {
+    private fun assertRange(bytes: ByteArray, declaration: ByteBuffer, expected: String) {
         val start = Math.toIntExact(declaration.long)
-        val name = declaration.bytes(declaration.int)
-        assertEquals(expected, name.decodeToString())
-        assertArrayEquals(name, bytes.copyOfRange(start, start + name.size))
+        val end = Math.toIntExact(declaration.long)
+        assertEquals(expected, bytes.decodeToString(start, end))
         val content = bytes.decodeToString()
         assertEquals(content.take(content.indexOf(expected)).encodeToByteArray().size, start)
     }
 
     private class Index(path: Path, configuration: String) {
+        class FileSnapshot(val root: Int, val path: String, val hash: ByteArray)
+
         private val pack = ByteBuffer.wrap(Files.readAllBytes(path)).order(ByteOrder.LITTLE_ENDIAN)
         val count: Int
+        val files: List<FileSnapshot>
+        val inputs: List<FileSnapshot>
         private val keys: List<ByteArray>
         private val ranges: List<Pair<Int, Int>>
 
@@ -110,6 +189,11 @@ internal class ReflectionWriterTest {
             assertEquals(1, pack.int)
             count = pack.int
             assertEquals(listOf("cmake", "render target", configuration, ""), List(4) { pack.text() })
+            val tableSize = pack.int
+            val tableEnd = pack.position() + tableSize
+            files = List(pack.int) { FileSnapshot(pack.get().toInt(), pack.text(), pack.bytes(32)) }
+            assertEquals(tableEnd, pack.position())
+            inputs = List(pack.int) { files[pack.int] }
             val firstRecord = pack.position() + count * 48
             val indexKeys = ArrayList<ByteArray>(count)
             val indexRanges = ArrayList<Pair<Int, Int>>(count)
@@ -167,5 +251,8 @@ internal class ReflectionWriterTest {
 private fun ByteBuffer.bytes(size: Int): ByteArray = ByteArray(size).also { get(it) }
 
 private fun ByteBuffer.text(): String = bytes(int).decodeToString(throwOnInvalidSequence = true)
+
+private fun ByteArray.text(range: ReflectionPack.ByteRange): String =
+    decodeToString(Math.toIntExact(range.begin), Math.toIntExact(range.end), throwOnInvalidSequence = true)
 
 private fun sha256(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)

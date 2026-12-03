@@ -44,7 +44,13 @@ internal fun isReflectionPath(path: String): Boolean =
     path.isNotEmpty() && '\\' !in path && path.getOrNull(1) != ':' && path.none { it < ' ' || it == '\u007f' } &&
         path.split('/').none { it.isEmpty() || it == "." || it == ".." }
 
-/** Version 1 wire decoding, independent of the IDE's file system, build model and document offsets. */
+internal enum class ReflectionRelationship { DECLARATION, DERIVED_VALUE }
+
+/**
+ * Version 1: build identity, a shared file snapshot table, input IDs, and a
+ * path-digest index into source records. Each record stores an origin file ID
+ * and its ordered declaration ranges, each linked to one or more output ranges.
+ */
 internal object ReflectionPack {
     fun directory(buildDirectory: Path): Path = buildDirectory.resolve(".jb-slanglsp/reflection/v1")
 
@@ -55,27 +61,27 @@ internal object ReflectionPack {
 
     data class FileKey(val root: Root, val path: String)
     class Snapshot(val file: FileKey, val hash: ByteArray)
-    class Declaration(val offset: Long, val name: String, val bytes: ByteArray) {
-        val end: Long get() = offset + bytes.size
+    data class ByteRange(val begin: Long, val end: Long) {
+        operator fun contains(offset: Long): Boolean = offset >= begin && offset < end
     }
-    data class Destination(val snapshot: Snapshot, val declaration: Declaration)
-    data class Binding(val source: Declaration, val destinations: List<Destination>)
-    class Shader(val hash: ByteArray, val inputs: List<Snapshot>, val bindings: List<Binding>)
+    data class Destination(val snapshot: Snapshot, val range: ByteRange, val relationship: ReflectionRelationship)
+    data class Binding(val source: ByteRange, val destinations: List<Destination>)
+    class Shader(val snapshot: Snapshot, val bindings: List<Binding>)
 
-    class Index(private val entries: ByteBuffer) {
-        fun forEachShader(channel: FileChannel, indicator: ProgressIndicator, consumer: (String, Shader) -> Unit) {
+    class Index(private val entries: ByteBuffer, private val files: List<Snapshot>, val inputs: List<Snapshot>) {
+        fun hasFile(keys: List<FileKey>): Boolean = files.any { it.file in keys }
+
+        fun forEachShader(channel: FileChannel, indicator: ProgressIndicator, consumer: (Shader) -> Unit) {
             for (at in 0 until entries.limit() step ENTRY_SIZE) {
                 indicator.checkCanceled()
-                val record = Record(entries.getLong(at + DIGEST_SIZE), entries.getLong(at + DIGEST_SIZE + 8).toInt())
-                val data = readRecord(channel, record)
-                val path = data.path()
-                requireMetadata(entries.compareKey(at, reflectionDigest(path.encodeToByteArray())) == 0)
-                consumer(path, readShader(data, indicator))
+                val shader = readShader(channel, at, indicator)
+                requireMetadata(entries.compareKey(at, pathDigest(shader.snapshot.file.path)) == 0)
+                consumer(shader)
             }
         }
 
-        fun find(path: String): Record? {
-            val key = reflectionDigest(path.encodeToByteArray())
+        fun shader(channel: FileChannel, path: String, indicator: ProgressIndicator): Shader? {
+            val key = pathDigest(path)
             var low = 0
             var high = entries.limit() / ENTRY_SIZE - 1
             while (low <= high) {
@@ -84,15 +90,46 @@ internal object ReflectionPack {
                 val order = entries.compareKey(at, key)
                 when {
                     order < 0 -> low = middle + 1
-                    order == 0 -> return Record(entries.getLong(at + DIGEST_SIZE), entries.getLong(at + DIGEST_SIZE + 8).toInt())
+                    order == 0 -> return readShader(channel, at, indicator).also {
+                        requireMetadata(it.snapshot.file.path == path)
+                    }
                     else -> high = middle - 1
                 }
             }
             return null
         }
-    }
 
-    data class Record(val offset: Long, val size: Int)
+        private fun readShader(channel: FileChannel, at: Int, indicator: ProgressIndicator): Shader {
+            val start = entries.getLong(at + DIGEST_SIZE)
+            val size = entries.getLong(at + DIGEST_SIZE + 8).toInt()
+            val data = Reader(Reader(channel, start, channel.size()).buffer(size))
+            val source = data.file(files)
+            requireMetadata(source.file.root == Root.PROJECT)
+            var end = 0L
+            val bindings = List(data.count(MIN_BINDING_BYTES)) {
+                indicator.checkCanceled()
+                val range = data.range()
+                requireMetadata(range.begin >= end)
+                end = range.end
+                val count = data.count(DESTINATION_BYTES)
+                requireMetadata(count > 0)
+                val seen = HashSet<Destination>()
+                Binding(range, List(count) {
+                    indicator.checkCanceled()
+                    val snapshot = data.file(files)
+                    val destination = data.range()
+                    val relationship = when (data.byte()) {
+                        0 -> ReflectionRelationship.DECLARATION
+                        1 -> ReflectionRelationship.DERIVED_VALUE
+                        else -> throw InvalidReflectionMetadata()
+                    }
+                    Destination(snapshot, destination, relationship).also { requireMetadata(seen.add(it)) }
+                })
+            }
+            requireMetadata(data.remaining == 0L)
+            return Shader(source, bindings)
+        }
+    }
 
     fun index(channel: FileChannel, identity: ReflectionBuildIdentity, indicator: ProgressIndicator): Index {
         val size = channel.size()
@@ -102,6 +139,22 @@ internal object ReflectionPack {
         val count = reader.u32()
         val indexSize = count * ENTRY_SIZE
         identity.verify(reader)
+        val tableSize = reader.u32()
+        requireMetadata(tableSize in 4..MAX_INDEX_BYTES && tableSize <= reader.remaining)
+        val table = Reader(reader.buffer(tableSize.toInt()))
+        val keys = HashSet<FileKey>()
+        val files = List(table.count(MIN_SNAPSHOT_BYTES)) {
+            indicator.checkCanceled()
+            table.snapshot().also { requireMetadata(keys.add(it.file)) }
+        }
+        requireMetadata(table.remaining == 0L)
+        val inputCount = reader.count(4)
+        val inputIds = Reader(reader.buffer(inputCount * 4))
+        val seen = HashSet<Snapshot>()
+        val inputs = List(inputCount) {
+            indicator.checkCanceled()
+            inputIds.file(files).also { requireMetadata(seen.add(it)) }
+        }
         requireMetadata(indexSize <= MAX_INDEX_BYTES && indexSize <= size - reader.position)
         val entries = reader.buffer(indexSize.toInt())
         var expected = reader.position
@@ -118,45 +171,7 @@ internal object ReflectionPack {
             expected += length
         }
         requireMetadata(expected == size)
-        return Index(entries)
-    }
-
-    fun shader(channel: FileChannel, record: Record, requestedPath: String, indicator: ProgressIndicator): Shader {
-        val data = readRecord(channel, record)
-        requireMetadata(data.path() == requestedPath)
-        return readShader(data, indicator)
-    }
-
-    private fun readRecord(channel: FileChannel, record: Record): Reader =
-        Reader(Reader(channel, record.offset, channel.size()).buffer(record.size))
-
-    private fun readShader(data: Reader, indicator: ProgressIndicator): Shader {
-        val hash = data.bytes(DIGEST_SIZE)
-        val inputCount = data.count(MIN_SNAPSHOT_BYTES)
-        val inputKeys = HashSet<FileKey>()
-        val inputs = List(inputCount) {
-            indicator.checkCanceled()
-            data.snapshot().also { requireMetadata(inputKeys.add(it.file)) }
-        }
-        var end = 0L
-        val bindings = List(data.count(MIN_DECLARATION_BYTES + 4 + MIN_SNAPSHOT_BYTES + MIN_DECLARATION_BYTES)) {
-            indicator.checkCanceled()
-            val source = data.declaration()
-            requireMetadata(source.offset >= end)
-            end = source.end
-            val destinations = data.count(MIN_SNAPSHOT_BYTES + MIN_DECLARATION_BYTES)
-            requireMetadata(destinations > 0)
-            val seen = HashSet<Pair<FileKey, Long>>()
-            Binding(source, List(destinations) {
-                indicator.checkCanceled()
-                val snapshot = data.snapshot()
-                val declaration = data.declaration()
-                requireMetadata(seen.add(snapshot.file to declaration.offset))
-                Destination(snapshot, declaration)
-            })
-        }
-        requireMetadata(data.remaining == 0L)
-        return Shader(hash, inputs, bindings)
+        return Index(entries, files, inputs)
     }
 
     class Reader private constructor(
@@ -192,6 +207,8 @@ internal object ReflectionPack {
 
         fun bytes(length: Int): ByteArray = ByteArray(length).also { buffer(length).get(it) }
 
+        fun byte(): Int = buffer(1).get().toInt()
+
         fun u32(): Long {
             val data = content
             if (data == null) {
@@ -214,7 +231,7 @@ internal object ReflectionPack {
         }
 
         fun snapshot(): Snapshot {
-            val root = when (buffer(1).get().toInt()) {
+            val root = when (byte()) {
                 0 -> Root.PROJECT
                 1 -> Root.BUILD
                 else -> throw InvalidReflectionMetadata()
@@ -222,12 +239,18 @@ internal object ReflectionPack {
             return Snapshot(FileKey(root, path()), bytes(DIGEST_SIZE))
         }
 
-        fun declaration(): Declaration {
-            val offset = buffer(8).long
-            val raw = encodedText(MAX_RECORD_BYTES.toInt())
-            requireMetadata(offset >= 0 && offset <= Long.MAX_VALUE - raw.size && raw.isNotEmpty() &&
-                raw.first().isIdentifierStart() && raw.all(Byte::isIdentifierByte))
-            return Declaration(offset, decodeMetadataText(raw), raw)
+        fun file(files: List<Snapshot>): Snapshot {
+            val id = u32()
+            requireMetadata(id < files.size)
+            return files[id.toInt()]
+        }
+
+        fun range(): ByteRange {
+            val encoded = buffer(16)
+            val begin = encoded.long
+            val end = encoded.long
+            requireMetadata(begin >= 0 && begin < end)
+            return ByteRange(begin, end)
         }
 
         private fun encodedText(max: Int): ByteArray {
@@ -240,12 +263,15 @@ internal object ReflectionPack {
     private fun ByteBuffer.compareKey(offset: Int, key: ByteArray): Int =
         Arrays.compareUnsigned(array(), offset, offset + DIGEST_SIZE, key, 0, DIGEST_SIZE)
 
+    private fun pathDigest(path: String): ByteArray = reflectionDigest(path.encodeToByteArray())
+
     private val MAGIC = "JBSLRPK\u0000".encodeToByteArray()
     private const val DIGEST_SIZE = 32
     private const val ENTRY_SIZE = DIGEST_SIZE + 8 + 8
-    private const val MIN_RECORD_BYTES = 4L + 1 + DIGEST_SIZE + 4 + 4
+    private const val MIN_RECORD_BYTES = 8L
     private const val MIN_SNAPSHOT_BYTES = 1 + 4 + 1 + DIGEST_SIZE
-    private const val MIN_DECLARATION_BYTES = 8 + 4 + 1
+    private const val DESTINATION_BYTES = 4 + 16 + 1
+    private const val MIN_BINDING_BYTES = 16 + 4 + DESTINATION_BYTES
     private const val MAX_INDEX_BYTES = 32L * 1024 * 1024
     private const val MAX_RECORD_BYTES = 16L * 1024 * 1024
     private const val MAX_ITEMS_PER_RECORD = 131_072
@@ -258,7 +284,7 @@ internal fun decodeMetadataText(bytes: ByteArray, start: Int = 0): String =
         throw InvalidReflectionMetadata()
     }
 
-private fun Byte.isIdentifierStart(): Boolean = this < 0 || toInt() in 'a'.code..'z'.code ||
+internal fun Byte.isIdentifierStart(): Boolean = this < 0 || toInt() in 'a'.code..'z'.code ||
     toInt() in 'A'.code..'Z'.code || toInt() == '_'.code
 
 internal fun Byte.isIdentifierByte(): Boolean = isIdentifierStart() || toInt() in '0'.code..'9'.code

@@ -14,7 +14,7 @@ class PreparePlaygroundTest {
     @get:Rule val directory = TemporaryFolder()
 
     @Test
-    fun removesOnlyTheTemplateModuleAndPreservesClionWorkspace() {
+    fun refreshesTheClionPlaygroundAndRetainsOnlyTheCurrentBuildDirectory() {
         val templates = directory.newFolder("idea-template").toPath()
         write(templates, ".idea/modules.xml", "IDEA module list")
         write(templates, ".idea/playground.iml", "IDEA module")
@@ -22,36 +22,89 @@ class PreparePlaygroundTest {
         write(templates, "main.slang", "sample")
         val cpp = directory.newFolder("cpp-template").toPath()
         write(cpp, ".idea/misc.xml", "CMake workspace")
-        write(cpp, ".idea/cmake.xml", "Shared CMake profiles")
+        val activeBuild = "cmake-build-playground"
+        val activeProfile = profile(activeBuild)
+        write(cpp, ".idea/cmake.xml", activeProfile)
+        write(cpp, ".idea/.name", "Playground")
+        write(cpp, ".idea/workspace.xml", "Template author's local workspace")
+        write(cpp, "$activeBuild/CMakeCache.txt", "Template author's local build")
+        write(cpp, "$activeBuild/template-only.txt", "Template author's local build")
+        val sharedRunConfiguration = ".idea/runConfigurations/playground.xml"
+        write(cpp, sharedRunConfiguration, "Shared CMake run configuration")
         val playground = directory.newFolder("staging").toPath()
         write(playground, ".idea/modules.xml", "IDEA module list")
         write(playground, ".idea/playground.iml", "IDEA module")
         write(playground, ".idea/workspace.xml", "CLion user's selected profile")
+        write(playground, ".idea/cmake.xml", activeProfile)
+        val staleFiles = listOf(
+            "CMakePresets.json",
+            ".idea/runConfigurations/reflection_preview.xml",
+            "cmake-build-default/CMakeCache.txt",
+            "cmake-build-playground-release/CMakeCache.txt",
+            "reflection/release/main.cpp",
+        )
+        for (path in staleFiles) {
+            write(playground, path, "Old playground file: $path")
+        }
+        val activeHeader = "$activeBuild/generated/bindings.hpp"
+        write(playground, activeHeader, "Current bindings")
+        write(playground, "$activeBuild/CMakeCache.txt", "Current build cache")
         val task = prepareTask(templates, cpp, playground)
+        val helperPath = "jb-slanglsp-reflection-meta.hpp"
+        write(templates, helperPath, "Bundled reflection helper")
+        val helper = templates.resolve(helperPath)
+        task.reflectionHelperFile.set(helper.toFile())
+        val projectHelper = playground.resolve("reflection/$helperPath")
 
         task.prepare()
         assertFalse(Files.exists(playground.resolve(".idea/modules.xml")))
         assertFalse(Files.exists(playground.resolve(".idea/playground.iml")))
-        assertEquals("CLion user's selected profile", Files.readString(playground.resolve(".idea/workspace.xml")))
+        assertFalse(Files.exists(playground.resolve(".idea/workspace.xml")))
         assertTrue(Files.isRegularFile(playground.resolve("main.slang")))
         assertTrue(Files.isRegularFile(playground.resolve(".idea/misc.xml")))
-        assertEquals("Shared CMake profiles", Files.readString(playground.resolve(".idea/cmake.xml")))
+        assertEquals(activeProfile, Files.readString(playground.resolve(".idea/cmake.xml")))
+        assertEquals("Playground", Files.readString(playground.resolve(".idea/.name")))
+        assertEquals("Shared CMake run configuration", Files.readString(playground.resolve(sharedRunConfiguration)))
+        assertEquals(Files.readString(helper), Files.readString(projectHelper))
+        for (path in staleFiles) {
+            assertFalse(Files.exists(playground.resolve(path)))
+        }
+        assertEquals("Current bindings", Files.readString(playground.resolve(activeHeader)))
+        assertEquals("Current build cache", Files.readString(playground.resolve("$activeBuild/CMakeCache.txt")))
+        assertFalse(Files.exists(playground.resolve("$activeBuild/template-only.txt")))
+        assertTrue(Files.isRegularFile(playground.resolve(".idea/slang-tools.path")))
 
-        write(playground, ".idea/modules.xml", "CLion module list")
-        write(playground, ".idea/playground.iml", "CLion module")
-        write(playground, ".idea/cmake.xml", "Edited CMake profiles")
+        val nextBuild = "out/native"
+        val nextProfile = profile(nextBuild)
+        write(cpp, ".idea/cmake.xml", nextProfile)
+        write(cpp, "$nextBuild/CMakeCache.txt", "Template author's local build")
+        Files.writeString(projectHelper, "Locally edited reflection helper")
+        val sibling = Files.writeString(playground.resolveSibling("keep.txt"), "Unrelated")
         task.prepare()
-        assertEquals("CLion module list", Files.readString(playground.resolve(".idea/modules.xml")))
-        assertEquals("CLion module", Files.readString(playground.resolve(".idea/playground.iml")))
-        assertEquals("Edited CMake profiles", Files.readString(playground.resolve(".idea/cmake.xml")))
+        assertFalse(Files.exists(playground.resolve(activeBuild)))
+        assertFalse(Files.exists(playground.resolve(nextBuild)))
+        assertEquals(nextProfile, Files.readString(playground.resolve(".idea/cmake.xml")))
+        assertEquals(Files.readString(helper), Files.readString(projectHelper))
+        assertEquals("Unrelated", Files.readString(sibling))
+
+        write(playground, "$nextBuild/generated/bindings.hpp", "New bindings")
+        write(playground, "out/stale.txt", "Unrelated project file")
+        task.prepare()
+        assertEquals("New bindings", Files.readString(playground.resolve("$nextBuild/generated/bindings.hpp")))
+        assertFalse(Files.exists(playground.resolve("out/stale.txt")))
+
+        write(cpp, ".idea/cmake.xml", profile("out"))
+        write(playground, "out/CMakeCache.txt", "Current parent build")
+        task.prepare()
+        assertFalse(Files.exists(playground.resolve(nextBuild)))
+        assertEquals("Current parent build", Files.readString(playground.resolve("out/CMakeCache.txt")))
     }
 
     @Test
     fun leavesExternalSlangUnsetAndRemovesOnlyTheOldGeneratedVcpkgPath() {
         val templates = directory.newFolder("template").toPath()
-        val cpp = directory.newFolder("cpp").toPath()
         val playground = directory.newFolder("playground").toPath()
-        val task = prepareTask(templates, cpp, playground)
+        val task = prepareTask(templates, null, playground)
         val executable = Path.of(task.slangdCandidate.get())
         val tools = directory.newFolder("vcpkg_installed", "host", "tools", "shader-slang").toPath()
         val candidate = Files.copy(executable, tools.resolve(executable.fileName), COPY_ATTRIBUTES)
@@ -61,7 +114,6 @@ class PreparePlaygroundTest {
         task.prepare()
 
         assertFalse(Files.readString(settings).contains("explicitSlangdLocation"))
-        assertEquals("$tools".replace('\\', '/') + "\n", Files.readString(playground.resolve(".idea/slang-tools.path")))
 
         fun savedSettings(external: String): String =
             """
@@ -88,13 +140,13 @@ class PreparePlaygroundTest {
         assertEquals(manual, Files.readString(settings))
     }
 
-    private fun prepareTask(templates: Path, cpp: Path, playground: Path): PreparePlayground {
+    private fun prepareTask(templates: Path, cpp: Path?, playground: Path): PreparePlayground {
         val project = ProjectBuilder.builder().withProjectDir(directory.newFolder("project")).build()
         val windows = System.getProperty("os.name").startsWith("Windows")
         val executable = Path.of(System.getProperty("java.home"), "bin", if (windows) "java.exe" else "java")
         return project.tasks.register("prepare", PreparePlayground::class.java).get().apply {
             templateDirectory.set(templates.toFile())
-            cppTemplateDirectory.set(cpp.toFile())
+            cpp?.let { cppTemplateDirectory.set(it.toFile()) }
             playgroundDirectory.set(playground.toFile())
             slangdCandidate.set(executable.toString())
             clangFormatCandidate.set(executable.toString())
@@ -107,4 +159,10 @@ class PreparePlaygroundTest {
         Files.createDirectories(file.parent)
         Files.writeString(file, text)
     }
+
+    private fun profile(buildDirectory: String): String = """
+        <project version="4"><component name="CMakeSharedSettings"><configurations>
+          <configuration PROFILE_NAME="Playground" ENABLED="true" GENERATION_DIR="${'$'}PROJECT_DIR${'$'}/$buildDirectory"/>
+        </configurations></component></project>
+    """.trimIndent()
 }

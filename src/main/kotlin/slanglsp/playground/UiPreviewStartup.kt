@@ -43,7 +43,7 @@ private class UiPreviewPanel(project: Project) : JPanel(VerticalLayout(8, SwingC
         add(daemonButton)
 
         val reflectionButton = JButton(message("playground.preview.missing.reflection.header"))
-        reflectionButton.addActionListener { ReflectionHeaderSetup.previewMissingHeader(project) }
+        reflectionButton.addActionListener { ReflectionHeaderSetup.offerInstall(project) }
         add(reflectionButton)
     }
 }

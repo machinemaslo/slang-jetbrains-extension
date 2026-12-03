@@ -14,7 +14,7 @@ if(NOT field_type STREQUAL "float32")
     message(FATAL_ERROR "Unexpected reflection type '${field_type}'")
 endif()
 
-set(cpp "﻿// Café 🧪: no source-map directives in this header.\r\nstruct ${cpp_name} { float ${field_name}; };\r\n")
+set(cpp "﻿// Café 🧪: no source-map directives in this header.\r\nstruct ${cpp_name} { float ${field_name}; };\r\ninline constexpr int descriptor[] = {\r\n    16, 4\r\n};\r\n")
 file(WRITE "${header}" "${cpp}")
 
 # The legacy lookup can find this, but a v1 lookup must never take it as evidence.

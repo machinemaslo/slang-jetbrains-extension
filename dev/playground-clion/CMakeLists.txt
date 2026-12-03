@@ -1,5 +1,12 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.23)
 project(Playground LANGUAGES CXX)
+
+if(CMAKE_CONFIGURATION_TYPES)
+    message(FATAL_ERROR "The reflection playground uses one CMake configuration.")
+endif()
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Playground)
+endif()
 
 set(slang_tools "${CMAKE_CURRENT_SOURCE_DIR}/.idea/slang-tools.path")
 if(EXISTS "${slang_tools}")
@@ -10,55 +17,45 @@ get_filename_component(slang_program_directory "${playground_slangc}" DIRECTORY)
 find_package(slang 2026.22 CONFIG REQUIRED HINTS
     "${slang_program_directory}/.." "${slang_program_directory}/../..")
 
-set(REFLECTION_HELPER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../src/main/resources/reflection"
-    CACHE PATH "Directory containing jb-slanglsp-reflection-meta.hpp")
-add_executable(playground_generator reflection/GenerateBindings.cpp)
+set(helper "${CMAKE_CURRENT_SOURCE_DIR}/reflection/jb-slanglsp-reflection-meta.hpp")
+if(NOT EXISTS "${helper}")
+    set(helper "${CMAKE_CURRENT_SOURCE_DIR}/../../src/main/resources/reflection/jb-slanglsp-reflection-meta.hpp")
+endif()
+add_executable(playground_generator reflection/GenerateBindings.cpp "${helper}")
 target_link_libraries(playground_generator PRIVATE slang::slang)
-target_include_directories(playground_generator PRIVATE "${REFLECTION_HELPER_DIR}")
+get_filename_component(helper_directory "${helper}" DIRECTORY)
+target_include_directories(playground_generator PRIVATE "${helper_directory}")
 set_target_properties(playground_generator PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
 
-function(add_playground target debug_type debug_sources release_sources)
-    set(shader "${CMAKE_CURRENT_SOURCE_DIR}/reflection.slang")
-    set(generated "${CMAKE_CURRENT_BINARY_DIR}/generated/$<CONFIG>/${target}")
-    set(header "${generated}/bindings.hpp")
-    set(type "$<IF:$<CONFIG:Release>,${debug_type}Release,${debug_type}>")
-    set(sources "${CMAKE_CURRENT_SOURCE_DIR}/$<IF:$<CONFIG:Release>,${release_sources},${debug_sources}>")
-    set(pack_directory "${CMAKE_CURRENT_BINARY_DIR}/.jb-slanglsp/reflection/v1")
+set(shader "${CMAKE_CURRENT_SOURCE_DIR}/reflection.slang")
+set(generated "${CMAKE_CURRENT_BINARY_DIR}/generated")
+file(MAKE_DIRECTORY "${generated}")
+set(header "${generated}/bindings.hpp")
+set(spirv "${generated}/reflection.spv")
+string(SHA256 variant "cmake\nplayground\n${CMAKE_BUILD_TYPE}\n")
+set(pack "${CMAKE_CURRENT_BINARY_DIR}/.jb-slanglsp/reflection/v1/${variant}.pack")
 
-    if(CMAKE_CONFIGURATION_TYPES)
-        set(pack_name "")
-        foreach(config IN LISTS CMAKE_CONFIGURATION_TYPES)
-            string(SHA256 variant "cmake\n${target}\n${config}\n")
-            string(APPEND pack_name "$<$<CONFIG:${config}>:${variant}.pack>")
-        endforeach()
-    else()
-        string(SHA256 variant "cmake\n${target}\n${CMAKE_BUILD_TYPE}\n")
-        set(pack_name "${variant}.pack")
-    endif()
-    set(pack "${pack_directory}/${pack_name}")
+set(generator_command "$<TARGET_FILE:playground_generator>")
+if(WIN32)
+    list(PREPEND generator_command "${CMAKE_COMMAND}" -E env
+        "PATH=$<TARGET_FILE_DIR:slang::slang>$<SEMICOLON>$ENV{PATH}")
+endif()
+add_custom_command(
+    OUTPUT "${pack}" "${header}"
+    BYPRODUCTS "${spirv}"
+    COMMAND ${generator_command} cmake
+        "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}" playground "$<CONFIG>"
+        "${shader}" "${header}" MaterialConstants
+    DEPENDS "${shader}" playground_generator
+    VERBATIM
+)
+add_custom_target(playground_bindings DEPENDS "${pack}" "${header}" SOURCES "${pack}")
 
-    set(generator_command "$<TARGET_FILE:playground_generator>")
-    if(WIN32)
-        list(PREPEND generator_command "${CMAKE_COMMAND}" -E env
-            "PATH=$<TARGET_FILE_DIR:slang::slang>$<SEMICOLON>$ENV{PATH}")
-    endif()
-    add_custom_command(
-        OUTPUT "${pack}"
-        BYPRODUCTS "${header}" "${generated}/reflection.spv"
-        COMMAND ${generator_command}
-            "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}" cmake "${target}" "$<CONFIG>" ""
-            "${shader}" "${header}" "${type}"
-        DEPENDS "${shader}" playground_generator
-        VERBATIM
-    )
-    # Keep the evaluated pack visible in the File API, including generator-expression outputs.
-    add_custom_target(${target}_bindings DEPENDS "${pack}" SOURCES "${pack}")
-    # Expose the generated header in the CMake target model used by CLion.
-    add_executable(${target} "${sources}/main.cpp" "${sources}/material.cpp" "${header}")
-    add_dependencies(${target} ${target}_bindings)
-    target_include_directories(${target} PRIVATE "${generated}")
-    target_compile_features(${target} PRIVATE cxx_std_17)
-endfunction()
-
-add_playground(playground MaterialConstants reflection reflection/release)
-add_playground(reflection_preview PreviewConstants reflection/preview reflection/preview-release)
+add_executable(playground reflection/main.cpp reflection/material.cpp)
+target_sources(playground PRIVATE
+    FILE_SET HEADERS
+    BASE_DIRS "${generated}"
+    FILES "${header}"
+)
+add_dependencies(playground playground_bindings)
+target_compile_features(playground PRIVATE cxx_std_17)

@@ -1,4 +1,4 @@
-#include <jb-slanglsp-reflection-meta.hpp>
+#include "jb-slanglsp-reflection-meta.hpp"
 
 #include <slang.h>
 #include <slang-com-ptr.h>
@@ -35,7 +35,10 @@ static bool identifier(std::string_view text) {
         std::all_of(text.begin() + 1, text.end(), [&](char c) { return start(c) || (c >= '0' && c <= '9'); });
 }
 
-static std::string render_bindings(slang::TypeLayoutReflection* layout, std::string_view name, std::size_t& name_offset) {
+static std::string render_cpp_header(
+    slang::TypeLayoutReflection* layout, std::string_view name, const fs::path& output,
+    meta::ReflectionMetadata& metadata, slang::ISession& session
+) {
     const auto size = layout->getSize();
     const auto alignment = layout->getAlignment();
     require(identifier(name) && size && size < SLANG_UNKNOWN_SIZE && alignment > 0, "Unsupported playground layout");
@@ -43,49 +46,48 @@ static std::string render_bindings(slang::TypeLayoutReflection* layout, std::str
     std::ostringstream header;
     std::ostringstream checks;
     header << "#pragma once\n\n#include <cstddef>\n\nstruct alignas(" << alignment << ") ";
-    name_offset = static_cast<std::size_t>(header.tellp());
+    const auto name_offset = static_cast<std::size_t>(header.tellp());
     header << name << "\n{\n";
+    metadata.record(session, layout, {output, name_offset, name_offset + name.size()});
     checks << "static_assert(sizeof(" << name << ") == " << size << ");\n";
     for (unsigned i = 0; i < layout->getFieldCount(); ++i) {
         const auto field = layout->getFieldByIndex(i);
         const auto member = field->getName();
         require(member && identifier(member) && field->getType()->getScalarType() == slang::TypeReflection::Float32,
                 "The playground generator supports only named float32 fields");
-        header << "    float " << member << ";\n";
-        checks << "static_assert(offsetof(" << name << ", " << member << ") == " << field->getOffset() << ");\n";
+        header << "    float ";
+        const auto member_offset = static_cast<std::size_t>(header.tellp());
+        const auto member_name = std::string_view(member);
+        header << member_name << ";\n";
+        metadata.record(session, field, {output, member_offset, member_offset + member_name.size()});
+        checks << "static_assert(offsetof(" << name << ", " << member_name << ") == "
+               << name << "::fieldOffsets[" << i << "]);\n";
     }
-    header << "};\n\n" << checks.str();
+
+    header << "\n    static constexpr std::size_t fieldOffsets[] = {\n";
+    for (unsigned i = 0; i < layout->getFieldCount(); ++i) {
+        const auto field = layout->getFieldByIndex(i);
+        header << "        ";
+        const auto offset_begin = static_cast<std::size_t>(header.tellp());
+        header << field->getOffset();
+        const auto offset_end = static_cast<std::size_t>(header.tellp());
+        metadata.record(session, field, {output, offset_begin, offset_end}, meta::Relationship::DerivedValue);
+        header << ", // " << field->getName() << '\n';
+    }
+
+    header << "    };\n};\n\n" << checks.str();
     return header.str();
 }
 
-static slang::SourceLocation origin(slang::ISession* session, slang::IModule* module, slang::TypeReflection* type) {
-    slang::DeclReflection* match = nullptr;
-    // The fixture has one top-level source module. Compare compiler identity in this session,
-    // not the short name or the field layout. Do not claim origins outside this scope.
-    for (auto decl : module->getModuleReflection()->getChildrenOfKind<slang::DeclReflection::Kind::Struct>()) {
-        if (decl->getType() == type) {
-            require(!match, "Slang reported several origins for the reflected type");
-            match = decl;
-        }
-    }
-    slang::SourceLocation location;
-    require(match && SLANG_SUCCEEDED(session->getDeclSourceLocation(match, &location)) &&
-        location.filePath && location.line > 0 && location.column > 0, "Slang did not report an exact declaration location");
-    return location;
-}
-
 static void generate(
-    const meta::Build& build, const fs::path& shader, const fs::path& header, std::string_view cpp_name,
+    const meta::BuildVariant& build, const fs::path& shader, const fs::path& header, std::string_view cpp_name,
     const std::vector<fs::path>& input_paths
 ) {
+    meta::ReflectionMetadata metadata(build);
     const auto snapshot = meta::read_binary(shader);
     require(snapshot.find('\0') == std::string::npos, "Unexpected NUL byte in the shader");
-    std::vector<std::string> snapshots;
-    snapshots.reserve(input_paths.size());
-    std::vector<meta::Input> inputs;
     for (const auto& path : input_paths) {
-        snapshots.push_back(meta::read_binary(path));
-        inputs.push_back({{meta::Root::project, path}, snapshots.back()});
+        metadata.readInput(path);
     }
 
     ComPtr<slang::IGlobalSession> global;
@@ -96,14 +98,12 @@ static void generate(
     settings.targets = &target;
     settings.targetCount = 1;
     ComPtr<slang::ISession> session;
-    require(SLANG_SUCCEEDED(global->createSession(settings, session.writeRef())), "Could not create the Slang session");
+    require(SLANG_SUCCEEDED(metadata.createSession(*global, settings, session.writeRef())),
+            "Could not create the Slang session");
 
     ComPtr<slang::IBlob> diagnostics;
-    const auto module = session->loadModuleFromSourceString("reflection", shader.u8string().c_str(),
-        snapshot.c_str(), diagnostics.writeRef());
+    const auto module = metadata.loadModuleFromSource(*session, "reflection", shader, snapshot, diagnostics.writeRef());
     require(module, "Could not load reflection.slang", diagnostics);
-    // No generated mapping is published for a different source file or untracked import.
-    require(module->getDependencyFileCount() == 1, "The playground shader must be self-contained");
 
     ComPtr<slang::IEntryPoint> entry;
     require(SLANG_SUCCEEDED(module->findEntryPointByName("reflectionMain", entry.writeRef())), "Missing reflectionMain");
@@ -126,36 +126,43 @@ static void generate(
     require(buffer->getKind() == slang::TypeReflection::Kind::ConstantBuffer, "material must be a constant buffer");
     const auto element = buffer->getElementTypeLayout();
     require(element && element->getKind() == slang::TypeReflection::Kind::Struct, "material must contain a struct");
-    const auto type = element->getType();
-    const auto source = origin(session, module, type);
-    require(fs::equivalent(shader, fs::u8path(source.filePath)), "The reflected type is not declared in the input shader");
-    const std::string_view slang_name(type->getName());
-    const auto slang_range = meta::name_at(snapshot, source.line, source.column, slang_name);
 
     fs::create_directories(header.parent_path());
-    std::size_t cpp_offset = 0;
-    const auto bindings = render_bindings(element, cpp_name, cpp_offset);
-    write_file(header, bindings);
+    const auto generated_cpp = render_cpp_header(element, cpp_name, header, metadata, *session);
+    write_file(header, generated_cpp);
     write_file(header.parent_path() / "reflection.spv",
         {static_cast<const char*>(code->getBufferPointer()), code->getBufferSize()});
-    const auto result = meta::write_reflection_meta(build, {{shader, snapshot, {{
-        {slang_name, slang_range},
-        {{{meta::Root::build, header}, {cpp_name, meta::ByteRange::at(cpp_offset, cpp_name)}}},
-    }}, inputs}});
+    const auto result = metadata.publish();
     if (!result) {
         throw std::runtime_error(result.error);
+    }
+    for (const auto& diagnostic : result.diagnostics) {
+        std::cerr << "Reflection metadata: " << diagnostic.message << '\n';
     }
 }
 
 static int run(const std::vector<std::string>& args) {
-    if (args.size() != 10 && args.size() != 12) {
-        std::cerr << "Usage: generate WORKSPACE BUILD SYSTEM TARGET CONFIG PLATFORM SHADER HEADER CPP_NAME [SLN VCXPROJ]\n";
+    const bool cmake = args.size() == 9 && args[1] == "cmake";
+    const bool msbuild = args.size() == 11 && args[1] == "msbuild";
+    if (!cmake && !msbuild) {
+        std::cerr << "Usage: generate cmake WORKSPACE BUILD TARGET CONFIG SHADER HEADER CPP_NAME\n"
+                  << "       generate msbuild WORKSPACE INTDIR VCXPROJ CONFIG SHADER HEADER CPP_NAME PLATFORM SLN\n";
         return 2;
     }
     try {
-        const meta::Build build{fs::u8path(args[1]), fs::u8path(args[2]), args[3], args[4], args[5], args[6]};
-        const auto inputs = args.size() == 12 ? std::vector{fs::u8path(args[10]), fs::u8path(args[11])} : std::vector<fs::path>{};
-        generate(build, fs::u8path(args[7]), fs::u8path(args[8]), args[9], inputs);
+        const auto workspace = fs::u8path(args[2]);
+        const auto build_directory = fs::u8path(args[3]);
+        const auto shader = fs::u8path(args[6]);
+        const auto header = fs::u8path(args[7]);
+        const auto& cpp_name = args[8];
+        if (cmake) {
+            const meta::BuildVariant build{workspace, build_directory, meta::CMakeTarget{args[4], args[5]}};
+            generate(build, shader, header, cpp_name, {});
+        } else {
+            const auto project = fs::u8path(args[4]);
+            const meta::BuildVariant build{workspace, build_directory, meta::MSBuildProject{project, args[5], args[9]}};
+            generate(build, shader, header, cpp_name, {fs::u8path(args[10]), project});
+        }
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "Playground: " << error.what() << '\n';

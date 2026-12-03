@@ -22,17 +22,18 @@ import javax.swing.JLabel
 import javax.swing.SwingUtilities
 import slanglsp.SlangBundle
 import slanglsp.editor.navigation.UsagePopup
-import slanglsp.reflection.CppLocation
+import slanglsp.reflection.ReflectionLocation
 import slanglsp.reflection.ReflectionMetadataLookup.Result.Unavailable
 import slanglsp.reflection.ReflectionMetadataLookup.SlangTarget
 import slanglsp.reflection.ReflectionNavigation
 import slanglsp.reflection.ReflectionNavigation.BuildChoice
 import slanglsp.reflection.ReflectionNavigation.Lookup
+import slanglsp.reflection.ReflectionRelationship
 
 internal object SlangViewButton {
     private val log = Logger.getInstance("#slanglsp.cpp.usage.timing")
 
-    fun watch(editor: Editor, popup: JBPopup, cpp: CppLocation, buildChoice: BuildChoice? = null) {
+    fun watch(editor: Editor, popup: JBPopup, cpp: ReflectionLocation, buildChoice: BuildChoice? = null) {
         val project = editor.project ?: return
         val document = FileDocumentManager.getInstance().getCachedDocument(cpp.file) ?: return
         val identifier = cppIdentifier(document.immutableCharSequence, cpp.offset) ?: return
@@ -93,7 +94,8 @@ internal object SlangViewButton {
     private fun prepareTargets(project: Project, result: Lookup<SlangTarget>, indicator: ProgressIndicator): Prepared {
         val targets = (result as? Lookup.Mapped)?.targets.orEmpty().filter { target ->
             indicator.checkCanceled()
-            runReadActionBlocking { declaration(project, target) != null }
+            target.relationship == ReflectionRelationship.DECLARATION &&
+                runReadActionBlocking { declaration(project, target) != null }
         }
         return Prepared(result, targets)
     }
@@ -101,7 +103,7 @@ internal object SlangViewButton {
     private fun chooseTarget(
         editor: Editor,
         popup: JBPopup,
-        cpp: CppLocation,
+        cpp: ReflectionLocation,
         mapping: Lookup.Mapped<SlangTarget>,
         targets: List<SlangTarget>,
         finished: () -> Unit,
@@ -124,14 +126,14 @@ internal object SlangViewButton {
 
     private data class TargetChoice(val target: SlangTarget) {
         override fun toString(): String =
-            SlangBundle.message("cpp.usages.slang.target", target.name, target.file.presentableUrl)
+            target.label()
     }
 
     private fun showUsages(
         editor: Editor,
         popup: JBPopup,
         target: SlangTarget,
-        cpp: CppLocation,
+        cpp: ReflectionLocation,
         mapping: Lookup.Mapped<SlangTarget>,
         finished: () -> Unit,
     ) {
@@ -182,7 +184,7 @@ internal object SlangViewButton {
         editor: Editor,
         popup: JBPopup,
         target: SlangTarget,
-        cpp: CppLocation,
+        cpp: ReflectionLocation,
         buildChoice: BuildChoice?,
     ) {
         val project = editor.project ?: return
@@ -208,13 +210,19 @@ internal object SlangViewButton {
     }
 
     private fun declaration(project: Project, target: SlangTarget): PsiElement? {
-        if (!target.file.isValid || FileDocumentManager.getInstance().getDocument(target.file)?.modificationStamp != target.stamp) {
+        if (!target.file.isValid ||
+            FileDocumentManager.getInstance().getDocument(target.file)?.modificationStamp != target.location.stamp) {
             return null
         }
         val file = PsiManager.getInstance(project).findFile(target.file) ?: return null
-        return structDeclarationAt(file, target.offset)?.takeIf { it.textOffset == target.offset && it.text == target.name }
+        return slangIdentifierAt(file, target.offset)?.takeIf {
+            it.textOffset == target.offset && it.textRange.endOffset == target.location.endOffset && it.text == target.name
+        }
     }
 }
+
+internal fun SlangTarget.label(): String =
+    SlangBundle.message("cpp.usages.slang.target", name, "${file.presentableUrl}:${location.line}")
 
 internal fun cppIdentifier(text: CharSequence, offset: Int): String? {
     fun Char.identifierPart(): Boolean = this == '_' || isLetterOrDigit()

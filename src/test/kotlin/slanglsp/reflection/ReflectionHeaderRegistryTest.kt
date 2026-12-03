@@ -23,15 +23,18 @@ internal class ReflectionHeaderRegistryTest {
             lateinit var root: VirtualFile
             lateinit var initialFolder: VirtualFile
             lateinit var newFolder: VirtualFile
+            lateinit var source: VirtualFile
             runInEdtAndWait {
                 ModuleRootModificationUtil.addContentRoot(fixture.module, fixture.tempDirPath)
                 initialFolder = fixture.addFileToProject("include/initial.txt", "").virtualFile.parent
                 newFolder = fixture.addFileToProject("reflect/destination.txt", "").virtualFile.parent
+                source = fixture.addFileToProject("demo.slang", "struct Demo {};\n").virtualFile
                 root = initialFolder.parent
             }
             val project = fixture.project
             val registry = ReflectionHeaderRegistry(project)
             assertEquals(ReflectionHeaderRegistry.Lookup.Missing, runReadActionBlocking { registry.find(root) })
+            assertTrue(runReadActionBlocking { registry.canOfferInstall(root, source) })
 
             lateinit var header: VirtualFile
             runInEdtAndWait {
@@ -41,8 +44,9 @@ internal class ReflectionHeaderRegistryTest {
             }
             val helper = header.contentsToByteArray().decodeToString()
             assertTrue(helper.startsWith("#ifndef JB_SLANGLSP_REFLECTION_META_HPP"))
-            assertTrue(helper.contains("write_reflection_meta"))
+            assertTrue(helper.contains("class ReflectionMetadata"))
             assertEquals(ReflectionHeaderRegistry.Lookup.Found(header), runReadActionBlocking { registry.find(root) })
+            assertFalse(runReadActionBlocking { registry.canOfferInstall(root, source) })
 
             runInEdtAndWait {
                 WriteCommandAction.runWriteCommandAction(project) {
@@ -55,6 +59,7 @@ internal class ReflectionHeaderRegistryTest {
             assertEquals(ReflectionHeaderRegistry.Lookup.Found(header), runReadActionBlocking { registry.find(root) })
             val freshRegistry = ReflectionHeaderRegistry(project)
             assertEquals(ReflectionHeaderRegistry.Lookup.Found(header), runReadActionBlocking { freshRegistry.find(root) })
+            assertFalse(runReadActionBlocking { freshRegistry.canOfferInstall(root, source) })
             assertEquals(helper, header.contentsToByteArray().decodeToString())
         } finally {
             runInEdtAndWait { fixture.tearDown() }
@@ -62,8 +67,8 @@ internal class ReflectionHeaderRegistryTest {
     }
 
     @Test
-    fun onlyAnExplicitUpgradeChangesAnEmptyExistingFile() {
-        val fixture = NativeServerSupport.isolatedFixture("SlangReflectionHeaderUpgrade")
+    fun preservesEmptyAndUnversionedProjectFiles() {
+        val fixture = NativeServerSupport.isolatedFixture("SlangReflectionHeaderExisting")
         runInEdtAndWait { fixture.setUp() }
         try {
             runInEdtAndWait {
@@ -77,12 +82,10 @@ internal class ReflectionHeaderRegistryTest {
                 WriteCommandAction.runWriteCommandAction(project) {
                     assertEquals(empty, registry.create(root, empty.parent))
                     assertEquals(0L, empty.length)
-                    assertTrue(registry.canUpgrade(root, empty))
-                    registry.upgradeEmpty(root, empty)
-                    assertTrue(empty.length > 0)
+                    assertNull(registry.outdated(root, empty))
 
                     assertEquals(custom, registry.create(root, custom.parent))
-                    assertFalse(registry.canUpgrade(root, custom))
+                    assertNull(registry.outdated(root, custom))
                     assertEquals("// project-owned helper\n", custom.contentsToByteArray().decodeToString())
                 }
             }
@@ -101,17 +104,26 @@ internal class ReflectionHeaderRegistryTest {
                 ModuleRootModificationUtil.addContentRoot(fixture.module, fixture.tempDirPath)
                 val registry = ReflectionHeaderRegistry(project)
                 val name = ReflectionHeaderRegistry.HEADER_NAME
-                val old = "#define JB_SLANGLSP_REFLECTION_META_VERSION 1\n"
+                val versionMarker = "#define JB_SLANGLSP_REFLECTION_META_VERSION "
+                val bundledVersion = checkNotNull(javaClass.getResourceAsStream("/reflection/$name")).bufferedReader().useLines { lines ->
+                    lines.first { it.startsWith(versionMarker) }.removePrefix(versionMarker).toInt()
+                }
+                val old = "${versionMarker}1\n"
                 val file = fixture.addFileToProject("include/$name", old).virtualFile
-                val custom = fixture.addFileToProject("custom/$name", "// unversioned project helper\n").virtualFile
-                val newer = fixture.addFileToProject("future/$name", old.replace(" 1", " 999999")).virtualFile
+                val current = fixture.addFileToProject("current/$name", "$versionMarker$bundledVersion\n").virtualFile
+                val newer = fixture.addFileToProject("future/$name", "$versionMarker${bundledVersion + 1}\n").virtualFile
                 val root = file.parent.parent
 
-                assertNull(registry.outdated(root, custom))
+                assertNull(registry.outdated(root, current))
                 assertNull(registry.outdated(root, newer))
+                if (bundledVersion == 1) {
+                    assertNull(registry.outdated(root, file))
+                    return@runInEdtAndWait
+                }
+
                 val first = checkNotNull(registry.outdated(root, file))
                 assertEquals(1, first.installedVersion)
-                assertTrue(first.bundledVersion > first.installedVersion)
+                assertEquals(bundledVersion, first.bundledVersion)
 
                 val modified = old + "// custom edit\n"
                 WriteCommandAction.runWriteCommandAction(project) {

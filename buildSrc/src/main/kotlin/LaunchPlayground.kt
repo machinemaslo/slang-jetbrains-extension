@@ -43,7 +43,9 @@ abstract class LaunchPlayground : DefaultTask() {
         val playground = playgroundDirectory.get().asFile.toPath()
         val project = projectFile.orNull?.let(playground::resolve) ?: playground
         if (configureCMake.get()) {
-            CMakePlaygroundState.disableWizard(config)
+            CMakePlaygroundState.configureSandbox(
+                config, useSharedRunConfigurations = Files.isDirectory(playground.resolve(".idea/runConfigurations")),
+            )
             CMakePlaygroundState.invalidateStaleModel(playground, system)
         }
         val vmOptions = config.resolve("slang-playground.vmoptions")

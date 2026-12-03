@@ -23,7 +23,7 @@ import java.util.Locale
 import javax.swing.SwingUtilities
 import slanglsp.editor.navigation.UsagePopup
 import slanglsp.language.SlangFileType
-import slanglsp.reflection.CppLocation
+import slanglsp.reflection.ReflectionLocation
 import slanglsp.reflection.supportsCppReflection
 
 /** Attaches the view switch to native usages popups opened through the IDE's actions. */
@@ -41,7 +41,7 @@ internal class CppUsagePopupListener : AnActionListener, EditorMouseListener {
             val offset = event.getData(CommonDataKeys.CARET)?.offset ?: editor.caretModel.offset
             val (name, attach) = runReadActionBlocking {
                 val file = event.getData(CommonDataKeys.PSI_FILE) ?: return@runReadActionBlocking null
-                val declaration = structDeclarationAt(file, offset) ?: return@runReadActionBlocking null
+                val declaration = slangIdentifierAt(file, offset) ?: return@runReadActionBlocking null
                 CppViewButton.prepare(editor, declaration)?.let { declaration.text to it }
             } ?: return
             val anchor = JBPopupFactory.getInstance().guessBestPopupLocation(editor)
@@ -94,7 +94,7 @@ internal class CppUsagePopupListener : AnActionListener, EditorMouseListener {
         }
 
         val identifier = cppIdentifier(document.immutableCharSequence, offset) ?: return
-        val location = CppLocation(file, document.modificationStamp, offset, document.getLineNumber(offset) + 1)
+        val location = ReflectionLocation(file, document.modificationStamp, offset, document.getLineNumber(offset) + 1)
         val anchor = JBPopupFactory.getInstance().guessBestPopupLocation(editor)
         log.debug("Slang View: watching C++ declaration candidate at offset $offset")
         UsagePopup.watch(
