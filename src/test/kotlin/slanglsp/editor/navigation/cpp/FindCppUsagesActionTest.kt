@@ -77,7 +77,7 @@ internal class FindCppUsagesActionTest {
         val manager = KeymapManager.getInstance()
         val keymap = manager.activeKeymap
         val usagesKey = KeyStroke.getKeyStroke(if (SystemInfo.isMac) "meta alt shift Y" else "alt shift W")
-        val navigateKey = KeyStroke.getKeyStroke(if (SystemInfo.isMac) "meta alt shift D" else "alt shift N")
+        val navigateKey = KeyStroke.getKeyStroke(if (SystemInfo.isMac) "meta alt 3" else "control alt 3")
         val modifier = if (SystemInfo.isMac) InputEvent.META_DOWN_MASK else InputEvent.CTRL_DOWN_MASK
 
         val usagesClick = MouseShortcut(MouseEvent.BUTTON2, modifier, 1)

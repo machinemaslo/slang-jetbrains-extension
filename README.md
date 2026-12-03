@@ -100,8 +100,8 @@ Right-click a mapped Slang symbol and choose **Find C++ Usages** to open CLion�
 while keeping the Slang tab selected. **Alt+Shift+W** (**Cmd+Option+Shift+Y** on macOS) opens the same tool window.
 **Ctrl+Middle Click** (**Cmd+Middle Click** on macOS) shows C++ usages next to the clicked symbol, like the IDE's
 Show Usages action. Sublime Text keymaps keep their existing middle-click action.
-Choose **Go to Generated C++** to jump to a generated declaration or value (**Alt+Shift+N**,
-or **Cmd+Option+Shift+D** on macOS). Both actions can be reassigned in **Settings → Keymap**.
+Choose **Go to Generated C++** to jump to a generated declaration or value (**Ctrl+Alt+3**,
+or **Cmd+Option+3** on macOS). Both actions can be reassigned in **Settings → Keymap**.
 
 If Ctrl-click (Cmd-click on macOS) opens the stock **Show Usages** popup, click **C++ View** beside its title
 to show native C++ usages at the popup without switching away from the Slang editor. CLion uses a background

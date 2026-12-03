@@ -255,9 +255,9 @@
         </action>
         <action id="Slang.GotoGeneratedCpp" class="slanglsp.editor.navigation.cpp.GotoGeneratedCppAction">
             <add-to-group group-id="EditorPopupMenu1.FindRefactor" anchor="after" relative-to-action="Slang.FindCppUsages"/>
-            <keyboard-shortcut keymap="$default" first-keystroke="alt shift N"/>
-            <keyboard-shortcut keymap="Mac OS X" first-keystroke="meta alt shift D" replace-all="true"/>
-            <keyboard-shortcut keymap="Mac OS X 10.5+" first-keystroke="meta alt shift D" replace-all="true"/>
+            <keyboard-shortcut keymap="$default" first-keystroke="control alt 3"/>
+            <keyboard-shortcut keymap="Mac OS X" first-keystroke="meta alt 3" replace-all="true"/>
+            <keyboard-shortcut keymap="Mac OS X 10.5+" first-keystroke="meta alt 3" replace-all="true"/>
         </action>
         <action id="Slang.GotoSlangSource" class="slanglsp.editor.navigation.cpp.GotoSlangSourceAction">
             <add-to-group group-id="EditorPopupMenu1.FindRefactor" anchor="after" relative-to-action="Slang.GotoGeneratedCpp"/>
