@@ -23,3 +23,8 @@ dependencies {
     implementation(localGroovy())
     testImplementation("junit:junit:4.13.2")
 }
+
+tasks.test {
+    // Gradle's ProjectBuilder injects synthetic classes into java.lang.
+    jvmArgs("--add-opens=java.base/java.lang=ALL-UNNAMED")
+}

@@ -2,6 +2,8 @@ package slanglsp.discovery
 
 import com.google.gson.JsonParser
 import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.openapi.vfs.newvfs.ManagingFS
 import com.intellij.testFramework.runInEdtAndWait
 import java.io.IOException
 import java.nio.file.Files
@@ -47,7 +49,7 @@ internal class VcpkgManifestTest {
                 val path = manifest.toNioPath()
                 importVcpkgSlang(fixture.project, path)
                 assertEquals(manifest, FileEditorManager.getInstance(fixture.project).selectedFiles.single())
-                val updated = Files.readString(path)
+                val updated = readSavedManifest(manifest)
                 val dependencies = JsonParser.parseString(updated).asJsonObject.getAsJsonArray("dependencies")
                 assertEquals(3, dependencies.size())
                 assertEquals("fmt", dependencies[0].asString)
@@ -55,7 +57,7 @@ internal class VcpkgManifestTest {
                 assertEquals("shader-slang", dependencies[2].asJsonObject.get("name").asString)
                 assertTrue(dependencies[2].asJsonObject.get("host").asBoolean)
                 assertNotNull(addSlangToManifest(fixture.project, path))
-                assertEquals(updated, Files.readString(path))
+                assertEquals(updated, readSavedManifest(manifest))
 
                 val malformed = fixture.addFileToProject("invalid/vcpkg.json", """{"dependencies":false}""").virtualFile
                 assertThrows(IOException::class.java) { addSlangToManifest(fixture.project, malformed.toNioPath()) }
@@ -64,13 +66,20 @@ internal class VcpkgManifestTest {
                 val empty = fixture.addFileToProject("empty/vcpkg.json", "{}").virtualFile
                 val newManifest = Files.createDirectory(path.parent.resolve("new")).resolve("vcpkg.json")
                 for (unconfigured in listOf(empty.toNioPath(), newManifest)) {
-                    assertNotNull(addSlangToManifest(fixture.project, unconfigured))
-                    val added = JsonParser.parseString(Files.readString(unconfigured)).asJsonObject.getAsJsonArray("dependencies")
+                    val saved = requireNotNull(addSlangToManifest(fixture.project, unconfigured))
+                    val added = JsonParser.parseString(readSavedManifest(saved)).asJsonObject.getAsJsonArray("dependencies")
+                    assertNotNull(added, "Expected dependencies in $unconfigured")
                     assertEquals("shader-slang", added.single().asJsonObject.get("name").asString)
                 }
             }
         } finally {
             runInEdtAndWait { fixture.tearDown() }
         }
+    }
+
+    private fun readSavedManifest(file: VirtualFile): String {
+        // The IntelliJ VFS can finish saving after the write action returns.
+        ManagingFS.getInstance().flushPendingUpdates(file)
+        return Files.readString(file.toNioPath())
     }
 }
