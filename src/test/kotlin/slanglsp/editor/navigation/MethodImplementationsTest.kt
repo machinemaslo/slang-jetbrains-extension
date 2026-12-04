@@ -17,6 +17,7 @@ import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.progress.EmptyProgressIndicator
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.util.text.StringUtil
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
@@ -48,11 +49,14 @@ internal class MethodImplementationsTest {
         val fixture = NativeServerSupport.isolatedFixture("MarkerInterfaceImplementation")
         runInEdtAndWait { fixture.setUp() }
         try {
-            val text = Files.readString(Path.of("dev/playground/implementing/same_file.slang"))
+            val diskText = StringUtil.convertLineSeparators(
+                Files.readString(Path.of("dev/playground/implementing/same_file.slang")),
+                "\r\n",
+            )
             lateinit var file: PsiFile
             runInEdtAndWait {
                 NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
-                    file = fixture.addFileToProject("same_file.slang", text)
+                    file = fixture.addFileToProject("same_file.slang", diskText)
                     fixture.tempDirPath
                 }
             }
@@ -84,8 +88,9 @@ internal class MethodImplementationsTest {
             }
             assertEquals(setOf(implementation), targets(file, declaration.second))
             assertEquals(setOf(declaration), targets(file, implementation.second))
-            assertEquals(setOf(implementation), targets(file, text.indexOf("IValue", implementation.second)))
-            assertEquals(setOf(implementation), targets(file, text.lastIndexOf("IValue")))
+            val documentText = runReadActionBlocking { file.text }
+            assertEquals(setOf(implementation), targets(file, documentText.indexOf("IValue", implementation.second)))
+            assertEquals(setOf(implementation), targets(file, documentText.lastIndexOf("IValue")))
             runInEdtAndWait {
                 fixture.configureFromExistingVirtualFile(file.virtualFile)
                 fixture.editor.caretModel.moveToOffset(declaration.second)

@@ -49,12 +49,16 @@ internal class CompilerSourceOverlay(
             if (!Files.isRegularFile(depfile)) {
                 return emptySet()
             }
-            val dependencies = Files.readString(depfile).substringAfter(": ", "")
-            return DEPENDENCY.findAll(dependencies).mapTo(linkedSetOf()) { dependency ->
-                directory.resolve(dependency.value.replace("\\ ", " ")).normalize()
-            }
+            return Files.readString(depfile).lineSequence()
+                .flatMap { DEPENDENCY.findAll(it.substringAfter(": ", "")) }
+                .mapTo(linkedSetOf()) { dependency ->
+                    val path = DEPFILE_ESCAPE.replace(dependency.value) { it.value.last().toString() }
+                    directory.resolve(path).normalize()
+                }
         }
 
-        private val DEPENDENCY = Regex("""(?:\\ |[^\s])+""")
+        // slangc prefixes these characters with '\' and doubles '$' in make depfiles.
+        private val DEPFILE_ESCAPE = Regex("""\\[ :#\[\]\\]|\$\$""")
+        private val DEPENDENCY = Regex("""(?:${DEPFILE_ESCAPE.pattern}|[^\s])+""")
     }
 }

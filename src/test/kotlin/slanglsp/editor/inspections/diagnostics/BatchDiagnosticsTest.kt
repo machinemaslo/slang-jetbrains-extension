@@ -181,7 +181,7 @@ internal class BatchDiagnosticsTest {
         val file = source("shaders/parts/surface body.slang", saved)
 
         val clean = analyze(file)
-        Assertions.assertTrue(clean.isEmpty(), clean.toString())
+        Assertions.assertTrue(clean.isEmpty()) { clean.joinToString("\n") { it.description } }
 
         val edited = saved.replace("shared()", "missing")
         edit(file, edited)
