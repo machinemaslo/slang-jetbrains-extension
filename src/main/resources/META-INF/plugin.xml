@@ -160,6 +160,8 @@
         <gotoDeclarationHandler id="SlangGotoDeclarationHandler"
                                 order="first"
                                 implementation="slanglsp.editor.navigation.SymbolDeclarationHandler"/>
+        <codeInsight.lineMarkerProvider language="Slang"
+                                        implementationClass="slanglsp.editor.navigation.ForwardDeclarationMarkers"/>
 
         <lang.documentationProvider language="Slang"
                                     implementationClass="slanglsp.editor.documentation.HoverDocumentationProvider"/>

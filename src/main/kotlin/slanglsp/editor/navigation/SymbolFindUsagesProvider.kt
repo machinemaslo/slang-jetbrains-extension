@@ -14,7 +14,7 @@ class SymbolFindUsagesProvider : FindUsagesProvider {
     override fun getWordsScanner(): WordsScanner {
         return DefaultWordsScanner(
             SlangLexer(),
-            TokenSet.create(SlangLexer.TYPE, SlangLexer.FUNCTION, SlangLexer.VARIABLE),
+            TokenSet.create(SlangLexer.TYPE, SlangLexer.FUNCTION, SlangLexer.VARIABLE, SlangLexer.MODULE_NAME),
             TokenSet.create(SlangLexer.COMMENT, SlangLexer.BLOCK_COMMENT),
             TokenSet.create(SlangLexer.STRING))
     }

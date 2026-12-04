@@ -178,7 +178,11 @@ class SlangLexer : LexerBase() {
 
         if (tokenType !== TokenType.WHITE_SPACE && tokenType !== COMMENT && tokenType !== BLOCK_COMMENT) {
             val text = buffer!!.subSequence(tokenStart, position).toString()
-            state = if (tokenType === KEYWORD && (text == "import" || text == "module")) MODULE_PATH else 0
+            state = if (tokenType === KEYWORD && (text == "import" || text == "module" || text == "implementing")) {
+                MODULE_PATH
+            } else {
+                0
+            }
         }
 
         tokenEnd = position

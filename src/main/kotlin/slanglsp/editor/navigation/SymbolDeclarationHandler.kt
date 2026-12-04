@@ -6,11 +6,13 @@ import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Editor
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiElement
+import com.intellij.psi.tree.IElementType
 import java.time.Duration
 import java.util.concurrent.CompletionException
 import slanglsp.analysis.AnalysisDeadline
 import slanglsp.language.SlangLanguage
 import slanglsp.language.SlangLexer
+import slanglsp.language.adjacentCodeToken
 
 /** Slang-only declaration/usage navigation, leaving other languages to their own handlers. */
 class SymbolDeclarationHandler : GotoDeclarationHandler {
@@ -20,7 +22,7 @@ class SymbolDeclarationHandler : GotoDeclarationHandler {
             return null
         }
 
-        val type = source.node?.elementType
+        val type = navigationType(source)
         if (type !== SlangLexer.MODULE_NAME &&
             type !== SlangLexer.BUILTIN_TYPE &&
             type !== SlangLexer.TYPE &&
@@ -45,9 +47,14 @@ class SymbolDeclarationHandler : GotoDeclarationHandler {
                 return@runReadActionBlocking null
             }
 
-            val type = source.node?.elementType
-            // slangd resolves a dotted import at its final component.
-            type to if (type === SlangLexer.MODULE_NAME) source.textRange.endOffset - 1 else offset
+            val type = navigationType(source)
+            val position = when {
+                type !== SlangLexer.MODULE_NAME -> offset
+                source.node?.elementType === SlangLexer.STRING -> source.textRange.startOffset + 1
+                // slangd resolves a dotted module path at its final component.
+                else -> source.textRange.endOffset - 1
+            }
+            type to position
         } ?: return PsiElement.EMPTY_ARRAY
 
         val (type, position) = site
@@ -82,6 +89,17 @@ class SymbolDeclarationHandler : GotoDeclarationHandler {
         return UsageSearch.definitions(file, document, offset)
             .mapNotNull { NavigationTargets.toPsiElement(it, file.project) }
             .toTypedArray<PsiElement>()
+    }
+
+    private fun navigationType(source: PsiElement): IElementType? {
+        val type = source.node?.elementType
+        if (type === SlangLexer.STRING && source.text.startsWith('"')) {
+            val keyword = source.adjacentCodeToken(forward = false)
+            if (keyword?.node?.elementType === SlangLexer.KEYWORD && keyword.textMatches("implementing")) {
+                return SlangLexer.MODULE_NAME
+            }
+        }
+        return type
     }
 }
 

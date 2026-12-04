@@ -127,10 +127,11 @@ class BatchDiagnosticsAnnotator :
             holder.newAnnotation(HighlightSeverity.ERROR, result.failure).fileLevel().create()
             return
         }
-        for ((file1, line, column, endLine, endColumn, severity, message) in result.problems) {
-            if (file1 != "<stdin>") {
+        val sourcePath = result.input.path.toAbsolutePath().normalize().toString()
+        for ((reportedFile, line, column, endLine, endColumn, severity, message) in result.problems) {
+            if (reportedFile != "<stdin>" && reportedFile != sourcePath) {
                 // Included/imported-file failures must not be mistaken for a clean source file.
-                holder.newAnnotation(severity, "$file1:$line: $message").fileLevel().create()
+                holder.newAnnotation(severity, "$reportedFile:$line: $message").fileLevel().create()
                 continue
             }
             val start: Int = DiagnosticLocations.offset(result.input.text, line, column)

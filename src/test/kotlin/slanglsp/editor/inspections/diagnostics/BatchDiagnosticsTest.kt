@@ -161,6 +161,33 @@ internal class BatchDiagnosticsTest {
     }
 
     @Test
+    fun implementationDiagnosticsUseThePrimaryModuleAndUnsavedSnapshots() {
+        val header = "module materials;\n"
+        val primary = source("shaders/materials.slang", header)
+        val imports = "__include \"parts/bridge.slang\";\n"
+        edit(primary, "$header#if 1\n$imports#endif\nfloat shared() { return 1; }\n")
+        source("shaders/parts/bridge.slang", "implementing \"materials\";\n__include \"surface body.slang\";\n")
+        val saved = "implementing materials;\nfloat evaluate() { return shared(); }\n"
+        val file = source("shaders/parts/surface body.slang", saved)
+
+        val clean = analyze(file)
+        Assertions.assertTrue(clean.isEmpty(), clean.toString())
+
+        val edited = saved.replace("shared()", "missing")
+        edit(file, edited)
+        val errors = analyze(file)
+        val invalid = errors.single { it.description.contains("missing") }
+        Assertions.assertEquals(edited.indexOf("missing"), invalid.textRange.startOffset)
+        Assertions.assertEquals(saved, Files.readString(file.virtualFile.toNioPath()))
+
+        edit(file, saved)
+        edit(primary, "$header#if 0\n$imports#endif\nfloat shared() { return 1; }\n")
+        val inactive = analyze(file)
+        Assertions.assertTrue(inactive.any { it.description.contains("primary Slang module") }, inactive.toString())
+        Assertions.assertFalse(inactive.any { it.description.contains("implementing is not allowed") }, inactive.toString())
+    }
+
+    @Test
     fun warningSeverityIsPreserved() {
         val file = source("warning.slang", "#warning review this\nint f(){return 0;}\n")
         val warnings = analyze(file)

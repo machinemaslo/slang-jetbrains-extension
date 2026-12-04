@@ -1,4 +1,4 @@
-package slanglsp.editor.inspections.unused
+package slanglsp.analysis
 
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.fileEditor.FileDocumentManager
@@ -12,11 +12,12 @@ import com.intellij.psi.PsiFile
 import com.intellij.psi.PsiManager
 import com.intellij.psi.search.FileTypeIndex
 import com.intellij.psi.search.GlobalSearchScope
+import slanglsp.language.ModuleDirectives
 import slanglsp.language.SlangFileType
 import slanglsp.settings.project.ProjectSettings
 
 /** Snapshots the closed set of source files contributing to the declaration's named module. */
-internal object ParameterModuleSources {
+internal object ModuleSourceSnapshots {
     data class Source(val file: PsiFile, val document: Document) {
         val text: String = document.text
         private val stamp = document.modificationStamp
@@ -34,13 +35,13 @@ internal object ParameterModuleSources {
         if (!isProjectSource(project, originFile)) {
             return null
         }
-        val header = UnusedParameterRemoval.moduleHeader(origin.text) ?: return null
+        val header = ModuleDirectives.header(origin.text) ?: return null
         val root = if (header.primary) {
             origin
         } else {
-            findPrimary(project, header.path) ?: return null
+            findPrimary(project, header.name) ?: return null
         }
-        val module = UnusedParameterRemoval.moduleHeader(root.text) ?: return null
+        val module = ModuleDirectives.header(root.text) ?: return null
         val sources = linkedMapOf(root.file.virtualFile to root)
         val pending = ArrayDeque<Source>()
         pending.add(root)
@@ -52,8 +53,8 @@ internal object ParameterModuleSources {
             ProgressManager.checkCanceled()
             val source = pending.removeFirst()
             val parent = source.file.virtualFile.parent ?: return null
-            for (include in UnusedParameterRemoval.includes(source.text) ?: return null) {
-                val choices = include.fileNames().flatMap { path ->
+            for (names in ModuleDirectives.includeFileNames(source.text) ?: return null) {
+                val choices = names.flatMap { path ->
                     if (path.startsWith('/')) {
                         listOfNotNull(LocalFileSystem.getInstance().findFileByPath(path))
                     } else {
@@ -65,8 +66,8 @@ internal object ParameterModuleSources {
                     continue
                 }
                 val included = if (file == originFile) origin else snapshot(project, file) ?: return null
-                val includedHeader = UnusedParameterRemoval.moduleHeader(included.text) ?: return null
-                if (includedHeader.primary || includedHeader.path.identity != module.path.identity) {
+                val includedHeader = ModuleDirectives.header(included.text) ?: return null
+                if (includedHeader.primary || includedHeader.name != module.name) {
                     return null
                 }
                 sources[file] = included
@@ -76,8 +77,8 @@ internal object ParameterModuleSources {
         return sources.takeIf { originFile in it }
     }
 
-    private fun findPrimary(project: Project, path: UnusedParameterRemoval.ModulePath): Source? {
-        val names = path.fileNames().map { it.substringAfterLast('/') }.toSet()
+    private fun findPrimary(project: Project, name: String): Source? {
+        val names = listOf(name, name.replace('_', '-')).flatMap { listOf("$it.slang", "$it.slang.md") }.toSet()
         val scope = GlobalSearchScope.projectScope(project)
         val files = FileTypeIndex.getFiles(SlangFileType, scope)
         val manager = FileDocumentManager.getInstance()
@@ -85,8 +86,8 @@ internal object ParameterModuleSources {
         return (files + unsaved).distinct().filter { it.name in names }.mapNotNull { file ->
             ProgressManager.checkCanceled()
             val source = snapshot(project, file) ?: return@mapNotNull null
-            val header = UnusedParameterRemoval.moduleHeader(source.text)
-            source.takeIf { header?.primary == true && header.path.identity == path.identity }
+            val header = ModuleDirectives.header(source.text)
+            source.takeIf { header?.primary == true && header.name == name }
         }.singleOrNull()
     }
 

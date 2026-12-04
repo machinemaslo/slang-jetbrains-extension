@@ -45,6 +45,60 @@ import slanglsp.server.nativeclient.runningSlangClient
 internal class NavigationTest {
     @Test
     @Timeout(90)
+    fun moduleReferencesNavigateToThePrimaryFile() {
+        val fixture = NativeServerSupport.isolatedFixture("ModuleNavigation")
+        runInEdtAndWait { fixture.setUp() }
+
+        try {
+            lateinit var primary: PsiFile
+            lateinit var sources: List<PsiFile>
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                    primary = fixture.addFileToProject(
+                        "materials.slang",
+                        "module materials;\n__include surface;\n__include lighting;\n",
+                    )
+                    sources = listOf(
+                        fixture.addFileToProject("surface.slang", "implementing materials;\nfloat gloss = 0;\n"),
+                        fixture.addFileToProject("lighting.slang", "implementing /* primary */ \"materials\";\nfloat shine = 0;\n"),
+                        fixture.addFileToProject("main.slang", "import materials;\nfloat other = 0;\n"),
+                    )
+                    primary.virtualFile.parent.path
+                }
+            }
+
+            val editors = FileEditorManager.getInstance(fixture.project)
+            for (file in sources) {
+                runInEdtAndWait { editors.openFile(file.virtualFile, true) }
+                NativeServerSupport.awaitLiveSymbols(file)
+
+                runInEdtAndWait {
+                    val editor = checkNotNull(editors.selectedTextEditor)
+                    val offset = editor.document.text.indexOf("materials") + 1
+                    editor.caretModel.moveToOffset(offset)
+                    val source = checkNotNull(file.findElementAt(offset))
+                    val targets = SymbolDeclarationHandler().getGotoDeclarationTargets(source, offset, editor)
+                    Assertions.assertTrue(targets?.singleOrNull() is DeferredNavigationTarget, file.name)
+
+                    invokeGotoDeclaration(editor, file)
+                    PlatformTestUtil.waitWithEventsDispatching(
+                        "Go to Declaration from ${file.name} opens the primary module",
+                        { editors.selectedFiles.firstOrNull() == primary.virtualFile },
+                        10,
+                    )
+                }
+            }
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
+    @Test
+    @Timeout(90)
     @Throws(Exception::class)
     fun builtinNavigationAndIndexedUsagesIncludeUnsavedEditsButExcludeShadowedNames() {
         val executable = TestDependencies.slangd()
