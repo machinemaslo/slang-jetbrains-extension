@@ -197,7 +197,7 @@ internal class ForwardDeclarationAnalysis(private val project: Project, private 
 
             // Slang accepts a declared module name that differs from its filename. Confirm
             // membership by following the potential primary's server-resolved include edges.
-            val candidates = UsageSearch.candidateFiles(project, GlobalSearchScope.projectScope(project), header.name)
+            val candidates = IndexedSourceFiles.withWord(project, GlobalSearchScope.projectScope(project), header.name)
             var found: Collection<FileData>? = null
             for (candidate in candidates) {
                 val source = snapshot(candidate) ?: continue
@@ -348,6 +348,7 @@ internal class ForwardDeclarationAnalysis(private val project: Project, private 
     }
 
     private suspend fun snapshot(file: VirtualFile): Snapshot? = readAction {
+        if (!file.isValid) return@readAction null
         val psi = PsiManager.getInstance(project).findFile(file) ?: return@readAction null
         val manager = PsiDocumentManager.getInstance(project)
         val document = manager.getDocument(psi)?.takeIf(manager::isCommitted) ?: return@readAction null

@@ -1,6 +1,7 @@
 package slanglsp.editor.navigation
 
 import com.intellij.openapi.progress.ProgressManager
+import com.intellij.openapi.util.TextRange
 import com.intellij.psi.TokenType
 import slanglsp.language.SlangLexer
 import slanglsp.language.afterPreprocessorDirective
@@ -23,6 +24,7 @@ internal object FunctionRedeclarations {
         val hasBody: Boolean,
         val genericNames: List<String>,
         val parameterOffsets: List<Int?>,
+        val declarationRange: TextRange?,
     )
 
     /** The server has already identified the active declaration and its owner. Read just its header. */
@@ -87,8 +89,8 @@ internal object FunctionRedeclarations {
     private fun genericSubstitutions(names: List<String>): Map<String, String> =
         names.withIndex().associate { (position, name) -> name to "\$$position" }
 
-    private data class Token(val text: String, val offset: Int, val identifier: Boolean, val typeName: Boolean)
-    private fun tokenize(text: CharSequence): List<Token> = buildList {
+    data class Token(val text: String, val offset: Int, val identifier: Boolean, val typeName: Boolean)
+    fun tokenize(text: CharSequence): List<Token> = buildList {
         val lexer = SlangLexer()
         lexer.start(text)
         while (true) {
@@ -112,7 +114,7 @@ internal object FunctionRedeclarations {
         }
     }
 
-    private class Scanner(private val tokens: List<Token>) {
+    class Scanner(private val tokens: List<Token>) {
         private val closers = IntArray(tokens.size) { -1 }
         private val openers = IntArray(tokens.size) { -1 }
 
@@ -134,6 +136,8 @@ internal object FunctionRedeclarations {
                 }
             }
         }
+
+        fun closingToken(index: Int): Int? = closers[index].takeIf { it >= 0 }
 
         fun at(offset: Int): Site? {
             val name = tokens.binarySearchBy(offset, selector = Token::offset)
@@ -247,7 +251,9 @@ internal object FunctionRedeclarations {
                 name.text, modifiers.intersect(receiverModifiers),
                 generics, parameters, normalize(result, substitutions), normalize(effects, substitutions),
             )
-            return Site(signature, name.offset, hasBody, genericNames, parameterSites.map(Parameter::offset))
+            val last = tokens.getOrNull(if (hasBody) closers[end] else end)
+            val range = last?.let { TextRange(tokens[start].offset, it.offset + it.text.length) }
+            return Site(signature, name.offset, hasBody, genericNames, parameterSites.map(Parameter::offset), range)
         }
 
         private data class Name(val text: String, val offset: Int, val next: Int)

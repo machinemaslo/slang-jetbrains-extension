@@ -31,8 +31,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import org.junit.jupiter.api.*
 import slanglsp.TestDependencies
+import slanglsp.compiler.Compiler
 import slanglsp.editor.NativeServerSupport
-import slanglsp.editor.inspections.diagnostics.BatchDiagnostics.run
 import slanglsp.editor.inspections.naming.InconsistentNamingInspection
 import slanglsp.editor.inspections.naming.NamingAnnotator
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator
@@ -68,6 +68,16 @@ internal class BatchDiagnosticsTest {
     @Throws(Exception::class)
     fun tearDown() {
         runInEdtAndWait { fixture!!.tearDown() }
+    }
+
+    @Test
+    fun compilerRunnerExposesOutputWithoutParsingItAsDiagnostics() {
+        val file = source("version.slang", "")
+        val source = file.virtualFile.toNioPath()
+        val compiler = Compiler.forProject(file.project, source)
+        val output = Compiler.run(compiler.command(source.parent).withParameters("-version"), null, 5000)
+        Assertions.assertEquals(0, output.exitCode, output.stderr)
+        Assertions.assertTrue(output.stdout.isNotBlank() || output.stderr.isNotBlank())
     }
 
     @Test
@@ -242,7 +252,7 @@ internal class BatchDiagnosticsTest {
     @Throws(Exception::class)
     fun unresponsiveCompilerTimesOutAndIsTerminated() {
         val marker = Path.of(fixture!!.tempDirPath, "timeout.pid")
-        val failure = Assertions.assertThrows(IOException::class.java) { run(unresponsiveCompiler(marker), "", 2000) }
+        val failure = Assertions.assertThrows(IOException::class.java) { Compiler.run(unresponsiveCompiler(marker), "", 2000) }
         Assertions.assertTrue(failure.message!!.contains("timed out"), failure.message)
         assertProcessStopped(marker)
     }
@@ -259,7 +269,7 @@ internal class BatchDiagnosticsTest {
                     .runProcess(
                         {
                             try {
-                                run(command, "", 10000)
+                                Compiler.run(command, "", 10000)
                             } catch (cancelled: ProcessCanceledException) {
                                 throw cancelled
                             } catch (failure: Exception) {

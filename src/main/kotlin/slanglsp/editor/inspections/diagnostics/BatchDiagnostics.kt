@@ -1,24 +1,16 @@
 package slanglsp.editor.inspections.diagnostics
 
 import com.intellij.execution.configurations.GeneralCommandLine
-import com.intellij.execution.process.CapturingProcessHandler
 import com.intellij.lang.annotation.HighlightSeverity
-import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.runReadActionBlocking
-import com.intellij.openapi.progress.EmptyProgressIndicator
-import com.intellij.openapi.progress.ProcessCanceledException
-import com.intellij.openapi.progress.ProgressManager
-import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.util.io.FileUtil
 import java.io.IOException
-import java.io.UncheckedIOException
-import java.nio.charset.StandardCharsets
-import java.nio.file.Files
 import java.nio.file.Path
 import slanglsp.SlangBundle
 import slanglsp.analysis.AnalysisTiming
 import slanglsp.analysis.ModuleSourceSnapshots
-import slanglsp.discovery.ExecutableLocator
+import slanglsp.compiler.Compiler
+import slanglsp.compiler.CompilerSourceOverlay
 import slanglsp.language.ModuleDirectives
 
 /**
@@ -34,49 +26,20 @@ internal object BatchDiagnostics {
         input: BatchDiagnosticsAnnotator.Input,
         timeoutMillis: Int = TIMEOUT_MILLIS
     ): List<BatchDiagnosticsAnnotator.Problem> {
-        ProgressManager.checkCanceled()
-        val project = input.file.project
-        val state = input.settings
-        val compiler =
-            AnalysisTiming.start("compiler discovery", input.path.toString()).use {
-                val server =
-                    ExecutableLocator.findSlangd(project, state) ?: throw IOException("Slang installation not found")
-                val compiler =
-                    Path.of(server).toRealPath().resolveSibling(if (SystemInfo.isWindows) "slangc.exe" else "slangc")
-                if (!Files.isRegularFile(compiler) || !Files.isExecutable(compiler)) {
-                    throw IOException("Slang compiler not found: $compiler")
-                }
-                compiler
-            }
-        val base = project.basePath?.let(Path::of)
-        val includes = input.searchPaths.map { path ->
-            val include = Path.of(path)
-            if (include.isAbsolute || base == null) include else base.resolve(include)
-        }
-        val command = GeneralCommandLine(compiler.toString())
-            .withCharset(StandardCharsets.UTF_8)
-            .withParameters("-lang", "slang", "-enable-machine-readable-diagnostics")
-        for (macro in state.predefinedMacros.filterNotNull().filter(String::isNotBlank)) {
-            command.addParameter("-D$macro")
-        }
-
+        val compiler = Compiler.forProject(input.file.project, input.path, input.settings, input.searchPaths)
         AnalysisTiming.start("compiler execution", input.path.toString()).use {
             if (ModuleDirectives.header(input.text)?.primary == false) {
-                return checkImplementation(command, input, includes, timeoutMillis)
+                return checkImplementation(compiler, input, timeoutMillis)
             }
-            command.withWorkDirectory(input.path.parent.toFile())
-            for (path in includes) {
-                command.addParameters("-I", path.toString())
-            }
-            command.addParameters("-no-codegen", "--", "-")
-            return run(command, input.text, timeoutMillis)
+            val command = compiler.command(input.path.parent)
+                .withParameters("-enable-machine-readable-diagnostics", "-no-codegen", "--", "-")
+            return collectProblems(command, input.text, timeoutMillis)
         }
     }
 
     private fun checkImplementation(
-        command: GeneralCommandLine,
+        compiler: Compiler,
         input: BatchDiagnosticsAnnotator.Input,
-        includes: List<Path>,
         timeoutMillis: Int,
     ): List<BatchDiagnosticsAnnotator.Problem> {
         val sources = runReadActionBlocking {
@@ -96,50 +59,31 @@ internal object BatchDiagnostics {
         val temp = FileUtil.createTempDirectory("slang-module-", null)
         try {
             val scratch = temp.toPath().toRealPath()
-            val workspace = scratch.resolve("sources")
-            fun staged(path: Path): Path = workspace.resolve(root.root.relativize(path))
-
-            val originals = sources.map { (path, snapshot) ->
-                ProgressManager.checkCanceled()
-                val destination = staged(path)
-                Files.createDirectories(destination.parent)
-                Files.writeString(destination, snapshot.text, StandardCharsets.UTF_8)
-                destination to path
-            }.toMap()
-
-            command.withWorkDirectory(root.parent.toFile())
-            for (directory in (listOf(root.parent) + includes + sources.keys.map(Path::getParent)).distinct()) {
-                val absolute = directory.toAbsolutePath().normalize()
-                if (absolute.root == root.root) {
-                    val overlay = staged(absolute)
-                    if (Files.isDirectory(overlay)) {
-                        command.addParameters("-I", overlay.toString())
-                    }
-                }
-                command.addParameters("-I", directory.toString())
-            }
+            val overlay = CompilerSourceOverlay(scratch.resolve("sources"), sources.mapValues { it.value.text })
+            val includes = overlay.includes(listOf(root.parent) + compiler.searchPaths + sources.keys.map(Path::getParent))
 
             // A compiled module is front-end output. Its depfile proves the implementation
             // was active and that the compiler saw the staged editor snapshot.
             val dependencies = scratch.resolve("module.d")
-            command.addParameters(
+            val command = compiler.command(root.parent, includes).withParameters(
+                "-enable-machine-readable-diagnostics",
                 "-notes-disable", "88",
                 "-depfile", dependencies.toString(),
                 "-o", scratch.resolve("checked.slang-module").toString(),
-                "--", staged(root).toString(),
+                "--", overlay.staged(root).toString(),
             )
-            val problems = run(command, null, timeoutMillis)
+            val problems = collectProblems(command, null, timeoutMillis)
             if (!runReadActionBlocking { sources.values.all { it.isCurrent() } }) {
                 throw IOException(SlangBundle.message("inspection.batch.changed"))
             }
             if (problems.none { it.severity === HighlightSeverity.ERROR } &&
-                (!Files.exists(dependencies) || !containsDependency(Files.readString(dependencies), staged(source)))) {
+                overlay.staged(source) !in CompilerSourceOverlay.dependencies(dependencies, root.parent)) {
                 throw IOException(SlangBundle.message("inspection.batch.module.unresolved"))
             }
 
             return problems.map { problem ->
                 val path = problem.file.takeIf(String::isNotEmpty)?.let { Path.of(it).toAbsolutePath().normalize() }
-                val original = originals[path]
+                val original = path?.let(overlay::original)
                 if (original == null) problem else problem.copy(file = original.toString())
             }
         } finally {
@@ -147,67 +91,19 @@ internal object BatchDiagnostics {
         }
     }
 
-    private fun containsDependency(depfile: String, path: Path): Boolean {
-        val dependencies = depfile.substringAfter(": ", "")
-        return DEPENDENCY.findAll(dependencies).any { dependency ->
-            val file = dependency.value.replace("\\ ", " ")
-            Path.of(file).toAbsolutePath().normalize() == path
+    private fun collectProblems(
+        command: GeneralCommandLine,
+        source: String?,
+        timeoutMillis: Int,
+    ): List<BatchDiagnosticsAnnotator.Problem> {
+        val output = Compiler.run(command, source, timeoutMillis)
+        val diagnostics = output.stderr + output.stdout
+        val problems = parse(diagnostics)
+        if (output.exitCode != 0 && problems.none { it.severity === HighlightSeverity.ERROR }) {
+            val message = diagnostics.ifBlank { SlangBundle.message("compiler.exit.code", output.exitCode) }
+            throw IOException(message.trim())
         }
-    }
-
-    private val DEPENDENCY = Regex("""(?:\\ |[^\s])+""")
-
-    @JvmStatic
-    @Throws(Exception::class)
-    fun run(command: GeneralCommandLine, source: String?, timeoutMillis: Int): List<BatchDiagnosticsAnnotator.Problem> {
-        ProgressManager.checkCanceled()
-        val handler =
-            AnalysisTiming.start("compiler process startup", command.exePath).use {
-                CapturingProcessHandler(command)
-            }
-        val writer =
-            ApplicationManager.getApplication().executeOnPooledThread {
-                try {
-                    handler.processInput.use { stream ->
-                        if (source != null) {
-                            stream.write(source.toByteArray(StandardCharsets.UTF_8))
-                        }
-                    }
-                } catch (failure: IOException) {
-                    throw UncheckedIOException(failure)
-                }
-            }
-        try {
-            val indicator = ProgressManager.getInstance().progressIndicator
-            val output =
-                handler.runProcessWithProgressIndicator(indicator ?: EmptyProgressIndicator(), timeoutMillis, true)
-            ProgressManager.checkCanceled()
-            if (output.isCancelled) {
-                throw ProcessCanceledException()
-            }
-            if (output.isTimeout) {
-                throw IOException("Slang analysis timed out")
-            }
-            if (output.exitCode == 0) {
-                try {
-                    writer.get()
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    throw ProcessCanceledException()
-                }
-            }
-            val diagnostics = output.stderr + output.stdout
-            val problems = parse(diagnostics)
-            if (output.exitCode != 0 && problems.none { it.severity === HighlightSeverity.ERROR }) {
-                throw IOException(
-                    if (diagnostics.isBlank()) "Slang compiler exited with code ${output.exitCode}"
-                    else diagnostics.trim())
-            }
-            return problems
-        } finally {
-            handler.destroyProcess()
-            writer.cancel(true)
-        }
+        return problems
     }
 
     @Throws(IOException::class)

@@ -160,8 +160,12 @@
         <gotoDeclarationHandler id="SlangGotoDeclarationHandler"
                                 order="first"
                                 implementation="slanglsp.editor.navigation.SymbolDeclarationHandler"/>
+        <definitionsScopedSearch implementation="slanglsp.editor.navigation.MethodImplementations"/>
+        <typeHierarchyProvider language="Slang" implementationClass="slanglsp.editor.navigation.TypeHierarchy"/>
         <codeInsight.lineMarkerProvider language="Slang"
                                         implementationClass="slanglsp.editor.navigation.ForwardDeclarationMarkers"/>
+        <codeInsight.lineMarkerProvider language="Slang"
+                                        implementationClass="slanglsp.editor.navigation.ImplementationMarkers"/>
 
         <lang.documentationProvider language="Slang"
                                     implementationClass="slanglsp.editor.documentation.HoverDocumentationProvider"/>

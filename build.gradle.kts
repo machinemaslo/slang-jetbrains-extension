@@ -293,6 +293,7 @@ tasks {
         inputs.file(layout.projectDirectory.file("vcpkg.json")).withPropertyName("vcpkgManifest")
         inputs.file(testSlangd).withPropertyName("nativeSlangd")
         inputs.file(testClangFormat).withPropertyName("nativeClangFormat")
+        inputs.file("dev/playground/implementing/same_file.slang").withPropertyName("sameFileNavigationFixture")
         inputs.dir(layout.projectDirectory.dir("dev/playground-clion")).withPropertyName("clionPlayground")
         inputs.property("slangReflectionContractTests", providers.environmentVariable("SLANG_REFLECTION_CONTRACT_TESTS").orElse("0"))
         inputs.dir(layout.projectDirectory.dir("dev/playground-msbuild")).withPropertyName("msbuildReflectionFixture")

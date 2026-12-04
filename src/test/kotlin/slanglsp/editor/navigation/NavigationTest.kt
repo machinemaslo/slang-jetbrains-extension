@@ -36,7 +36,6 @@ import slanglsp.TestDependencies
 import slanglsp.editor.NativeServerSupport
 import slanglsp.editor.documentation.BuiltinHoverDocumentation
 import slanglsp.editor.documentation.HoverDocumentationProvider
-import slanglsp.editor.navigation.UsageSearch.candidateFiles
 import slanglsp.editor.navigation.UsageSearch.process
 import slanglsp.server.BuiltinFiles
 import slanglsp.server.BuiltinFiles.BuiltinFile
@@ -152,7 +151,7 @@ internal class NavigationTest {
             Assertions.assertNotNull(firstHover, "Documentation must be available before any navigation request")
             Assertions.assertTrue(firstHover!!.contains("sharedValue"), firstHover)
             val scope = GlobalSearchScope.projectScope(fixture.project)
-            val candidates = candidateFiles(fixture.project, scope, "sharedValue")
+            val candidates = IndexedSourceFiles.withWord(fixture.project, scope, "sharedValue")
             Assertions.assertEquals(2, candidates.size, "Comment-only files must not become search candidates")
             Assertions.assertTrue(candidates.contains(files[1]!!.virtualFile), "Unsaved occurrence must be included")
             val declaration = runReadActionBlocking { files[0]!!.findElementAt(code.indexOf("sharedValue")) }

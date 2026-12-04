@@ -15,7 +15,6 @@ import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
 import com.intellij.psi.PsiManager
-import com.intellij.psi.search.FileTypeIndex
 import com.intellij.psi.search.GlobalSearchScope
 import com.intellij.usageView.UsageInfo
 import com.intellij.usageView.UsageViewUtil
@@ -23,11 +22,10 @@ import java.net.URI
 import org.jetbrains.annotations.PropertyKey
 import slanglsp.SlangBundle
 import slanglsp.analysis.AnalysisDeadline
+import slanglsp.editor.navigation.IndexedSourceFiles
 import slanglsp.editor.navigation.SymbolLocation
 import slanglsp.editor.navigation.UsageCandidates
 import slanglsp.editor.navigation.UsageSearch
-import slanglsp.language.SlangFileType
-import slanglsp.server.BuiltinFiles.BuiltinFile
 import slanglsp.server.protocol.DocumentUris
 
 /** A project-local rename verified by definitions, with an immutable document snapshot. */
@@ -106,7 +104,7 @@ private constructor(
             original.add(source.file.virtualFile)
         }
 
-        check(original == projectFiles(project)) {
+        check(original == IndexedSourceFiles.inProject(project)) {
             SlangBundle.message("rename.project.files.changed.run.rename.again")
         }
 
@@ -147,23 +145,6 @@ private constructor(
                 UsageCandidates.find(name, name) == listOf(0)
         }
 
-        private fun projectFiles(project: Project): MutableSet<VirtualFile> {
-            val scope = GlobalSearchScope.projectScope(project)
-            val files: MutableSet<VirtualFile> = LinkedHashSet(FileTypeIndex.getFiles(SlangFileType, scope))
-
-            for (document in FileDocumentManager.getInstance().unsavedDocuments) {
-                val file = FileDocumentManager.getInstance().getFile(document)
-
-                if (file != null && scope.contains(file) && file.fileType === SlangFileType) {
-                    files.add(file)
-                }
-            }
-
-            files.removeIf { file: VirtualFile? -> file is BuiltinFile }
-
-            return files
-        }
-
         @JvmStatic
         fun collect(element: PsiElement?, newName: String?): RenamePlan {
             if (!validName(newName)) {
@@ -190,11 +171,11 @@ private constructor(
 
         private fun snapshotSources(project: Project, name: String): MutableList<Source> {
             val scope = GlobalSearchScope.projectScope(project)
-            val candidates = UsageSearch.candidateFiles(project, scope, name)
+            val candidates = IndexedSourceFiles.withWord(project, scope, name)
 
             return runReadActionBlocking {
                 val result = ArrayList<Source>()
-                for (file in projectFiles(project)) {
+                for (file in IndexedSourceFiles.inProject(project)) {
                     ProgressManager.checkCanceled()
                     val psi = PsiManager.getInstance(project).findFile(file)
                     val document = FileDocumentManager.getInstance().getDocument(file)
