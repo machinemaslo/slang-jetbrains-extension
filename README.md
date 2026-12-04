@@ -70,6 +70,10 @@ in `configureLaunch`. The registration handles sandbox settings, staging, launch
 
 The plugin requires IntelliJ IDEA 2026.2.5 or a compatible IDE with JetBrains’ bundled LSP client. That client handles `slangd` startup, semantic colors, Structure view, Parameter Info, hover documentation, declaration/usage navigation, verified rename, and live unused-symbol warnings.
 
+**Go to Implementation** works in both directions between interface requirements and their implementations, including overloads, generic methods, and property or subscript accessors. Use **Type Hierarchy** to browse direct supertypes and subtypes. Both actions use the `slangc` installed alongside `slangd` and include unsaved Slang project files.
+
+The editor gutter offers the same navigation after background analysis. Toggle it under **Settings | Editor | General | Gutter Icons | Interface implementations and type hierarchy**.
+
 Verified rename, live unused-symbol checks, and commit-time naming and unused-symbol inspections can verify occurrences in unopened Slang files and unsaved edits without opening editor tabs. Compiler diagnostics at commit time still use `slangc`. Clang-Format supports whole files and selections using the current editor text.
 Install `slangd` on PATH or use existing vcpkg tools. Native formatting is the default; clang-format is optional.
 Plugin DevKit is optional for development assistance.
@@ -178,6 +182,8 @@ Tests cover editor features, formatting, naming, refactoring, settings, the nati
 You need JDK 25 or newer, a bootstrapped vcpkg checkout set as `VCPKG_ROOT`, CMake, Ninja, and native build tools.
 
 Select **Run Tests** in IDEA. Gradle installs Slang and prebuilt clang-format automatically, reuses cached packages, and runs every test. Missing prerequisites cause failure.
+
+Select **Run CI** to rerun both test suites headless and build the plugin on your current OS. Set IDEA's Gradle JVM to Temurin 25 to match the CI build JDK.
 
 `builtin-baseline` in `vcpkg.json` controls tool versions. Changing it regenerates the checksum-verified clang-format package; network access is required. Keep vcpkg updated. Unsupported or unavailable binaries fail without a fallback.
 

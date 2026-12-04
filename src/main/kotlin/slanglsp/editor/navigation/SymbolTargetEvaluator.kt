@@ -6,7 +6,7 @@ import com.intellij.psi.PsiElement
 /** Exposes token-level identifiers to the IDE's Find/Show Usages target lookup. */
 class SymbolTargetEvaluator : TargetElementEvaluatorEx2() {
     override fun getNamedElement(element: PsiElement): PsiElement? {
-        if (!isSlangIdentifier(element)) {
+        if (!isSlangIdentifier(element) && element.text !in ConformanceNavigation.ACCESSORS) {
             return null
         }
 

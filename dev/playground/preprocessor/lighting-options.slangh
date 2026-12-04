@@ -1,0 +1,4 @@
+#pragma once
+
+#define PREVIEW_QUALITY 1
+#define PREVIEW_CLAMP 1

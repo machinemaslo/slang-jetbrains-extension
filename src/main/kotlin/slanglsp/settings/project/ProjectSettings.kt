@@ -1,11 +1,14 @@
 package slanglsp.settings.project
 
+import com.intellij.openapi.Disposable
 import com.intellij.openapi.components.PersistentStateComponent
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.State
 import com.intellij.openapi.components.Storage
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
+import com.intellij.util.EventDispatcher
+import java.util.EventListener
 import kotlin.concurrent.Volatile
 import slanglsp.discovery.ExecutableLocator.Source
 import slanglsp.formatting.clang.ClangFormatStyle
@@ -68,9 +71,22 @@ class ProjectSettings : PersistentStateComponent<ProjectSettings.State> {
     }
 
     @Volatile private var state = State()
+    internal fun interface Listener : EventListener {
+        fun settingsChanged()
+    }
+
+    private val changes = EventDispatcher.create(Listener::class.java)
+
+    internal fun onChange(lifetime: Disposable, listener: Listener) {
+        changes.addListener(listener, lifetime)
+    }
 
     fun setState(otherState: State) {
-        state = otherState.snapshot()
+        val next = otherState.snapshot()
+        if (state != next) {
+            state = next
+            changes.multicaster.settingsChanged()
+        }
     }
 
     // Published states are never mutated or exposed to callers.

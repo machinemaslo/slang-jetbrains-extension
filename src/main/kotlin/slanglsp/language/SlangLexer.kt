@@ -55,7 +55,11 @@ class SlangLexer : LexerBase() {
             }
             tokenType = TokenType.WHITE_SPACE
         } else if (c == '/' && position + 1 < endOffset && buffer!![position + 1] == '/') {
-            while (position < endOffset && buffer!![position] != '\n') {
+            while (position < endOffset) {
+                if (buffer!![position] == '\n') {
+                    val lineEnd = if (buffer!![position - 1] == '\r') position - 1 else position
+                    if (buffer!![lineEnd - 1] != '\\') break
+                }
                 position++
             }
             tokenType = COMMENT
@@ -72,6 +76,9 @@ class SlangLexer : LexerBase() {
             }
 
             tokenType = BLOCK_COMMENT
+        } else if (c == 'R' && peek(1) == '"') {
+            position = (rawStringEnd(buffer!!, position + 1) ?: endOffset).coerceAtMost(endOffset)
+            tokenType = STRING
         } else if (c == '"' || c == '\'') {
             position++
 
@@ -178,7 +185,11 @@ class SlangLexer : LexerBase() {
 
         if (tokenType !== TokenType.WHITE_SPACE && tokenType !== COMMENT && tokenType !== BLOCK_COMMENT) {
             val text = buffer!!.subSequence(tokenStart, position).toString()
-            state = if (tokenType === KEYWORD && (text == "import" || text == "module")) MODULE_PATH else 0
+            state = if (tokenType === KEYWORD && (text == "import" || text == "module" || text == "implementing")) {
+                MODULE_PATH
+            } else {
+                0
+            }
         }
 
         tokenEnd = position

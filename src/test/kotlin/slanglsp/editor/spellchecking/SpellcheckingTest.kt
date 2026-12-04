@@ -34,6 +34,10 @@ internal class SpellcheckingTest {
                         // mispellled slangd autodiff bindless
                         // StructuredBuffer RWStructuredBuffer ByteAddressBuffer RWByteAddressBuffer
                         // ConstantBuffer Texture2D SamplerState std430 std140 row_major column_major
+                        // A .slangh header for groupshared data, barycentrics, and WaveGetLaneIndex
+                        #include "options.slangh"
+                        #include "options.slanghh"
+                        [shader("closesthit")]
                         /* mispellled */
                         string message = "hello\
                         mispellled";
@@ -48,6 +52,7 @@ internal class SpellcheckingTest {
                     listOf(
                         "slangc",
                         "slangd",
+                        "slangh",
                         "autodiff",
                         "bindless",
                         "spirv",
@@ -57,6 +62,12 @@ internal class SpellcheckingTest {
                         "rwbyteaddressbuffer",
                         "constantbuffer",
                         "samplerstate",
+                        "barycentrics",
+                        "descriptorhandle",
+                        "groupshared",
+                        "parameterblock",
+                        "rayquery",
+                        "wavegetlaneindex",
                         "std")) {
                     Assertions.assertFalse(manager.hasProblem(word), word)
                 }
@@ -68,15 +79,18 @@ internal class SpellcheckingTest {
                         TokenSpellcheckingStrategy::class.java, SpellcheckingStrategy.getSpellcheckingStrategy(comment))
                 val typos =
                     typos(fixture.file, strategy, manager, SpellCheckingScope.Comments, SpellCheckingScope.Literals)
-                Assertions.assertEquals(3, typos.size, typos.toString())
-                for (typo in typos) {
-                    Assertions.assertEquals("mispellled", typo.substring(source))
-                }
+                Assertions.assertEquals(
+                    listOf("mispellled", "mispellled", "mispellled", "slanghh"),
+                    typos.map { it.substring(source) }.sorted(),
+                )
                 val fixes = strategy.getRegularFixes(comment, TextRange(3, 13), false, "mispellled")
                 Assertions.assertTrue(fixes.any { it is SaveTo })
 
                 val literalTypos = typos(fixture.file, strategy, manager, SpellCheckingScope.Literals)
-                Assertions.assertEquals(1, literalTypos.size, literalTypos.toString())
+                Assertions.assertEquals(
+                    listOf("mispellled", "slanghh"),
+                    literalTypos.map { it.substring(source) }.sorted(),
+                )
                 Assertions.assertTrue(typos(fixture.file, strategy, manager, SpellCheckingScope.Code).isEmpty())
 
                 // Exercise the public SaveTo quick fix in both dictionary scopes.

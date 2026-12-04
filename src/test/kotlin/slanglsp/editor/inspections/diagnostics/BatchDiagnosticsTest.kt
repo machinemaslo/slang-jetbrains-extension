@@ -31,8 +31,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import org.junit.jupiter.api.*
 import slanglsp.TestDependencies
+import slanglsp.compiler.Compiler
 import slanglsp.editor.NativeServerSupport
-import slanglsp.editor.inspections.diagnostics.BatchDiagnostics.run
 import slanglsp.editor.inspections.naming.InconsistentNamingInspection
 import slanglsp.editor.inspections.naming.NamingAnnotator
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator
@@ -68,6 +68,16 @@ internal class BatchDiagnosticsTest {
     @Throws(Exception::class)
     fun tearDown() {
         runInEdtAndWait { fixture!!.tearDown() }
+    }
+
+    @Test
+    fun compilerRunnerExposesOutputWithoutParsingItAsDiagnostics() {
+        val file = source("version.slang", "")
+        val source = file.virtualFile.toNioPath()
+        val compiler = Compiler.forProject(file.project, source)
+        val output = Compiler.run(compiler.command(source.parent).withParameters("-version"), null, 5000)
+        Assertions.assertEquals(0, output.exitCode, output.stderr)
+        Assertions.assertTrue(output.stdout.isNotBlank() || output.stderr.isNotBlank())
     }
 
     @Test
@@ -161,6 +171,33 @@ internal class BatchDiagnosticsTest {
     }
 
     @Test
+    fun implementationDiagnosticsUseThePrimaryModuleAndUnsavedSnapshots() {
+        val header = "module materials;\n"
+        val primary = source("shaders/materials.slang", header)
+        val imports = "__include \"parts/bridge.slang\";\n"
+        edit(primary, "$header#if 1\n$imports#endif\nfloat shared() { return 1; }\n")
+        source("shaders/parts/bridge.slang", "implementing \"materials\";\n__include \"surface body.slang\";\n")
+        val saved = "implementing materials;\nfloat evaluate() { return shared(); }\n"
+        val file = source("shaders/parts/surface body.slang", saved)
+
+        val clean = analyze(file)
+        Assertions.assertTrue(clean.isEmpty()) { clean.joinToString("\n") { it.description } }
+
+        val edited = saved.replace("shared()", "missing")
+        edit(file, edited)
+        val errors = analyze(file)
+        val invalid = errors.single { it.description.contains("missing") }
+        Assertions.assertEquals(edited.indexOf("missing"), invalid.textRange.startOffset)
+        Assertions.assertEquals(saved, Files.readString(file.virtualFile.toNioPath()))
+
+        edit(file, saved)
+        edit(primary, "$header#if 0\n$imports#endif\nfloat shared() { return 1; }\n")
+        val inactive = analyze(file)
+        Assertions.assertTrue(inactive.any { it.description.contains("primary Slang module") }, inactive.toString())
+        Assertions.assertFalse(inactive.any { it.description.contains("implementing is not allowed") }, inactive.toString())
+    }
+
+    @Test
     fun warningSeverityIsPreserved() {
         val file = source("warning.slang", "#warning review this\nint f(){return 0;}\n")
         val warnings = analyze(file)
@@ -215,7 +252,7 @@ internal class BatchDiagnosticsTest {
     @Throws(Exception::class)
     fun unresponsiveCompilerTimesOutAndIsTerminated() {
         val marker = Path.of(fixture!!.tempDirPath, "timeout.pid")
-        val failure = Assertions.assertThrows(IOException::class.java) { run(unresponsiveCompiler(marker), "", 2000) }
+        val failure = Assertions.assertThrows(IOException::class.java) { Compiler.run(unresponsiveCompiler(marker), "", 2000) }
         Assertions.assertTrue(failure.message!!.contains("timed out"), failure.message)
         assertProcessStopped(marker)
     }
@@ -232,7 +269,7 @@ internal class BatchDiagnosticsTest {
                     .runProcess(
                         {
                             try {
-                                run(command, "", 10000)
+                                Compiler.run(command, "", 10000)
                             } catch (cancelled: ProcessCanceledException) {
                                 throw cancelled
                             } catch (failure: Exception) {

@@ -8,7 +8,6 @@ import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.NlsSafe
-import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
@@ -23,7 +22,6 @@ import org.eclipse.lsp4j.Location
 import slanglsp.SlangBundle
 import slanglsp.analysis.AnalysisDeadline
 import slanglsp.analysis.AnalysisTiming
-import slanglsp.language.SlangFileType
 import slanglsp.server.BuiltinFiles.BuiltinFile
 import slanglsp.server.nativeclient.NativeNavigationRequests
 import slanglsp.server.nativeclient.runningSlangClient
@@ -93,7 +91,7 @@ internal object UsageSearch {
         }
         val scope = GlobalSearchScope.projectScope(source.file.project)
 
-        for (file in candidateFiles(source.file.project, scope, source.name)) {
+        for (file in IndexedSourceFiles.withWord(source.file.project, scope, source.name)) {
             val candidate = runReadActionBlocking {
                 val psi = PsiManager.getInstance(source.file.project).findFile(file)
                 val doc = FileDocumentManager.getInstance().getDocument(file)
@@ -195,7 +193,7 @@ internal object UsageSearch {
         consumer: Processor<in UsageInfo?>
     ): Boolean {
         val project = source.file.project
-        val files = candidateFiles(project, scope, source.name)
+        val files = IndexedSourceFiles.withWord(project, scope, source.name)
         var visited = 0
 
         for (file in files) {
@@ -261,45 +259,6 @@ internal object UsageSearch {
         }
 
         return true
-    }
-
-    @JvmStatic
-    fun candidateFiles(project: Project, scope: SearchScope, name: String): MutableSet<VirtualFile> {
-        return runReadActionBlocking {
-            val files: MutableSet<VirtualFile?> = LinkedHashSet()
-            if (scope is LocalSearchScope) {
-                for (element in scope.scope) {
-                    if (element.containingFile != null) {
-                        files.add(element.containingFile.virtualFile)
-                    }
-                }
-            } else {
-                val global = scope as? GlobalSearchScope ?: GlobalSearchScope.projectScope(project)
-                PsiSearchHelper.getInstance(project)
-                    .processAllFilesWithWord(
-                        name,
-                        GlobalSearchScope.getScopeRestrictedByFileTypes(global, SlangFileType),
-                        Processor { psi: PsiFile? ->
-                            files.add(psi!!.virtualFile)
-                            true
-                        },
-                        true)
-            }
-
-            // A just-typed occurrence may not be in the word index yet.
-            for (document in FileDocumentManager.getInstance().unsavedDocuments) {
-                val file = FileDocumentManager.getInstance().getFile(document)
-
-                if (file != null && scope.contains(file) && document.text.contains(name)) {
-                    files.add(file)
-                }
-            }
-
-            files.removeIf { file: VirtualFile? ->
-                file == null || !file.isValid || file is BuiltinFile || file.fileType !== SlangFileType
-            }
-            files.filterNotNullTo(LinkedHashSet())
-        }
     }
 
     private fun references(source: Source): List<Location>? {

@@ -47,19 +47,23 @@ internal class AnalysisDeadline private constructor(budget: Duration) : AutoClos
             return open(budget.toKotlinDuration())
         }
 
-        fun <T> await(future: CompletableFuture<T?>?): T? {
-            val deadline =
-                DEADLINE.get()
-                    ?: open().use {
-                        return await(future)
-                    }
-            val remaining = -deadline.elapsedNow()
+        fun remainingMillis(): Int = remaining().inWholeMilliseconds.coerceIn(1, Int.MAX_VALUE.toLong()).toInt()
+
+        private fun remaining(): Duration {
+            val remaining = -checkNotNull(DEADLINE.get()).elapsedNow()
             if (remaining <= Duration.ZERO) {
                 throw CompletionException(TimeoutException("Slang analysis timed out"))
             }
+            return remaining
+        }
+
+        fun <T> await(future: CompletableFuture<T?>?): T? {
+            if (DEADLINE.get() == null) {
+                return open().use { await(future) }
+            }
 
             // A private dependent future avoids cancelling another consumer's shared request.
-            val bounded = future!!.copy().orTimeout(remaining.inWholeNanoseconds, TimeUnit.NANOSECONDS)
+            val bounded = future!!.copy().orTimeout(remaining().inWholeNanoseconds, TimeUnit.NANOSECONDS)
             try {
                 return ProgressIndicatorUtils.awaitWithCheckCanceled(bounded)
             } catch (cancelled: ProcessCanceledException) {

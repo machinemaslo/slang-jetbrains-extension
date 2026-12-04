@@ -24,8 +24,10 @@ import com.intellij.util.containers.MultiMap
 import slanglsp.SlangBundle
 import slanglsp.analysis.AnalysisDeadline
 import slanglsp.analysis.EditorAnalysisTasks
+import slanglsp.analysis.ModuleSourceSnapshots
 import slanglsp.editor.navigation.SymbolLocation
 import slanglsp.editor.navigation.UsageSearch
+import slanglsp.language.ModuleDirectives
 import slanglsp.language.SlangLexer
 import slanglsp.server.ServerSettings
 import slanglsp.server.protocol.DocumentUris
@@ -55,65 +57,6 @@ internal object UnusedParameterRemoval {
         data object Unsupported : Plan<Nothing>
     }
 
-    data class ModuleHeader(val primary: Boolean, val path: ModulePath)
-
-    data class ModulePath(val paths: List<String>) {
-        val identity: String get() = paths.last().removeSuffix(".slang")
-
-        fun fileNames(): List<String> = paths.flatMap { path ->
-            val name = if (path.endsWith(".slang")) path else "$path.slang"
-            listOf(name, "$name.md")
-        }
-    }
-
-    fun moduleHeader(text: String): ModuleHeader? = moduleHeader(tokenize(text, headerOnly = true).tokens)
-
-    private fun moduleHeader(tokens: List<Token>): ModuleHeader? {
-        val command = tokens.firstOrNull()?.text
-        if (command != "module" && command != "implementing") {
-            return null
-        }
-        return modulePath(tokens, 0)?.let { ModuleHeader(command == "module", it) }
-    }
-
-    fun includes(text: String): List<ModulePath>? {
-        val tokens = tokenize(text).tokens
-        return tokens.mapIndexedNotNull { index, token ->
-            if (token.text == "__include") {
-                if (token.depth != 0) return null
-                modulePath(tokens, index) ?: return null
-            } else {
-                null
-            }
-        }
-    }
-
-    private fun modulePath(tokens: List<Token>, start: Int): ModulePath? {
-        val first = tokens.getOrNull(start + 1) ?: return null
-        if (first.type === SlangLexer.STRING) {
-            val path = first.text.removeSurrounding("\"")
-            return if (path != first.text && path.matches(Regex("""[A-Za-z0-9_./-]+""")) &&
-                tokens.getOrNull(start + 2)?.text == ";") {
-                ModulePath(listOf(path))
-            } else {
-                null
-            }
-        }
-        val parts = mutableListOf<String>()
-        var i = start + 1
-        while (i < tokens.size) {
-            val names = tokens[i].text.split('.')
-            if (names.any { !isIdentifier(it) }) return null
-            parts.addAll(names)
-            when (tokens.getOrNull(i + 1)?.text) {
-                ";" -> return ModulePath(listOf(parts.joinToString("/"), parts.joinToString("/").replace('_', '-')).distinct())
-                "." -> i += 2
-                else -> return null
-            }
-        }
-        return null
-    }
-
     fun <K> plan(
         texts: Map<K, String>,
         declaration: K,
@@ -125,9 +68,9 @@ internal object UnusedParameterRemoval {
         val sources = texts.mapValues { (_, text) -> tokenize(text) }
         val source = sources.getValue(declaration)
         val tokens = source.tokens
-        if (sources.values.any { file ->
-                moduleHeader(file.tokens) == null ||
-                    file.tokens.any { it.type === SlangLexer.DIRECTIVE || it.text in unsupportedScope }
+        if (texts.any { (file, text) ->
+                ModuleDirectives.header(text) == null ||
+                    sources.getValue(file).tokens.any { it.type === SlangLexer.DIRECTIVE || it.text in unsupportedScope }
             }) {
             return Plan.Unsupported
         }
@@ -300,7 +243,7 @@ internal object UnusedParameterRemoval {
     private data class Token(val text: String, val range: TextRange, val type: IElementType, val depth: Int)
     private data class Source(val tokens: List<Token>, val comments: List<TextRange>)
 
-    private fun tokenize(text: String, headerOnly: Boolean = false): Source {
+    private fun tokenize(text: String): Source {
         val lexer = SlangLexer()
         lexer.start(text)
         val tokens = mutableListOf<Token>()
@@ -322,9 +265,6 @@ internal object UnusedParameterRemoval {
                     if (word == "{") {
                         depth++
                     }
-                    if (headerOnly && (word == ";" || word == "{")) {
-                        break
-                    }
                 }
             }
             lexer.advance()
@@ -339,7 +279,7 @@ private class RemoveParameterFix(
     private val owner: Int,
 ) : IntentionAction {
     private data class Change(
-        val sources: Map<VirtualFile, ParameterModuleSources.Source>,
+        val sources: Map<VirtualFile, ModuleSourceSnapshots.Source>,
         val plan: UnusedParameterRemoval.Plan<VirtualFile>,
         val structureStamp: Long,
         val settingsStamp: Long,
@@ -377,8 +317,8 @@ private class RemoveParameterFix(
                     val settingsStamp = ServerSettings.analysisGeneration(project)
                     val (sources, target) = runReadActionBlocking {
                         check(current())
-                        val origin = ParameterModuleSources.Source(input.file, input.document)
-                        ParameterModuleSources.collect(origin).orEmpty() to
+                        val origin = ModuleSourceSnapshots.Source(input.file, input.document)
+                        ModuleSourceSnapshots.collect(origin).orEmpty() to
                             SymbolLocation.at(DocumentUris.fileUri(input.file.virtualFile), input.document, owner)
                     }
                     val plan = UnusedParameterRemoval.plan(
@@ -445,7 +385,7 @@ private class RemoveParameterFix(
 
     private fun showSideEffectConflicts(
         project: Project,
-        sources: Map<VirtualFile, ParameterModuleSources.Source>,
+        sources: Map<VirtualFile, ModuleSourceSnapshots.Source>,
         arguments: Map<VirtualFile, List<TextRange>>,
         confirm: () -> Unit,
     ) {

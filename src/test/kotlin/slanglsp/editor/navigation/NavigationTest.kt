@@ -36,13 +36,66 @@ import slanglsp.TestDependencies
 import slanglsp.editor.NativeServerSupport
 import slanglsp.editor.documentation.BuiltinHoverDocumentation
 import slanglsp.editor.documentation.HoverDocumentationProvider
-import slanglsp.editor.navigation.UsageSearch.candidateFiles
 import slanglsp.editor.navigation.UsageSearch.process
 import slanglsp.server.BuiltinFiles
 import slanglsp.server.BuiltinFiles.BuiltinFile
 import slanglsp.server.nativeclient.runningSlangClient
 
 internal class NavigationTest {
+    @Test
+    @Timeout(90)
+    fun moduleReferencesNavigateToThePrimaryFile() {
+        val fixture = NativeServerSupport.isolatedFixture("ModuleNavigation")
+        runInEdtAndWait { fixture.setUp() }
+
+        try {
+            lateinit var primary: PsiFile
+            lateinit var sources: List<PsiFile>
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                    primary = fixture.addFileToProject(
+                        "materials.slang",
+                        "module materials;\n__include surface;\n__include lighting;\n",
+                    )
+                    sources = listOf(
+                        fixture.addFileToProject("surface.slang", "implementing materials;\nfloat gloss = 0;\n"),
+                        fixture.addFileToProject("lighting.slang", "implementing /* primary */ \"materials\";\nfloat shine = 0;\n"),
+                        fixture.addFileToProject("main.slang", "import materials;\nfloat other = 0;\n"),
+                    )
+                    primary.virtualFile.parent.path
+                }
+            }
+
+            val editors = FileEditorManager.getInstance(fixture.project)
+            for (file in sources) {
+                runInEdtAndWait { editors.openFile(file.virtualFile, true) }
+                NativeServerSupport.awaitLiveSymbols(file)
+
+                runInEdtAndWait {
+                    val editor = checkNotNull(editors.selectedTextEditor)
+                    val offset = editor.document.text.indexOf("materials") + 1
+                    editor.caretModel.moveToOffset(offset)
+                    val source = checkNotNull(file.findElementAt(offset))
+                    val targets = SymbolDeclarationHandler().getGotoDeclarationTargets(source, offset, editor)
+                    Assertions.assertTrue(targets?.singleOrNull() is DeferredNavigationTarget, file.name)
+
+                    invokeGotoDeclaration(editor, file)
+                    PlatformTestUtil.waitWithEventsDispatching(
+                        "Go to Declaration from ${file.name} opens the primary module",
+                        { editors.selectedFiles.firstOrNull() == primary.virtualFile },
+                        10,
+                    )
+                }
+            }
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
     @Test
     @Timeout(90)
     @Throws(Exception::class)
@@ -98,7 +151,7 @@ internal class NavigationTest {
             Assertions.assertNotNull(firstHover, "Documentation must be available before any navigation request")
             Assertions.assertTrue(firstHover!!.contains("sharedValue"), firstHover)
             val scope = GlobalSearchScope.projectScope(fixture.project)
-            val candidates = candidateFiles(fixture.project, scope, "sharedValue")
+            val candidates = IndexedSourceFiles.withWord(fixture.project, scope, "sharedValue")
             Assertions.assertEquals(2, candidates.size, "Comment-only files must not become search candidates")
             Assertions.assertTrue(candidates.contains(files[1]!!.virtualFile), "Unsaved occurrence must be included")
             val declaration = runReadActionBlocking { files[0]!!.findElementAt(code.indexOf("sharedValue")) }

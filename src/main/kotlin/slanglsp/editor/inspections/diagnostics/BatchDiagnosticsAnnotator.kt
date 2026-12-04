@@ -6,18 +6,9 @@ import com.intellij.lang.annotation.HighlightSeverity
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.progress.ProcessCanceledException
-import com.intellij.openapi.project.Project
-import com.intellij.openapi.roots.ProjectRootModificationTracker
-import com.intellij.openapi.util.Key
 import com.intellij.openapi.util.TextRange
-import com.intellij.openapi.vfs.VirtualFileManager
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiFile
-import com.intellij.psi.search.FilenameIndex
-import com.intellij.psi.search.GlobalSearchScope
-import com.intellij.psi.util.CachedValue
-import com.intellij.psi.util.CachedValueProvider
-import com.intellij.psi.util.CachedValuesManager
 import java.nio.file.Path
 import kotlin.Exception
 import kotlin.Int
@@ -26,6 +17,7 @@ import kotlin.String
 import kotlin.math.max
 import slanglsp.SlangBundle
 import slanglsp.analysis.AnalysisTiming
+import slanglsp.compiler.Compiler
 import slanglsp.settings.project.ProjectSettings
 
 /** Batch-only: editor diagnostics continue to be supplied by the active LSP client. */
@@ -77,22 +69,9 @@ class BatchDiagnosticsAnnotator :
         }
         val document = PsiDocumentManager.getInstance(file.project).getDocument(file) ?: return null
         val settings: ProjectSettings.State = ProjectSettings.getInstance(file.project).getState()
-        val paths = LinkedHashSet<String>()
         val source = virtualFile.toNioPath()
-        paths.add(source.parent.toString())
-        val base = file.project.basePath
-        for (path in settings.additionalIncludePaths) {
-            if (!path.isNullOrBlank()) {
-                paths.add(path)
-            }
-        }
-        if (base != null) {
-            paths.add(base)
-        }
-        if (settings.enableSearchingSubDirectoriesOfWorkspace) {
-            paths.addAll(DiagnosticLocations.workspacePaths(file.project))
-        }
-        return Input(file, document, document.modificationStamp, document.text, source, settings, paths.toList())
+        val paths = Compiler.searchPaths(file.project, source, settings)
+        return Input(file, document, document.modificationStamp, document.text, source, settings, paths)
     }
 
     override fun doAnnotate(input: Input): Result {
@@ -127,10 +106,11 @@ class BatchDiagnosticsAnnotator :
             holder.newAnnotation(HighlightSeverity.ERROR, result.failure).fileLevel().create()
             return
         }
-        for ((file1, line, column, endLine, endColumn, severity, message) in result.problems) {
-            if (file1 != "<stdin>") {
+        val sourcePath = result.input.path.toAbsolutePath().normalize().toString()
+        for ((reportedFile, line, column, endLine, endColumn, severity, message) in result.problems) {
+            if (reportedFile != "<stdin>" && reportedFile != sourcePath) {
                 // Included/imported-file failures must not be mistaken for a clean source file.
-                holder.newAnnotation(severity, "$file1:$line: $message").fileLevel().create()
+                holder.newAnnotation(severity, "$reportedFile:$line: $message").fileLevel().create()
                 continue
             }
             val start: Int = DiagnosticLocations.offset(result.input.text, line, column)
@@ -147,32 +127,6 @@ class BatchDiagnosticsAnnotator :
     }
 
     private object DiagnosticLocations {
-        private val WORKSPACE_PATHS = Key.create<CachedValue<List<String>>>("slang.batch.workspace.paths")
-
-        fun workspacePaths(project: Project): List<String> {
-            return CachedValuesManager.getManager(project)
-                .getCachedValue(
-                    project,
-                    WORKSPACE_PATHS,
-                    {
-                        val directories = LinkedHashSet<String>()
-                        for (extension in listOf("slang", "slangh")) {
-                            for (candidate in
-                                FilenameIndex.getAllFilesByExt(
-                                    project, extension, GlobalSearchScope.projectScope(project))) {
-                                if (candidate.isInLocalFileSystem) {
-                                    directories.add(candidate.parent.path)
-                                }
-                            }
-                        }
-                        CachedValueProvider.Result.create(
-                            directories.toList(),
-                            VirtualFileManager.VFS_STRUCTURE_MODIFICATIONS,
-                            ProjectRootModificationTracker.getInstance(project))
-                    },
-                    false)
-        }
-
         /** Compiler positions are one-based Unicode code points; IDE offsets are UTF-16. */
         fun offset(text: String, line: Int, column: Int): Int {
             var start = 0

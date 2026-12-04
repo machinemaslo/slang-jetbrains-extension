@@ -1,20 +1,17 @@
 package slanglsp.editor.inspections.diagnostics
 
 import com.intellij.execution.configurations.GeneralCommandLine
-import com.intellij.execution.process.CapturingProcessHandler
 import com.intellij.lang.annotation.HighlightSeverity
-import com.intellij.openapi.application.ApplicationManager
-import com.intellij.openapi.progress.EmptyProgressIndicator
-import com.intellij.openapi.progress.ProcessCanceledException
-import com.intellij.openapi.progress.ProgressManager
-import com.intellij.openapi.util.SystemInfo
+import com.intellij.openapi.application.runReadActionBlocking
+import com.intellij.openapi.util.io.FileUtil
 import java.io.IOException
-import java.io.UncheckedIOException
-import java.nio.charset.StandardCharsets
-import java.nio.file.Files
 import java.nio.file.Path
+import slanglsp.SlangBundle
 import slanglsp.analysis.AnalysisTiming
-import slanglsp.discovery.ExecutableLocator
+import slanglsp.analysis.ModuleSourceSnapshots
+import slanglsp.compiler.Compiler
+import slanglsp.compiler.CompilerSourceOverlay
+import slanglsp.language.ModuleDirectives
 
 /**
  * Explicit, bounded batch validation. Slangd's unversioned, change-only push diagnostics cannot establish completion
@@ -29,93 +26,84 @@ internal object BatchDiagnostics {
         input: BatchDiagnosticsAnnotator.Input,
         timeoutMillis: Int = TIMEOUT_MILLIS
     ): List<BatchDiagnosticsAnnotator.Problem> {
-        ProgressManager.checkCanceled()
-        val project = input.file.project
-        val state = input.settings
-        val compiler =
-            AnalysisTiming.start("compiler discovery", input.path.toString()).use {
-                val server =
-                    ExecutableLocator.findSlangd(project, state) ?: throw IOException("Slang installation not found")
-                val compiler =
-                    Path.of(server).toRealPath().resolveSibling(if (SystemInfo.isWindows) "slangc.exe" else "slangc")
-                if (!Files.isRegularFile(compiler) || !Files.isExecutable(compiler)) {
-                    throw IOException("Slang compiler not found: $compiler")
-                }
-                compiler
-            }
-        val command =
-            GeneralCommandLine(compiler.toString())
-                .withCharset(StandardCharsets.UTF_8)
-                .withWorkDirectory(input.path.parent.toFile())
-                .withParameters("-lang", "slang", "-no-codegen", "-enable-machine-readable-diagnostics")
-        val basePath = project.basePath
-        input.searchPaths.forEach { path ->
-            var include = Path.of(path)
-            if (!include.isAbsolute && basePath != null) {
-                include = Path.of(basePath).resolve(include)
-            }
-            command.addParameters("-I", include.toString())
-        }
-        for (macro in state.predefinedMacros) {
-            if (!macro.isNullOrBlank()) {
-                command.addParameter("-D$macro")
-            }
-        }
-        command.addParameters("--", "-")
+        val compiler = Compiler.forProject(input.file.project, input.path, input.settings, input.searchPaths)
         AnalysisTiming.start("compiler execution", input.path.toString()).use {
-            return run(command, input.text, timeoutMillis)
+            if (ModuleDirectives.header(input.text)?.primary == false) {
+                return checkImplementation(compiler, input, timeoutMillis)
+            }
+            val command = compiler.command(input.path.parent)
+                .withParameters("-enable-machine-readable-diagnostics", "-no-codegen", "--", "-")
+            return collectProblems(command, input.text, timeoutMillis)
         }
     }
 
-    @JvmStatic
-    @Throws(Exception::class)
-    fun run(command: GeneralCommandLine, source: String, timeoutMillis: Int): List<BatchDiagnosticsAnnotator.Problem> {
-        ProgressManager.checkCanceled()
-        val handler =
-            AnalysisTiming.start("compiler process startup", command.exePath).use {
-                CapturingProcessHandler(command)
+    private fun checkImplementation(
+        compiler: Compiler,
+        input: BatchDiagnosticsAnnotator.Input,
+        timeoutMillis: Int,
+    ): List<BatchDiagnosticsAnnotator.Problem> {
+        val sources = runReadActionBlocking {
+            if (!input.file.isValid || input.document.modificationStamp != input.stamp) {
+                throw IOException(SlangBundle.message("inspection.batch.changed"))
             }
-        val writer =
-            ApplicationManager.getApplication().executeOnPooledThread {
-                try {
-                    handler.processInput.use { stream ->
-                        stream.write(source.toByteArray(StandardCharsets.UTF_8))
-                    }
-                } catch (failure: IOException) {
-                    throw UncheckedIOException(failure)
-                }
-            }
-        try {
-            val indicator = ProgressManager.getInstance().progressIndicator
-            val output =
-                handler.runProcessWithProgressIndicator(indicator ?: EmptyProgressIndicator(), timeoutMillis, true)
-            ProgressManager.checkCanceled()
-            if (output.isCancelled) {
-                throw ProcessCanceledException()
-            }
-            if (output.isTimeout) {
-                throw IOException("Slang analysis timed out")
-            }
-            if (output.exitCode == 0) {
-                try {
-                    writer.get()
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    throw ProcessCanceledException()
-                }
-            }
-            val diagnostics = output.stderr + output.stdout
-            val problems = parse(diagnostics)
-            if (output.exitCode != 0 && problems.none { it.severity === HighlightSeverity.ERROR }) {
-                throw IOException(
-                    if (diagnostics.isBlank()) "Slang compiler exited with code ${output.exitCode}"
-                    else diagnostics.trim())
-            }
-            return problems
-        } finally {
-            handler.destroyProcess()
-            writer.cancel(true)
+            ModuleSourceSnapshots.collect(ModuleSourceSnapshots.Source(input.file, input.document))
+                ?.values?.associateBy { it.file.virtualFile.toNioPath().toAbsolutePath().normalize() }
+        } ?: throw IOException(SlangBundle.message("inspection.batch.module.unresolved"))
+
+        val root = sources.keys.first()
+        val source = input.path.toAbsolutePath().normalize()
+        if (sources.keys.any { it.root != root.root }) {
+            throw IOException(SlangBundle.message("inspection.batch.module.unresolved"))
         }
+
+        val temp = FileUtil.createTempDirectory("slang-module-", null)
+        try {
+            val scratch = temp.toPath().toRealPath()
+            val overlay = CompilerSourceOverlay(scratch.resolve("sources"), sources.mapValues { it.value.text })
+            val includes = overlay.includes(listOf(root.parent) + compiler.searchPaths + sources.keys.map(Path::getParent))
+
+            // A compiled module is front-end output. Its depfile proves the implementation
+            // was active and that the compiler saw the staged editor snapshot.
+            val dependencies = scratch.resolve("module.d")
+            val command = compiler.command(root.parent, includes).withParameters(
+                "-enable-machine-readable-diagnostics",
+                "-notes-disable", "88",
+                "-depfile", dependencies.toString(),
+                "-o", scratch.resolve("checked.slang-module").toString(),
+                "--", overlay.staged(root).toString(),
+            )
+            val problems = collectProblems(command, null, timeoutMillis)
+            if (!runReadActionBlocking { sources.values.all { it.isCurrent() } }) {
+                throw IOException(SlangBundle.message("inspection.batch.changed"))
+            }
+            if (problems.none { it.severity === HighlightSeverity.ERROR } &&
+                overlay.staged(source) !in CompilerSourceOverlay.dependencies(dependencies, root.parent)) {
+                throw IOException(SlangBundle.message("inspection.batch.module.unresolved"))
+            }
+
+            return problems.map { problem ->
+                val path = problem.file.takeIf(String::isNotEmpty)?.let { Path.of(it).toAbsolutePath().normalize() }
+                val original = path?.let(overlay::original)
+                if (original == null) problem else problem.copy(file = original.toString())
+            }
+        } finally {
+            FileUtil.delete(temp)
+        }
+    }
+
+    private fun collectProblems(
+        command: GeneralCommandLine,
+        source: String?,
+        timeoutMillis: Int,
+    ): List<BatchDiagnosticsAnnotator.Problem> {
+        val output = Compiler.run(command, source, timeoutMillis)
+        val diagnostics = output.stderr + output.stdout
+        val problems = parse(diagnostics)
+        if (output.exitCode != 0 && problems.none { it.severity === HighlightSeverity.ERROR }) {
+            val message = diagnostics.ifBlank { SlangBundle.message("compiler.exit.code", output.exitCode) }
+            throw IOException(message.trim())
+        }
+        return problems
     }
 
     @Throws(IOException::class)

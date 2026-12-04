@@ -18,19 +18,23 @@ import com.intellij.platform.lsp.api.customization.LspOnTypeFormattingDisabled
 import com.intellij.platform.lsp.api.customization.LspRenameDisabled
 import com.intellij.platform.lsp.api.customization.LspSemanticTokensSupport
 import com.intellij.platform.lsp.api.customization.LspSignatureHelpDisabled
+import com.intellij.platform.lsp.api.customization.LspSymbolKindCustomizer
 import com.intellij.platform.lsp.api.stopAndRestartClientsIfNeeded
 import com.intellij.psi.PsiFile
 import com.intellij.util.messages.Topic
+import javax.swing.Icon
 import kotlin.concurrent.Volatile
 import org.eclipse.lsp4j.ConfigurationItem
 import org.eclipse.lsp4j.DidChangeConfigurationParams
 import org.eclipse.lsp4j.InitializeResult
+import org.eclipse.lsp4j.SymbolKind
 import slanglsp.SlangBundle
 import slanglsp.discovery.ExecutableLocator
 import slanglsp.discovery.ExecutableLocator.Source
 import slanglsp.discovery.managed.managedSlang
 import slanglsp.editor.completion.CompletionPresentation
 import slanglsp.highlighting.semanticColor
+import slanglsp.language.NodeIcons
 import slanglsp.language.SlangFileType
 import slanglsp.language.SlangLanguage
 import slanglsp.server.BuiltinFiles
@@ -138,6 +142,10 @@ private class SlangLspDescriptor(project: Project) : ProjectWideLspClientDescrip
         override val completionCustomizer = CompletionPresentation()
         override val inlayHintCustomizer = SlangInlayHints(project)
         override val signatureHelpCustomizer = LspSignatureHelpDisabled
+        override val symbolKindCustomizer = object : LspSymbolKindCustomizer() {
+            override fun getIcon(kind: SymbolKind): Icon? =
+                if (kind == SymbolKind.Struct) NodeIcons.struct else super.getIcon(kind)
+        }
 
         override val semanticTokensCustomizer = object : LspSemanticTokensSupport() {
             override fun shouldAskServerForSemanticTokens(psiFile: PsiFile): Boolean {

@@ -1,0 +1,33 @@
+package slanglsp.language
+
+import com.intellij.openapi.util.Key
+import com.intellij.psi.PsiFile
+import com.intellij.psi.util.CachedValue
+import com.intellij.psi.util.CachedValueProvider
+import com.intellij.psi.util.CachedValuesManager
+
+internal data class SourcePresentation(
+    val module: ModuleDirectives.Header?,
+    val entryPoints: List<ShaderEntryPoint>,
+    val declarationKind: DeclarationKind?,
+) {
+    val stages: List<String> = entryPoints.flatMap(ShaderEntryPoint::stages).distinct()
+}
+
+private val SOURCE_PRESENTATION = Key.create<CachedValue<SourcePresentation>>("slang.sourcePresentation")
+
+// Share the source scan between the icons, stage labels, and entry-point navigation.
+internal fun filePresentation(file: PsiFile): SourcePresentation =
+    CachedValuesManager.getCachedValue(file, SOURCE_PRESENTATION) {
+        val text = file.viewProvider.contents
+        val module = ModuleDirectives.header(text)
+        val declarations = SourceDeclarations(text)
+        val entryPoints = declarations.entryPoints()
+        val kind = if (entryPoints.isNotEmpty()) {
+            DeclarationKind.ENTRY_POINT
+        } else {
+            declarations.singleTypeKind()
+        }
+        val presentation = SourcePresentation(module, entryPoints, kind)
+        CachedValueProvider.Result.create(presentation, file)
+    }

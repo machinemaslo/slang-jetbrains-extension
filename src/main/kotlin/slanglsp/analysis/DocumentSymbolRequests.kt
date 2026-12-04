@@ -34,12 +34,7 @@ internal object DocumentSymbolRequests {
             }
 
             val project = file.project
-            val revision = Revision(
-                document,
-                stamp,
-                PsiModificationTracker.getInstance(project).modificationCount,
-                ServerSettings.analysisGeneration(project),
-            )
+            val revision = revision(file, document, stamp)
             val slot = slot(file, if (batch) BATCH else LIVE)
 
             slot.share(revision) {
@@ -53,6 +48,18 @@ internal object DocumentSymbolRequests {
             }
         }
     }
+
+    /** In a read action, reuse current symbols without scheduling or waiting for analysis. */
+    fun cached(file: PsiFile, document: Document): List<DocumentSymbol>? =
+        file.getUserData(LIVE)?.completed(revision(file, document, document.modificationStamp))
+
+    private fun revision(file: PsiFile, document: Document, stamp: Long): Revision =
+        Revision(
+            document,
+            stamp,
+            PsiModificationTracker.getInstance(file.project).modificationCount,
+            ServerSettings.analysisGeneration(file.project),
+        )
 
     private fun slot(file: PsiFile, key: Key<Slot>): Slot {
         file.getUserData(key)?.let {
@@ -86,6 +93,13 @@ internal object DocumentSymbolRequests {
     internal class Slot {
         private var revision: Revision? = null
         private var request: CompletableFuture<List<DocumentSymbol>?>? = null
+
+        @Synchronized
+        fun completed(current: Revision): List<DocumentSymbol>? {
+            if (current != revision) return null
+            val existing = request ?: return null
+            return if (existing.isDone && !existing.isCompletedExceptionally) existing.getNow(null) else null
+        }
 
         @Synchronized
         fun share(

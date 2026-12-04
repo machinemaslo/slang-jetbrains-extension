@@ -91,7 +91,11 @@
                   fieldName="INSTANCE"
                   language="Slang"
                   extensions="slang;slangh"/>
+        <fileIconProvider implementation="slanglsp.language.HeaderFileIconProvider"/>
+        <iconProvider implementation="slanglsp.language.SourceFileIconProvider"/>
 
+        <externalAnnotator language="Slang"
+                           implementationClass="slanglsp.highlighting.branches.InactiveBranchAnnotator"/>
         <externalAnnotator language="Slang"
                            implementationClass="slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator"/>
         <externalAnnotator language="Slang"
@@ -115,7 +119,8 @@
                          implementationClass="slanglsp.editor.inspections.unused.UnusedSymbolsInspection"/>
 
         <lang.parserDefinition language="Slang" implementationClass="slanglsp.language.SlangParserDefinition"/>
-        <projectViewNodeDecorator implementation="slanglsp.projectview.EntryPointStageDecorator"/>
+        <lang.foldingBuilder language="Slang" implementationClass="slanglsp.editor.folding.SourceFoldingBuilder"/>
+        <projectViewNodeDecorator implementation="slanglsp.projectview.FilePresentationDecorator"/>
         <fileBasedIndex implementation="slanglsp.editor.typing.GenericDeclarationsIndex"/>
         <lang.formatter language="Slang" implementationClass="slanglsp.formatting.native.NativeFormattingModelBuilder"/>
 
@@ -160,6 +165,12 @@
         <gotoDeclarationHandler id="SlangGotoDeclarationHandler"
                                 order="first"
                                 implementation="slanglsp.editor.navigation.SymbolDeclarationHandler"/>
+        <definitionsScopedSearch implementation="slanglsp.editor.navigation.MethodImplementations"/>
+        <typeHierarchyProvider language="Slang" implementationClass="slanglsp.editor.navigation.TypeHierarchy"/>
+        <codeInsight.lineMarkerProvider language="Slang"
+                                        implementationClass="slanglsp.editor.navigation.ForwardDeclarationMarkers"/>
+        <codeInsight.lineMarkerProvider language="Slang"
+                                        implementationClass="slanglsp.editor.navigation.ImplementationMarkers"/>
 
         <lang.documentationProvider language="Slang"
                                     implementationClass="slanglsp.editor.documentation.HoverDocumentationProvider"/>
@@ -242,6 +253,9 @@
     </projectListeners>
 
     <actions>
+        <action id="Slang.GotoShaderEntryPoint" class="slanglsp.projectview.GotoShaderEntryPointAction">
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="first"/>
+        </action>
         <action id="Slang.FindCppUsages" class="slanglsp.editor.navigation.cpp.FindCppUsagesAction">
             <add-to-group group-id="EditorPopupMenu1.FindRefactor" anchor="after" relative-to-action="FindUsages"/>
             <keyboard-shortcut keymap="$default" first-keystroke="alt shift W"/>

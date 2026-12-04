@@ -6,6 +6,7 @@ import com.intellij.openapi.editor.Document
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.progress.checkCanceled
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.platform.lsp.api.LspClient
 import com.intellij.platform.lsp.util.getLsp4jPosition
@@ -28,6 +29,7 @@ import org.eclipse.lsp4j.Position
 import org.eclipse.lsp4j.Range
 import org.eclipse.lsp4j.ReferenceContext
 import org.eclipse.lsp4j.ReferenceParams
+import org.eclipse.lsp4j.SemanticTokensParams
 import org.eclipse.lsp4j.TextDocumentIdentifier
 import org.eclipse.lsp4j.jsonrpc.messages.Either
 import org.eclipse.lsp4j.services.LanguageServer
@@ -91,6 +93,44 @@ internal class NativeNavigationRequests(private val project: Project, private va
         }) { response ->
             response?.mapNotNull { location(it.uri, it.range) }
         }
+    }
+
+    fun semanticToken(file: VirtualFile, document: Document, offset: Int): CompletableFuture<String?> {
+        val stamp = document.modificationStamp
+        return scope.future {
+            val client = runningSlangClient(project) ?: return@future null
+            val provider = client.initializeResult?.capabilities?.semanticTokensProvider ?: return@future null
+            if (provider.full?.let { it.isRight || it.left == true } != true ||
+                !client.descriptor.isSupportedFile(file)) return@future null
+            val position = readAction {
+                if (!file.isValid || stamp != document.modificationStamp || offset !in 0 until document.textLength) {
+                    return@readAction null
+                }
+                getLsp4jPosition(document, offset)
+            } ?: return@future null
+
+            val params = SemanticTokensParams(client.getDocumentIdentifier(file))
+            val data = client.sendRequest { it.textDocumentService.semanticTokensFull(params) }?.data ?: return@future null
+            if (document.modificationStamp != stamp) return@future null
+            tokenAt(position, data, provider.legend?.tokenTypes.orEmpty())
+        }
+    }
+
+    private suspend fun tokenAt(position: Position, data: List<Int>, types: List<String>): String? {
+        if (data.size % 5 != 0) return null
+        var line = 0
+        var column = 0
+        for (index in data.indices step 5) {
+            checkCanceled()
+            val lineDelta = data[index]
+            line += lineDelta
+            column = if (lineDelta == 0) column + data[index + 1] else data[index + 1]
+            if (line > position.line || (line == position.line && column > position.character)) return null
+            if (line == position.line && position.character - column < data[index + 2]) {
+                return types.getOrNull(data[index + 3])
+            }
+        }
+        return null
     }
 
     fun hover(
