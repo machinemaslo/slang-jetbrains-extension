@@ -55,7 +55,11 @@ class SlangLexer : LexerBase() {
             }
             tokenType = TokenType.WHITE_SPACE
         } else if (c == '/' && position + 1 < endOffset && buffer!![position + 1] == '/') {
-            while (position < endOffset && buffer!![position] != '\n') {
+            while (position < endOffset) {
+                if (buffer!![position] == '\n') {
+                    val lineEnd = if (buffer!![position - 1] == '\r') position - 1 else position
+                    if (buffer!![lineEnd - 1] != '\\') break
+                }
                 position++
             }
             tokenType = COMMENT
@@ -72,6 +76,9 @@ class SlangLexer : LexerBase() {
             }
 
             tokenType = BLOCK_COMMENT
+        } else if (c == 'R' && peek(1) == '"') {
+            position = (rawStringEnd(buffer!!, position + 1) ?: endOffset).coerceAtMost(endOffset)
+            tokenType = STRING
         } else if (c == '"' || c == '\'') {
             position++
 

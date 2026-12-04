@@ -12,6 +12,7 @@ import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.psi.PsiFile
 import slanglsp.analysis.ProjectTrust
 import slanglsp.compiler.Compiler
+import slanglsp.language.PreprocessorDirectives
 import slanglsp.settings.project.ProjectSettings
 
 /** Editor-only: the platform coalesces external annotators after typing and cancels obsolete passes. */

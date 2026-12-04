@@ -9,6 +9,8 @@ import java.nio.file.Files
 import java.nio.file.Path
 import slanglsp.compiler.Compiler
 import slanglsp.compiler.CompilerSourceOverlay
+import slanglsp.language.Directive
+import slanglsp.language.PreprocessorDirectives
 
 /** Watch literal includes even in skipped branches, and mirror unsaved headers when necessary. */
 internal class ProbeIncludes {

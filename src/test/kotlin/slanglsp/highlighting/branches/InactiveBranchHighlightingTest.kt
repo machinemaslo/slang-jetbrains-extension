@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Test
 import slanglsp.TestDependencies
 import slanglsp.editor.NativeServerSupport
+import slanglsp.language.PreprocessorDirectives
 import slanglsp.replaceAllText
 import slanglsp.settings.project.ProjectSettings
 

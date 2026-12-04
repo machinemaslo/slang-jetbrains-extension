@@ -3,6 +3,7 @@ package slanglsp.highlighting.branches
 import com.intellij.openapi.util.TextRange
 import java.nio.file.Path
 import java.util.UUID
+import slanglsp.language.Directive
 
 /** A single -E input and a map from its private branch markers to original editor ranges. */
 internal class BranchProbe private constructor(

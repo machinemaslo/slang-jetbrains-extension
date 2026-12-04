@@ -1,4 +1,4 @@
-package slanglsp.highlighting.branches
+package slanglsp.language
 
 import com.intellij.openapi.progress.ProgressManager
 
@@ -6,6 +6,7 @@ import com.intellij.openapi.progress.ProgressManager
 internal data class Directive(
     val name: String,
     val start: Int,
+    val hash: Int,
     val keyword: Int,
     val operand: Int,
     val end: Int,
@@ -15,9 +16,9 @@ internal data class Directive(
 
 /** Locate directives only. Their expressions, macro expansion and includes belong to slangc. */
 internal object PreprocessorDirectives {
-    fun scan(text: String): List<Directive>? {
+    fun scan(text: CharSequence, allowIncomplete: Boolean = false): List<Directive>? {
         if ('#' !in text) return emptyList()
-        if ("\\\n" !in text) return scan(text, text, null)
+        if ("\\\n" !in text) return scan(text, text, null, allowIncomplete)
 
         // Splicing precedes comment and token recognition (including in // comments).
         val offsets = IntArray(text.length + 1)
@@ -33,10 +34,15 @@ internal object PreprocessorDirectives {
             }
             offsets[length] = text.length
         }
-        return scan(text, source, offsets)
+        return scan(text, source, offsets, allowIncomplete)
     }
 
-    private fun scan(text: String, source: String, offsets: IntArray?): List<Directive>? {
+    private fun scan(
+        text: CharSequence,
+        source: CharSequence,
+        offsets: IntArray?,
+        allowIncomplete: Boolean,
+    ): List<Directive>? {
         fun original(index: Int) = offsets?.get(index) ?: index
 
         val directives = mutableListOf<Directive>()
@@ -53,6 +59,7 @@ internal object PreprocessorDirectives {
         var start = 0
         var atStart = true
         var afterHash = false
+        var hash = 0
         var keyword = -1
         var operand = -1
         while (pos <= source.length) {
@@ -63,9 +70,9 @@ internal object PreprocessorDirectives {
                     val name = source.substring(keyword, operand)
                     // Rewriting a keyword that itself spans physical lines is ambiguous.
                     val keywordOffset = original(keyword)
-                    if (!text.startsWith(name, keywordOffset)) return null
+                    if (!allowIncomplete && !text.startsWith(name, keywordOffset)) return null
                     directives.add(Directive(
-                        name, start, keywordOffset, keywordOffset + name.length,
+                        name, start, original(hash), keywordOffset, original(operand - 1) + 1,
                         end, lineAt(keywordOffset), lineAt(end),
                     ))
                 }
@@ -84,10 +91,11 @@ internal object PreprocessorDirectives {
                 }
                 source.startsWith("/*", pos) -> {
                     val end = source.indexOf("*/", pos + 2)
-                    if (end < 0) return null
+                    if (end < 0) return directives.takeIf { allowIncomplete }
                     pos = end + 2
                 }
                 atStart && c == '#' -> {
+                    hash = pos
                     afterHash = true
                     atStart = false
                     pos++
@@ -102,7 +110,7 @@ internal object PreprocessorDirectives {
                     atStart = false
                     afterHash = false
                     if (c == '"' || c == '\'') {
-                        pos = literalEnd(source, pos) ?: return null
+                        pos = literalEnd(source, pos) ?: return directives.takeIf { allowIncomplete }
                     } else {
                         pos++
                     }
@@ -112,15 +120,11 @@ internal object PreprocessorDirectives {
         return directives
     }
 
-    private fun literalEnd(source: String, quote: Int): Int? {
+    private fun literalEnd(source: CharSequence, quote: Int): Int? {
         val prefix = source.getOrNull(quote - 2)
         if (source[quote] == '"' && source.getOrNull(quote - 1) == 'R' &&
             (prefix == null || (!prefix.isLetterOrDigit() && prefix != '_'))) {
-            val open = source.indexOf('(', quote + 1)
-            if (open < 0) return null
-            val close = ")" + source.substring(quote + 1, open) + "\""
-            val end = source.indexOf(close, open + 1)
-            return if (end < 0) null else end + close.length
+            return rawStringEnd(source, quote)
         }
         var pos = quote + 1
         while (pos < source.length && source[pos] != source[quote]) {
@@ -129,4 +133,13 @@ internal object PreprocessorDirectives {
         }
         return if (pos < source.length) pos + 1 else null
     }
+}
+
+/** End of a Slang raw string starting at the quote immediately after its R prefix. */
+internal fun rawStringEnd(text: CharSequence, quote: Int): Int? {
+    val open = text.indexOf('(', quote + 1)
+    if (open < 0) return null
+    val close = ")" + text.subSequence(quote + 1, open) + "\""
+    val end = text.indexOf(close, open + 1)
+    return if (end < 0) null else end + close.length
 }
