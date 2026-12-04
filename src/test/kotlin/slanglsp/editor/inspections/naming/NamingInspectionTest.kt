@@ -4,6 +4,7 @@ import com.intellij.application.options.CodeStyle
 import com.intellij.codeInspection.InspectionManager
 import com.intellij.lang.annotation.HighlightSeverity
 import com.intellij.openapi.command.undo.UndoManager
+import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.progress.EmptyProgressIndicator
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.roots.ModuleRootModificationUtil
@@ -17,6 +18,10 @@ import com.intellij.testFramework.fixtures.impl.TempDirTestFixtureImpl
 import com.intellij.testFramework.runInEdtAndWait
 import com.intellij.usages.UsageViewManager
 import java.nio.file.Path
+import org.eclipse.lsp4j.DocumentSymbol
+import org.eclipse.lsp4j.Position
+import org.eclipse.lsp4j.Range
+import org.eclipse.lsp4j.SymbolKind
 import org.junit.jupiter.api.Assertions
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
@@ -24,12 +29,58 @@ import slanglsp.TestDependencies
 import slanglsp.editor.AnnotationRecorder
 import slanglsp.editor.NativeServerSupport
 import slanglsp.editor.inspections.naming.NamingParameters.collect
+import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator
 import slanglsp.settings.codestyle.NamingRule
 import slanglsp.settings.codestyle.NamingRule.Companion.defaults
 import slanglsp.settings.codestyle.SlangCodeStyleSettings
 import slanglsp.settings.project.ProjectSettings
 
 internal class NamingInspectionTest {
+    @Test
+    fun liveNamingWaitsForTheDeclarationRatherThanARecoveredSymbol() {
+        val fixture = NativeServerSupport.isolatedFixture("TypingNaming")
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            runInEdtAndWait {
+                val file = fixture.configureByText("typing.slang", "")
+                val name = "testFunction"
+                val start = "float ".length
+                val end = start + name.length
+                fun collect(text: String, kind: SymbolKind, onTheFly: Boolean): List<NamingAnnotator.Candidate> {
+                    val document = EditorFactory.getInstance().createDocument(text)
+                    val input = UnusedSymbolsAnnotator.Input(file, document, document.modificationStamp, 0, text)
+                    val selection = Range(Position(0, start), Position(0, end))
+                    val symbol = DocumentSymbol(name, kind, Range(Position(0, 0), Position(0, text.length)), selection)
+                    val candidates = linkedMapOf<Int?, NamingAnnotator.Candidate?>()
+                    NamingAnnotator.Analysis.collect(input, symbol, null, candidates, onTheFly)
+                    return candidates.values.filterNotNull()
+                }
+
+                for (kind in listOf(SymbolKind.Function, SymbolKind.Variable)) {
+                    for (suffix in listOf("", " ", " /* comment */")) {
+                        Assertions.assertTrue(collect("float $name$suffix", kind, onTheFly = true).isEmpty())
+                    }
+                }
+                Assertions.assertTrue(collect("float $name(float InputValue", SymbolKind.Function, onTheFly = true).isEmpty())
+                val complete = "float $name(float InputValue)"
+                Assertions.assertEquals(
+                    listOf(name, "InputValue"),
+                    collect(complete, SymbolKind.Function, onTheFly = true).map { it.name },
+                )
+                Assertions.assertEquals(
+                    listOf(name),
+                    collect("float $name;", SymbolKind.Variable, onTheFly = true).map { it.name },
+                )
+                Assertions.assertEquals(
+                    listOf(name),
+                    collect("float $name", SymbolKind.Function, onTheFly = false).map { it.name },
+                )
+            }
+        } finally {
+            runInEdtAndWait { fixture.tearDown() }
+        }
+    }
+
     @Test
     fun parameterDiscoverySkipsUnnamedTypesAndHandlesGenerics() {
         val text = "<element_type, let Count : int>(const MyType, MyType namedValue, float scalarValue : TEXCOORD0)"
@@ -172,6 +223,9 @@ internal class NamingInspectionTest {
                     EmptyProgressIndicator())
             runInEdtAndWait {
                 fixture.configureFromExistingVirtualFile(files[0]!!.virtualFile)
+            }
+            NativeServerSupport.awaitLiveSymbols(files[0]!!)
+            runInEdtAndWait {
                 input[0] = annotator.collectInformation(files[0]!!, fixture.editor, false)
             }
             val result = arrayOfNulls<NamingAnnotator.Result>(1)

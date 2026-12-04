@@ -55,14 +55,19 @@ internal class OverloadMatcherTest {
 
         try {
             runInEdtAndWait {
-                val code = "float f(int x) { return f(1.0); } float f(float x) { return x; }"
-                val file = fixture.addFileToProject("syntax.slang", code)
-                val candidates = find(code, "f")
+                val sources = listOf(
+                    "float f(int x) { return f(1.0); } float f(float x) { return x; }",
+                    "func f(x: int) -> float { return f(1.0); } func f(x: float) -> float { return x; }",
+                )
+                for ((index, code) in sources.withIndex()) {
+                    val file = fixture.addFileToProject("syntax$index.slang", code)
+                    val candidates = find(code, "f")
 
-                Assertions.assertEquals(3, candidates.size)
-                Assertions.assertTrue(isFunctionDeclaration(file, range(0, candidates[0], 1)))
-                Assertions.assertFalse(isFunctionDeclaration(file, range(0, candidates[1], 1)))
-                Assertions.assertTrue(isFunctionDeclaration(file, range(0, candidates[2], 1)))
+                    Assertions.assertEquals(3, candidates.size)
+                    Assertions.assertTrue(isFunctionDeclaration(file, range(0, candidates[0], 1)))
+                    Assertions.assertFalse(isFunctionDeclaration(file, range(0, candidates[1], 1)))
+                    Assertions.assertTrue(isFunctionDeclaration(file, range(0, candidates[2], 1)))
+                }
             }
         } finally {
             runInEdtAndWait { fixture.tearDown() }

@@ -60,10 +60,7 @@ object ToolboxInstallations {
                 if (!home.isAbsolute) {
                     continue
                 }
-                var metadata = home.resolve("product-info.json")
-                if (home.fileName != null && home.fileName.toString().endsWith(".app")) {
-                    metadata = home.resolve("Contents/Resources/product-info.json")
-                }
+                val metadata = ideProductInfoPath(home)
                 if (!Files.isRegularFile(metadata)) {
                     continue
                 }
@@ -89,3 +86,7 @@ object ToolboxInstallations {
         return selected.toFile()
     }
 }
+
+internal fun ideProductInfoPath(home: Path): Path =
+    home.resolve("product-info.json").takeIf(Files::isRegularFile)
+        ?: home.resolve("Contents/Resources/product-info.json")

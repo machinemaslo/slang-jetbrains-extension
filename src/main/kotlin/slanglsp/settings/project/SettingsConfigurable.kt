@@ -1,7 +1,9 @@
 package slanglsp.settings.project
 
+import com.intellij.openapi.options.ConfigurationException
 import com.intellij.openapi.options.SearchableConfigurable
 import com.intellij.openapi.project.Project
+import javax.swing.JComponent
 import slanglsp.SlangBundle.message
 
 class SettingsConfigurable(private val project: Project) : SearchableConfigurable {
@@ -11,16 +13,14 @@ class SettingsConfigurable(private val project: Project) : SearchableConfigurabl
 
     override fun getId() = "slanglsp.SlangConfigurable"
 
-    override fun createComponent() =
-        (gui
-                ?: SettingsPanel().also {
-                    it.createUI(project)
-                    gui = it
-                })
-            .rootPanel
+    override fun createComponent(): JComponent {
+        val panel = gui ?: SettingsPanel(project).also { gui = it }
+        return panel.rootPanel
+    }
 
     override fun isModified() = gui?.isModified == true
 
+    @Throws(ConfigurationException::class)
     override fun apply() {
         gui?.apply()
     }
@@ -30,6 +30,7 @@ class SettingsConfigurable(private val project: Project) : SearchableConfigurabl
     }
 
     override fun disposeUIResources() {
+        gui?.dispose()
         gui = null
     }
 }

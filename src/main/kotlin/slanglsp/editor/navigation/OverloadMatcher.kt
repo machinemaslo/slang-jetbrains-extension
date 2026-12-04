@@ -6,14 +6,14 @@ import com.intellij.openapi.editor.Document
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.psi.PsiDocumentManager
-import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
 import com.intellij.psi.TokenType
-import com.intellij.psi.util.PsiTreeUtil
 import java.util.regex.Pattern
 import org.eclipse.lsp4j.Range
 import slanglsp.analysis.AnalysisDeadline
 import slanglsp.language.SlangLexer
+import slanglsp.language.adjacentCodeToken
+import slanglsp.language.matchingCodeDelimiter
 import slanglsp.server.nativeclient.NativeNavigationRequests
 import slanglsp.server.protocol.protocolOffset
 
@@ -29,8 +29,8 @@ internal object OverloadMatcher {
         val document = PsiDocumentManager.getInstance(file.project).getDocument(file) ?: return false
 
         val name = file.findElementAt(document.protocolOffset(range.start))
-        val previous = codeLeaf(name, false)
-        var next = codeLeaf(name, true)
+        val previous = name.adjacentCodeToken(forward = false)
+        var next = name.adjacentCodeToken()
 
         if (previous == null || next == null) {
             return false
@@ -41,6 +41,7 @@ internal object OverloadMatcher {
             kind === SlangLexer.BUILTIN_TYPE ||
                 kind === SlangLexer.TYPE ||
                 kind === SlangLexer.VARIABLE ||
+                previous.textMatches("func") ||
                 previous.textMatches("void") ||
                 previous.textMatches(">")
 
@@ -50,58 +51,22 @@ internal object OverloadMatcher {
 
         // Skip generic parameters before the ordinary parameter list.
         if (next.textMatches("<")) {
-            next = afterBalanced(next, "<", ">")
+            next = next.matchingCodeDelimiter("<", ">").adjacentCodeToken()
         }
 
         if (next == null || !next.textMatches("(")) {
             return false
         }
 
-        val afterParameters = afterBalanced(next, "(", ")")
+        val afterParameters = next.matchingCodeDelimiter("(", ")").adjacentCodeToken()
 
         return afterParameters != null &&
             (afterParameters.textMatches("{") ||
                 afterParameters.textMatches(";") ||
                 afterParameters.textMatches(":") ||
-                afterParameters.textMatches("throws"))
-    }
-
-    private fun afterBalanced(start: PsiElement, open: String, close: String): PsiElement? {
-        var depth = 0
-
-        var token: PsiElement? = start
-        while (token != null) {
-            ProgressManager.checkCanceled()
-
-            if (token.textMatches(open)) {
-                depth++
-            } else if (token.textMatches(close) && --depth == 0) {
-                return codeLeaf(token, true)
-            }
-            token = codeLeaf(token, true)
-        }
-
-        return null
-    }
-
-    private fun codeLeaf(element: PsiElement?, forward: Boolean): PsiElement? {
-        var leaf = element
-
-        while (leaf != null) {
-            leaf = if (forward) PsiTreeUtil.nextLeaf(leaf) else PsiTreeUtil.prevLeaf(leaf)
-
-            if (leaf != null) {
-                val kind = leaf.node.elementType
-
-                if (kind !== TokenType.WHITE_SPACE &&
-                    kind !== SlangLexer.COMMENT &&
-                    kind !== SlangLexer.BLOCK_COMMENT) {
-                    return leaf
-                }
-            }
-        }
-
-        return null
+                afterParameters.textMatches("throws") ||
+                previous.textMatches("func") && afterParameters.textMatches("-") &&
+                    afterParameters.adjacentCodeToken()?.textMatches(">") == true)
     }
 
     fun resolve(

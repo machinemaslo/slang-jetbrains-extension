@@ -10,6 +10,23 @@ import slanglsp.language.SlangLexer
 
 internal class SlangSyntaxHighlighterTest {
     @Test
+    fun colorsModernSlangKeywordsWithoutColoringLookalikeIdentifiers() {
+        val source = "__include library; func name(f: functype() -> float) { let value = f(); var funcValue = value; }"
+        val lexer = SlangSyntaxHighlighter.getHighlightingLexer()
+        lexer.start(source)
+        val keywords = buildList {
+            while (true) {
+                val token = lexer.tokenType ?: break
+                if (SyntaxColors.KEYWORD in SlangSyntaxHighlighter.getTokenHighlights(token)) {
+                    add(source.substring(lexer.tokenStart, lexer.tokenEnd))
+                }
+                lexer.advance()
+            }
+        }
+        assertEquals(listOf("__include", "func", "functype", "let", "var"), keywords)
+    }
+
+    @Test
     fun reusesHighlightArraysForTokensWithTheSameColor() {
         val type = SlangSyntaxHighlighter.getTokenHighlights(SlangLexer.TYPE)
         val brace = SlangSyntaxHighlighter.getTokenHighlights(SlangLexer.LBRACE)

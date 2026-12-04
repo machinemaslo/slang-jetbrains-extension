@@ -1,21 +1,39 @@
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.InvalidPathException
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import javax.inject.Inject
 import org.gradle.api.DefaultTask
 import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.FileSystemOperations
+import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputDirectory
+import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.TaskAction
 
-/** Refreshes template-owned files on every launch, retaining IDE-created workspace files. */
+/** Stages fresh CLion sources and IDE settings while retaining the active CMake build. */
 abstract class PreparePlayground : DefaultTask() {
+    @get:Inject
+    protected abstract val fileSystemOperations: FileSystemOperations
+
     @get:InputDirectory abstract val templateDirectory: DirectoryProperty
 
+    @get:InputDirectory @get:Optional abstract val cppTemplateDirectory: DirectoryProperty
+
+    @get:InputDirectory @get:Optional abstract val reflectionSourcesDirectory: DirectoryProperty
+
+    @get:InputFile @get:Optional abstract val reflectionHelperFile: RegularFileProperty
+
     @get:OutputDirectory abstract val playgroundDirectory: DirectoryProperty
+
+    @get:Input abstract val connectNativeTools: Property<Boolean>
 
     @get:Input abstract val slangdCandidate: Property<String>
 
@@ -23,47 +41,132 @@ abstract class PreparePlayground : DefaultTask() {
 
     @get:Input abstract val searchPath: Property<String>
 
+    init {
+        connectNativeTools.convention(true)
+    }
+
     @TaskAction
     @Throws(IOException::class)
     fun prepare() {
-        val source = templateDirectory.get().asFile.toPath()
-        val target = playgroundDirectory.get().asFile.toPath()
-        Files.walk(source).use { paths ->
-            for (path in paths.filter { Files.isRegularFile(it) }.toList()) {
-                val destination = target.resolve(source.relativize(path))
+        val target = playgroundDirectory.get().asFile.toPath().toAbsolutePath().normalize()
+        val template = templateDirectory.get().asFile.toPath()
+        val cppTemplate = cppTemplateDirectory.orNull?.asFile?.toPath()
+        val excluded = if (cppTemplate != null) {
+            val templatePath = cppTemplate.toAbsolutePath().normalize()
+            val buildPaths = CMakePlaygroundState.buildDirectories(templatePath).map(templatePath::relativize)
+            val activeBuilds = buildPaths.mapTo(hashSetOf(), target::resolve)
+            val retiredBuilds = CMakePlaygroundState.buildDirectories(target) - activeBuilds
+            clearPlayground(target, activeBuilds, retiredBuilds)
+            ideaWorkspaceFiles + buildPaths + retiredBuilds.map(target::relativize)
+        } else {
+            emptySet()
+        }
+        copyTemplates(template, target, excluded)
+        if (cppTemplate != null) {
+            copyTemplates(cppTemplate, target, excluded, excludeCMakeBuilds = true)
+        }
+        reflectionSourcesDirectory.orNull?.let { sources ->
+            copyTemplates(sources.asFile.toPath(), target.resolve("reflection"))
+        }
+        reflectionHelperFile.orNull?.asFile?.toPath()?.let { helper ->
+            val destination = target.resolve("reflection").resolve(helper.fileName)
+            if (Files.notExists(destination, NOFOLLOW_LINKS)) {
                 Files.createDirectories(destination.parent)
-                Files.copy(path, destination, StandardCopyOption.REPLACE_EXISTING)
+                Files.copy(helper, destination)
             }
         }
+        if (connectNativeTools.get()) {
+            configureNativeTools(target, cppTemplate != null)
+        }
 
-        val settings = target.resolve(".idea/SlangPluginSettings.xml")
+        logger.lifecycle("Slang playground: {}", target)
+    }
+
+    private fun clearPlayground(path: Path, activeBuilds: Set<Path>, retiredBuilds: Set<Path>) {
+        val isDirectory = Files.isDirectory(path, NOFOLLOW_LINKS)
+        val inActiveBuild = activeBuilds.any { path.startsWith(it) && (path != it || isDirectory) }
+        val containsActiveBuild = activeBuilds.any { it != path && it.startsWith(path) }
+        if (inActiveBuild && retiredBuilds.none { it.startsWith(path) }) {
+            return
+        }
+        if (isDirectory && (containsActiveBuild || inActiveBuild && path !in retiredBuilds)) {
+            Files.newDirectoryStream(path).use { entries ->
+                for (entry in entries) {
+                    clearPlayground(entry, activeBuilds, retiredBuilds)
+                }
+            }
+        } else {
+            fileSystemOperations.delete { spec -> spec.delete(path.toFile()) }
+        }
+    }
+
+    private fun configureNativeTools(target: Path, configureCMake: Boolean) {
         val slangd = findExecutable(slangdCandidate.get(), "slangd")
-        val clang = findExecutable(clangFormatCandidate.get(), "clang-format")
         check(slangd.isNotEmpty()) {
             "Playground requires installed slangd on PATH or in vcpkg_installed. " +
                 "Install/configure it and rerun Run Plugin; no native tools are installed by this task."
         }
-        Files.writeString(
-            settings,
-            """
-                <project version="4">
-                  <component name="SlangPersistentStateComponentConfig">
-                    <option name="explicitSlangdLocation" value="${xml(slangdDirectory(target, slangd))}" />
-                    <option name="clangFormatLocation" value="${xml(clang)}" />
-                  </component>
-                </project>
-                """.trimIndent() + "\n",
-        )
-        logger.lifecycle("Slang playground: {}", target)
+        configurePluginSettings(target)
+        if (configureCMake) {
+            val tools = Path.of(slangd).toAbsolutePath().normalize().parent.toString().replace('\\', '/')
+            Files.createDirectories(target.resolve(".idea"))
+            Files.writeString(target.resolve(".idea/slang-tools.path"), "$tools\n")
+        }
     }
 
-    private fun slangdDirectory(project: Path, executable: String): String {
-        val executablePath = Path.of(executable)
-        val directory = executablePath.toAbsolutePath().normalize().parent
-        if (executablePath == Path.of(slangdCandidate.get())) {
-            return project.toAbsolutePath().normalize().relativize(directory).toString().replace('\\', '/')
+    private fun configurePluginSettings(target: Path) {
+        val settings = target.resolve(".idea/SlangPluginSettings.xml")
+        val vcpkgTools = Path.of(slangdCandidate.get()).toAbsolutePath().normalize().parent
+        val clang = findExecutable(clangFormatCandidate.get(), "clang-format")
+        updateXml(settings, "project") { root ->
+            val component = root.child("component", "name", "SlangPersistentStateComponentConfig")
+            val external = component?.child("option", "name", "explicitSlangdLocation")
+            var changed = false
+            // Earlier playground launches wrote the repository's vcpkg tools into the external field.
+            if (external != null && resolvesTo(target, external.getAttribute("value"), vcpkgTools)) {
+                external.parentNode.removeChild(external)
+                changed = true
+            }
+            if (clang.isNotEmpty() && component?.child("option", "name", "clangFormatLocation") == null) {
+                if (!root.hasAttribute("version")) {
+                    root.setAttribute("version", "4")
+                }
+                root.ensure("component", "name", "SlangPersistentStateComponentConfig")
+                    .ensure("option", "name", "clangFormatLocation")
+                    .setAttribute("value", clang)
+                changed = true
+            }
+            changed
         }
-        return directory.toString()
+    }
+
+    private fun resolvesTo(project: Path, value: String, directory: Path): Boolean = try {
+        value.isNotEmpty() && project.resolve(value).toAbsolutePath().normalize() == directory
+    } catch (_: InvalidPathException) {
+        false
+    }
+
+    private fun copyTemplates(
+        source: Path,
+        target: Path,
+        excluded: Set<Path> = emptySet(),
+        excludeCMakeBuilds: Boolean = false,
+    ) {
+        Files.walk(source).use { paths ->
+            for (path in paths.filter { Files.isRegularFile(it) }.toList()) {
+                val relative = source.relativize(path)
+                if (excluded.any(relative::startsWith) ||
+                    excludeCMakeBuilds && relative.getName(0).toString().startsWith("cmake-build-")) {
+                    continue
+                }
+                val destination = target.resolve(relative)
+                if (Files.isRegularFile(destination, NOFOLLOW_LINKS) && Files.mismatch(path, destination) == -1L) {
+                    continue
+                }
+                Files.createDirectories(destination.parent)
+                Files.copy(path, destination, StandardCopyOption.REPLACE_EXISTING)
+            }
+        }
     }
 
     private fun findExecutable(candidate: String, name: String): String {
@@ -83,7 +186,9 @@ abstract class PreparePlayground : DefaultTask() {
         return ""
     }
 
-    private fun xml(text: String): String {
-        return text.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;")
+    private companion object {
+        val ideaWorkspaceFiles = setOf(
+            Path.of(".idea", "modules.xml"), Path.of(".idea", "playground.iml"), Path.of(".idea", "workspace.xml"),
+        )
     }
 }

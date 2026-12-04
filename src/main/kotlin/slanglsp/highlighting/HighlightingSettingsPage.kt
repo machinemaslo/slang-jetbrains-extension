@@ -41,16 +41,17 @@ class HighlightingSettingsPage : ColorSettingsPage {
                 enum <enum>ShadingMode</enum> { <constant>Diffuse</constant>, <constant>Specular</constant> }
                 struct <type>Container</type><<typeparam>T</typeparam>> { <typeparam>T</typeparam> <field>value</field>; }
                 // Surface shading
-                /* Material properties */
+                 /* Material properties */
+                 /** <doctag>\param</doctag> <docparam>intensity</docparam> Light intensity. */
                 struct <type>Material</type> {
                     float <field>roughness</field>;
                     float <method>evaluate</method>() { return <field>roughness</field>; }
                 }
                 static const float <constant>PI</constant> = 3.14159;
                 #define <macro>LABEL</macro> "lighting"
-                float <decl>shade</decl>(float <param>intensity</param>) {
+                func <decl>shade</decl>(<param>intensity</param>: float) -> float {
                     uint3 threadId = uint3(0, 1, 2);
-                    float result = <param>intensity</param> * <constant>PI</constant>;
+                    let result = <param>intensity</param> * <constant>PI</constant>;
                     return result;
                 }
                 float <decl>main</decl>() { return <call>shade</call>(1.0); }
@@ -73,6 +74,8 @@ class HighlightingSettingsPage : ColorSettingsPage {
             "constant" to SyntaxColors.CONSTANT,
             "method" to SyntaxColors.METHOD,
             "macro" to SyntaxColors.MACRO_KEYWORD,
+            "doctag" to SyntaxColors.DOCUMENTATION_TAG,
+            "docparam" to SyntaxColors.DOCUMENTATION_PARAMETER,
         )
 
         val descriptors =
@@ -107,7 +110,9 @@ class HighlightingSettingsPage : ColorSettingsPage {
                 AttributesDescriptor(SlangBundle.message("color.string"), SyntaxColors.STRING),
                 AttributesDescriptor(SlangBundle.message("color.number"), SyntaxColors.NUMBER),
                 AttributesDescriptor(SlangBundle.message("color.line.comment"), SyntaxColors.LINE_COMMENT),
-                AttributesDescriptor(SlangBundle.message("color.block.comment"), SyntaxColors.BLOCK_COMMENT),
+                 AttributesDescriptor(SlangBundle.message("color.block.comment"), SyntaxColors.BLOCK_COMMENT),
+                 AttributesDescriptor(SlangBundle.message("color.documentation.tag"), SyntaxColors.DOCUMENTATION_TAG),
+                 AttributesDescriptor(SlangBundle.message("color.documentation.parameter"), SyntaxColors.DOCUMENTATION_PARAMETER),
             )
     }
 }

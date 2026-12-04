@@ -17,13 +17,19 @@ import com.intellij.platform.lsp.api.customization.LspHoverDisabled
 import com.intellij.platform.lsp.api.customization.LspOnTypeFormattingDisabled
 import com.intellij.platform.lsp.api.customization.LspRenameDisabled
 import com.intellij.platform.lsp.api.customization.LspSemanticTokensSupport
+import com.intellij.platform.lsp.api.customization.LspSignatureHelpDisabled
 import com.intellij.platform.lsp.api.stopAndRestartClientsIfNeeded
 import com.intellij.psi.PsiFile
+import com.intellij.util.messages.Topic
 import kotlin.concurrent.Volatile
 import org.eclipse.lsp4j.ConfigurationItem
 import org.eclipse.lsp4j.DidChangeConfigurationParams
 import org.eclipse.lsp4j.InitializeResult
 import slanglsp.SlangBundle
+import slanglsp.discovery.ExecutableLocator
+import slanglsp.discovery.ExecutableLocator.Source
+import slanglsp.discovery.managed.managedSlang
+import slanglsp.editor.completion.CompletionPresentation
 import slanglsp.highlighting.semanticColor
 import slanglsp.language.SlangFileType
 import slanglsp.language.SlangLanguage
@@ -51,9 +57,20 @@ internal fun restartSlangClient(project: Project) {
     }
 }
 
+internal val serverStatusChanged = Topic.create("Slang server status", Runnable::class.java)
+
+internal data class ActiveServer(val executable: ExecutableLocator.Executable, val version: String?)
+
+internal fun activeSlangServer(project: Project): ActiveServer? {
+    val client = runningSlangClient(project) ?: return null
+    val executable = (client.descriptor as? SlangLspDescriptor)?.executable ?: return null
+    return ActiveServer(executable, client.initializeResult?.serverInfo?.version?.takeIf(String::isNotBlank))
+}
+
 private class SlangLspDescriptor(project: Project) : ProjectWideLspClientDescriptor(project, "Slang") {
     @Volatile
-    private var executablePath: String? = null
+    var executable: ExecutableLocator.Executable? = null
+        private set
 
     override fun isSupportedFile(file: VirtualFile): Boolean {
         return supports(file)
@@ -66,9 +83,9 @@ private class SlangLspDescriptor(project: Project) : ProjectWideLspClientDescrip
     override fun createCommandLine(): GeneralCommandLine {
         val executable = ServerConnection.findEditorExecutable(project)
             ?: throw ExecutionException(SlangBundle.message("server.not.found"))
-        executablePath = executable
+        this.executable = executable
 
-        return GeneralCommandLine(executable).withWorkDirectory(project.basePath)
+        return GeneralCommandLine(executable.path).withWorkDirectory(project.basePath)
     }
 
     override fun getFileUri(file: VirtualFile): String {
@@ -95,20 +112,33 @@ private class SlangLspDescriptor(project: Project) : ProjectWideLspClientDescrip
                 return
             }
 
-            project.service<BuiltinFiles>().serverStarted(executablePath)
+            project.service<BuiltinFiles>().serverStarted(executable?.path)
+            if (executable?.source == Source.BUNDLED) {
+                managedSlang()?.serverStarted(this@SlangLspDescriptor)
+            }
             ServerSettings.invalidateAnalysis(project)
             notifyNativeSettingsChanged(project)
+            project.messageBus.syncPublisher(serverStatusChanged).run()
         }
 
         override fun serverStopped(shutdownNormally: Boolean) {
+            if (executable?.source == Source.BUNDLED) {
+                managedSlang()?.serverStopped(this@SlangLspDescriptor)
+            }
             if (!project.isDisposed) {
                 ServerSettings.invalidateAnalysis(project)
-                project.service<BuiltinFiles>().clear()
+                // The stop callback can arrive after plugin services are disposed, while the project is still open.
+                project.getServiceIfCreated(BuiltinFiles::class.java)?.clear()
+                project.messageBus.syncPublisher(serverStatusChanged).run()
             }
         }
     }
 
     override val lspCustomization = object : LspCustomization() {
+        override val completionCustomizer = CompletionPresentation()
+        override val inlayHintCustomizer = SlangInlayHints(project)
+        override val signatureHelpCustomizer = LspSignatureHelpDisabled
+
         override val semanticTokensCustomizer = object : LspSemanticTokensSupport() {
             override fun shouldAskServerForSemanticTokens(psiFile: PsiFile): Boolean {
                 return psiFile.language === SlangLanguage.INSTANCE

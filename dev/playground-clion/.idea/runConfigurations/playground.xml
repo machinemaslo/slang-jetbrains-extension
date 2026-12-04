@@ -1,0 +1,9 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="playground" type="CMakeRunConfiguration" factoryName="Application"
+                 PROJECT_NAME="Playground" TARGET_NAME="playground"
+                 RUN_TARGET_PROJECT_NAME="Playground" RUN_TARGET_NAME="playground">
+    <method v="2">
+      <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
+    </method>
+  </configuration>
+</component>

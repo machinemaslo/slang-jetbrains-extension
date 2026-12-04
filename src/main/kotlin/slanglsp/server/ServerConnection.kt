@@ -1,48 +1,47 @@
 package slanglsp.server
 
-import com.intellij.ide.util.PropertiesComponent
-import com.intellij.notification.NotificationGroupManager
-import com.intellij.notification.NotificationType
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.util.text.StringUtil
-import java.nio.file.Path
-import slanglsp.SlangBundle
+import com.intellij.openapi.project.ProjectManager
+import com.intellij.platform.lsp.api.LspClientManager
+import com.intellij.platform.lsp.api.getClients
 import slanglsp.discovery.ExecutableLocator
+import slanglsp.server.nativeclient.SlangLspProvider
+import slanglsp.server.nativeclient.restartSlangClient
+import slanglsp.settings.ExternalSlangSettings
 import slanglsp.settings.project.ProjectSettings
 
 internal object ServerConnection {
-    private const val LAST_NOTIFIED_SLANGD_PATH = "slanglsp.lastNotifiedSlangdPath"
-
-    fun findEditorExecutable(project: Project): String? {
-        val exePath = findExecutable(project)
-        if (exePath != null) {
+    fun findEditorExecutable(project: Project): ExecutableLocator.Executable? {
+        val settings = ProjectSettings.getInstance(project).getState()
+        val executable = ExecutableLocator.locateSlangd(project, settings)
+        if (executable != null) {
             project.getServiceIfCreated(ServerRecovery::class.java)?.executableFound()
-            notifyDiscovered(project, exePath)
         } else {
             project.getService(ServerRecovery::class.java).missingExecutable()
         }
-        return exePath
+        return executable
     }
 
-    private fun notifyDiscovered(project: Project, executable: String) {
-        val path = Path.of(executable).toAbsolutePath().normalize().toString()
-        // Project workspace storage survives IDE restarts without sharing machine paths in settings.
-        val properties = PropertiesComponent.getInstance(project)
-        synchronized(properties) {
-            if (project.isDisposed || path == properties.getValue(LAST_NOTIFIED_SLANGD_PATH)) {
-                return
+    fun findExecutable(project: Project): String? {
+        return ExecutableLocator.findSlangd(project, ProjectSettings.getInstance(project).getState())
+    }
+
+    fun setDefaultExternalDirectory(project: Project, directory: String) {
+        val settings = ExternalSlangSettings.getInstance()
+        if (settings.directory != directory) {
+            settings.directory = directory
+            for (other in ProjectManager.getInstance().openProjects) {
+                if (other === project || other.isDisposed) {
+                    continue
+                }
+                val clients = other.getServiceIfCreated(LspClientManager::class.java)?.getClients<SlangLspProvider>()
+                if (!clients.isNullOrEmpty()) {
+                    restartSlangClient(other)
+                } else {
+                    ServerRecovery.retryIfMissing(other)
+                }
             }
-            NotificationGroupManager.getInstance()
-                .getNotificationGroup("Slang LSP")
-                .createNotification(
-                    SlangBundle.message("notification.group.slang"),
-                    SlangBundle.message("server.discovered", StringUtil.escapeXmlEntities(path)),
-                    NotificationType.INFORMATION)
-                .notify(project)
-            properties.setValue(LAST_NOTIFIED_SLANGD_PATH, path)
         }
+        restartSlangClient(project)
     }
-
-    fun findExecutable(project: Project): String? =
-        ExecutableLocator.findSlangd(project, ProjectSettings.getInstance(project).getState())
 }

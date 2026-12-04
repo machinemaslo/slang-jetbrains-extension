@@ -3,6 +3,7 @@ package slanglsp.editor.inspections.unused
 import com.intellij.openapi.util.TextRange
 import com.intellij.psi.TokenType
 import java.util.regex.Pattern
+import slanglsp.language.DeclarationParameters
 import slanglsp.language.SlangLexer
 
 /** Conservative local declaration discovery; symbol identity is checked by the usage search. */
@@ -15,6 +16,40 @@ internal object UnusedDeclarations {
     @JvmStatic
     fun isExternal(name: String, prefix: String): Boolean {
         return name == "main" || EXTERNAL.matcher(prefix).find()
+    }
+
+    fun parameters(text: String, start: Int, end: Int, namedSyntax: Boolean): List<UnusedSymbolsAnnotator.Candidate> {
+        // slangd may point at the closing brace rather than just past it.
+        val limit = if (text.getOrNull(end) == '}') end + 1 else end
+        if (limit <= start || '#' in text.substring(start, limit)) {
+            return emptyList()
+        }
+        val parameters = mutableListOf<DeclarationParameters.Parameter>()
+        val close = DeclarationParameters.collect(text, start, limit, namedSyntax, parameters::add) ?: return emptyList()
+        val suffix = getTokens(text, close, limit)
+        val body = suffix.indexOfFirst { it.text in setOf("{", ";", "=", "}") }
+        if (body < 0 || suffix[body].text != "{") {
+            return emptyList()
+        }
+        var depth = 0
+        var bodyEnd = -1
+        for (i in body until suffix.size) {
+            if (suffix[i].text == "{") {
+                depth++
+            } else if (suffix[i].text == "}" && --depth == 0) {
+                bodyEnd = suffix[i].start
+                break
+            }
+        }
+        if (bodyEnd < 0) {
+            return emptyList()
+        }
+        // Count references in defaults, constraints, and the body. Unresolved or shadowed names
+        // conservatively count as uses rather than risking a false unused warning.
+        val uses = getTokens(text, start, bodyEnd).groupingBy { it.text }.eachCount()
+        return parameters.filter { it.input && uses[it.name] == 1 }.map {
+            UnusedSymbolsAnnotator.Candidate(it.name, "parameter", it.range)
+        }
     }
 
     @JvmStatic

@@ -1,0 +1,379 @@
+package slanglsp.editor.documentation
+
+import com.intellij.openapi.application.runReadActionBlocking
+import com.intellij.openapi.editor.colors.EditorColorsManager
+import com.intellij.openapi.editor.colors.TextAttributesKey
+import com.intellij.openapi.editor.richcopy.HtmlSyntaxInfoUtil
+import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.util.text.StringUtil
+import com.intellij.psi.PsiFile
+import com.intellij.testFramework.PlatformTestUtil
+import com.intellij.testFramework.runInEdtAndWait
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import slanglsp.TestDependencies
+import slanglsp.editor.NativeServerSupport
+import slanglsp.highlighting.SyntaxColors
+import slanglsp.server.nativeclient.runningSlangClient
+
+internal class SourceDocumentationTest {
+    @Test
+    fun showsSourceDeclarationForGlobalVariablesOnlyAtFileScope() {
+        withVariableHovers {
+            val global = "static MaterialConstants materiall"
+            checkVariable("materiall", "global variable", global)
+            checkVariable("materiall", "global variable", global, last = true)
+            checkVariable("foldedGlobal", "global variable", "static const int foldedGlobal", value = "20", size = 4)
+            checkVariable("globalSize", "global variable", "static const uint globalSize", value = "8", size = 4)
+            checkVariable("measuredTotal", "global variable", "static const uint64_t measuredTotal", value = "24", size = 8)
+            assertFalse(hover("argument").contains("global variable"))
+            assertFalse(hover("localMaterial", last = true).contains("global variable"))
+        }
+    }
+
+    @Test
+    fun showsLocalDeclarationsAndOnlyDisplaysVerifiedConstValues() {
+        withVariableHovers {
+            val declaration = "const MaterialConstants material = {0.25, 0.75}"
+            val value = "MaterialConstants{roughness=0.25, metallic=0.75}"
+            checkVariable("material =", "local variable", declaration, value = value)
+            checkVariable("material.", "local variable", declaration, last = true, value = value)
+            checkVariable("localMaterial", "local variable", "MaterialConstants localMaterial", last = true)
+            checkVariable("folded", "local variable", "const int folded", last = true, value = "3", size = 4)
+            checkVariable("runtime", "local variable", "const float runtime", last = true)
+            checkVariable("localSize", "local variable", "const uint localSize", value = "8", size = 4)
+            val expression = plainText(hover("sizeof", last = true))
+            assertTrue(expression.contains("sizeof(MaterialConstants)"), expression)
+            assertTrue(expression.contains("size (bytes): 8"), expression)
+            checkVariable("halfSize", "local variable", "const uint halfSize", value = "4", size = 4)
+            assertFalse(hover("argument").contains("<pre>local variable<br>"))
+        }
+    }
+
+    private fun withVariableHovers(check: VariableHovers.() -> Unit) {
+        val fixture = NativeServerSupport.isolatedFixture("SlangVariableDocumentation")
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            val code = """
+                struct MaterialConstants
+                {
+                    float roughness;
+                    float metallic;
+                }
+                static MaterialConstants materiall;
+                static const int foldedGlobal = (2 + 3) * 4;
+                static const uint globalSize = sizeof(MaterialConstants);
+                static const uint64_t measuredTotal = uint64_t(sizeof(MaterialConstants)) * 3;
+                float evaluate(float argument, float second)
+                {
+                    MaterialConstants localMaterial = {0.5, 1.0};
+                    const MaterialConstants material = {0.25, 0.75};
+                    const int folded = 1 + 2;
+                    const float runtime = argument + second;
+                    const uint halfSize = sizeof(MaterialConstants) / 2;
+                    const uint localSize = sizeof(MaterialConstants);
+                    return runtime + folded + materiall.metallic + localMaterial.roughness + material.roughness;
+                }
+            """.trimIndent()
+            lateinit var file: PsiFile
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                    file = fixture.addFileToProject("variables.slang", code)
+                    file.virtualFile.parent.path
+                }
+                FileEditorManager.getInstance(fixture.project).openFile(file.virtualFile, true)
+            }
+            NativeServerSupport.awaitLiveSymbols(file)
+            VariableHovers(file, code).check()
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
+    private inner class VariableHovers(private val file: PsiFile, private val code: String) {
+        fun hover(name: String, last: Boolean = false): String {
+            val offset = if (last) code.lastIndexOf(name) else code.indexOf(name)
+            return checkNotNull(NativeHoverDocumentation.html(file, offset))
+        }
+
+        fun checkVariable(
+            probe: String, title: String, signature: String, last: Boolean = false, value: String? = null, size: Int? = null,
+        ) {
+            val html = hover(probe, last)
+            val lines = definitionLines(html)
+            val (heading, declaration) = lines
+            assertEquals(title, plainText(heading))
+            assertEquals(signature, plainText(declaration))
+            val details = lines.drop(2).map(::plainText)
+            assertEquals(listOfNotNull(value?.let { "  value: $it" }, size?.let { "  size (bytes): $it" }), details)
+            val name = probe.takeWhile { it.isLetterOrDigit() || it == '_' }
+            val styledName = styledSpan(SyntaxColors.VARIABLE, name)
+            assertTrue(declaration.contains("<b>$styledName</b>"), html)
+        }
+    }
+
+    @Test
+    fun showsMemberKindAndStructOwnerAtDeclarationsAndUses() {
+        val fixture = NativeServerSupport.isolatedFixture("SlangMemberDocumentation")
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            val code = """
+                public struct MaterialConstants
+                {
+                    /** Surface roughness. */
+                    public float roughness;
+                    public static float metallic = 0.5;
+                    public static float someFunction() { return 1.0; }
+                    private float hidden;
+                    private static const float hiddenScale = 2.0;
+                    public func readHidden() -> float { return hidden * hiddenScale; }
+                }
+                float evaluate(MaterialConstants material)
+                {
+                    return material.roughness + MaterialConstants.metallic + MaterialConstants.someFunction();
+                }
+            """.trimIndent()
+            lateinit var file: PsiFile
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                    file = fixture.addFileToProject("members.slang", code)
+                    file.virtualFile.parent.path
+                }
+                FileEditorManager.getInstance(fixture.project).openFile(file.virtualFile, true)
+            }
+            NativeServerSupport.awaitLiveSymbols(file)
+
+            fun checkMember(offset: Int, title: String, signature: String): String {
+                val html = checkNotNull(NativeHoverDocumentation.html(file, offset))
+                val (heading, declaration, owner) = definitionLines(html)
+                assertEquals(title, plainText(heading))
+                assertEquals(signature, plainText(declaration))
+                assertEquals("  in struct MaterialConstants", plainText(owner))
+
+                val name = code.substring(offset).takeWhile { it.isLetterOrDigit() || it == '_' }
+                val color = if (title.endsWith("method")) SyntaxColors.METHOD else SyntaxColors.FIELD
+                val styledName = styledSpan(color, name)
+                assertTrue(declaration.contains("<b>$styledName</b>"), html)
+                val structKeyword = styledSpan(SyntaxColors.KEYWORD, "struct")
+                assertTrue(owner.contains("in $structKeyword MaterialConstants"), html)
+                return html
+            }
+
+            val field = code.indexOf("float roughness") + "float ".length
+            val fieldHover = checkMember(field, "public field", "float roughness")
+            assertTrue(fieldHover.contains("Surface roughness."))
+            assertTrue(fieldHover.contains("<div class=\"bottom\"><code>members.slang</code></div>"), fieldHover)
+            checkMember(code.lastIndexOf("roughness"), "public field", "float roughness")
+            val metallic = checkMember(code.indexOf("metallic"), "public field", "static float metallic")
+            assertTrue(Regex("""<span style="[^"]+">static(?:&#32;| )</span>""").containsMatchIn(metallic), metallic)
+            checkMember(code.lastIndexOf("metallic"), "public field", "static float metallic")
+            checkMember(code.indexOf("someFunction"), "public method", "static float someFunction()")
+            checkMember(code.lastIndexOf("someFunction"), "public method", "static float someFunction()")
+            checkMember(code.indexOf("hidden *"), "private field", "float hidden")
+            checkMember(code.lastIndexOf("hiddenScale"), "private field", "static const float hiddenScale")
+            checkMember(code.indexOf("readHidden"), "public method", "func readHidden() -> float")
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
+    private fun styledSpan(color: TextAttributesKey, text: String): String {
+        val attributes = checkNotNull(EditorColorsManager.getInstance().globalScheme.getAttributes(color))
+        return HtmlSyntaxInfoUtil.appendStyledSpan(StringBuilder(), attributes, text, 1f).toString()
+    }
+
+    @Test
+    fun rendersTheSameTaggedCommentInlineAndOnHoverAtACall() {
+        val fixture = NativeServerSupport.isolatedFixture("SlangSourceDocumentation")
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            val code = """
+                /* An ordinary block comment without documentation tags. */
+                struct PlaygroundMaterial { float roughness; };
+
+                /*
+                 * \brief Look up *surface roughness*.
+                 * \param [in] value The material <value>.
+                 * @param scale A multiplier.
+                 *   This can span several lines.
+                 * \return The scaled roughness.
+                 * \note Values are not clamped.
+                 * */
+                float getRoughness(PlaygroundMaterial value, float scale) { return value.roughness * scale; }
+                float use(PlaygroundMaterial material) { return getRoughness(material, 0.5); }
+                func twice(value: float) -> float { return value * 2.0; }
+                float useTwice() { return twice(1.0); }
+
+                [shader("fragment")]
+                float4
+                fragmentMain(float2 uv : TEXCOORD0) : SV_Target { return float4(uv, 0, 1); }
+            """.trimIndent()
+            lateinit var file: PsiFile
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                    file = fixture.addFileToProject("shaders/materials.slang", code)
+                    fixture.tempDirPath
+                }
+                FileEditorManager.getInstance(fixture.project).openFile(file.virtualFile, true)
+                PlatformTestUtil.waitWithEventsDispatching("slangd starts", { runningSlangClient(fixture.project) != null }, 15)
+            }
+
+            runReadActionBlocking {
+                val provider = SourceInlineDocumentationProvider()
+                val inline = provider.inlineDocumentationItems(file).single()
+                assertEquals(code.indexOf("getRoughness"), inline.ownerRange?.startOffset)
+                assertNotNull(inline.target())
+                assertNotNull(provider.findInlineDocumentation(file, inline.range))
+                assertNull(SourceDocumentation.forDeclaration(file, code.lastIndexOf("getRoughness")))
+                assertRendered(inline.html())
+                val nameless = SourceDocumentation.render(fixture.project, """\param Description""")
+                assertTrue(nameless.contains("<table class=\"sections\">"), nameless)
+                assertTrue(nameless.contains("Description"), nameless)
+                assertFalse(nameless.contains("\\param"), nameless)
+                val generic = SourceDocumentation.render(fixture.project, """\tparam T The element type.""")
+                assertTrue(generic.contains("<b>T</b> — The element type."), generic)
+            }
+            val hover = NativeServerSupport.awaitResult {
+                NativeHoverDocumentation.html(file, code.lastIndexOf("getRoughness"))
+            }
+            assertRendered(checkNotNull(hover))
+            assertTrue(hover.startsWith("<div class=\"definition\"><pre>function<br>"), hover)
+            assertFalse(hover.contains("font-family:"), hover)
+            assertFalse(hover.contains("background-color"), hover)
+            assertTrue(hover.contains("<div class=\"bottom\"><code>materials.slang</code></div>"), hover)
+            assertTrue(plainText(hover).contains("float getRoughness(PlaygroundMaterial value, float scale)"), hover)
+            assertFalse(plainText(hover).contains("func getRoughness"), hover)
+            val modern = NativeServerSupport.awaitResult {
+                NativeHoverDocumentation.html(file, code.lastIndexOf("twice"))
+            }
+            assertTrue(plainText(checkNotNull(modern)).contains("func twice(value: float) -> float"), modern)
+
+            val entryPoint = checkNotNull(NativeServerSupport.awaitResult {
+                NativeHoverDocumentation.html(file, code.indexOf("fragmentMain"))
+            })
+            val header = definitionLines(entryPoint).drop(1).joinToString(" ") { plainText(it) }
+            assertEquals("""[shader("fragment")] float4 fragmentMain(float2 uv : TEXCOORD0) : SV_Target""", header)
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
+    @Test
+    fun preservesSourceSpellingForOtherHoverDeclarations() {
+        val fixture = NativeServerSupport.isolatedFixture("SlangSymbolDocumentation")
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            val source = """
+                import library;
+                #define DOUBLE(x) ((x) * 2)
+                public typealias Count = uint32_t;
+                public enum Quality : uint { low = 1, high = 1 << 2 }
+                public struct Box<T>
+                {
+                    T value;
+                    property T first { get { return value; } }
+                    __init(T item) { value = item; }
+                };
+                public interface IMeasure { float measure(); }
+                public let fixedValue : uint32_t = 42u;
+                float choose(float x) { return x; }
+                /** Integer choice. */
+                int choose(int x) { return x; }
+                void testOverloads() { choose; }
+                float evaluate(in float inputValue : TEXCOORD0, float second = 1.0)
+                {
+                    let current : Count = 2;
+                    var original : LegacySize = 3;
+                    Box<float> box = Box<float>(inputValue);
+                    var annotated : Box<float> = box;
+                    return inputValue + second + current + original + annotated.first + float(Quality.high) + DOUBLE(inputValue);
+                }
+            """.trimIndent()
+            lateinit var file: PsiFile
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                    fixture.addFileToProject("library.slang", "module library;\npublic typedef uint32_t LegacySize;\n")
+                    file = fixture.addFileToProject("shaders/previews.slang", source)
+                    fixture.tempDirPath
+                }
+                FileEditorManager.getInstance(fixture.project).openFile(file.virtualFile, true)
+            }
+            NativeServerSupport.awaitLiveSymbols(file)
+
+            fun checkDeclaration(probe: String, expected: String, last: Boolean = false): String {
+                val offset = if (last) source.lastIndexOf(probe) else source.indexOf(probe)
+                check(offset >= 0)
+                val html = checkNotNull(NativeHoverDocumentation.html(file, offset)) { probe }
+                assertTrue(definitionLines(html).map(::plainText).contains(expected), "$probe: $html")
+                return html
+            }
+
+            checkDeclaration("Count =", "public typealias Count = uint32_t")
+            checkDeclaration("Count = 2", "public typealias Count = uint32_t")
+            checkDeclaration("LegacySize", "public typedef uint32_t LegacySize")
+            checkDeclaration("Quality :", "public enum Quality : uint")
+            checkDeclaration("high", "high = 1 << 2", last = true)
+            checkDeclaration("Box<float> box", "public struct Box<T>")
+            checkDeclaration("first", "property T first", last = true)
+            checkDeclaration("IMeasure", "public interface IMeasure")
+            val overload = checkDeclaration("choose;", "int choose(int x)")
+            assertTrue(overload.contains("Integer choice."), overload)
+            assertTrue(overload.contains("+1 overload"), overload)
+            assertTrue(overload.contains("<div class=\"bottom\"><code>previews.slang</code></div>"), overload)
+            checkDeclaration("__init", "__init(T item)")
+            checkDeclaration("Box<float>(inputValue)", "__init(T item)")
+            checkDeclaration("inputValue :", "in float inputValue : TEXCOORD0")
+            checkDeclaration("inputValue +", "in float inputValue : TEXCOORD0")
+            checkDeclaration("second +", "float second = 1.0")
+            val globalValue = checkDeclaration("fixedValue", "let fixedValue : uint32_t")
+            assertTrue(plainText(globalValue).contains("value: 42u"), globalValue)
+            val localValue = checkDeclaration("current +", "let current : Count")
+            assertTrue(plainText(localValue).contains("value: 2"), localValue)
+            checkDeclaration("original +", "var original : LegacySize")
+            checkDeclaration("annotated.first", "var annotated : Box<float>")
+            checkDeclaration("DOUBLE", "#define DOUBLE(x) ((x) * 2)", last = true)
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
+    private fun plainText(html: String): String =
+        StringUtil.unescapeXmlEntities(html.replace(Regex("<[^>]*>"), "").replace("&#32;", " ").replace("&nbsp;", " "))
+
+    private fun definitionLines(html: String): List<String> =
+        checkNotNull(Regex("""<div class="definition"><pre>(.*?)</pre></div>""").find(html)) { html }
+            .groupValues[1].split("<br>")
+
+    private fun assertRendered(html: String) {
+        assertTrue(html.contains("<table class=\"sections\">"), html)
+        assertTrue(Regex("""class="section"[^>]*><p>Params:</p>""").containsMatchIn(html), html)
+        assertTrue(Regex("""class="section"[^>]*><p>Returns:</p>""").containsMatchIn(html), html)
+        assertTrue(html.contains("<b>value [in]</b> — The material"), html)
+        assertTrue(html.contains("<b>scale</b> — A multiplier."), html)
+        assertTrue(html.contains("This can span several lines."), html)
+        assertTrue(html.contains("The scaled roughness."), html)
+        assertTrue(html.contains("Values are not clamped."), html)
+        assertTrue(html.contains("&lt;value&gt;"), html)
+        assertFalse(html.contains("\\param"), html)
+    }
+}

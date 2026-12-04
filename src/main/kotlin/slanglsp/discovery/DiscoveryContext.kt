@@ -26,6 +26,8 @@ internal class DiscoveryContext(root: Path, environment: Map<String, String>) {
     val root: Path = root.toAbsolutePath().normalize()
     val environment = environment.toMap()
     val installations = LinkedHashMap<Path, String?>()
+    val vcpkgRoots = LinkedHashSet<Path>()
+    val manifestDirectories = LinkedHashSet<Path>()
     val buildDirectories = LinkedHashSet<Path>()
     private val texts = mutableMapOf<Path, String>()
     private var remainingBytes = 8 * 1024 * 1024
@@ -166,6 +168,7 @@ internal class DiscoveryContext(root: Path, environment: Map<String, String>) {
                 path
             }
 
+        vcpkgRoots.add(installationRoot)
         installed(installationRoot, "installed", null)
     }
 
@@ -179,6 +182,7 @@ internal class DiscoveryContext(root: Path, environment: Map<String, String>) {
 
     fun variables(base: Path?, values: Map<String, String?>) {
         val host = values["VCPKG_HOST_TRIPLET"]
+        resolve(base, expand(values["VCPKG_MANIFEST_DIR"], values))?.let(manifestDirectories::add)
 
         for (key in listOf("VCPKG_INSTALLED_DIR", "_VCPKG_INSTALLED_DIR")) {
             installed(base, expand(values[key], values), host)

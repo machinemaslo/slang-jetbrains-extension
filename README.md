@@ -24,7 +24,13 @@ If you want any additional features, please open an issue on GitHub and I will t
 ---
 
 ### Language server
-Use a current `slangd` installation. Configure the server directory in Settings → Tools → Slang → General, or make it available through vcpkg or PATH.
+**Settings → Tools → Slang** shows the language server status and lets you reorder its sources. By default, it tries a discovered vcpkg package first, then the **External Slang directory**, then PATH, then the plugin-managed installation. If no server is found, choose **Use bundled Slang** to download the latest stable release from GitHub into a directory shared by JetBrains IDEs. When vcpkg is detected, **Import vcpkg package** adds `shader-slang` to the manifest and opens it for you.
+
+The **External Slang directory** is an IDE-wide default. Existing project-specific directories still take precedence when available; clear **Project override** to use the default. Source order and server status are per project.
+
+While bundled Slang is active, the plugin checks for updates every four hours. You can also use **Check for update** next to **Status** in settings. Install an available release with **Update** in settings or **Update Slang** in the notification. Managed servers in the current IDE restart after installation; other IDEs use the new version the next time they start `slangd`.
+
+In **Settings → Editor → Inlay Hints → Slang**, hints default to **Show Always**. In **Push-to-Hint** mode, press Ctrl twice and hold the second press to reveal hints. Choose which hints appear under **Hint Types**.
 
 ---
 
@@ -45,18 +51,27 @@ Other tabs control indentation, naming, braces, blank lines, wrapping, spacing, 
 **Inconsistent Naming** checks the first matching rule and offers a reference-aware, undoable **Rename to ‘suggested_name’** action. Rules can match multiple kinds of Slang elements and accept multiple styles. The first style is used for suggestions when none of the styles match. 
 Use **Reformat Code** for a file or selection. The native formatter preserves Slang-specific layouts; optional live checks use **Incorrect formatting**.
 
-New projects have no predefined macros. Edit project macros under **General**.
+### Playground
 
-### Development playground
+- IntelliJ IDEA: `./gradlew runPlugin`
+- [CLion](dev/playground-clion/README.md): `./gradlew runPluginCLion`
+- [Rider (Windows)](dev/playground-msbuild/README.md): `.\gradlew.bat runPluginRider`
+- Popup previews in CLion: **Preview UI**, or `./gradlew previewUi`
 
-Select **Run Plugin (IJ)** (`./gradlew runPlugin`) or **Run Plugin (CLion)** (`./gradlew runPluginCLion`). Both read JetBrains Toolbox's local inventory and launch the newest installed build of the requested IDE in a separate sandbox with sample Slang files. Neither playground installs an IDE. Install the IDE in Toolbox if it isn't listed there.
-The CLion playground disables its bundled Python plugin to avoid a startup error in some CLion builds, use `-PplaygroundPython=true` to enable it in that sandbox.
+Uses your Toolbox installation and a separate sandbox. Running the task again quits that sandbox
+normally, then stages the plugin and reopens the IDE. If an older sandbox does not respond to the
+quit request, close it manually and rerun the task. Sample changes belong in `dev/`.
+
+To add a playground, call `registerPluginPlayground` in `build.gradle.kts`. Set a distinct suffix
+for each project and supply its template in `prepareProject` and any opening file or JVM properties
+in `configureLaunch`. The registration handles sandbox settings, staging, launch, shutdown, and logs.
+
+### Development notes
 
 The plugin requires IntelliJ IDEA 2026.2.5 or a compatible IDE with JetBrains’ bundled LSP client. That client handles `slangd` startup, semantic colors, Structure view, Parameter Info, hover documentation, declaration/usage navigation, verified rename, and live unused-symbol warnings.
 
 Verified rename, live unused-symbol checks, and commit-time naming and unused-symbol inspections can verify occurrences in unopened Slang files and unsaved edits without opening editor tabs. Compiler diagnostics at commit time still use `slangc`. Clang-Format supports whole files and selections using the current editor text.
 Install `slangd` on PATH or use existing vcpkg tools. Native formatting is the default; clang-format is optional.
-Edit `dev/playground` for lasting changes—samples and generated settings reset each launch. Extra files and dictionaries remain.
 Plugin DevKit is optional for development assistance.
 
 Use role-based names for implementation classes, such as `EditorIndentProvider` and
@@ -69,15 +84,46 @@ XML tag and registered IDs such as `SlangGotoDeclarationHandler` stable when ren
 
 In the Project tool window, Slang files show an entry-point stage suffix. Stages come from explicit `[shader("…")]` attributes.
 
+Slang block documentation comments render in JetBrains’ Quick Documentation and inline when
+rendered documentation is enabled. Use `/** … */` or put Doxygen-style tags in `/* … */`.
+For example, use one `\param name Description` per parameter and `\return Description`
+for the result. Use `\tparam` for a generic parameter. In `/** … */` and `/*! … */`, tags and
+parameter names have separate colors and code completion. The `@` spellings also work.
+
+Function completion shows the resolved Slang signature alongside the suggestion.
+Inside a call, **Parameter Info** highlights the active parameter and shows its `\param` description if available.
+Use the IDE's **Parameter Info** action to reopen the popup.
+
 #### Find C++ Usages in CLion (experimental)
 
-Right-click the Slang **struct declaration** and choose **Find C++ Usages**. This is one action on Windows, macOS, and Linux. It uses CLion’s type index and the IDE’s word index, including for `.inc` files. An absolute `#line` mapping can identify a generated declaration even when it was renamed. A matching name and ordered field names are offered for confirmation, not treated as proof. The search can also follow explicit reflection layout checks in C++.
+Right-click a mapped Slang symbol and choose **Find C++ Usages** to open CLion’s Find tool window
+while keeping the Slang tab selected. **Alt+Shift+W** (**Cmd+Option+Shift+Y** on macOS) opens the same tool window.
+**Ctrl+Middle Click** (**Cmd+Middle Click** on macOS) shows C++ usages next to the clicked symbol, like the IDE's
+Show Usages action. Sublime Text keymaps keep their existing middle-click action.
+Choose **Go to Generated C++** to jump to a generated declaration or value (**Ctrl+Alt+3**,
+or **Cmd+Option+3** on macOS). Both actions can be reassigned in **Settings → Keymap**.
 
-For CMake projects, the selected CLion run target/profile supplies the build directory and include paths. The action selects the matching profile's declaration automatically instead of asking you to choose between build copies; genuinely ambiguous declarations still require a choice. Profile changes invalidate cached choices. Generated reflection files are omitted from the resulting usage view, without changing global search settings.
+If Ctrl-click (Cmd-click on macOS) opens the stock **Show Usages** popup, click **C++ View** beside its title
+to show native C++ usages at the popup without switching away from the Slang editor. CLion uses a background
+editor for the mapped C++ declaration.
 
-For a renamed struct without a source map, the action can run the **already-built native generator** in a trusted project. It discovers invocations from CMake/Ninja custom commands or a `compile_commands.json` **entry for the shader**. Ordinary compiler entries for `.cpp` files are not generator invocations. Replay needs identifiable shader input and output arguments (for example, `reflect shader.slang -o generated.inc`). It passes temporary paths directly to the executable, with a temporary working directory, after showing the command. This is not an OS sandbox. No project build, project copy, or Bubblewrap installation is needed.
+On a mapped C++ struct declaration, the native **Show Usages** popup can offer **Slang View**. It uses the
+active build’s reflection metadata to find the corresponding Slang struct and runs native Show Usages
+at the same popup position. **C++ View** returns to the same C++ declaration. If more than one Slang
+struct maps to the declaration, choose which one to search.
 
-Replay runs a baseline and two layout probes, with a scalar fallback. A unique two-probe match and agreement with the live output are required before handing the declaration to CLion’s native Find Usages. Commands with shell pipelines or hardcoded destinations are unsupported. Cached probe matches are checked against the available declared inputs and live artifact.
+These actions use the [reflection metadata pack](docs/reflection-metadata-v1.md) for the selected CLion
+CMake target and configuration. They report missing, stale, and invalid or conflicting metadata separately.
+If the generator recorded several C++ declarations for one Slang symbol, choose which one to search.
+
+Use **C++ View → Add a header** to install the documented `jb-slanglsp-reflection-meta.hpp` helper in a
+project folder. Include it in your generator, then build the selected configuration to publish its pack.
+Commit the helper to share it with teammates; you can move it within indexed project folders without
+changing settings. See the [CLion playground](dev/playground-clion/README.md) and the experimental
+[Rider + MSBuild fixture](dev/playground-msbuild/README.md) for build and verification instructions.
+
+CLion/CMake and Windows Rider/MSBuild can [refresh metadata automatically after Rename](docs/reflection-metadata-v1.md#automatic-regeneration-after-rename)
+for every affected, already-built variant with a verified generation-only target.
 
 #### Slang tools for JetBrains Air and MCP
 
@@ -89,14 +135,15 @@ With JetBrains' MCP Server enabled, the plugin contributes three read-only tools
 
 Search Settings for **MCP Server** to enable it and configure clients. Newer IDEs also list the tools under **Exposed Tools**. For standalone Air connected to a running IDE, use **Clients Auto-Configuration**. Keep the IDE server disabled if you don't want to expose tools to MCP clients.
 
-Slang marks its tools as always included. The IDE's MCP exposure settings still control which tools a client sees directly in router mode.
+Air can discover the Slang tools and their usage guidance from `jetbrains_air_ide`. On the 2026.3 MCP Server, the tools
+are exposed directly by default, including in sessions that use the router for other tools. This needs no project skill
+or separate MCP server. The IDE's exposure settings still apply. The 2026.2.5 server exposes the tools in direct mode.
 
-On IDEs with JetBrains’ bundled skill support, the plugin automatically registers a short **Slang tools** skill for Air
-with router syntax for all three tools. IDEA 2026.2.5 exposes the tools directly but does not load the optional skill module.
+OpenCode in Air discovers these tools through its Code Mode tool catalog. If it reports that no Slang tools are
+available, ask it to search that catalog for `slang_lookup`. The IDE's `execute_tool` router does not list tools.
 
-Gradle may download the minimum IDEA SDK to compile the core plugin and MCP tools. The skill module and default Plugin
-Verifier target use the newest CLion already installed through Toolbox; Gradle never downloads CLion. For builds without
-Toolbox CLion, use `-PcoreOnly=true` to omit the skill module and verify against the compilation SDK, as CI does.
+Gradle may download the minimum IDEA SDK to compile the plugin and MCP tools. Plugin Verifier uses the compilation
+SDK by default; pass `-PverificationIdePath=/path/to/ide` to verify against a different local IDE.
 Run `./gradlew test -PmcpSmokeTest=true` to check that the server discovers and invokes all three tools on the minimum SDK.
 
 To diagnose slow inspections or generic-bracket typing on large files, add `#slanglsp.editor.AnalysisTiming` to **Help → Diagnostic Tools → Debug Log Settings**. The IDE log reports analysis duration and the count and combined wait time of unused-symbol reference checks.
@@ -117,9 +164,11 @@ Use **Refactor → Rename**. The plugin uses `slangd`, with a reference-verified
 
 ### Unused symbols
 
-Unreferenced declarations are marked automatically, excluding entry points, exports, and uncertain cases. Disable under **Settings → Tools → Slang → General → Check unused symbols**; server diagnostics stay enabled. Checks cover project Slang references only.
+Unreferenced declarations are marked automatically, excluding entry points, exports, and uncertain cases. Disable **Unused symbols** under **Settings → Editor → Inspections → Slang**; server diagnostics stay enabled. Checks cover project Slang references only.
 
 Supported declarations offer an undoable **Remove unused** action after references are rechecked. Shared variable declarations and potentially side-effecting initializers are excluded from removal. Unused messages take precedence in hover tooltips while naming underlines and rename actions remain available.
+
+Unused function inputs are also highlighted. **Remove unused parameter** can update a module-local function and its verified direct calls, including calls in files reached through `__include`, in one undoable edit. If removing an argument may discard side effects, **Change Signature** lists the conflicts. **Next** applies the refactoring; **Cancel** leaves the files unchanged.
 
 ---
 

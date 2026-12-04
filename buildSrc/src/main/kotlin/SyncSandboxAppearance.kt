@@ -1,3 +1,4 @@
+import groovy.json.JsonSlurper
 import java.io.ByteArrayInputStream
 import java.nio.file.Files
 import java.nio.file.Path
@@ -23,23 +24,18 @@ import org.w3c.dom.Element
 abstract class SyncSandboxAppearance : DefaultTask() {
     @get:Input abstract val userConfigRoot: Property<String>
 
+    @get:Internal abstract val installation: DirectoryProperty
+
     @get:Internal abstract val sandboxConfigDirectory: DirectoryProperty
 
     @TaskAction
     fun sync() {
-        val root = Path.of(userConfigRoot.get())
+        val root = Path.of(userConfigRoot.get()).toAbsolutePath().normalize()
         if (!Files.isDirectory(root)) {
             return
         }
 
-        // Prefer the most recently used IDEA configuration (including Community).
-        val source = Files.list(root).use { directories ->
-            directories
-                .filter { it.fileName.toString().matches(ideaConfigName) }
-                .filter { Files.isRegularFile(it.resolve("options/other.xml")) }
-                .max(compareBy { Files.getLastModifiedTime(it.resolve("options/other.xml")).toMillis() })
-                .orElse(null)
-        } ?: return
+        val source = sourceConfig(root) ?: return
         val target = sandboxConfigDirectory.get().asFile.toPath()
         val builder = DocumentBuilderFactory.newDefaultInstance().apply {
             setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "")
@@ -47,19 +43,19 @@ abstract class SyncSandboxAppearance : DefaultTask() {
         }.newDocumentBuilder()
 
         for (file in appearanceFiles) {
-            val input = source.resolve("options/$file")
-            if (!Files.isRegularFile(input)) {
+            val input = source.resolve("options/$file").takeIf(Files::isRegularFile)
+            val output = target.resolve("options/$file")
+            if (input == null && Files.notExists(output)) {
                 continue
             }
 
-            val output = target.resolve("options/$file")
-            val from = readAppearanceXml(input, builder)
+            val from = input?.let { readAppearanceXml(it, builder).documentElement }
             val to = if (Files.exists(output)) readAppearanceXml(output, builder) else builder.newDocument()
             if (to.documentElement == null) {
                 to.appendChild(to.createElement("application"))
             }
 
-            if (copyComponents(from.documentElement, to)) {
+            if (copyComponents(from, to)) {
                 Files.createDirectories(output.parent)
                 TransformerFactory.newDefaultInstance().newTransformer().transform(DOMSource(to), StreamResult(output.toFile()))
             }
@@ -67,29 +63,45 @@ abstract class SyncSandboxAppearance : DefaultTask() {
         logger.lifecycle("Sandbox appearance inherited from {}", source)
     }
 
-    private fun copyComponents(source: Element, target: Document): Boolean {
-        var changed = false
-        val root = target.documentElement
-        val components = source.getElementsByTagName("component")
-        for (i in 0..<components.length) {
-            val component = components.item(i) as Element
-            val name = component.getAttribute("name")
-            if (name !in appearanceComponents) {
-                continue
+    private fun sourceConfig(root: Path): Path? {
+        val metadata = ideProductInfoPath(installation.get().asFile.toPath())
+        val product = JsonSlurper().parse(metadata.toFile()) as? Map<*, *>
+        val selector = product?.get("dataDirectoryName") as? String
+        if (selector != null) {
+            val installed = root.resolve(selector).normalize()
+            if (installed.parent == root && Files.isDirectory(installed.resolve("options"))) {
+                return installed
             }
-
-            val existing = root.getElementsByTagName("component")
-            for (j in existing.length - 1 downTo 0) {
-                val old = existing.item(j) as Element
-                if (old.getAttribute("name") == name) {
-                    old.parentNode.removeChild(old)
-                }
-            }
-            root.appendChild(target.importNode(component, true))
-            changed = true
         }
-        return changed
+
+        // A newly installed IDE can inherit the user's existing IDEA appearance.
+        return Files.list(root).use { directories ->
+            directories
+                .filter { it.fileName.toString().matches(ideaConfigName) }
+                .filter { Files.isRegularFile(it.resolve("options/other.xml")) }
+                .max(compareBy { Files.getLastModifiedTime(it.resolve("options/other.xml")).toMillis() })
+                .orElse(null)
+        }
     }
+
+    private fun copyComponents(source: Element?, target: Document): Boolean {
+        val root = target.documentElement
+        val current = appearanceSettings(root)
+        val desired = appearanceSettings(source)
+        if (current.size == desired.size && current.zip(desired).all { (old, new) -> old.isEqualNode(new) }) {
+            return false
+        }
+
+        current.forEach(root::removeChild)
+        desired.forEach { root.appendChild(target.importNode(it, true)) }
+        return true
+    }
+
+    private fun appearanceSettings(root: Element?): List<Element> =
+        generateSequence(root?.firstChild) { it.nextSibling }
+            .filterIsInstance<Element>()
+            .filter { it.tagName == "component" && it.getAttribute("name") in appearanceComponents }
+            .toList()
 
     private companion object {
         val ideaConfigName = Regex("(IntelliJIdea|IdeaIC)\\d.*")

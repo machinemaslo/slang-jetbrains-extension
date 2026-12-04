@@ -38,7 +38,9 @@ internal class NativeDocumentationTargetProvider : DocumentationTargetProvider {
 
         override fun computeDocumentation(): DocumentationResult {
             return DocumentationResult.asyncDocumentation(Supplier {
-                NativeHoverDocumentation.html(file, offset)?.let(DocumentationResult::documentation)
+                NativeHoverDocumentation.page(file, offset)?.let { page ->
+                    DocumentationResult.documentation(page.html).externalUrl(page.externalUrl)
+                }
             })
         }
     }

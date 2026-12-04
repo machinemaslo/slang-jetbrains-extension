@@ -7,6 +7,7 @@ import java.util.concurrent.atomic.AtomicLong
 import slanglsp.formatting.clang.ClangFormatStyle
 import slanglsp.server.nativeclient.notifyNativeSettingsChanged
 import slanglsp.settings.codestyle.SlangCodeStyleSettings
+import slanglsp.settings.codestyle.SlangCodeStyleSettings.SelectionLineBreaks
 import slanglsp.settings.project.ProjectSettings
 
 internal object ServerSettings {
@@ -33,6 +34,11 @@ internal object ServerSettings {
         val formatting = codeStyle.getCustomSettings(SlangCodeStyleSettings::class.java)
         if (formatting.USE_CLANG_FORMAT) {
             settings["slang.format.clangFormatLocation"] = formatting.clangFormatExecutable() ?: ""
+            settings["slang.format.allowLineBreakChangesInRangeFormatting"] = when (formatting.SELECTION_LINE_BREAKS) {
+                SelectionLineBreaks.PROJECT_DEFAULT -> state.allowLineBreakChangesInRangeFormatting
+                SelectionLineBreaks.PRESERVE -> false
+                SelectionLineBreaks.ALLOW -> true
+            }
         }
         if (state.clangFormatFallbackStyle.isBlank()) {
             settings["slang.format.clangFormatFallbackStyle"] = ClangFormatStyle.clangFormatStyle(codeStyle)

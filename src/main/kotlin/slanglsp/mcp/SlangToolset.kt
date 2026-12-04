@@ -18,15 +18,15 @@ class SlangToolset : McpToolset {
     //noinspection SameReturnValue
     override fun isExperimental(): Boolean = false
 
-    // Opt into the platform's always-included tool filter.
+    // Opt into direct exposure in router sessions on IDEs that support it.
     //noinspection SameReturnValue
     override fun alwaysIncluded(): Boolean = true
 
     @McpTool(name = "slang_lookup")
     @McpDescription(
-        "Look up Slang shader syntax, language features, intrinsics, and examples in official documentation. " +
-            "Returns up to three short cited results, following relevant links from Slang's LLM index. " +
-            "Supply the installed Slang version when known to prefer matching release sources.",
+        "Look up Slang shader language rules, syntax, standard-library intrinsics, and examples in the official Slang docs. " +
+            "Use when explaining or writing .slang or .slangh code, especially before assuming that an HLSL rule applies. " +
+            "For an intrinsic, query its exact name. Pass the project's Slang SDK version if known. Returns cited excerpts.",
     )
     suspend fun lookup(
         @McpDescription("Slang topic or identifier, such as generic value parameters or saturate.") query: String,
@@ -35,9 +35,9 @@ class SlangToolset : McpToolset {
 
     @McpTool(name = "slang_check_files")
     @McpDescription(
-        "Check edited Slang shaders with the project's configured Slang compiler, include paths, and macros. " +
-            "Checks current editor contents without saving or generating shader binaries. " +
-            "Returns compact diagnostics with 1-based line and column numbers; incomplete checks are flagged.",
+        "Validate edited .slang and .slangh shader files with the project's configured Slang compiler, include paths, and macros. " +
+            "Use after editing Slang code to catch syntax and type errors. Checks current editor contents without saving " +
+            "or producing shader binaries. Returns compiler diagnostics; incomplete checks are flagged.",
     )
     suspend fun checkFiles(
         @McpDescription("One to sixteen project-relative Slang file paths.") files: List<String>,
@@ -48,8 +48,9 @@ class SlangToolset : McpToolset {
 
     @McpTool(name = "slang_symbol")
     @McpDescription(
-        "Resolve a Slang symbol through the language server. Use for imports and overloaded names instead of guessing from text matches. " +
-            "Returns definition locations and short declaration excerpts, plus project references when requested.",
+        "Find the declaration of a Slang identifier at a source position, using the project's Slang language server. " +
+            "Use to follow imports, resolve overloads, or find usages instead of guessing from text matches. " +
+            "Returns definition locations and short declaration excerpts. Pass references=true to also find project usages.",
     )
     suspend fun symbol(
         @McpDescription("Project-relative Slang file path.") file: String,
