@@ -23,7 +23,7 @@ internal object ModuleDirectives {
     fun header(text: CharSequence): Header? {
         val tokens = tokens(text).iterator()
         var command = if (tokens.hasNext()) tokens.next() else return null
-        while (command.startsWith('#') && command.drop(1).trim() in headerDirectives) {
+        while (isModuleHeaderDirective(command)) {
             command = if (tokens.hasNext()) tokens.next() else return null
         }
         if (command != "module" && command != "implementing") {
@@ -137,8 +137,12 @@ internal object ModuleDirectives {
 
     private val identifier = Regex("""[A-Za-z_]\w*""")
     private val quotedPath = Regex("""[A-Za-z0-9_./ -]+""")
-    private val headerDirectives = setOf("language", "pragma", "line", "define", "undef")
 }
+
+private val headerDirectives = setOf("language", "pragma", "line", "define", "undef")
+
+internal fun isModuleHeaderDirective(text: String): Boolean =
+    text.startsWith('#') && text.drop(1).trim() in headerDirectives
 
 internal fun afterPreprocessorDirective(text: CharSequence, start: Int): Int {
     var offset = start

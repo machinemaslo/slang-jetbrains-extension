@@ -3,6 +3,7 @@ package slanglsp.editor.navigation
 import com.intellij.codeInsight.TargetElementUtil
 import com.intellij.find.findUsages.FindUsagesManager
 import com.intellij.find.findUsages.FindUsagesOptions
+import com.intellij.icons.AllIcons
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.progress.EmptyProgressIndicator
@@ -14,6 +15,7 @@ import com.intellij.testFramework.fixtures.impl.TempDirTestFixtureImpl
 import com.intellij.testFramework.runInEdtAndWait
 import com.intellij.usageView.UsageInfo
 import com.intellij.usages.Usage
+import com.intellij.util.IconUtil
 import com.intellij.util.Processor
 import java.awt.Font
 import org.junit.jupiter.api.Assertions
@@ -24,6 +26,8 @@ import slanglsp.editor.NativeServerSupport
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator
 import slanglsp.editor.navigation.UsageSearch.isUnused
 import slanglsp.editor.navigation.UsageSearch.process
+import slanglsp.language.NodeIcons
+import slanglsp.language.SlangFileType
 
 internal class UsageTargetTest {
     @Test
@@ -147,8 +151,18 @@ internal class UsageTargetTest {
                         searcher.generate { native.add(it) }
                         Assertions.assertEquals(1, native.size)
                         val presentation = native.single() as UsagePositionPresentation
-                        val text = runReadActionBlocking { presentation.computeText() }
-                        Assertions.assertEquals("(2; 49)", text.first().text)
+                        runReadActionBlocking {
+                            Assertions.assertSame(AllIcons.Nodes.Function, presentation.computeIcon())
+                            Assertions.assertEquals("(2; 49)", presentation.computeText().first().text)
+                        }
+
+                        val parameter = runReadActionBlocking {
+                            val file = target[0]!!.containingFile
+                            checkNotNull(file.findElementAt(file.text.indexOf("(p,") + 1))
+                        }
+                        UsageSymbolIcon.start(parameter).use {
+                            Assertions.assertSame(AllIcons.Nodes.Parameter, it.resolve())
+                        }
 
                         usages.clear()
                         Assertions.assertTrue(
@@ -192,6 +206,16 @@ internal class UsageTargetTest {
         try {
             runInEdtAndWait {
                 val file = fixture.configureByText("positions.slang", "start();\nstruct Material {}")
+                val header = fixture.addFileToProject("options.slangh", "#define OPTION 1\n")
+                Assertions.assertSame(SlangFileType.icon, IconUtil.computeFileIcon(file.virtualFile, 0, fixture.project))
+                Assertions.assertSame(AllIcons.FileTypes.H, IconUtil.computeFileIcon(header.virtualFile, 0, fixture.project))
+                UsageSymbolIcon.start(checkNotNull(file.findElementAt(file.text.indexOf("Material")))).use {
+                    Assertions.assertSame(NodeIcons.struct, it.resolve())
+                }
+                val shader = fixture.addFileToProject("shader.slang", """[shader("compute")] void dispatch() {}""")
+                UsageSymbolIcon.start(checkNotNull(shader.findElementAt(shader.text.indexOf("dispatch")))).use {
+                    Assertions.assertSame(NodeIcons.entryPoint, it.resolve())
+                }
                 for ((name, position) in listOf("start" to "(0; 0)", "Material" to "(1; 7)")) {
                     val offset = file.text.indexOf(name)
                     val usage = UsagePositionPresentation(UsageInfo(file, offset, offset + name.length))

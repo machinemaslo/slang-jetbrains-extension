@@ -91,6 +91,8 @@
                   fieldName="INSTANCE"
                   language="Slang"
                   extensions="slang;slangh"/>
+        <fileIconProvider implementation="slanglsp.language.HeaderFileIconProvider"/>
+        <iconProvider implementation="slanglsp.language.SourceFileIconProvider"/>
 
         <externalAnnotator language="Slang"
                            implementationClass="slanglsp.highlighting.branches.InactiveBranchAnnotator"/>
@@ -118,7 +120,7 @@
 
         <lang.parserDefinition language="Slang" implementationClass="slanglsp.language.SlangParserDefinition"/>
         <lang.foldingBuilder language="Slang" implementationClass="slanglsp.editor.folding.SourceFoldingBuilder"/>
-        <projectViewNodeDecorator implementation="slanglsp.projectview.EntryPointStageDecorator"/>
+        <projectViewNodeDecorator implementation="slanglsp.projectview.FilePresentationDecorator"/>
         <fileBasedIndex implementation="slanglsp.editor.typing.GenericDeclarationsIndex"/>
         <lang.formatter language="Slang" implementationClass="slanglsp.formatting.native.NativeFormattingModelBuilder"/>
 
@@ -251,6 +253,9 @@
     </projectListeners>
 
     <actions>
+        <action id="Slang.GotoShaderEntryPoint" class="slanglsp.projectview.GotoShaderEntryPointAction">
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="first"/>
+        </action>
         <action id="Slang.FindCppUsages" class="slanglsp.editor.navigation.cpp.FindCppUsagesAction">
             <add-to-group group-id="EditorPopupMenu1.FindRefactor" anchor="after" relative-to-action="FindUsages"/>
             <keyboard-shortcut keymap="$default" first-keystroke="alt shift W"/>

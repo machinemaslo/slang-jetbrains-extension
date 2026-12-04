@@ -41,8 +41,14 @@ internal class IndexedUsageSearcher : CustomUsageSearcher() {
         if (!runReadActionBlocking { isSlangIdentifier(element) }) {
             return
         }
+        val icon by lazy(LazyThreadSafetyMode.NONE) {
+            UsageSymbolIcon.start(element).use { it.resolve() }
+        }
         UsageSearch.process(element, options.searchScope) { usage ->
-            usage == null || processor.process(runReadActionBlocking { UsagePositionPresentation(usage) })
+            if (usage == null) return@process true
+            // Only request an icon if the search produces a row; never make a request per hit.
+            val resolved = icon
+            processor.process(runReadActionBlocking { UsagePositionPresentation(usage, resolved) })
         }
     }
 }
