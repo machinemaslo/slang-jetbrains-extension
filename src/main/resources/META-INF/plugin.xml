@@ -93,6 +93,8 @@
                   extensions="slang;slangh"/>
 
         <externalAnnotator language="Slang"
+                           implementationClass="slanglsp.highlighting.branches.InactiveBranchAnnotator"/>
+        <externalAnnotator language="Slang"
                            implementationClass="slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator"/>
         <externalAnnotator language="Slang"
                            implementationClass="slanglsp.editor.inspections.naming.NamingAnnotator"/>
