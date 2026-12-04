@@ -29,12 +29,19 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import slanglsp.SlangBundle
 import slanglsp.language.NodeIcons
 import slanglsp.language.SlangFileType
 
 internal class FilePresentationDecoratorTest {
+    @BeforeEach
+    fun enableIconLoading() {
+        // The platform returns a 1px placeholder when icon loading is disabled in headless mode.
+        IconLoader.activate()
+    }
+
     @Test
     fun registeredDecoratorAddsABoldBracketedSuffixAndUpdatesAfterEditing() {
         val factory = IdeaTestFixtureFactory.getFixtureFactory()

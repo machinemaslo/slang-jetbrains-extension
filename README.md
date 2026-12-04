@@ -183,6 +183,8 @@ You need JDK 25 or newer, a bootstrapped vcpkg checkout set as `VCPKG_ROOT`, CMa
 
 Select **Run Tests** in IDEA. Gradle installs Slang and prebuilt clang-format automatically, reuses cached packages, and runs every test. Missing prerequisites cause failure.
 
+Select **Run CI** to rerun both test suites headless and build the plugin on your current OS. Set IDEA's Gradle JVM to Temurin 25 to match the CI build JDK.
+
 `builtin-baseline` in `vcpkg.json` controls tool versions. Changing it regenerates the checksum-verified clang-format package; network access is required. Keep vcpkg updated. Unsupported or unavailable binaries fail without a fallback.
 
 Results appear in IDEA; reports are saved under `build/reports/tests/test/`.
