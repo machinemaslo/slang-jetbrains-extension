@@ -17,13 +17,18 @@ import kotlin.String
 import kotlin.math.max
 import slanglsp.SlangBundle
 import slanglsp.analysis.AnalysisTiming
+import slanglsp.analysis.CodePointLocations
 import slanglsp.compiler.Compiler
 import slanglsp.settings.project.ProjectSettings
 
 /** Batch-only: editor diagnostics continue to be supplied by the active LSP client. */
 // Timing scopes report elapsed time when closed.
-class BatchDiagnosticsAnnotator :
-    ExternalAnnotator<BatchDiagnosticsAnnotator.Input, BatchDiagnosticsAnnotator.Result>() {
+class BatchDiagnosticsAnnotator internal constructor(
+    private val run: BatchDiagnostics.Run?,
+    private val ownership: BatchDiagnostics.Ownership?,
+) : ExternalAnnotator<BatchDiagnosticsAnnotator.Input, BatchDiagnosticsAnnotator.Result>() {
+    constructor() : this(null, null)
+
     @JvmRecord
     data class Input(
         val file: PsiFile,
@@ -70,14 +75,15 @@ class BatchDiagnosticsAnnotator :
         val document = PsiDocumentManager.getInstance(file.project).getDocument(file) ?: return null
         val settings: ProjectSettings.State = ProjectSettings.getInstance(file.project).getState()
         val source = virtualFile.toNioPath()
-        val paths = Compiler.searchPaths(file.project, source, settings)
+        val paths = Compiler.searchPaths(file.project, source, settings.sourceAnalysisSettings())
         return Input(file, document, document.modificationStamp, document.text, source, settings, paths)
     }
 
     override fun doAnnotate(input: Input): Result {
         try {
             AnalysisTiming.start("batch diagnostics total", input.path.toString()).use {
-                return Result(input, BatchDiagnostics.check(input), null)
+                val problems = BatchDiagnostics.check(input, run = run, ownership = ownership, reuseRecent = run == null)
+                return Result(input, problems, null)
             }
         } catch (cancelled: ProcessCanceledException) {
             throw cancelled
@@ -95,7 +101,9 @@ class BatchDiagnosticsAnnotator :
         if (result == null) {
             return
         }
-        if (result.input.document.modificationStamp != result.input.stamp) {
+        val input = result.input
+        val document = input.document
+        if (document.modificationStamp != input.stamp) {
             holder
                 .newAnnotation(HighlightSeverity.ERROR, SlangBundle.message("inspection.batch.changed"))
                 .fileLevel()
@@ -106,42 +114,24 @@ class BatchDiagnosticsAnnotator :
             holder.newAnnotation(HighlightSeverity.ERROR, result.failure).fileLevel().create()
             return
         }
-        val sourcePath = result.input.path.toAbsolutePath().normalize().toString()
+        val sourcePath = input.path.toAbsolutePath().normalize().toString()
+        val locations by lazy(LazyThreadSafetyMode.NONE) { CodePointLocations(document, input.text) }
         for ((reportedFile, line, column, endLine, endColumn, severity, message) in result.problems) {
             if (reportedFile != "<stdin>" && reportedFile != sourcePath) {
                 // Included/imported-file failures must not be mistaken for a clean source file.
                 holder.newAnnotation(severity, "$reportedFile:$line: $message").fileLevel().create()
                 continue
             }
-            val start: Int = DiagnosticLocations.offset(result.input.text, line, column)
-            var end: Int = DiagnosticLocations.offset(result.input.text, endLine, endColumn)
-            if (end <= start && start < file.textLength) {
-                end = start + 1
+            val start = locations.clampedOffset(line, column)
+            var end = locations.clampedOffset(endLine, endColumn)
+            if (end <= start && start < input.text.length) {
+                end = input.text.offsetByCodePoints(start, 1)
             }
             var annotation = holder.newAnnotation(severity, message).range(TextRange(start, max(start, end)))
             if (start == end) {
                 annotation = annotation.afterEndOfLine()
             }
             annotation.create()
-        }
-    }
-
-    private object DiagnosticLocations {
-        /** Compiler positions are one-based Unicode code points; IDE offsets are UTF-16. */
-        fun offset(text: String, line: Int, column: Int): Int {
-            var start = 0
-            repeat(line.coerceAtLeast(1) - 1) {
-                val newline = text.indexOf('\n', start)
-                if (newline < 0) {
-                    return text.length
-                }
-                start = newline + 1
-            }
-            var end = text.indexOf('\n', start)
-            if (end < 0) {
-                end = text.length
-            }
-            return text.offsetByCodePoints(start, Math.clamp((column - 1).toLong(), 0, text.codePointCount(start, end)))
         }
     }
 }

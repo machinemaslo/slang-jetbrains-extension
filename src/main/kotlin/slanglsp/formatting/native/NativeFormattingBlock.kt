@@ -11,13 +11,17 @@ import com.intellij.formatting.WrapType
 import com.intellij.lang.Language
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.util.TextRange
-import com.intellij.psi.TokenType
 import com.intellij.psi.codeStyle.CodeStyleSettings
 import com.intellij.psi.tree.IElementType
+import slanglsp.language.CodeToken
 import slanglsp.language.SlangFileType
 import slanglsp.language.SlangLanguage
 import slanglsp.language.SlangLexer
 import slanglsp.language.generics.GenericContext
+import slanglsp.language.generics.GenericTokens
+import slanglsp.language.isAsciiIdentifier
+import slanglsp.language.preprocessorDirectiveEnd
+import slanglsp.language.sourceTokens
 import slanglsp.settings.codestyle.SlangCodeStyleSettings
 
 /**
@@ -77,9 +81,29 @@ internal open class NativeFormattingBlock(
 
     private fun buildChildren(settings: CodeStyleSettings) {
         val indent = settings.getIndentOptions(SlangFileType)
-        val generic = if ('<' in source) GenericContext(source) else null
-        val lexer = SlangLexer()
-        lexer.start(source)
+        val comments = ArrayDeque<CodeToken>()
+        val code = if ('<' in source) {
+            GenericTokens.lex(source, comment = { type, start, end ->
+                comments.addLast(CodeToken(source.substring(start, end), start, type))
+            })
+        } else {
+            null
+        }
+        val tokens = if (code == null) {
+            sourceTokens(source, includeComments = true).iterator()
+        } else {
+            sequence {
+                for (index in code.indices) {
+                    val start = code.start(index)
+                    while (comments.firstOrNull()?.let { it.start < start } == true) {
+                        yield(comments.removeFirst())
+                    }
+                    yield(CodeToken(code.text(index), start, checkNotNull(code.type(index))))
+                }
+                yieldAll(comments)
+            }.iterator()
+        }
+        var generic: GenericContext? = null
 
         var braces = 0
         var namespaces = 0
@@ -95,23 +119,14 @@ internal open class NativeFormattingBlock(
         var formattingOff = false
         var caseDepth = -1
 
-        while (true) {
-            val type = lexer.tokenType ?: break
+        var current = if (tokens.hasNext()) tokens.next() else null
+        while (current != null) {
             ProgressManager.checkCanceled()
-            val start = lexer.tokenStart
-            var end = lexer.tokenEnd
-
-            if (type === TokenType.WHITE_SPACE) {
-                lexer.advance()
-                continue
-            }
-
+            val type = current.type
+            val start = current.start
             val directive = type === SlangLexer.DIRECTIVE
-            if (directive) {
-                end = directiveEnd(source, start)
-            }
-
-            var text = source.substring(start, end)
+            var end = if (directive) preprocessorDirectiveEnd(source, start) else current.end
+            var text = if (directive) source.substring(start, end) else current.text
             val preserveGap = formattingOff
             if (type === SlangLexer.COMMENT || type === SlangLexer.BLOCK_COMMENT) {
                 FORMAT_MARKER.find(text)?.let { marker ->
@@ -120,10 +135,16 @@ internal open class NativeFormattingBlock(
                 }
             }
 
-            val angle =
-                generic != null &&
-                    ((text == "<" && generic.isOpening(generic.tokenAt(start))) ||
-                        (text == ">" && generic.isClosing(generic.tokenAt(start))))
+            val angle = when (text) {
+                "<" -> {
+                    // The formatter's stream skips directive operands and opaque spans. Only an
+                    // opening in the code we format needs a full generic context.
+                    val context = generic ?: GenericContext(source, checkNotNull(code)).also { generic = it }
+                    context.isOpening(context.tokenAt(start))
+                }
+                ">" -> generic?.let { it.isClosing(it.tokenAt(start)) } == true
+                else -> false
+            }
             if (type === SlangLexer.OPERATOR && !angle) {
                 // Keep actual multi-character operators atomic, but never merge spaced tokens.
                 for (length in 3 downTo 2) {
@@ -145,24 +166,21 @@ internal open class NativeFormattingBlock(
             if (text == "{" && before == "spirv_asm") {
                 // Embedded SPIR-V has its own grammar. Keep the whole body as one leaf.
                 var depth = 1
-                while (depth > 0) {
-                    lexer.advance()
-                    if (lexer.tokenType == null) {
-                        end = source.length
-                        break
-                    }
-                    if (lexer.tokenType === SlangLexer.LBRACE) {
+                while (depth > 0 && tokens.hasNext()) {
+                    val token = tokens.next()
+                    if (token.type === SlangLexer.LBRACE) {
                         depth++
-                    } else if (lexer.tokenType === SlangLexer.RBRACE) {
+                    } else if (token.type === SlangLexer.RBRACE) {
                         depth--
                     }
-                    end = lexer.tokenEnd
+                    end = token.end
+                }
+                if (depth > 0) {
+                    end = source.length
                 }
                 text = source.substring(start, end)
             }
 
-            var closesControl = false
-            var braceKind = BraceKind.NONE
             pendingDeclaration =
                 when (text) {
                     "namespace" -> BraceKind.NAMESPACE
@@ -180,33 +198,48 @@ internal open class NativeFormattingBlock(
                 statementAssignment = true
             }
 
-            if (text == ")") {
+            val closesControl = if (text == ")") {
                 parentheses = (parentheses - 1).coerceAtLeast(0)
                 val control = parenStack.removeLastOrNull()?.control.orEmpty()
-                closesControl = control.isNotEmpty()
 
                 if (parentheses == 0) {
                     pendingSwitch = control == "switch"
-                    if (!closesControl && !statementAssignment) {
+                    if (control.isEmpty() && !statementAssignment) {
                         pendingFunction = true
                     }
                 }
+                control.isNotEmpty()
+            } else {
+                false
             }
 
-            if (text == "}") {
-                braces = (braces - 1).coerceAtLeast(0)
-                braceStack.removeLastOrNull()?.let {
-                    parentheses = it.parentheses
-                    braceKind = it.kind
+            val braceKind = when (text) {
+                "{" -> when {
+                    pendingDeclaration != BraceKind.NONE -> pendingDeclaration
+                    previous?.labelColon == true -> BraceKind.CASE
+                    pendingSwitch -> BraceKind.SWITCH
+                    before == "=" -> BraceKind.INITIALIZER
+                    pendingFunction -> BraceKind.FUNCTION
+                    else -> BraceKind.CONTROL
                 }
 
-                if (braceKind == BraceKind.NAMESPACE) {
-                    namespaces--
+                "}" -> {
+                    braces = (braces - 1).coerceAtLeast(0)
+                    val closedBrace = braceStack.removeLastOrNull()
+                    if (closedBrace != null) {
+                        parentheses = closedBrace.parentheses
+                        if (closedBrace.kind == BraceKind.NAMESPACE) {
+                            namespaces--
+                        }
+                    }
+                    unbraced = 0
+                    if (braces < caseDepth) {
+                        caseDepth = -1
+                    }
+                    closedBrace?.kind ?: BraceKind.NONE
                 }
-                unbraced = 0
-                if (braces < caseDepth) {
-                    caseDepth = -1
-                }
+
+                else -> BraceKind.NONE
             }
 
             if (text == "case" || text == "default") {
@@ -247,26 +280,12 @@ internal open class NativeFormattingBlock(
                             previous.type === SlangLexer.OPERATOR &&
                                 !previous.angle &&
                                 before !in INCREMENT_OPERATORS))
-            var wrap: Wrap? = null
-            var alignment: Alignment? = null
-            val paren = parenStack.lastOrNull()
-
-            if ((before == "," || before == "(") && text != ")" && paren != null) {
-                wrap = paren.wrap
-                alignment = paren.alignment
-            } else if (before == "=" && common.ASSIGNMENT_WRAP != 0) {
-                wrap = Wrap.createWrap(WrapType.byLegacyRepresentation(common.ASSIGNMENT_WRAP), true)
-            }
-
-            if (text == "{") {
-                braceKind = when {
-                    pendingDeclaration != BraceKind.NONE -> pendingDeclaration
-                    previous?.labelColon == true -> BraceKind.CASE
-                    pendingSwitch -> BraceKind.SWITCH
-                    before == "=" -> BraceKind.INITIALIZER
-                    pendingFunction -> BraceKind.FUNCTION
-                    else -> BraceKind.CONTROL
-                }
+            val paren = parenStack.lastOrNull()?.takeIf { (before == "," || before == "(") && text != ")" }
+            val wrap = when {
+                paren != null -> paren.wrap
+                before == "=" && common.ASSIGNMENT_WRAP != 0 ->
+                    Wrap.createWrap(WrapType.byLegacyRepresentation(common.ASSIGNMENT_WRAP), true)
+                else -> null
             }
 
             children.add(
@@ -285,7 +304,7 @@ internal open class NativeFormattingBlock(
                     labelColon,
                     preserveGap,
                     if (preserveGap) null else wrap,
-                    if (preserveGap) null else alignment,
+                    if (preserveGap) null else paren?.alignment,
                 ),
             )
 
@@ -315,7 +334,7 @@ internal open class NativeFormattingBlock(
             } else if (text == "(") {
                 parentheses++
                 val control = before.takeIf { it in CONTROL }.orEmpty()
-                val call = control.isEmpty() && IDENTIFIER.matches(before)
+                val call = control.isEmpty() && before.isAsciiIdentifier()
                 val callWrap =
                     if (call && common.CALL_PARAMETERS_WRAP != 0) {
                         Wrap.createWrap(WrapType.byLegacyRepresentation(common.CALL_PARAMETERS_WRAP), true)
@@ -354,8 +373,8 @@ internal open class NativeFormattingBlock(
             }
 
             do {
-                lexer.advance()
-            } while (lexer.tokenType != null && lexer.tokenStart < end)
+                current = if (tokens.hasNext()) tokens.next() else null
+            } while (current != null && current.start < end)
         }
     }
 
@@ -495,13 +514,11 @@ internal open class NativeFormattingBlock(
         if (a in POINTER_OPERATORS || b in POINTER_OPERATORS) {
             return Spacing.getReadOnlySpacing()
         }
-        if (child1.type === SlangLexer.OPERATOR || child2.type === SlangLexer.OPERATOR) {
-            var space =
-                operatorSpace(if (child1.type === SlangLexer.OPERATOR) a else b, child1.type !== SlangLexer.OPERATOR)
+        val leftOperator = child1.type === SlangLexer.OPERATOR
+        val rightOperator = child2.type === SlangLexer.OPERATOR
+        if (leftOperator || rightOperator) {
             // Removing whitespace between separate operators may create ++, --, etc.
-            if (child1.type === SlangLexer.OPERATOR && child2.type === SlangLexer.OPERATOR) {
-                space = true
-            }
+            val space = (leftOperator && rightOperator) || operatorSpace(if (leftOperator) a else b, !leftOperator)
             return spaces(if (space) 1 else 0, true)
         }
         return spaces(1, true)
@@ -672,7 +689,6 @@ internal open class NativeFormattingBlock(
 
     companion object {
         private val CONTROL = setOf("if", "for", "while", "switch", "catch")
-        private val IDENTIFIER = Regex("[A-Za-z_][A-Za-z_0-9]*")
         private val PREFIX_OPERATORS = setOf("+", "-", "++", "--", "*", "&")
         private val PREFIX_CONTEXTS = setOf("(", "[", "{", "=", ",", ";", "return", ":", "?")
         private val INCREMENT_OPERATORS = setOf("++", "--")
@@ -709,26 +725,6 @@ internal open class NativeFormattingBlock(
                 "->",
                 "::",
             )
-
-        private fun directiveEnd(source: String, start: Int): Int {
-            var end = start
-
-            while (end < source.length) {
-                val newline = source.indexOf('\n', end)
-                if (newline < 0) {
-                    return source.length
-                }
-                var last = newline - 1
-                if (last >= start && source[last] == '\r') {
-                    last--
-                }
-                if (last < start || source[last] != '\\') {
-                    return newline
-                }
-                end = newline + 1
-            }
-            return end
-        }
 
         private fun inherit(value: Int, fallback: Int): Int {
             return if (value == 0) fallback else value

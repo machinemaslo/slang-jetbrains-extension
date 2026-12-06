@@ -130,7 +130,7 @@ internal class ReflectionNavigation(private val project: Project) {
             MsBuildReflectionConfiguration.refreshChoice(workspace, choice.association, indicator)
                 ?: return BuildResolution.Rejected(Unavailable.BUILD_CHANGED)
         }
-        return when (val resolved = MsBuildReflectionConfiguration.resolve(project, workspace, association)) {
+        return when (val resolved = MsBuildReflectionConfiguration.resolveFreshChoice(project, workspace, association)) {
             is MsBuildReflectionConfiguration.Association.Rejected -> BuildResolution.Rejected(resolved.reason)
             is MsBuildReflectionConfiguration.Association.Found -> BuildResolution.Found(
                 ResolvedBuild(workspace, resolved.configuration, BuildChoice(association), resolved.revision),

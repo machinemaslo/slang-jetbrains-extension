@@ -72,22 +72,17 @@ jobs:
           distribution: temurin
           java-version: '25'
       - uses: gradle/actions/setup-gradle@v6
-      - name: Test and build
-        shell: bash
-        run: ./gradlew :buildSrc:test test buildPlugin --stacktrace --console=plain
-      - name: Locate Visual Studio MSBuild
-        if: runner.os == 'Windows'
-        uses: microsoft/setup-msbuild@v2
-      - name: Test Windows reflection solution
-        if: runner.os == 'Windows'
-        shell: bash
-        env:
-          SLANG_MSBUILD_FIXTURE_TESTS: '1'
-        run: ./gradlew :test -x installTestDependencies --tests '*MsBuildReflectionTest' --stacktrace --console=plain
-      - name: Test bundled MCP integration
+      - name: Install Linux reflection fixture dependencies
         if: runner.os == 'Linux'
         shell: bash
-        run: ./gradlew test -PmcpSmokeTest=true -x installTestDependencies --stacktrace --console=plain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++
+      - name: Test and build
+        shell: bash
+        env:
+          SLANG_REFLECTION_CONTRACT_TESTS: ${{ runner.os == 'Linux' && '1' || '0' }}
+        run: ./gradlew :buildSrc:test test buildPlugin --stacktrace --console=plain
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -97,6 +92,31 @@ jobs:
             build/test-results/
             buildSrc/build/reports/tests/
             buildSrc/build/test-results/
+      - name: Locate Visual Studio MSBuild
+        if: runner.os == 'Windows'
+        uses: microsoft/setup-msbuild@v2
+      - name: Test Windows reflection solution
+        id: msbuild-tests
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          SLANG_MSBUILD_FIXTURE_TESTS: '1'
+        run: ./gradlew :test -x installTestDependencies --tests '*MsBuildReflectionTest' --stacktrace --console=plain
+      - name: Test bundled MCP integration
+        id: mcp-tests
+        if: runner.os == 'Linux'
+        shell: bash
+        run: ./gradlew test -PmcpSmokeTest=true -x installTestDependencies --stacktrace --console=plain
+      - uses: actions/upload-artifact@v7
+        if: >-
+          always() &&
+          (steps.msbuild-tests.outcome == 'success' || steps.msbuild-tests.outcome == 'failure' ||
+          steps.mcp-tests.outcome == 'success' || steps.mcp-tests.outcome == 'failure')
+        with:
+          name: integration-tests-${{ matrix.os }}
+          path: |
+            build/reports/tests/
+            build/test-results/
       - uses: actions/upload-artifact@v7
         with:
           name: plugin-distribution-${{ matrix.os }}

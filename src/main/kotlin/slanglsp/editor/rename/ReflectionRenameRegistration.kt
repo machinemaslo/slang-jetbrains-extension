@@ -7,6 +7,7 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import slanglsp.reflection.decodeMetadataText
+import slanglsp.reflection.isReflectionGenerationTarget
 import slanglsp.reflection.isReflectionPath
 
 /** Explicit project-authored generation requests. Reflection packs remain passive data. */
@@ -68,7 +69,7 @@ internal class ReflectionRenameRegistration private constructor(tasks: List<Gene
                     msBuildProperty("SolutionDir", solution.parent.toString().trimEnd('\\') + "\\"),
                     msBuildProperty("SolutionFileName", name),
                     msBuildProperty("SolutionName", name.substringBeforeLast('.')),
-                    "/property:SolutionExt=.sln",
+                    msBuildProperty("SolutionExt", "." + name.substringAfterLast('.')),
                 ))
             }
         }
@@ -128,7 +129,6 @@ internal class ReflectionRenameRegistration private constructor(tasks: List<Gene
         private const val MAX_INPUTS = 65_536
         private const val MAX_CMAKE_CACHE_BYTES = 16L * 1024 * 1024
         private val cacheKeys = setOf("CMAKE_HOME_DIRECTORY", "CMAKE_BUILD_TYPE", "CMAKE_CONFIGURATION_TYPES")
-        private val targetName = Regex("jb_slanglsp_reflection_[A-Za-z0-9_]{1,96}")
         internal val configurationName = Regex("[A-Za-z0-9_][A-Za-z0-9_ .+-]{0,95}")
 
         fun read(workspace: Path): ReflectionRenameRegistration? {
@@ -179,7 +179,7 @@ internal class ReflectionRenameRegistration private constructor(tasks: List<Gene
                     val configuration = data.string("configuration")
                     require(configurationName.matches(configuration) || (entry is Entry.CMake && configuration.isEmpty()))
                     val target = data.string("generationTarget")
-                    require(targetName.matches(target)) { "A dedicated jb_slanglsp_reflection_ target is required" }
+                    require(isReflectionGenerationTarget(target)) { "A dedicated jb_slanglsp_reflection_ target is required" }
                     require(seen.add(Triple(entry, configuration, target))) { "Duplicate reflection rename task" }
                     val inputs = data.getAsJsonArray("inputs")
                     require(inputs != null && inputs.size() in 1..(MAX_INPUTS - inputCount))

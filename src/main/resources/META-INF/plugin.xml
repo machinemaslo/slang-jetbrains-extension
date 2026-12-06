@@ -8,7 +8,20 @@
 
     <change-notes>
         <![CDATA[
-         <p><b>0.0.24</b></p>
+        <p><b>0.1.0</b></p>
+        <ul>
+            <li>Slang ↔ C++ navigation, C++ usage search, and reflection regeneration after rename in CLion/CMake and Rider on Windows/MSBuild</li>
+            <li>Go to Implementation, Type Hierarchy, and navigation between forward declarations and definitions across <code>implementing</code> files</li>
+            <li>Auto-import completion, overload-aware parameter info, struct initializer field hints, Push-to-Hint</li>
+            <li>Doxygen tag completion and highlighting, inline documentation, richer hovers, and links to the official Slang reference</li>
+            <li>Inactive-branch dimming, native code folding, shader-stage labels, and Go to Shader Entry Point</li>
+            <li>Undoable unused-parameter removal and more reliable diagnostics, Find Usages, and rename across unsaved edits and multi-file modules</li>
+            <li>Better Slang formatting, indentation, and generic bracket handling, plus a Clang-Format option to preserve line breaks in selections</li>
+            <li>Managed Slang downloads and updates, configurable discovery order, IDE-wide external defaults, and guided setup when <code>slangd</code> is missing</li>
+            <li>Ditched LSP4IJ for LSP4J, LSP4IJ is no longer required</li>
+            <li>Minimum IntelliJ IDEA version: 2026.2.5</li>
+        </ul>
+        <p><b>0.0.24</b></p>
         <ul>
             <li>Fixed bundled <code>clang-format.exe</code> discovery on Windows</li>
             <li>Fixed pre-commit analysis stalling when the IDE's shared worker pool is busy</li>
@@ -16,7 +29,7 @@
             <li>Batch compiler diagnostics for unsaved edits and an unused-symbol inspection</li>
             <li>More JB's formatter options, inherited <code>.clang-format</code> settings, export of supported settings</li>
             <li>MCP tools for Slang documentation, declaration and reference lookup, and compiler checks</li>
-            <li>Minimum IntelliJ IDEA version: 2026.2.5</li>
+            <li>Minimum IntelliJ IDEA version: 2025.2.6.4</li>
         </ul>
         <p><b>0.0.23</b></p>
         <ul>
@@ -29,7 +42,7 @@
             <li>Comment and string spellchecking with bundled Slang vocabulary</li>
             <li>Development playground with automatically refreshed samples</li>
             <li>Pinned vcpkg test dependencies and cross-platform CI</li>
-            <li>Minimum IDE version: 2025.2.6.4</li>
+            <li>Minimum IDE version: 2025.1</li>
         </ul>
         <p><b>0.0.22</b></p>
         <ul>
@@ -122,6 +135,7 @@
         <lang.foldingBuilder language="Slang" implementationClass="slanglsp.editor.folding.SourceFoldingBuilder"/>
         <projectViewNodeDecorator implementation="slanglsp.projectview.FilePresentationDecorator"/>
         <fileBasedIndex implementation="slanglsp.editor.typing.GenericDeclarationsIndex"/>
+        <fileBasedIndex implementation="slanglsp.editor.completion.ModuleExportFileIndex"/>
         <lang.formatter language="Slang" implementationClass="slanglsp.formatting.native.NativeFormattingModelBuilder"/>
 
         <!-- Per-file .clang-format overrides require this experimental platform extension. -->

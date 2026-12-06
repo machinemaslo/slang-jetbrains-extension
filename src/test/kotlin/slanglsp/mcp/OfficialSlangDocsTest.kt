@@ -1,12 +1,86 @@
 package slanglsp.mcp
 
 import java.io.IOException
+import java.time.Duration
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.jupiter.api.Assertions
 import org.junit.jupiter.api.Test
 import slanglsp.mcp.LinkedDocs.releaseTag
 import slanglsp.mcp.LinkedDocs.sources
 
 internal class OfficialSlangDocsTest {
+    @Test
+    fun interruptedLookupStopsWaitingWithoutCancellingTheSharedDownload() {
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val requests = AtomicInteger()
+        val url = "https://raw.githubusercontent.com/shader-slang/slang/master/docs/faq.md"
+        val downloads = OfficialSlangDocs.Downloads({
+            requests.incrementAndGet()
+            started.countDown()
+            check(release.await(15, SECONDS))
+            "A page shared by both lookups."
+        })
+        val first = FutureTask { downloads.fetch(url) }
+        val second = FutureTask { downloads.fetch(url) }
+        val caller = Thread.ofVirtual().start(first)
+        try {
+            Assertions.assertTrue(started.await(5, SECONDS))
+            val survivor = Thread.ofVirtual().start(second)
+            val deadline = System.nanoTime() + SECONDS.toNanos(5)
+            while (survivor.state != Thread.State.WAITING && System.nanoTime() - deadline < 0) {
+                Thread.sleep(1)
+            }
+            Assertions.assertEquals(Thread.State.WAITING, survivor.state)
+
+            caller.interrupt()
+            val failure = Assertions.assertThrows(ExecutionException::class.java) { first.get(5, SECONDS) }
+            Assertions.assertInstanceOf(InterruptedException::class.java, failure.cause)
+            Assertions.assertFalse(second.isDone)
+        } finally {
+            release.countDown()
+        }
+        Assertions.assertEquals("A page shared by both lookups.", second.get(5, SECONDS))
+        Assertions.assertEquals(1, requests.get())
+    }
+
+    @Test
+    fun staleCorpusRefreshFailureWaitsBeforeRetryingAndColdFailuresDoNot() {
+        var now = 0L
+        var reference = "## Old guide\nOriginal content."
+        var fail = true
+        val requests = mutableListOf<String>()
+        val downloads = OfficialSlangDocs.Downloads({ url ->
+            requests.add(url)
+            if (fail) throw IOException("offline")
+            if (url == OfficialSlangDocs.REFERENCE) reference else ""
+        }, { now })
+
+        Assertions.assertThrows(IOException::class.java) { downloads.corpus() }
+        fail = false
+        val original = downloads.corpus()
+        Assertions.assertEquals(3, requests.size)
+
+        now += Duration.ofHours(12).toNanos()
+        fail = true
+        Assertions.assertSame(original, downloads.corpus())
+        Assertions.assertEquals(4, requests.size)
+
+        now += Duration.ofSeconds(59).toNanos()
+        fail = false
+        reference = "## New guide\nNew content."
+        Assertions.assertSame(original, downloads.corpus())
+        Assertions.assertEquals(4, requests.size)
+
+        now += Duration.ofSeconds(1).toNanos()
+        Assertions.assertEquals("New guide", downloads.corpus().entries.single().heading)
+        Assertions.assertEquals(6, requests.size)
+    }
+
     @Test
     fun findsRelevantCitedExcerptsWithoutReturningTheWholeReference() {
         val content =
@@ -45,6 +119,48 @@ internal class OfficialSlangDocsTest {
         val content = OfficialSlangDocs.parse("## Generics\n" + "generic ".repeat(500), "")
         Assertions.assertTrue(OfficialSlangDocs.search(content, "generics").length < 1000)
         Assertions.assertTrue(OfficialSlangDocs.search(content, "no-such-intrinsic").contains(OfficialSlangDocs.INDEX))
+    }
+
+    @Test
+    fun parsesMixedLineEndingsAndKeepsTheFirstEntryForAnIndexUrl() {
+        val reference = "## First\r\nIntroduction.\r```slang\u0085# not a heading\u2028```\u2029" +
+            "## Second\u000bDetails.\u000c"
+        val index = "- [First topic](https://shader-slang.org/first) : First description.\r\n" +
+            "- [Ignored alias](https://shader-slang.org/first)\u2028" +
+            "- [Third topic](https://shader-slang.org/third): Third description.\r"
+
+        val entries = OfficialSlangDocs.parse(reference, index).entries
+        Assertions.assertEquals(listOf("First", "Second", "First topic", "Third topic"), entries.map { it.heading })
+        Assertions.assertEquals("Introduction.\n```slang\n# not a heading\n```", entries.first().excerpt)
+        Assertions.assertEquals("First description.", entries[2].excerpt)
+    }
+
+    @Test
+    fun preservesTheExcerptLimitAtParagraphBoundaries() {
+        for (length in 698..700) {
+            val paragraph = "needle " + "x".repeat(length - 7)
+            val corpus = OfficialSlangDocs.parse("## Guide\n$paragraph\n\nTrailing paragraph.", "")
+            Assertions.assertTrue(OfficialSlangDocs.search(corpus, "needle").endsWith("$paragraph…"))
+        }
+
+        val paragraph = "needle " + "x".repeat(693)
+        val corpus = OfficialSlangDocs.parse("## Guide\nOpening paragraph.\n\n$paragraph", "")
+        Assertions.assertTrue(OfficialSlangDocs.search(corpus, "needle").endsWith("…\n$paragraph"))
+    }
+
+    @Test
+    fun searchesTheSameCorpusWithDifferentCaseAndParagraphMatches() {
+        val filler = "More details follow. ".repeat(45)
+        val corpus = OfficialSlangDocs.parse(
+            "## Instructions\n\nIntroduction. $filler\n\n" +
+                "Wave operations use cross lanes. $filler\n\nTexture instructions can gather samples.",
+            "",
+        )
+        val wave = OfficialSlangDocs.search(corpus, "CROSS LANES")
+        val texture = OfficialSlangDocs.search(corpus, "texture gather")
+        Assertions.assertTrue(wave.contains("…\nWave operations"), wave)
+        Assertions.assertTrue(texture.contains("…\nTexture instructions"), texture)
+        Assertions.assertEquals(wave, OfficialSlangDocs.search(corpus, "cross lanes"))
     }
 
     @Test
@@ -136,6 +252,35 @@ internal class OfficialSlangDocsTest {
         Assertions.assertTrue(requests.last()!!.endsWith("/global-decls/saturate.html"), requests.toString())
         Assertions.assertTrue(result.contains("float saturate(float x);"), result)
         Assertions.assertFalse(result.contains("Unrelated navigation"), result)
+    }
+
+    @Test
+    fun reusesTheParsedIntrinsicIndexUntilThePageExpires() {
+        var now = 0L
+        var index = """
+            <a href="../saturate.html">outside the index</a>
+            <a href="SaTuRaTe.html">first spelling</a>
+            <a href="saturate.html">duplicate spelling</a>
+            <a href="sub/dot.html">not a direct child</a>
+        """.trimIndent()
+        val requests = mutableListOf<String>()
+        val downloads = OfficialSlangDocs.Downloads({ url ->
+            requests.add(url)
+            if (url == LinkedDocs.INTRINSIC_INDEX) index else "<article>Reference page.</article>"
+        }, { now })
+
+        val names = downloads.intrinsicIndex()
+        Assertions.assertEquals(mapOf("saturate" to "SaTuRaTe"), names)
+        Assertions.assertSame(names, downloads.intrinsicIndex())
+        Assertions.assertTrue(LinkedDocs.intrinsic("SATURATE", downloads)!!.url.endsWith("/SaTuRaTe.html"))
+        Assertions.assertNull(LinkedDocs.intrinsic("dot", downloads))
+        Assertions.assertEquals(2, requests.size)
+
+        now += Duration.ofHours(12).toNanos()
+        index = """<a href="dot.html">dot</a>"""
+        Assertions.assertNull(LinkedDocs.intrinsic("saturate", downloads))
+        Assertions.assertTrue(LinkedDocs.intrinsic("dot", downloads)!!.url.endsWith("/dot.html"))
+        Assertions.assertEquals(4, requests.size)
     }
 
     @Test

@@ -109,13 +109,34 @@ class ClangFormatSettingsImporter : CodeStyleSettingsModifier {
                 return it.options
             }
 
-            val options = parse(VfsUtilCore.loadText(config))
+            val options = supportedOptions(parse(VfsUtilCore.loadText(config)))
 
             if (config.modificationStamp == stamp) {
                 config.putUserData(PARSED_CONFIG, ParsedConfig(stamp, options))
             }
 
             return options
+        }
+
+        private fun supportedOptions(values: Map<String, Any?>): Map<String, Any?> = buildMap {
+            for ((key, value) in values) {
+                val fields = supportedOptionGroups[key]
+                if (fields != null && value is Map<*, *>) {
+                    put(key, buildMap {
+                        for (field in fields) {
+                            if (field in value) put(field, scalarOption(value[field]))
+                        }
+                    })
+                } else if (fields != null || key in supportedScalarOptions) {
+                    // Keep a present but invalid value so it still overrides an inherited one.
+                    put(key, scalarOption(value))
+                }
+            }
+        }
+
+        private fun scalarOption(value: Any?): Any? = when (value) {
+            is String, is Number, is Boolean -> value
+            else -> null
         }
 
         fun parse(yaml: String): Map<String, Any?> {
@@ -369,3 +390,20 @@ class ClangFormatSettingsImporter : CodeStyleSettingsModifier {
         }
     }
 }
+
+private val supportedScalarOptions = setOf(
+    "BasedOnStyle", "IndentWidth", "ContinuationIndentWidth", "TabWidth", "ColumnLimit", "UseTab",
+    "DisableFormat", "IndentCaseLabels", "NamespaceIndentation", "MaxEmptyLinesToKeep",
+    "KeepEmptyLinesAtTheStartOfBlocks", "BreakBeforeBraces", "SpaceBeforeAssignmentOperators",
+    "SpacesInAngles", "SpaceBeforeCpp11BracedList", "SpacesInSquareBrackets", "SpaceAfterLogicalNot",
+    "SpacesInParentheses", "SpacesInParens", "SpaceBeforeParens",
+)
+
+private val supportedOptionGroups = mapOf(
+    "KeepEmptyLines" to setOf("AtStartOfBlock"),
+    "BraceWrapping" to setOf(
+        "AfterFunction", "AfterNamespace", "AfterStruct", "AfterClass", "AfterEnum", "AfterCaseLabel",
+        "AfterControlStatement", "BeforeElse", "BeforeCatch", "BeforeWhile",
+    ),
+    "SpaceBeforeParensOptions" to setOf("AfterControlStatements"),
+)

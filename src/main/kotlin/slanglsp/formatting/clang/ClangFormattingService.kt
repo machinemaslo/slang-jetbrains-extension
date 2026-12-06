@@ -1,7 +1,7 @@
 package slanglsp.formatting.clang
 
 import com.intellij.application.options.CodeStyle
-import com.intellij.execution.process.CapturingProcessHandler
+import com.intellij.execution.process.OSProcessHandler
 import com.intellij.formatting.service.AsyncDocumentFormattingService
 import com.intellij.formatting.service.AsyncFormattingRequest
 import com.intellij.formatting.service.FormattingService
@@ -53,7 +53,7 @@ class ClangFormattingService : AsyncDocumentFormattingService() {
         val ranges = request.formattingRanges.map { checkNotNull(it) }
         val source = file.virtualFile.toNioPath()
         val cancelled = AtomicBoolean(false)
-        val process = AtomicReference<CapturingProcessHandler?>(null)
+        val process = AtomicReference<OSProcessHandler?>(null)
         val active = AtomicReference<CompletableFuture<String?>?>(null)
 
         return object : FormattingTask {

@@ -13,12 +13,15 @@ import javax.swing.text.html.parser.ParserDelegator
 internal object LinkedDocs {
     private const val RAW = "https://raw.githubusercontent.com/shader-slang/slang/"
     private const val CORE = "https://docs.shader-slang.org/en/latest/external/core-module-reference/"
+    private const val GLOBAL_DECLS = "${CORE}global-decls/"
+    const val INTRINSIC_INDEX = "${GLOBAL_DECLS}index.html"
+    private const val IDENTIFIER_PATTERN = "[A-Za-z_][A-Za-z_0-9]{0,79}"
     private val VERSION: Pattern = Pattern.compile("v?(20[0-9]{2}\\.[0-9]{1,3}(?:\\.[0-9]{1,3})?)")
-    private val IDENTIFIER: Pattern = Pattern.compile("[A-Za-z_][A-Za-z_0-9]{0,79}")
+    private val IDENTIFIER: Pattern = Pattern.compile(IDENTIFIER_PATTERN)
     private val FRONT_MATTER: Pattern =
         Pattern.compile("\\A---[ \\t]*\\R.*?^---[ \\t]*(?:\\R|\\z)", Pattern.DOTALL or Pattern.MULTILINE)
     private val ARTICLE: Pattern = Pattern.compile("<article\\b[^>]*>(.*?)</article>", Pattern.DOTALL)
-    private val CORE_LINK: Pattern = Pattern.compile("href=\"([a-zA-Z0-9_./-]+\\.html)\"")
+    private val CORE_LINK: Pattern = Pattern.compile("href=\"($IDENTIFIER_PATTERN)\\.html\"")
     private val GUIDE =
         mapOf(
             "get-started" to "01-get-started",
@@ -107,20 +110,24 @@ internal object LinkedDocs {
             return null
         }
         try {
-            val directory = CORE + "global-decls/"
-            val links = CORE_LINK.matcher(fetcher.fetch(directory + "index.html"))
-            while (links.find()) {
-                val link = links.group(1)
-                if (link.lowercase() == name.lowercase() + ".html") {
-                    val url = directory + link
-                    val text = articleText(fetcher.fetch(url))
-                    return if (text.isBlank()) null else Page(url, text, false)
-                }
-            }
+            val file = fetcher.intrinsicIndex()[name.lowercase()] ?: return null
+            val url = "$GLOBAL_DECLS$file.html"
+            val text = articleText(fetcher.fetch(url))
+            return if (text.isBlank()) null else Page(url, text, false)
         } catch (_: IOException) {
             // The LLM corpus remains available even when the generated reference is not.
         }
         return null
+    }
+
+    fun parseIntrinsicIndex(html: String): Map<String, String> {
+        val names = HashMap<String, String>()
+        val links = CORE_LINK.matcher(html)
+        while (links.find()) {
+            val name = links.group(1)
+            names.putIfAbsent(name.lowercase(), name)
+        }
+        return names
     }
 
     @Throws(IOException::class)
@@ -155,7 +162,11 @@ internal object LinkedDocs {
     }
 
     internal fun interface Fetcher {
-        @Throws(IOException::class, InterruptedException::class) fun fetch(url: String): String
+        @Throws(IOException::class, InterruptedException::class)
+        fun fetch(url: String): String
+
+        @Throws(IOException::class, InterruptedException::class)
+        fun intrinsicIndex(): Map<String, String> = parseIntrinsicIndex(fetch(INTRINSIC_INDEX))
     }
 
     @JvmRecord internal data class Page(val url: String, val text: String, val matched: Boolean)

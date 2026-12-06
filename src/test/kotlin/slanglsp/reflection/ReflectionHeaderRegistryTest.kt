@@ -125,7 +125,7 @@ internal class ReflectionHeaderRegistryTest {
                 assertEquals(1, first.installedVersion)
                 assertEquals(bundledVersion, first.bundledVersion)
 
-                val modified = old + "// custom edit\n"
+                val modified = "$old// custom edit\n"
                 WriteCommandAction.runWriteCommandAction(project) {
                     file.setBinaryContent(modified.encodeToByteArray())
                     assertFalse(registry.replaceOutdated(root, first))

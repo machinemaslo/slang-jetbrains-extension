@@ -2,6 +2,8 @@ package slanglsp.editor.inspections.unused
 
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.command.undo.UndoManager
+import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.colors.CodeInsightColors
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
@@ -12,11 +14,16 @@ import com.intellij.openapi.ui.TestDialog
 import com.intellij.openapi.ui.TestDialogManager
 import com.intellij.openapi.util.Computable
 import com.intellij.openapi.util.Disposer
+import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiFile
+import com.intellij.psi.util.PsiModificationTracker
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.runInEdtAndWait
 import com.intellij.ui.UiInterceptors
 import java.nio.file.Path
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.TimeUnit
 import org.junit.jupiter.api.Assertions
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
@@ -24,10 +31,86 @@ import slanglsp.TestDependencies
 import slanglsp.analysis.DocumentSymbolRequests
 import slanglsp.editor.AnnotationRecorder
 import slanglsp.editor.NativeServerSupport
+import slanglsp.editor.inspections.DeclarationFacts
 import slanglsp.editor.inspections.naming.InconsistentNamingInspection
+import slanglsp.editor.navigation.UsageCandidates
+import slanglsp.editor.navigation.UsageSearch
 import slanglsp.settings.project.ProjectSettings
 
 internal class UnusedSymbolsTest {
+    @Test
+    @Timeout(60)
+    fun verifiesManyNamesInAnUnopenedFileAndInvalidatesCachedResultsOnBufferEdits() {
+        val fixture = NativeServerSupport.isolatedFixture("UnusedVerification")
+        val names = (0..11).map { "checkedValue$it" }
+        lateinit var library: PsiFile
+        lateinit var consumer: PsiFile
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            runInEdtAndWait {
+                fixture.enableInspections(UnusedSymbolsInspection())
+                NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                    library = fixture.addFileToProject(
+                        "library.slang", "module library;\n" + names.joinToString("\n") { "public float $it;" },
+                    )
+                    consumer = fixture.addFileToProject(
+                        "consumer.slang",
+                        "import library;\nfloat evaluate() { return ${names.take(9).joinToString(" + ")}; }\n",
+                    )
+                    fixture.tempDirPath
+                }
+                FileDocumentManager.getInstance().saveAllDocuments()
+                fixture.configureFromExistingVirtualFile(library.virtualFile)
+                FileEditorManager.getInstance(fixture.project).openFile(library.virtualFile, true)
+                Assertions.assertFalse(FileEditorManager.getInstance(fixture.project).isFileOpen(consumer.virtualFile))
+            }
+            NativeServerSupport.awaitLiveSymbols(library)
+            val annotator = UnusedSymbolsAnnotator()
+            fun analyze(batch: Boolean = false): UnusedSymbolsAnnotator.Result {
+                val input = runReadActionBlocking {
+                    checkNotNull(if (batch) annotator.collectInformation(library) else annotator.collectForEditor(library))
+                }
+                return ProgressManager.getInstance().runProcess<UnusedSymbolsAnnotator.Result>({
+                    checkNotNull(annotator.doAnnotate(input))
+                }, EmptyProgressIndicator())
+            }
+
+            val initial = analyze()
+            val initialUnused = names.drop(9).toSet()
+            Assertions.assertEquals(initialUnused, initial.unused.map { it.name }.toSet())
+            Assertions.assertSame(initial, analyze(), "Live analysis should reuse the result for this revision")
+            repeat(2) {
+                Assertions.assertEquals(initialUnused, analyze(batch = true).unused.map { it.name }.toSet())
+            }
+            val oldInput = runReadActionBlocking { checkNotNull(annotator.collectForEditor(library)) }
+            runInEdtAndWait {
+                val project = fixture.project
+                val documents = PsiDocumentManager.getInstance(project)
+                val document = checkNotNull(documents.getDocument(consumer))
+                WriteCommandAction.runWriteCommandAction(project) {
+                    val tracker = PsiModificationTracker.getInstance(project)
+                    val psiStamp = tracker.modificationCount
+                    val oldUse = document.text.indexOf(names[8])
+                    document.replaceString(oldUse, oldUse + names[8].length, names[9])
+                    Assertions.assertFalse(documents.isCommitted(document))
+                    Assertions.assertEquals(psiStamp, tracker.modificationCount)
+                    Assertions.assertFalse(initial.source.isCurrent(), "An uncommitted edit can change the target of a use")
+                }
+                documents.commitDocument(document)
+            }
+            Assertions.assertNull(annotator.doAnnotate(oldInput), "Stale input should complete without canceling the inspection queue")
+            val updatedUnused = names.drop(10).toSet() + names[8]
+            Assertions.assertEquals(updatedUnused, analyze().unused.map { it.name }.toSet())
+            Assertions.assertEquals(updatedUnused, analyze(batch = true).unused.map { it.name }.toSet())
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
     @Test
     @Timeout(90)
     fun updatesUnopenedModuleFilesTransitivelyAndUndoesAllEditsTogether() {
@@ -165,6 +248,25 @@ internal class UnusedSymbolsTest {
                 DocumentSymbolRequests.get(file, input.document, input.stamp, batch = false)
             }.get()
             Assertions.assertTrue(result?.unused?.any { it.kind == "parameter" } == true) { "$result; $symbols" }
+            val facts = DeclarationFacts.get(input, checkNotNull(symbols))
+            val localInput = runReadActionBlocking { checkNotNull(annotator.collectForEditor(file)) }
+            Assertions.assertSame(facts, DeclarationFacts.get(localInput, symbols))
+
+            val batch = runReadActionBlocking { checkNotNull(annotator.collectInformation(file)) }
+            val start = CyclicBarrier(2)
+            val analyses = List(2) {
+                CompletableFuture.supplyAsync {
+                    start.await(5, TimeUnit.SECONDS)
+                    ProgressManager.getInstance().runProcess(
+                        Computable { UnusedSymbolsAnnotator().doAnnotate(batch) },
+                        EmptyProgressIndicator(),
+                    )
+                }
+            }
+            val (firstBatch, secondBatch) = analyses.map { it.get(15, TimeUnit.SECONDS) }
+            Assertions.assertNull(checkNotNull(firstBatch).failure)
+            Assertions.assertSame(firstBatch, secondBatch)
+
             runInEdtAndWait {
                 val holder = AnnotationRecorder()
                 annotator.apply(file, checkNotNull(result), holder.holder())
@@ -202,6 +304,15 @@ internal class UnusedSymbolsTest {
                 UndoManager.getInstance(fixture.project)
                     .undo(FileEditorManager.getInstance(fixture.project).getSelectedEditor(file.virtualFile))
                 Assertions.assertEquals(code, fixture.editor.document.text)
+
+                val cache = fixture.project.service<OpenUnusedAnalyses>()
+                val editors = FileEditorManager.getInstance(fixture.project)
+                val virtualFile = file.virtualFile
+                val previous = checkNotNull(cache.slot(virtualFile))
+                editors.closeFile(virtualFile)
+                Assertions.assertNull(cache.slot(virtualFile))
+                editors.openFile(virtualFile, true)
+                Assertions.assertNotSame(previous, checkNotNull(cache.slot(virtualFile)))
             }
         } finally {
             try {
@@ -236,11 +347,19 @@ internal class UnusedSymbolsTest {
                         struct UsedType { float field; }
                         float unusedGlobal;
                         public float unusedPublicGlobal;
+                        public float usedOnlyInBuffer;
+                        public float alsoUsedOnlyInBuffer;
+                        public float mentionedOnlyInComment;
                         extern float external;
                         public float unusedPublicFunction() { return 0; }
                         public struct ImportedType { float field; }
-                        float unusedFunction() { float unusedLocal; float usedLocal = 1; return usedLocal; }
-                        UsedType usedFunction() { UsedType value; return value; }
+                        float unusedFunction() {
+                            float unusedLocal;
+                            float usedLocal = 1;
+                            float sameName = 1;
+                            return usedLocal + sameName;
+                        }
+                        UsedType usedFunction() { UsedType value; float sameName; return value; }
                         [shader("compute")]
                         [numthreads(1,1,1)]
                         void main() { usedFunction(); }
@@ -264,7 +383,7 @@ internal class UnusedSymbolsTest {
                         
                         """
                             .trimIndent())
-                fixture.addFileToProject(
+                val consumer = fixture.addFileToProject(
                     "consumer.slang",
                     """
                         import unused;
@@ -276,6 +395,17 @@ internal class UnusedSymbolsTest {
                 ProjectSettings.getInstance(fixture.project).loadState(settings)
                 NativeServerSupport.enable(fixture.project)
                 FileDocumentManager.getInstance().saveAllDocuments()
+                val documents = PsiDocumentManager.getInstance(fixture.project)
+                val document = checkNotNull(documents.getDocument(consumer))
+                WriteCommandAction.runWriteCommandAction(fixture.project) {
+                    document.insertString(
+                        document.textLength,
+                        "\nfloat bufferUse() { return usedOnlyInBuffer + alsoUsedOnlyInBuffer; }\n// mentionedOnlyInComment\n",
+                    )
+                    documents.commitDocument(document)
+                }
+                Assertions.assertTrue(FileDocumentManager.getInstance().isDocumentUnsaved(document))
+                Assertions.assertFalse(FileEditorManager.getInstance(fixture.project).isFileOpen(consumer.virtualFile))
             }
 
             val annotator = UnusedSymbolsAnnotator()
@@ -289,6 +419,18 @@ internal class UnusedSymbolsTest {
                         Assertions.assertNotNull(result)
                         Assertions.assertNull(result!!.failure, "Batch analysis must work before the file is opened")
                         val names = result.unused.map(UnusedSymbolsAnnotator.Candidate::name)
+                        val occurrences = UsageCandidates.find(input.text, "sameName")
+                        Assertions.assertEquals(3, occurrences.size)
+                        val declarations = listOf(occurrences.first(), occurrences.last())
+                        val separate = declarations.filter { offset ->
+                            UsageSearch.isUnused(runReadActionBlocking { input.file.findElementAt(offset) }, null, batch = true)
+                        }
+                        Assertions.assertFalse(occurrences.first() in separate)
+                        Assertions.assertEquals(
+                            separate,
+                            result.unused.filter { it.name == "sameName" }.map { it.range.startOffset },
+                            "Grouped checks must handle same-spelling declarations like independent checks",
+                        )
                         Assertions.assertTrue(
                             names.containsAll(
                                 mutableListOf<String?>(
@@ -297,6 +439,7 @@ internal class UnusedSymbolsTest {
                                     "unusedFunction",
                                     "unusedLocal",
                                     "unusedPublicGlobal",
+                                    "mentionedOnlyInComment",
                                     "unusedPublicFunction",
                                     "unusedCounter",
                                     "unusedEntryCounter")),
@@ -305,6 +448,8 @@ internal class UnusedSymbolsTest {
                             mutableListOf<String?>(
                                 "UsedType",
                                 "ImportedType",
+                                "usedOnlyInBuffer",
+                                "alsoUsedOnlyInBuffer",
                                 "usedFunction",
                                 "usedLocal",
                                 "external",

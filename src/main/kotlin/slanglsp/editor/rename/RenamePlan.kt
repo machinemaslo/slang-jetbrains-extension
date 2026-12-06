@@ -8,6 +8,7 @@ import com.intellij.openapi.editor.Document
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.module.ModuleManager.Companion.getInstance
 import com.intellij.openapi.progress.ProgressManager
+import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.NlsSafe
 import com.intellij.openapi.vfs.VirtualFile
@@ -15,18 +16,23 @@ import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
 import com.intellij.psi.PsiManager
-import com.intellij.psi.search.GlobalSearchScope
 import com.intellij.usageView.UsageInfo
 import com.intellij.usageView.UsageViewUtil
 import java.net.URI
 import org.jetbrains.annotations.PropertyKey
 import slanglsp.SlangBundle
 import slanglsp.analysis.AnalysisDeadline
+import slanglsp.analysis.ProjectSourceRevision
+import slanglsp.analysis.projectSourceRevision
+import slanglsp.editor.navigation.DefinitionLocations
 import slanglsp.editor.navigation.IndexedSourceFiles
 import slanglsp.editor.navigation.SymbolLocation
 import slanglsp.editor.navigation.UsageCandidates
 import slanglsp.editor.navigation.UsageSearch
+import slanglsp.language.isAsciiIdentifier
+import slanglsp.server.ServerSettings
 import slanglsp.server.protocol.DocumentUris
+import slanglsp.settings.project.ProjectSettings
 
 /** A project-local rename verified by definitions, with an immutable document snapshot. */
 internal class RenamePlan
@@ -34,60 +40,101 @@ private constructor(
     private val project: Project,
     val oldName: String,
     val newName: String,
-    sources: List<Source>,
+    private val snapshot: Snapshot<Source>,
+    private val semantics: SemanticRevision,
     edits: List<Edit>
 ) {
-    @JvmRecord
-    private data class Source(
+    private class Source(
         val file: PsiFile,
         val document: Document,
         val stamp: Long,
-        val text: String,
-        val uri: URI
+        val uri: URI,
     ) {
         fun check() {
-            check(
-                !(!file.isValid ||
-                    !file.virtualFile.isValid ||
-                    document.modificationStamp != stamp ||
-                    (uri != DocumentUris.fileUri(file.virtualFile)))) {
-                    SlangBundle.message("rename.files.changed.during.rename.run.rename.again")
-                }
+            check(file.isValid && file.virtualFile.isValid && document.modificationStamp == stamp &&
+                uri == DocumentUris.fileUri(file.virtualFile)) {
+                SlangBundle.message("rename.files.changed.during.rename.run.rename.again")
+            }
         }
     }
 
-    @JvmRecord private data class Edit(val source: Source?, val offset: Int)
+    private class SearchSource(val source: Source, val text: CharSequence, name: String) {
+        val offsets by lazy(LazyThreadSafetyMode.NONE) { UsageCandidates.find(text, name) }
+    }
 
-    private val sources = sources.toList()
+    private class OtherSource(private val file: VirtualFile, documents: FileDocumentManager) {
+        private val url = file.url
+        private val fileStamp = file.modificationStamp
+        // Loading a saved buffer assigns the VFS stamp. Observe edited buffers without opening closed files.
+        private val documentStamp = documents.getCachedDocument(file)?.modificationStamp ?: fileStamp
+
+        fun check(documents: FileDocumentManager) {
+            check(file.isValid && file.url == url && file.modificationStamp == fileStamp &&
+                (documents.getCachedDocument(file)?.modificationStamp ?: fileStamp) == documentStamp) {
+                SlangBundle.message("rename.files.changed.during.rename.run.rename.again")
+            }
+        }
+    }
+
+    private class Snapshot<T>(val files: Set<VirtualFile>, val candidates: List<T>, val others: List<OtherSource>)
+
+    private data class Revision(val sources: ProjectSourceRevision, val indexing: Long)
+    private class Validation(val revision: Revision, val usages: Array<UsageInfo>? = null)
+
+    private class SemanticRevision(private val project: Project) {
+        private val settings = ProjectSettings.getInstance(project)
+        private val analysis = settings.sourceAnalysisSettings()
+        private val generation = ServerSettings.semanticGeneration(project)
+
+        fun check() {
+            // A settings change and revert can happen while requests are in flight.
+            check(analysis === settings.sourceAnalysisSettings() && generation == ServerSettings.semanticGeneration(project)) {
+                SlangBundle.message("rename.the.symbol.changed.run.rename.again")
+            }
+        }
+    }
+
+    @JvmRecord private data class Edit(val source: Source, val offset: Int)
+
+    private val local = snapshot.files.all(VirtualFile::isInLocalFileSystem)
     private val edits = edits.toList()
+    @Volatile private var lastValidation: Validation? = null
 
     @JvmRecord
     private data class Declaration(
-        val source: Source?,
-        val symbol: SymbolLocation?,
+        val source: Source,
+        val symbol: SymbolLocation,
         val offset: Int,
-        val confirmed: Boolean
+        val confirmed: Boolean,
+        val verifiedOrigin: UsageSearch.VerifiedDefinitions?,
     )
 
-    fun usages(): Array<UsageInfo> {
-        return runReadActionBlocking {
-            validate()
-            edits
-                .map { edit ->
-                    UsageInfo(edit.source!!.file, edit.offset, edit.offset + oldName.length)
-                }
-                .toTypedArray()
+    fun usages(): Array<UsageInfo> = runReadActionBlocking { previewUsages(validate()).copyOf() }
+
+    fun requiresPreview(): Boolean = runReadActionBlocking {
+        validate()
+        if (hasUnloadedModules() || edits.any { !it.source.document.isWritable }) {
+            return@runReadActionBlocking true
         }
+
+        // All edits are code usages of the PsiFile itself. The platform checks the
+        // element's writability and its file's generated status, regardless of the edit range.
+        val fileUsages = edits.asSequence().distinctBy(Edit::source).map { (source, offset) ->
+            UsageInfo(source.file, offset, offset + oldName.length)
+        }.toList().toTypedArray()
+        UsageViewUtil.reportNonRegularUsages(fileUsages, project) || UsageViewUtil.hasReadOnlyUsages(fileUsages)
     }
 
-    fun requiresPreview(): Boolean {
-        val usages = usages()
-        return runReadActionBlocking {
-            UsageViewUtil.reportNonRegularUsages(usages, project) ||
-                UsageViewUtil.hasReadOnlyUsages(usages) ||
-                edits.any { !it.source!!.document.isWritable } ||
-                hasUnloadedModules()
+    private fun previewUsages(validation: Validation?): Array<UsageInfo> {
+        validation?.usages?.let { return it }
+        val usages = Array(edits.size) { index ->
+            val (source, offset) = edits[index]
+            UsageInfo(source.file, offset, offset + oldName.length)
         }
+        if (validation != null) {
+            lastValidation = Validation(validation.revision, usages)
+        }
+        return usages
     }
 
     /** The platform exposes unloaded-module detection only through this experimental API. */
@@ -96,20 +143,59 @@ private constructor(
         return !getInstance(project).unloadedModuleDescriptions.isEmpty()
     }
 
-    private fun validate() {
-        val original: MutableSet<VirtualFile?> = HashSet()
+    private fun revision(): Revision? {
+        val indexing = DumbService.getInstance(project)
+        if (!local || indexing.isDumb) return null
 
-        for (source in sources) {
-            source.check()
-            original.add(source.file.virtualFile)
-        }
+        return Revision(projectSourceRevision(project), indexing.modificationTracker.modificationCount)
+    }
 
-        check(original == IndexedSourceFiles.inProject(project)) {
+    private fun validate(forWrite: Boolean = false): Validation? {
+        ProgressManager.checkCanceled()
+        semantics.check()
+        val revision = revision()
+        // Query the live file set even on a cache hit: the type index may have caught up
+        // since a previous preview without any further change to project sources.
+        check(snapshot.files == IndexedSourceFiles.inProject(project)) {
             SlangBundle.message("rename.project.files.changed.run.rename.again")
         }
+        lastValidation?.takeIf { it.revision == revision }?.let {
+            if (forWrite) checkEdits(writable = true)
+            semantics.check()
+            return it
+        }
+        lastValidation = null
+        val documents = FileDocumentManager.getInstance()
+        for (source in snapshot.candidates) {
+            ProgressManager.checkCanceled()
+            source.check()
+        }
+        for (source in snapshot.others) {
+            ProgressManager.checkCanceled()
+            source.check(documents)
+        }
 
+        checkEdits(writable = forWrite)
+        val validation = revision?.takeIf { it == revision() }?.let(::Validation)
+        semantics.check()
+        lastValidation = validation
+        return validation
+    }
+
+    private fun checkEdits(writable: Boolean) {
+        val texts = mutableMapOf<Source, CharSequence>()
         for ((source, offset) in edits) {
-            check(source!!.document.text.regionMatches(offset, oldName, 0, oldName.length)) {
+            ProgressManager.checkCanceled()
+            val text = texts.getOrPut(source) {
+                if (writable) {
+                    source.check()
+                    check(source.file.isWritable && source.document.isWritable) {
+                        SlangBundle.message("rename.read.only", source.file.name)
+                    }
+                }
+                source.document.immutableCharSequence
+            }
+            check(text.regionMatches(offset, oldName, 0, oldName.length)) {
                 SlangBundle.message("rename.a.usage.changed.run.rename.again")
             }
         }
@@ -121,27 +207,22 @@ private constructor(
             SlangBundle.message("rename.command", oldName, newName),
             null,
             {
-                // Validate every file before the first edit; never apply a partial stale plan.
-                validate()
-                for (edit in edits) {
-                    check(!(!edit.source!!.file.isWritable || !edit.source.document.isWritable)) {
-                        SlangBundle.message("rename.read.only", edit.source.file.name)
-                    }
-                }
+                // A current revision covers the whole search; the actual edit sites must still be writable.
+                validate(forWrite = true)
                 CommandProcessor.getInstance().markCurrentCommandAsGlobal(project)
                 for ((source, offset) in edits.sortedByDescending(Edit::offset)) {
-                    source!!.document.replaceString(offset, offset + oldName.length, newName)
+                    source.document.replaceString(offset, offset + oldName.length, newName)
                 }
                 PsiDocumentManager.getInstance(project).commitAllDocuments()
             })
-        project.service<ReflectionRenameRegeneration>().renamed(edits.mapNotNull { it.source?.document }.distinct())
+        project.service<ReflectionRenameRegeneration>().renamed(edits.map { it.source.document }.distinct())
     }
 
     companion object {
         @JvmStatic
         fun validName(name: String?): Boolean {
             return name != null &&
-                name.matches("[A-Za-z_][A-Za-z0-9_]*".toRegex()) &&
+                name.isAsciiIdentifier() &&
                 UsageCandidates.find(name, name) == listOf(0)
         }
 
@@ -158,64 +239,85 @@ private constructor(
                 throw invalidRename("rename.choose.a.different.identifier")
             }
 
-            val sources: MutableList<Source> = snapshotSources(project, name!!)
+            val search = snapshotSources(project, element, name!!)
+            val semantics = SemanticRevision(project)
             val edits = AnalysisDeadline.open().use {
-                collectEdits(sources, resolveDeclaration(element, sources, name), name)
+                val declarations = RenameDeclarations(name)
+                val declaration = resolveDeclaration(element, search, declarations)
+                collectEdits(search.candidates, declaration, declarations)
             }
-            val plan = RenamePlan(project, name, newName!!, sources, edits)
+            val snapshot = Snapshot(search.files, search.candidates.map(SearchSource::source), search.others)
+            val plan = RenamePlan(project, name, newName!!, snapshot, semantics, edits)
 
             runReadActionBlocking { plan.validate() }
 
             return plan
         }
 
-        private fun snapshotSources(project: Project, name: String): MutableList<Source> {
-            val scope = GlobalSearchScope.projectScope(project)
-            val candidates = IndexedSourceFiles.withWord(project, scope, name)
-
+        private fun snapshotSources(project: Project, element: PsiElement, name: String): Snapshot<SearchSource> {
             return runReadActionBlocking {
-                val result = ArrayList<Source>()
-                for (file in IndexedSourceFiles.inProject(project)) {
+                val (files, candidates) = IndexedSourceFiles.projectSearch(project, name)
+                val origin = element.containingFile?.virtualFile
+                val psiManager = PsiManager.getInstance(project)
+                val documents = FileDocumentManager.getInstance()
+                val sources = ArrayList<SearchSource>()
+                val others = ArrayList<OtherSource>()
+                for (file in files) {
                     ProgressManager.checkCanceled()
-                    val psi = PsiManager.getInstance(project).findFile(file)
-                    val document = FileDocumentManager.getInstance().getDocument(file)
-
-                    check(!(psi == null || document == null)) {
+                    if (file != origin && file !in candidates) {
+                        others.add(OtherSource(file, documents))
+                        continue
+                    }
+                    val psi = psiManager.findFile(file)
+                    val document = documents.getDocument(file)
+                    check(psi != null && document != null) {
                         SlangBundle.message("rename.cannot.read", file.name)
                     }
 
-                    val text = if (candidates.contains(file)) document.text else ""
-                    result.add(Source(psi, document, document.modificationStamp, text, DocumentUris.fileUri(file)))
+                    val source = Source(psi, document, document.modificationStamp, DocumentUris.fileUri(file))
+                    sources.add(SearchSource(source, document.immutableCharSequence, name))
                 }
-                result
+                Snapshot(files, sources, others)
             }
         }
 
-        private fun resolveDeclaration(element: PsiElement, sources: MutableList<Source>, name: String): Declaration {
-            val origin = runReadActionBlocking {
+        private fun resolveDeclaration(
+            element: PsiElement,
+            snapshot: Snapshot<SearchSource>,
+            declarations: RenameDeclarations,
+        ): Declaration {
+            val (origin, originOffset) = runReadActionBlocking {
                 val file = element.containingFile
-                sources.firstOrNull { it.file === file }
+                val source = snapshot.candidates.firstOrNull { it.source.file === file }?.source
                     ?: throw invalidRename("rename.only.symbols.declared.in.this.project.s.slang.files.can.be.renamed")
+                source.check()
+                source to element.textOffset
             }
 
-            val originOffset = runReadActionBlocking { element.textOffset }
-            val targets: MutableSet<SymbolLocation?> = definitions(origin, originOffset)
+            val verifiedOrigin = UsageSearch.verifiedDefinitions(origin.file, origin.document, origin.stamp, originOffset)
+                ?.takeIf { it.locations.isNotEmpty() }
+            runReadActionBlocking { origin.check() }
+            val targets = verifiedOrigin?.locations?.mapTo(hashSetOf(), SymbolLocation::from).orEmpty()
 
             if (targets.size > 1) {
                 throw invalidRename("rename.the.symbol.has.multiple.definitions.and.cannot.be.renamed.safely")
             }
 
-            val symbol: SymbolLocation =
-                (if (targets.isEmpty())
-                    runReadActionBlocking {
-                        SymbolLocation.at(origin.uri, origin.document, originOffset)
-                    }
-                else checkNotNull(targets.single()))
-            val source =
-                sources.firstOrNull { it.uri == symbol.uri }
-                    ?: throw invalidRename("rename.built.in.and.external.declarations.cannot.be.renamed")
+            val symbol = targets.singleOrNull() ?: runReadActionBlocking {
+                origin.check()
+                SymbolLocation.at(origin.uri, origin.document, originOffset)
+            }
+            val candidate = snapshot.candidates.firstOrNull { it.source.uri == symbol.uri }
+            if (candidate == null) {
+                val inProject = runReadActionBlocking { DocumentUris.findLocalFile(symbol.uri.toString()) in snapshot.files }
+                if (inProject) {
+                    throw invalidRename("rename.slangd.did.not.identify.a.matching.declaration")
+                }
+                throw invalidRename("rename.built.in.and.external.declarations.cannot.be.renamed")
+            }
 
-            val offset: Int = declarationOffset(source, symbol, name)
+            val source = candidate.source
+            val offset = declarationOffset(candidate, symbol)
 
             if (offset < 0) {
                 throw invalidRename("rename.slangd.did.not.identify.a.matching.declaration")
@@ -223,59 +325,71 @@ private constructor(
 
             val confirmed =
                 targets.isNotEmpty() ||
-                    RenameDeclarations.contains(source.file, source.document, source.text, name, offset) {
-                        source.check()
-                    }
-            return Declaration(source, symbol, offset, confirmed)
+                    declarations.contains(source.file, source.document, source.stamp, candidate.text, offset, source::check)
+            return Declaration(source, symbol, offset, confirmed, verifiedOrigin)
         }
 
-        private fun declarationOffset(source: Source, symbol: SymbolLocation, name: String): Int {
-            return runReadActionBlocking {
+        private fun declarationOffset(candidate: SearchSource, symbol: SymbolLocation): Int {
+            val source = candidate.source
+            val offset = runReadActionBlocking {
                 source.check()
-
                 if (symbol.line < 0 || symbol.line >= source.document.lineCount) {
-                    return@runReadActionBlocking -1
+                    return@runReadActionBlocking null
                 }
-
-                val offset: Int = source.document.getLineStartOffset(symbol.line) + symbol.character
-
-                if (UsageCandidates.find(source.text, name).contains(offset)) {
-                    offset
-                } else {
-                    -1
-                }
-            }
+                source.document.getLineStartOffset(symbol.line) + symbol.character
+            } ?: return -1
+            return if (candidate.offsets.binarySearch(offset) >= 0) offset else -1
         }
 
         private fun collectEdits(
-            sources: MutableList<Source>,
+            candidates: List<SearchSource>,
             declaration: Declaration,
-            name: String
+            declarations: RenameDeclarations,
         ): MutableList<Edit> {
             val edits: MutableList<Edit> = ArrayList()
             edits.add(Edit(declaration.source, declaration.offset))
             val confirmed = booleanArrayOf(declaration.confirmed)
+            val definitions = DefinitionLocations(deduplicateWireLocations = true)
 
-            for (source in sources) {
+            for (candidate in candidates) {
+                val source = candidate.source
                 val indicator = ProgressManager.getInstance().progressIndicator
 
                 if (indicator != null) {
                     indicator.text2 = source.file.name
                 }
 
-                val offsets =
-                    UsageCandidates.find(source.text, name).filter { offset ->
-                        source !== declaration.source || offset != declaration.offset
-                    }
+                val declarationOffset = declaration.offset.takeIf { source === declaration.source }
+                val verifiedOrigin = declaration.verifiedOrigin?.takeIf {
+                    it.file === source.file && it.document === source.document && it.stamp == source.stamp &&
+                        it.offset != declarationOffset && candidate.offsets.binarySearch(it.offset) >= 0 &&
+                        runReadActionBlocking {
+                            source.check()
+                            val project = source.file.project
+                            it.revision == projectSourceRevision(project) &&
+                                it.serverGeneration == ServerSettings.semanticGeneration(project)
+                        }
+                }
+                if (verifiedOrigin != null) {
+                    // Its single normalized target is the declaration we selected above.
+                    edits.add(Edit(source, verifiedOrigin.offset))
+                }
 
-                UsageSearch.processDefinitions(source.file, source.document, offsets, verify = true, check = { source.check() }) {
-                    offset,
-                    locations ->
+                val offsets = if (declarationOffset != null || verifiedOrigin != null) {
+                    candidate.offsets.filterNot { it == declarationOffset || it == verifiedOrigin?.offset }
+                } else {
+                    candidate.offsets
+                }
+
+                UsageSearch.processDefinitions(
+                    source.file, source.document, offsets, verify = true, check = { source.check() }, definitions = definitions,
+                ) { offset, locations ->
                     val targets = locations.mapTo(mutableSetOf(), SymbolLocation::from)
                     if (targets.isEmpty() &&
-                        !RenameDeclarations.contains(source.file, source.document, source.text, name, offset) {
-                            source.check()
-                        }) {
+                        !declarations.contains(
+                            source.file, source.document, source.stamp, candidate.text, offset, source::check,
+                        )
+                    ) {
                         throw invalidRename("rename.slangd.could.not.verify.the.rename")
                     }
 
@@ -303,16 +417,6 @@ private constructor(
             @PropertyKey(resourceBundle = "messages.SlangBundle") messageKey: String
         ): IllegalArgumentException {
             return IllegalArgumentException(SlangBundle.message(messageKey))
-        }
-
-        private fun definitions(source: Source, offset: Int): MutableSet<SymbolLocation?> {
-            runReadActionBlocking { source.check() }
-            val locations = UsageSearch.definitions(source.file, source.document, offset, verify = true)
-            runReadActionBlocking { source.check() }
-            val result: MutableSet<SymbolLocation?> = HashSet()
-            locations.mapTo(result, SymbolLocation::from)
-
-            return result
         }
     }
 }

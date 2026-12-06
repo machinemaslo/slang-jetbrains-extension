@@ -6,7 +6,6 @@ import com.intellij.openapi.editor.Document
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.progress.checkCanceled
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.platform.lsp.api.LspClient
 import com.intellij.platform.lsp.util.getLsp4jPosition
@@ -14,26 +13,28 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.future.await
 import kotlinx.coroutines.future.future
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.eclipse.lsp4j.DefinitionParams
-import org.eclipse.lsp4j.DocumentSymbol
-import org.eclipse.lsp4j.DocumentSymbolParams
 import org.eclipse.lsp4j.HoverParams
 import org.eclipse.lsp4j.Location
-import org.eclipse.lsp4j.LocationLink
 import org.eclipse.lsp4j.MarkupContent
 import org.eclipse.lsp4j.Position
-import org.eclipse.lsp4j.Range
 import org.eclipse.lsp4j.ReferenceContext
 import org.eclipse.lsp4j.ReferenceParams
-import org.eclipse.lsp4j.SemanticTokensParams
 import org.eclipse.lsp4j.TextDocumentIdentifier
-import org.eclipse.lsp4j.jsonrpc.messages.Either
 import org.eclipse.lsp4j.services.LanguageServer
 import slanglsp.analysis.AnalysisDeadline
+import slanglsp.analysis.DocumentSymbolReply
+import slanglsp.server.protocol.definitionLocations
+import slanglsp.server.protocol.protocolLocation
 
 /** Live editor requests and snapshot verification for files that may not have an open editor. */
 @Service(Service.Level.PROJECT)
@@ -45,6 +46,89 @@ internal class NativeNavigationRequests(private val project: Project, private va
         verify: Boolean,
     ): CompletableFuture<List<Location>?> =
         request(file, document, offset, verify, send = ::sendDefinitionRequest, convert = ::definitionLocations)
+
+    class DefinitionBatch(
+        val replies: List<CompletableFuture<List<Location>?>>,
+        private val request: CompletableFuture<*>,
+    ) : AutoCloseable {
+        override fun close() {
+            if (!request.isDone) {
+                request.cancel(true)
+            }
+        }
+    }
+
+    fun verificationDefinitions(
+        file: VirtualFile,
+        document: Document,
+        stamp: Long,
+        offsets: List<Int>,
+        reuseSuccessfulReplies: Boolean = false,
+    ): DefinitionBatch {
+        val replies = List(offsets.size) { CompletableFuture<List<Location>?>() }
+        val request = scope.future {
+            project.service<NativeVerification>().withSnapshot(file, document, stamp) { snapshot ->
+                val missing = if (reuseSuccessfulReplies) {
+                    offsets.indices.filter { index ->
+                        val cached = snapshot.cachedDefinition(offsets[index])
+                        if (cached != null) {
+                            replies[index].complete(cached)
+                        }
+                        cached == null
+                    }
+                } else {
+                    offsets.indices
+                }
+                if (missing.none()) {
+                    return@withSnapshot Unit
+                }
+
+                val positions = readAction {
+                    if (!file.isValid || document.modificationStamp != stamp) {
+                        return@readAction null
+                    }
+                    missing.map { index ->
+                        val offset = offsets[index]
+                        index to offset.takeIf { it in 0..document.textLength }?.let { getLsp4jPosition(document, it) }
+                    }
+                } ?: return@withSnapshot null
+
+                // Send the missing requests after one synchronization, preserving each reply's position in the window.
+                snapshot.send { server, identifier ->
+                    coroutineScope {
+                        for ((index, position) in positions) {
+                            launch(start = CoroutineStart.UNDISPATCHED) {
+                                try {
+                                    ensureActive()
+                                    val response = position?.let { sendDefinitionRequest(server, identifier, it).await() }
+                                    val targets = definitionLocations(response)
+                                    if (reuseSuccessfulReplies && targets != null) {
+                                        snapshot.rememberDefinition(offsets[index], targets)
+                                    }
+                                    replies[index].complete(targets)
+                                } catch (cancelled: CancellationException) {
+                                    replies[index].completeExceptionally(cancelled)
+                                    throw cancelled
+                                } catch (failure: Exception) {
+                                    replies[index].completeExceptionally(failure)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        request.whenComplete { _, failure ->
+            for (reply in replies) {
+                if (failure == null) {
+                    reply.complete(null)
+                } else {
+                    reply.completeExceptionally(failure)
+                }
+            }
+        }
+        return DefinitionBatch(replies, request)
+    }
 
     fun definitionsInEditor(file: VirtualFile, document: Document, offset: Int, timeoutMillis: Int): List<Location>? =
         definitionLocations(requestLiveDocumentSync(project, file, document, offset, timeoutMillis, ::sendDefinitionRequest))
@@ -61,26 +145,15 @@ internal class NativeNavigationRequests(private val project: Project, private va
         )
         return try {
             // The verification server has its own startup deadline. Bound the total wait as well.
-            AnalysisDeadline.open().use { AnalysisDeadline.await(request) }
+            AnalysisDeadline.open().use { AnalysisDeadline.awaitOwned(request) }
         } catch (failure: CompletionException) {
             log.debug("Snapshot definition unavailable", failure)
             null
-        } finally {
-            if (!request.isDone) {
-                request.cancel(true)
-            }
         }
     }
 
     private fun sendDefinitionRequest(server: LanguageServer, identifier: TextDocumentIdentifier, position: Position) =
         server.textDocumentService.definition(DefinitionParams(identifier, position))
-
-    private fun definitionLocations(response: Either<out List<Location>, out List<LocationLink>>?): List<Location>? =
-        when {
-            response == null -> null
-            response.isLeft -> response.left.mapNotNull { location(it.uri, it.range) }
-            else -> response.right.mapNotNull { location(it.targetUri, it.targetSelectionRange) }
-        }
 
     fun references(file: VirtualFile, document: Document, offset: Int): CompletableFuture<List<Location>?> {
         return request(file, document, offset, supported = { client ->
@@ -91,46 +164,8 @@ internal class NativeNavigationRequests(private val project: Project, private va
             val params = ReferenceParams(identifier, position, ReferenceContext(false))
             server.textDocumentService.references(params)
         }) { response ->
-            response?.mapNotNull { location(it.uri, it.range) }
+            response?.mapNotNull { protocolLocation(it.uri, it.range) }
         }
-    }
-
-    fun semanticToken(file: VirtualFile, document: Document, offset: Int): CompletableFuture<String?> {
-        val stamp = document.modificationStamp
-        return scope.future {
-            val client = runningSlangClient(project) ?: return@future null
-            val provider = client.initializeResult?.capabilities?.semanticTokensProvider ?: return@future null
-            if (provider.full?.let { it.isRight || it.left == true } != true ||
-                !client.descriptor.isSupportedFile(file)) return@future null
-            val position = readAction {
-                if (!file.isValid || stamp != document.modificationStamp || offset !in 0 until document.textLength) {
-                    return@readAction null
-                }
-                getLsp4jPosition(document, offset)
-            } ?: return@future null
-
-            val params = SemanticTokensParams(client.getDocumentIdentifier(file))
-            val data = client.sendRequest { it.textDocumentService.semanticTokensFull(params) }?.data ?: return@future null
-            if (document.modificationStamp != stamp) return@future null
-            tokenAt(position, data, provider.legend?.tokenTypes.orEmpty())
-        }
-    }
-
-    private suspend fun tokenAt(position: Position, data: List<Int>, types: List<String>): String? {
-        if (data.size % 5 != 0) return null
-        var line = 0
-        var column = 0
-        for (index in data.indices step 5) {
-            checkCanceled()
-            val lineDelta = data[index]
-            line += lineDelta
-            column = if (lineDelta == 0) column + data[index + 1] else data[index + 1]
-            if (line > position.line || (line == position.line && column > position.character)) return null
-            if (line == position.line && position.character - column < data[index + 2]) {
-                return types.getOrNull(data[index + 3])
-            }
-        }
-        return null
     }
 
     fun hover(
@@ -144,13 +179,59 @@ internal class NativeNavigationRequests(private val project: Project, private va
         }) { response -> response?.contents?.right }
     }
 
-    fun verificationSymbols(file: VirtualFile, document: Document, stamp: Long): CompletableFuture<List<DocumentSymbol>?> {
-        return scope.future {
-            project.service<NativeVerification>().request(file, document, stamp) { server, identifier ->
-                val symbols = server.textDocumentService.documentSymbol(DocumentSymbolParams(identifier)).await()
-                    ?: return@request null
+    class HoverCache<T : Any>(val convert: (String) -> T?) {
+        private data class Entry<T>(val revision: Any, val values: MutableMap<Int, T>)
 
-                symbols.map { it.right ?: return@request null }
+        private val entries = mutableMapOf<VirtualFile, Entry<T>>()
+
+        // Accessed only under the verification mutex, once the request snapshot is known.
+        fun values(file: VirtualFile, revision: Any): MutableMap<Int, T> {
+            val previous = entries[file]
+            if (previous?.revision == revision) {
+                return previous.values
+            }
+            val values = mutableMapOf<Int, T>()
+            entries[file] = Entry(revision, values)
+            return values
+        }
+    }
+
+    fun <T : Any> verificationHovers(
+        file: VirtualFile,
+        document: Document,
+        stamp: Long,
+        offsets: List<Int>,
+        cache: HoverCache<T>,
+    ): CompletableFuture<List<T?>?> = scope.future {
+        project.service<NativeVerification>().withSnapshot(file, document, stamp) { snapshot ->
+            val values = cache.values(file, snapshot.revision)
+            val missing = offsets.filterNot(values::containsKey).distinct()
+
+            if (missing.isNotEmpty()) {
+                val positions = readAction {
+                    if (!file.isValid || document.modificationStamp != stamp ||
+                        missing.any { it !in 0..document.textLength }) {
+                        return@readAction null
+                    }
+                    missing.associateWith { getLsp4jPosition(document, it) }
+                } ?: return@withSnapshot null
+
+                snapshot.send { server, identifier ->
+                    missing.forEachVerificationReply(HOVER_WINDOW, send = { offset ->
+                        server.textDocumentService.hover(HoverParams(identifier, positions.getValue(offset)))
+                    }) { offset, reply ->
+                        reply?.contents?.right?.value?.let(cache.convert)?.let { values[offset] = it }
+                    }
+                } ?: return@withSnapshot null
+            }
+            offsets.map(values::get)
+        }
+    }
+
+    fun verificationSymbols(file: VirtualFile, document: Document, stamp: Long): CompletableFuture<DocumentSymbolReply?> {
+        return scope.future {
+            project.service<NativeVerification>().withSnapshot(file, document, stamp) { snapshot ->
+                snapshot.documentSymbols()?.takeIf { it.allHierarchical }
             }
         }
     }
@@ -196,14 +277,8 @@ internal class NativeNavigationRequests(private val project: Project, private va
         }
     }
 
-    private fun location(uri: String?, range: Range?): Location? {
-        val start = range?.start ?: return null
-        val end = range.end ?: return null
-
-        return uri?.let { Location(it, Range(start, end)) }
-    }
-
     private companion object {
+        const val HOVER_WINDOW = 8
         val log = Logger.getInstance(NativeNavigationRequests::class.java)
     }
 }

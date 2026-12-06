@@ -1,9 +1,13 @@
 package slanglsp.language.generics
 
 import com.intellij.openapi.progress.ProgressManager
-import com.intellij.psi.TokenType
-import com.intellij.psi.tree.IElementType
+import java.util.BitSet
+import kotlinx.collections.immutable.PersistentMap
+import kotlinx.collections.immutable.mutate
+import kotlinx.collections.immutable.persistentHashMapOf
+import slanglsp.language.CodeToken
 import slanglsp.language.SlangLexer
+import slanglsp.language.isSlangIdentifierToken
 
 internal fun genericSymbolKey(owner: String?, name: String?): String = "${owner.orEmpty()}:$name"
 
@@ -12,237 +16,480 @@ internal fun genericSymbolKey(owner: String?, name: String?): String = "${owner.
  * not the lexer's capitalization-based highlighting.
  */
 internal class GenericContext {
-    @JvmRecord
-    internal data class Token(val text: String, val type: IElementType?, val start: Int, val end: Int) {
-        fun identifier(): Boolean {
-            return type === SlangLexer.TYPE || type === SlangLexer.VARIABLE || type === SlangLexer.FUNCTION
-        }
-    }
-
-    private val tokens: MutableList<Token>
-    private val parents: MutableList<Int>
-    private val typeScopes: MutableMap<String?, Int?>
+    private val tokens: GenericTokens
+    private val directives: DirectiveLines
+    private val coordinates: TokenCoordinates?
+    private val angleOpenings: IntArray
+    private val angleClosings: IntArray
+    private val rawClosers: BitSet
+    private val parents: IntArray
+    private val typeScopes: Map<String, Int>
+    private val typeOwners: Lazy<Map<Int, String>>
+    private val genericTypes: Set<String>
+    private val parameterNames: BitSet
+    private val genericModifiers: BitSet
+    private val declarationNames: BitSet
+    private val declarations: PersistentMap<Int, PersistentMap<String, Declarations>>
     private val imports: Set<String>
+    private val statementBoundaries: IntArray
+    private val statementsWithAngles: BitSet
     private val externalGeneric: (name: String, owner: String?) -> Boolean
-    private val source: CharSequence
+    // A caller may reuse prefix results before an edit that leaves the token syntax unchanged.
+    val prefixAngleRevision: Any
+    private val bracketPairs by lazy { HashMap<Int, BracketPairs>() }
+    private val emptyPairings by lazy { BitSet() }
 
-    constructor(text: CharSequence, externalGeneric: (name: String, owner: String?) -> Boolean = { _, _ -> false }) {
+    constructor(text: CharSequence, externalGeneric: (name: String, owner: String?) -> Boolean = { _, _ -> false }) :
+        this(text, GenericTokens.lex(text), externalGeneric)
+
+    constructor(
+        text: CharSequence,
+        tokens: List<CodeToken>,
+        externalGeneric: (name: String, owner: String?) -> Boolean = { _, _ -> false },
+    ) : this(text, GenericTokens(tokens), externalGeneric)
+
+    constructor(
+        text: CharSequence,
+        tokens: GenericTokens,
+        externalGeneric: (name: String, owner: String?) -> Boolean = { _, _ -> false },
+    ) {
         this.externalGeneric = externalGeneric
-        tokens = ArrayList()
-        parents = ArrayList()
-        typeScopes = HashMap()
-        source = text
-        val lexer = SlangLexer()
-        lexer.start(text)
-        while (lexer.tokenType != null) {
-            ProgressManager.checkCanceled()
-            val type = lexer.tokenType
-            if (type !== TokenType.WHITE_SPACE && type !== SlangLexer.COMMENT && type !== SlangLexer.BLOCK_COMMENT) {
-                tokens.add(
-                    Token(
-                        text.subSequence(lexer.tokenStart, lexer.tokenEnd).toString(),
-                        type,
-                        lexer.tokenStart,
-                        lexer.tokenEnd))
-            }
-            lexer.advance()
-        }
-        val scopes = mutableListOf<Int>()
+        this.tokens = tokens
+        prefixAngleRevision = Any()
+        directives = DirectiveLines(text)
+        coordinates = null
+        val typeScopes = HashMap<String, Int>()
+        val tokenCount = tokens.size
+        parents = IntArray(tokenCount)
+        parameterNames = BitSet()
+        genericModifiers = BitSet()
+        declarationNames = BitSet()
+        val scopes = ArrayDeque<Int>()
+        val parentheses = ArrayDeque<Int>()
+        val angles = ArrayDeque<Int>()
+        val parameterEnds = IntArray(tokenCount) { tokenCount - 1 }
+        angleOpenings = IntArray(tokenCount) { -1 }
+        angleClosings = IntArray(tokenCount) { -1 }
+        rawClosers = BitSet()
+        statementsWithAngles = BitSet()
         val imported = mutableSetOf<String>()
+        val genericTypes = mutableSetOf<String>()
+        val boundaries = mutableListOf(-1)
         for (i in tokens.indices) {
-            if (word(i) == "import" && i + 1 < tokens.size) {
-                imported.add(word(i + 1))
+            ProgressManager.checkCanceled()
+            val token = word(i)
+            parents[i] = scopes.lastOrNull() ?: -1
+            when (token) {
+                "{" -> {
+                    scopes.addLast(i)
+                    boundaries.add(i)
+                }
+                "}" -> {
+                    scopes.removeLastOrNull()
+                    boundaries.add(i)
+                }
+                ";" -> boundaries.add(i)
+                "(" -> parentheses.addLast(i)
+                ")" -> parentheses.removeLastOrNull()?.let { parameterEnds[it] = i }
+                "<" -> {
+                    angles.addLast(i)
+                    statementsWithAngles.set(boundaries.size)
+                }
+                ">" -> {
+                    rawClosers.set(i)
+                    angles.removeLastOrNull()?.let { opening ->
+                        angleOpenings[i] = opening
+                        angleClosings[opening] = i
+                    }
+                }
+                "import" -> if (i + 1 < tokenCount) imported.add(tokens.text(i + 1))
+                "struct", "class", "interface", "typealias" ->
+                    if (word(i + 2) == "<") genericTypes.add(tokens.text(i + 1))
             }
-            parents.add(scopes.lastOrNull() ?: -1)
-            when (word(i)) {
-                "{" -> scopes.add(i)
-                "}" -> if (scopes.isNotEmpty()) scopes.removeLast()
-                "struct",
-                "class",
-                "interface",
-                "namespace" -> {
-                    for (j in i + 2..<tokens.size) {
-                        when (word(j)) {
-                            ";",
-                            "}" -> break
-                            "{" -> {
-                                typeScopes[word(i + 1)] = j
-                                break
-                            }
+        }
+        this.genericTypes = genericTypes
+        imports = imported.toSet()
+        boundaries.add(tokenCount)
+        statementBoundaries = boundaries.toIntArray()
+
+        val nextBoundary = IntArray(tokenCount + 1)
+        for (i in 1..<statementBoundaries.size) {
+            ProgressManager.checkCanceled()
+            val afterPrevious = statementBoundaries[i - 1] + 1
+            val boundary = statementBoundaries[i]
+            nextBoundary.fill(boundary, afterPrevious, boundary + 1)
+        }
+
+        val parameterScopes = ArrayDeque<ParameterScope>()
+        val bindings = buildMap<Int, MutableMap<String, MutableList<Binding>>> {
+            for (boundaryIndex in 1..<statementBoundaries.size) {
+                val previousBoundary = statementBoundaries[boundaryIndex - 1]
+                val end = statementBoundaries[boundaryIndex].coerceAtMost(tokenCount - 1)
+                for (i in (previousBoundary + 1)..end) {
+                    ProgressManager.checkCanceled()
+                    val token = word(i)
+                    while (parameterScopes.lastOrNull()?.let { i >= it.end } == true) {
+                        parameterScopes.removeLast()
+                    }
+                    // Later (nested) parameter lists win. Recovered lists must keep lexical brace ancestry intact.
+                    if (token != "{") {
+                        parameterScopes.lastOrNull()?.let { parents[i] = it.scope }
+                    }
+
+                    if (token in TYPE_SCOPE_DECLARATIONS && i + 2 < tokenCount) {
+                        val body = nextBoundary[i + 2]
+                        if (word(body) == "{") {
+                            typeScopes[tokens.text(i + 1)] = body
+                        }
+                    }
+
+                    // The modifier applies after its own token through the statement delimiter.
+                    if (token == "__generic" && !genericModifiers[i]) {
+                        genericModifiers.set(i + 1, end + 1)
+                    }
+                    declarationKind(tokens, i, previousBoundary)?.let { kind ->
+                        declarationNames.set(i)
+                        getOrPut(enclosingScope(i), ::hashMapOf).getOrPut(token, ::mutableListOf).add(Binding(i, kind))
+                    }
+                    if (token == "(") {
+                        val name = if (word(i - 1) == ">") angleOpenings[i - 1] - 1 else i - 1
+                        if (name >= 0) parameterNames.set(name)
+                        if (name >= 0 && declarationNames[name]) {
+                            // With no closing parenthesis, recovery ends before the final token.
+                            val parameterEnd = parameterEnds[i]
+                            val body = nextBoundary[parameterEnd + 1]
+                            val scope = if (word(body) == "{") body else i
+                            parameterScopes.addLast(ParameterScope(parameterEnd, scope))
                         }
                     }
                 }
             }
         }
-        imports = imported.toSet()
-        // Parameter names belong to their function body, not the surrounding namespace.
-        for (i in 1..<tokens.size) {
-            if (word(i) != "(") {
-                continue
+        declarations = persistentHashMapOf<Int, PersistentMap<String, Declarations>>().mutate { scopes ->
+            for ((scope, names) in bindings) {
+                scopes[scope] = persistentHashMapOf<String, Declarations>().mutate { declarations ->
+                    for ((name, sites) in names) {
+                        ProgressManager.checkCanceled()
+                        declarations[name] = Declarations(sites)
+                    }
+                }
             }
-            if (!isDeclarationName(nameBeforeParameters(i))) {
-                continue
-            }
-            val close = afterParameterList(i)
-            val body = (close..<tokens.size).firstOrNull { word(it) in PARAMETER_LIST_END } ?: tokens.size
-            val scope = if (word(body) == "{") body else i
-            for (parameter in i + 1..<close - 1) {
-                parents[parameter] = scope
+        }
+        this.typeScopes = typeScopes
+        typeOwners = lazy {
+            buildMap {
+                // Use the final name-to-scope map, including its overwrite behavior for repeated names.
+                for ((name, scope) in typeScopes) {
+                    ProgressManager.checkCanceled()
+                    putIfAbsent(scope, name)
+                }
             }
         }
     }
 
-    private fun nameBeforeParameters(open: Int): Int {
-        val previous = open - 1
-        if (word(previous) != ">") {
-            return previous
-        }
-        var depth = 1
-        for (index in previous - 1 downTo 0) {
-            depth =
-                when (word(index)) {
-                    ">" -> depth + 1
-                    "<" -> depth - 1
-                    else -> depth
-                }
-            if (depth == 0) {
-                return index - 1
-            }
-        }
-        return -1
-    }
+    private data class ParameterScope(val end: Int, val scope: Int)
 
-    private fun afterParameterList(open: Int): Int {
-        var depth = 1
-        for (index in open + 1..<tokens.size) {
-            depth =
-                when (word(index)) {
-                    "(" -> depth + 1
-                    ")" -> depth - 1
-                    else -> depth
+    private enum class DeclarationKind { GENERIC, ORDINARY, VALUE }
+
+    private data class Binding(val index: Int, val kind: DeclarationKind)
+
+    private class Declarations(private val sites: List<Binding>) {
+        private val lastGeneric: Int
+        private val previousGeneric: Int
+        private val lastOrdinary: Int
+        private val previousOrdinary: Int
+        private val values: List<Binding>?
+
+        init {
+            // Keep the latest two declarations of each kind and collect value bindings in one pass.
+            @Suppress("CanBeVal")
+            var generic = -1
+            @Suppress("CanBeVal")
+            var previousGeneric = -1
+            @Suppress("CanBeVal")
+            var ordinary = -1
+            @Suppress("CanBeVal")
+            var previousOrdinary = -1
+            @Suppress("CanBeVal")
+            var bindings: MutableList<Binding>? = null
+            for (site in sites) {
+                when (site.kind) {
+                    DeclarationKind.GENERIC -> {
+                        previousGeneric = generic
+                        generic = site.index
+                    }
+                    DeclarationKind.ORDINARY -> {
+                        previousOrdinary = ordinary
+                        ordinary = site.index
+                    }
+                    DeclarationKind.VALUE -> {
+                        val values = bindings ?: mutableListOf()
+                        values.add(site)
+                        bindings = values
+                    }
                 }
-            if (depth == 0) {
-                return index + 1
             }
+            lastGeneric = generic
+            this.previousGeneric = previousGeneric
+            lastOrdinary = ordinary
+            this.previousOrdinary = previousOrdinary
+            values = bindings
         }
-        return tokens.size
+
+        val hasGeneric: Boolean get() = lastGeneric >= 0
+
+        fun before(index: Int): Int? = sites.before(index)
+
+        fun replace(index: Int, kind: DeclarationKind?): Declarations? {
+            val at = sites.binarySearchBy(index, selector = Binding::index)
+            val updated = sites.toMutableList()
+            if (at >= 0) updated.removeAt(at)
+            if (kind != null) updated.add(if (at >= 0) at else -at - 1, Binding(index, kind))
+            return updated.takeIf(List<Binding>::isNotEmpty)?.let(::Declarations)
+        }
+
+        fun isGeneric(reference: Int): Boolean? {
+            // A preceding value shadows earlier declarations. A later generic overload can still win.
+            // Exclude the reference itself, including when it looks like a declaration.
+            val shadow = values?.before(reference) ?: -1
+            val generic = if (lastGeneric == reference) previousGeneric else lastGeneric
+            if (generic > shadow) {
+                return true
+            }
+            val ordinary = if (lastOrdinary == reference) previousOrdinary else lastOrdinary
+            return if (shadow >= 0 || ordinary >= 0) false else null
+        }
+
+        private fun List<Binding>.before(index: Int): Int? {
+            val match = binarySearchBy(index, selector = Binding::index)
+            val insertion = if (match >= 0) match else -match - 1
+            return getOrNull(insertion - 1)?.index
+        }
     }
 
     fun withExternalLookup(lookup: (name: String, owner: String?) -> Boolean): GenericContext {
         return GenericContext(this, lookup)
     }
 
-    private constructor(parsed: GenericContext, lookup: (name: String, owner: String?) -> Boolean) {
-        tokens = parsed.tokens
+    /** Reindex only the declarations that can see the replacement. Scope-changing edits use the full parser. */
+    fun withChangedTokens(
+        text: CharSequence,
+        replacement: GenericTokens,
+        from: Int,
+        until: Int,
+        newUntil: Int,
+    ): GenericContext? {
+        if (from == until && until == newUntil) {
+            return GenericContext(this, externalGeneric, replacement, DirectiveLines(text), angleRevision = prefixAngleRevision)
+        }
+
+        if (until != newUntil) {
+            // A large deletion should not keep full-sized syntax arrays through later incremental edits.
+            if (replacement.size < parents.size / 2) return null
+            val moved = TokenCoordinates(coordinates, from, until, newUntil)
+            if (moved.depth > MAX_COORDINATE_EDITS) return null
+
+            if (isIndependentOpeningEdit(replacement, from, until, newUntil)) {
+                return withLocalBindings(text, replacement, setOf(from - 1), moved)
+            }
+            if (isExpressionEdit(replacement, from, until, newUntil)) {
+                return GenericContext(this, externalGeneric, replacement, DirectiveLines(text), coordinates = moved)
+            }
+            return null
+        }
+
+        val affected = sortedSetOf<Int>()
+        for (index in from..<until) {
+            ProgressManager.checkCanceled()
+            val textChanged = !tokens.sameText(index, replacement, index)
+            if (!textChanged && tokens.type(index) === replacement.type(index)) continue
+            if (textChanged &&
+                (word(index) in SYNTAX_ANCHORS || replacement.word(index) in SYNTAX_ANCHORS ||
+                    word(index - 1) in ANCHORED_NAMES)) {
+                return null
+            }
+            affected.add(index - 1)
+            affected.add(index)
+            affected.add(index + 1)
+            // In `Type<...> name`, the declaration after the closing angle looks back at `Type`.
+            if (word(index + 1) == "<") {
+                val closing = angleClosings.getOrElse(syntaxIndex(index + 1)) { -1 }
+                if (closing >= 0) affected.add(sourceIndex(closing) + 1)
+            }
+        }
+        return withLocalBindings(text, replacement, affected, coordinates)
+    }
+
+    private fun withLocalBindings(
+        text: CharSequence,
+        replacement: GenericTokens,
+        affected: Set<Int>,
+        moved: TokenCoordinates?,
+    ): GenericContext? {
+        var updated = declarations
+        var names = declarationNames
+        for (index in affected) {
+            ProgressManager.checkCanceled()
+            if (index !in tokens.indices) continue
+            val position = syntaxIndex(index)
+            if (position < 0) {
+                if (replacement.type(index)?.isSlangIdentifierToken() == true) return null
+                continue
+            }
+            val boundary = sourceIndex(boundaryBefore(position))
+            val before = declarationKind(tokens, index, boundary)
+            val after = declarationKind(replacement, index, boundary)
+            val wasDeclaration = before != null
+            val isDeclaration = after != null
+            if (wasDeclaration != isDeclaration) {
+                if (parameterNames[position]) return null
+                if (names === declarationNames) names = declarationNames.clone() as BitSet
+                names.set(position, isDeclaration)
+            }
+            val oldName = word(index)
+            val newName = replacement.word(index)
+            if (before == after && (before == null || oldName == newName)) continue
+
+            val scope = enclosingScope(index)
+            var bindings = updated[scope] ?: persistentHashMapOf()
+            if (before != null) {
+                val remaining = bindings.getValue(oldName).replace(position, null)
+                bindings = if (remaining == null) bindings.removing(oldName) else bindings.putting(oldName, remaining)
+            }
+            if (after != null) {
+                val sites = bindings[newName]?.replace(position, after) ?: Declarations(listOf(Binding(position, after)))
+                bindings = bindings.putting(newName, sites)
+            }
+            updated = if (bindings.isEmpty()) updated.removing(scope) else updated.putting(scope, bindings)
+        }
+        return GenericContext(this, externalGeneric, replacement, DirectiveLines(text), names, updated, moved)
+    }
+
+    private fun isIndependentOpeningEdit(
+        replacement: GenericTokens,
+        from: Int,
+        until: Int,
+        newUntil: Int,
+    ): Boolean {
+        val position = syntaxIndex(from - 1)
+        if (position < 0 || tokens.type(from - 1)?.isSlangIdentifierToken() != true || word(from - 2) in ANCHORED_NAMES ||
+            word(until) !in PARAMETER_LIST_END) return false
+
+        val tape = when (from) {
+            until if newUntil == from + 1 -> replacement
+            newUntil if until == from + 1 -> tokens
+            else -> return false
+        }
+        return tape.word(from) == "<" && tape.type(from) === SlangLexer.OPERATOR &&
+            rawClosers.nextSetBit(position + 1) < 0
+    }
+
+    private fun isExpressionEdit(
+        replacement: GenericTokens,
+        from: Int,
+        until: Int,
+        newUntil: Int,
+    ): Boolean {
+        // An expression fragment surrounded by non-name tokens cannot move a name into or out of a declaration.
+        // Keep the anchors and translate only the token coordinates that moved.
+        return isExpressionToken(tokens, from - 1) &&
+            (word(until) in EXPRESSION_ENDS || isExpressionToken(tokens, until)) &&
+            (from..<until).all { isExpressionToken(tokens, it) } &&
+            (from..<newUntil).all { isExpressionToken(replacement, it) }
+    }
+
+    private fun isExpressionToken(tape: GenericTokens, index: Int): Boolean {
+        ProgressManager.checkCanceled()
+        val type = tape.type(index) ?: return false
+        return type === SlangLexer.NUMBER || type === SlangLexer.STRING || tape.word(index) in EXPRESSION_SEPARATORS
+    }
+
+    private fun boundaryBefore(index: Int): Int {
+        val found = statementBoundaries.binarySearch(index)
+        val insertion = if (found >= 0) found else -found - 1
+        return statementBoundaries[insertion - 1]
+    }
+
+    private constructor(
+        parsed: GenericContext,
+        lookup: (name: String, owner: String?) -> Boolean,
+        tokens: GenericTokens = parsed.tokens,
+        directives: DirectiveLines = parsed.directives,
+        names: BitSet = parsed.declarationNames,
+        declarations: PersistentMap<Int, PersistentMap<String, Declarations>> = parsed.declarations,
+        coordinates: TokenCoordinates? = parsed.coordinates,
+        angleRevision: Any = Any(),
+    ) {
+        this.tokens = tokens
+        this.directives = directives
+        this.coordinates = coordinates
+        prefixAngleRevision = angleRevision
+        angleOpenings = parsed.angleOpenings
+        angleClosings = parsed.angleClosings
+        rawClosers = parsed.rawClosers
         parents = parsed.parents
         typeScopes = parsed.typeScopes
+        typeOwners = parsed.typeOwners
+        genericTypes = parsed.genericTypes
+        parameterNames = parsed.parameterNames
+        genericModifiers = parsed.genericModifiers
+        declarationNames = names
+        this.declarations = declarations
         imports = parsed.imports
-        source = parsed.source
+        statementBoundaries = parsed.statementBoundaries
+        statementsWithAngles = parsed.statementsWithAngles
         externalGeneric = lookup
     }
 
-    fun tokenAt(offset: Int): Int {
-        var low = 0
-        var high = tokens.size - 1
-        while (low <= high) {
-            val middle = (low + high) ushr 1
-            val token = tokens[middle]
-            when {
-                offset < token.start -> high = middle - 1
-                offset >= token.end -> low = middle + 1
-                else -> return middle
-            }
-        }
-        return -1
-    }
+    fun tokenAt(offset: Int): Int = tokens.tokenAt(offset)
 
     fun isOpening(index: Int): Boolean {
-        if (index < 1 || word(index) != "<" || tokens[index].type !== SlangLexer.OPERATOR) {
+        if (index < 1 || word(index) != "<" || tokens.type(index) !== SlangLexer.OPERATOR ||
+            directives.contains(tokens.start(index))) {
             return false
         }
-        var lineStart = tokens[index].start
-        while (lineStart > 0 && source[lineStart - 1] != '\n') {
-            lineStart--
-        }
-        var first = lineStart
-        while (first < source.length && (source[first] == ' ' || source[first] == '\t')) {
-            first++
-        }
-        if (first < source.length && source[first] == '#') {
-            return false
-        }
-        val name = tokens[index - 1]
-        if (GENERIC_INTRODUCERS.contains(name.text) || name.text == "reinterpret") {
+        val name = word(index - 1)
+        if (GENERIC_INTRODUCERS.contains(name) || name == "reinterpret") {
             return true
         }
-        if (!name.identifier()) {
+        if (tokens.type(index - 1)?.isSlangIdentifierToken() != true) {
             return false
         }
-        if (isDeclarationName(index - 1) &&
-            !mutableSetOf<String?>("let", "var", "each", "typename").contains(word(index - 2))) {
+        val namePosition = syntaxIndex(index - 1)
+        if (namePosition >= 0 && declarationNames[namePosition] && word(index - 2) !in VALUE_DECLARATIONS) {
             return true
         }
 
-        // A value declaration shadows a generic name (including a built-in type).
-        // Ignore declarations in completed sibling blocks.
-        var declared: Boolean? = null
-        var declarationDepth = -1
-        val scopes = enclosingScopes(index)
         val qualified = word(index - 2) == "." || word(index - 2) == ":"
-        val owner = if (qualified) memberOwner(index - 1) else null
-        if (qualified && owner.isNullOrEmpty()) {
-            return false
+        val owner = if (qualified) {
+            memberOwner(index - 1)?.takeIf(String::isNotEmpty) ?: return false
+        } else {
+            null
         }
-        val memberScope = typeScopes[owner]
-        for (i in tokens.indices) {
-            ProgressManager.checkCanceled()
-            if ((word(i) != name.text) || i == index - 1 || !isDeclarationName(i)) {
-                continue
-            }
-            val scope = enclosingScope(i)
-            if (if (qualified) {
-                memberScope == null || scope != memberScope
-            } else {
-                scope != -1 && !scopes.contains(scope)
-            }) {
-                continue
-            }
-            val depth = if (scope == -1) 0 else scopes.indexOf(scope) + 1
-            val generic = word(i + 1) == "<" || hasGenericModifier(i)
-            val typeOrFunction = NAMED_DECLARATIONS.contains(word(i - 1)) || word(i + 1) == "(" || generic
-            if (!typeOrFunction && i > index) {
-                continue
-            }
-            if (depth >= declarationDepth) {
-                if (depth == declarationDepth && declared == true && typeOrFunction) {
-                    continue
-                }
-                declared = generic
-                declarationDepth = depth
-            }
+        // The closest declaration shadows outer ones and built-ins. Sibling blocks are not searched.
+        val declared = if (owner != null) {
+            typeScopes[owner]?.let { declarations[it]?.get(name)?.isGeneric(namePosition) }
+        } else {
+            val scopeIndex = if (syntaxIndex(index) >= 0) index else index - 1
+            enclosingScopes(scopeIndex).firstNotNullOfOrNull { declarations[it]?.get(name)?.isGeneric(namePosition) }
         }
-        return declared ?: ((!qualified && name.text in BUILTIN_GENERICS) || externalGeneric(name.text, owner))
+        return declared ?: ((!qualified && name in BUILTIN_GENERICS) || externalGeneric(name, owner))
     }
 
     private fun memberOwner(nameIndex: Int): String? {
-        var receiver = nameIndex - 2
-        if (word(nameIndex - 1) == ":" && word(nameIndex - 2) == ":") {
-            receiver--
-        } else if (word(nameIndex - 1) != ".") {
-            return null
+        val receiver = when (word(nameIndex - 1)) {
+            ":" if word(nameIndex - 2) == ":" -> nameIndex - 3
+            "." -> nameIndex - 2
+            else -> return null
         }
         if (receiver < 0) {
             return null
         }
-        val name = word(receiver)
+        val name = tokens.text(receiver)
         if (name == "this") {
-            val scopes = enclosingScopes(nameIndex)
-            for (i in scopes.indices.reversed()) {
-                for ((owner, scope) in typeScopes) {
-                    if (scope == scopes[i]) {
-                        return owner
-                    }
-                }
+            val owners = typeOwners.value
+            for (scope in enclosingScopes(nameIndex)) {
+                owners[scope]?.let { return it }
             }
             return ""
         }
@@ -250,40 +497,28 @@ internal class GenericContext {
             return name
         }
         // Resolve a directly declared receiver, including generic receiver types.
-        val scopes = enclosingScopes(nameIndex)
-        for (i in receiver - 1 downTo 0) {
-            if (word(i) == name &&
-                isDeclarationName(i) &&
-                (enclosingScope(i) == -1 || scopes.contains(enclosingScope(i)))) {
-                var type = i - 1
-                if (word(type) == ">") {
-                    var depth = 1
-                    while (--type >= 0 && depth > 0) {
-                        if (word(type) == ">") {
-                            depth++
-                        } else if (word(type) == "<") {
-                            depth--
-                        }
-                    }
-                }
-                if (word(type) == "let" || word(type) == "var") {
-                    return if (word(i + 1) == ":") word(i + 2) else ""
-                }
-                return word(type)
-            }
+        val declaration = enclosingScopes(nameIndex).mapNotNull { scope ->
+            declarations[scope]?.get(name)?.before(syntaxIndex(receiver))
+        }.maxOrNull() ?: return name
+        val position = sourceIndex(declaration)
+        val beforeName = position - 1
+        val type = if (word(beforeName) == ">") angleOpening(beforeName) - 1 else beforeName
+        if (word(type) == "let" || word(type) == "var") {
+            return if (word(position + 1) == ":") tokens.text(position + 2) else ""
         }
-        return name
+        return tokens.text(type)
     }
 
-    fun genericDeclarations(): MutableSet<String?> {
-        val owners = HashMap<Int?, String?>()
+    fun genericDeclarations(): Set<String> {
+        val owners = HashMap<Int, String>()
         typeScopes.forEach { (name, scope) -> owners[scope] = name }
-        val result = HashSet<String?>()
-        for (i in 1..<tokens.size) {
-            if (isDeclarationName(i) && (word(i + 1) == "<" || hasGenericModifier(i))) {
-                val scope = enclosingScope(i)
-                if (scope == -1 || owners.containsKey(scope)) {
-                    result.add(genericSymbolKey(owners[scope], word(i)))
+        val result = HashSet<String>()
+        for ((scope, names) in declarations) {
+            if (scope == -1 || scope in owners) {
+                for ((name, candidates) in names) {
+                    if (candidates.hasGeneric) {
+                        result.add(genericSymbolKey(owners[scope], name))
+                    }
                 }
             }
         }
@@ -298,99 +533,232 @@ internal class GenericContext {
         var i = 0
         while (i + 1 < tokens.size) {
             if (word(i) == "module") {
-                return word(i + 1)
+                return tokens.text(i + 1)
             }
             i++
         }
         return null
     }
 
-    private fun isDeclarationName(index: Int): Boolean {
-        if (index < 1 || !tokens[index].identifier()) {
-            return false
+    private fun declarationKind(tape: GenericTokens, index: Int, boundary: Int): DeclarationKind? {
+        if (index < 1 || tape.type(index)?.isSlangIdentifierToken() != true ||
+            !recognizesDeclarationName(tape, index, boundary)) return null
+        val next = word(index + 1, tape)
+        return when {
+            next == "<" || genericModifiers[syntaxIndex(index)] -> DeclarationKind.GENERIC
+            word(index - 1, tape) in NAMED_DECLARATIONS || next == "(" -> DeclarationKind.ORDINARY
+            else -> DeclarationKind.VALUE
         }
-        val previous = word(index - 1)
+    }
+
+    private fun recognizesDeclarationName(tape: GenericTokens, index: Int, boundary: Int): Boolean {
+        val previous = word(index - 1, tape)
         if (NAMED_DECLARATIONS.contains(previous) || previous == "let" || previous == "var") {
             return true
         }
-        val type = tokens[index - 1]
-        if (type.type === SlangLexer.BUILTIN_TYPE || previous == "void") {
+        val type = tape.type(index - 1)
+        if (type === SlangLexer.BUILTIN_TYPE || previous == "void") {
             return true
         }
-        if (type.identifier()) {
+        if (type?.isSlangIdentifierToken() == true) {
             // Exclude language keywords not classified by older lexer keyword tables.
-            return !mutableSetOf<String?>(
-                    "return",
-                    "throw",
-                    "case",
-                    "import",
-                    "module",
-                    "where",
-                    "new",
-                    "else",
-                    "yield",
-                    "discard",
-                    "break",
-                    "continue")
-                .contains(previous)
+            return previous !in NON_TYPE_PREFIXES
         }
-        if (previous == ">") {
-            var depth = 1
-            for (i in index - 2 downTo 0) {
-                if (word(i) == ">") {
-                    depth++
-                } else if (word(i) == "<" && --depth == 0) {
-                    return i > 0 && knownGenericType(word(i - 1))
-                }
-                if (word(i) == ";" || word(i) == "{" || word(i) == "}") {
-                    break
-                }
-            }
+        val angle = angleOpening(index - 1)
+        if (angle <= 0 || angle <= boundary) {
+            return false
         }
-        return false
+        val name = word(angle - 1, tape)
+        if (name in BUILTIN_GENERICS || name in genericTypes) return true
+        return name.isEmpty() && genericTypes.isNotEmpty() && tape.text(angle - 1) in genericTypes
     }
 
-    private fun knownGenericType(name: String?): Boolean {
-        if (BUILTIN_GENERICS.contains(name)) {
-            return true
+    private fun enclosingScopes(index: Int): Sequence<Int> =
+        generateSequence(enclosingScope(index)) { scope ->
+            if (scope == -1) null else parents[scope]
         }
-        for (i in 1..<tokens.size) {
-            if (word(i) == name &&
-                word(i + 1) == "<" &&
-                mutableSetOf<String?>("struct", "class", "interface", "typealias").contains(word(i - 1))) {
+
+    private fun enclosingScope(index: Int): Int = parents.getOrElse(syntaxIndex(index)) { -1 }
+
+    private fun angleOpening(index: Int): Int = sourceIndex(angleOpenings.getOrElse(syntaxIndex(index)) { -1 })
+
+    private fun syntaxIndex(index: Int): Int = coordinates?.toSyntax(index) ?: index
+
+    private fun sourceIndex(index: Int): Int = coordinates?.toSource(index) ?: index
+
+    private inner class BracketPairs(val start: Int, val matches: IntArray, private val continuation: Continuation?) {
+        private val unmatched = matches.indexOf(UNMATCHED_OPENING).let { if (it >= 0) start + it else Int.MAX_VALUE }
+        private val recovered by lazy(LazyThreadSafetyMode.PUBLICATION) { continuation?.let(::resumePairing) }
+
+        operator fun get(index: Int): Int = matches[index - start]
+
+        fun recoveredClose(index: Int): Int = recovered?.matches?.get(index) ?: UNMATCHED_OPENING
+
+        fun hasUnmatchedBefore(index: Int): Boolean {
+            if (unmatched < index) {
                 return true
             }
+            val first = continuation?.openings?.firstOrNull() ?: return false
+            return first.index < index && checkNotNull(recovered).firstUnmatched < index
         }
-        return false
     }
 
-    private fun hasGenericModifier(index: Int): Boolean {
-        for (i in index - 1 downTo 0) {
-            if (word(i) == "__generic") {
-                return true
+    private data class OpenAngle(val index: Int, val parentheses: Int, val brackets: Int) {
+        fun atDepth(parentheses: Int, brackets: Int): Boolean =
+            this.parentheses == parentheses && this.brackets == brackets
+    }
+
+    private class AnglePairing(
+        var parentheses: Int = 0,
+        var brackets: Int = 0,
+        val openings: ArrayDeque<OpenAngle> = ArrayDeque(),
+    )
+
+    private class Continuation(
+        val boundary: Int,
+        val parentheses: Int,
+        val brackets: Int,
+        val openings: List<OpenAngle>,
+    )
+
+    private class Recovery(val matches: Map<Int, Int>, val firstUnmatched: Int)
+
+    private fun pairsAt(index: Int): BracketPairs? {
+        val position = syntaxIndex(index).takeIf { it >= 0 } ?: syntaxIndex(index - 1)
+        val nextBoundary = -statementBoundaries.binarySearch(position) - 1
+        // Incremental contexts may have inserted an opening after building these syntax anchors.
+        if (coordinates == null && !statementsWithAngles[nextBoundary]) return null
+
+        val cache = bracketPairs
+        synchronized(cache) {
+            cache[nextBoundary]?.let { return it }
+            if (emptyPairings[nextBoundary]) return null
+        }
+        val start = sourceIndex(statementBoundaries[nextBoundary - 1]) + 1
+        // Opening recognition can query the project index, so do it outside the cache lock.
+        val pairs = pairBrackets(start, sourceIndex(statementBoundaries[nextBoundary]))
+        return synchronized(cache) {
+            if (emptyPairings[nextBoundary]) return@synchronized null
+            cache[nextBoundary] ?: pairs.also {
+                if (it == null) emptyPairings.set(nextBoundary) else cache[nextBoundary] = it
             }
-            if (word(i) == ";" || word(i) == "{" || word(i) == "}") {
+        }
+    }
+
+    private fun pairBrackets(start: Int, end: Int): BracketPairs? {
+        var matches: IntArray? = null
+        val pairing = AnglePairing()
+        for (index in start until end) {
+            pairToken(index, pairing, opened = { opening ->
+                val offsets = matches ?: IntArray(end - start) { NOT_PAIRED }
+                matches = offsets
+                offsets[opening - start] = UNMATCHED_OPENING
+            }) { opening, closing ->
+                if (closing >= 0) {
+                    val offsets = checkNotNull(matches)
+                    offsets[opening - start] = closing
+                    offsets[closing - start] = opening
+                }
+            }
+        }
+        val offsets = matches ?: return null
+        val continuation = if (end < tokens.size && pairing.openings.isNotEmpty()) {
+            // A statement boundary inside a parenthesized argument does not end its outer generic.
+            val openings = pairing.openings.filterNot { it.atDepth(pairing.parentheses, pairing.brackets) }
+            if (openings.isEmpty()) {
+                null
+            } else {
+                for (opening in openings) {
+                    offsets[opening.index - start] = CONTINUES_PAST_BOUNDARY
+                }
+                Continuation(end, pairing.parentheses, pairing.brackets, openings)
+            }
+        } else {
+            null
+        }
+        return BracketPairs(start, offsets, continuation)
+    }
+
+    private fun resumePairing(continuation: Continuation): Recovery {
+        val pairing = AnglePairing(continuation.parentheses, continuation.brackets, ArrayDeque(continuation.openings))
+        val matches = mutableMapOf<Int, Int>()
+        var remaining = continuation.openings.size
+        var firstUnmatched = Int.MAX_VALUE
+        for (index in continuation.boundary + 1..<tokens.size) {
+            pairToken(index, pairing, recovering = true, opened = {}) { opening, closing ->
+                if (opening < continuation.boundary) {
+                    remaining--
+                    if (closing >= 0) {
+                        matches[opening] = closing
+                    } else {
+                        firstUnmatched = minOf(firstUnmatched, opening)
+                    }
+                }
+            }
+            if (remaining == 0) {
                 break
             }
         }
-        return false
-    }
-
-    private fun enclosingScopes(index: Int): MutableList<Int?> {
-        val scopes = ArrayList<Int?>()
-        var scope = enclosingScope(index)
-        while (scope >= 0) {
-            scopes.addFirst(scope)
-            scope = enclosingScope(scope)
+        if (remaining > 0) {
+            firstUnmatched = minOf(firstUnmatched, pairing.openings.first().index)
         }
-        return scopes
+        return Recovery(matches, firstUnmatched)
     }
 
-    private fun enclosingScope(index: Int): Int {
-        return parents.getOrElse(index) { -1 }
+    private inline fun pairToken(
+        index: Int,
+        pairing: AnglePairing,
+        recovering: Boolean = false,
+        opened: (Int) -> Unit,
+        finished: (opening: Int, closing: Int) -> Unit,
+    ) {
+        ProgressManager.checkCanceled()
+        val openings = pairing.openings
+        when (word(index)) {
+            "(" -> pairing.parentheses++
+            ")" -> pairing.parentheses--
+            "[" -> pairing.brackets++
+            "]" -> pairing.brackets--
+            "<" -> {
+                // Recovery only counts nested angles at a depth where an original opening is still waiting.
+                val active = !recovering || openings.lastOrNull()?.atDepth(pairing.parentheses, pairing.brackets) == true
+                if (active && isOpening(index)) {
+                    openings.addLast(OpenAngle(index, pairing.parentheses, pairing.brackets))
+                    opened(index)
+                }
+            }
+            ">" -> if (openings.lastOrNull()?.atDepth(pairing.parentheses, pairing.brackets) == true) {
+                finished(openings.removeLast().index, index)
+            }
+            ";", "{", "}" -> while (openings.lastOrNull()?.atDepth(pairing.parentheses, pairing.brackets) == true) {
+                finished(openings.removeLast().index, UNMATCHED_OPENING)
+            }
+        }
+        // A closer in an enclosing expression cannot complete an angle inside that expression.
+        while (openings.lastOrNull()?.let { it.parentheses > pairing.parentheses || it.brackets > pairing.brackets } == true) {
+            finished(openings.removeLast().index, UNMATCHED_OPENING)
+        }
     }
 
     fun closingIndex(opening: Int): Int {
+        if (word(opening) != "<") {
+            return scanClosing(opening)
+        }
+        val pairs = pairsAt(opening) ?: return scanClosing(opening)
+        return if (pairs[opening] == NOT_PAIRED) scanClosing(opening) else closingIndex(opening, pairs).coerceAtLeast(-1)
+    }
+
+    private fun closingIndex(opening: Int, pairs: BracketPairs): Int {
+        val match = pairs[opening]
+        return if (match == CONTINUES_PAST_BOUNDARY) {
+            // This lookup can look through a statement inside a nested argument, unlike isClosing.
+            pairs.recoveredClose(opening)
+        } else {
+            match
+        }
+    }
+
+    private fun scanClosing(opening: Int): Int {
         var depth = 1
         var parentheses = 0
         var brackets = 0
@@ -432,38 +800,27 @@ internal class GenericContext {
         if (index < 0 || word(index) != ">") {
             return false
         }
-        for (i in index - 1 downTo 0) {
-            if (word(i) == "<" && isOpening(i) && closingIndex(i) == index) {
-                return true
-            }
-            if (word(i) == ";" || word(i) == "{" || word(i) == "}") {
-                break
-            }
-        }
-        return false
+        val pairs = pairsAt(index) ?: return false
+        return pairs[index] >= 0
     }
 
     fun needsClosing(opening: Int): Boolean {
-        if (closingIndex(opening) < 0) {
+        if (word(opening) != "<") {
             return true
         }
+        val pairs = pairsAt(opening) ?: return true
         // A closer belonging to an outer generic must not be stolen by a newly typed inner one.
-        for (i in opening - 1 downTo 0) {
-            if (word(i) == "<" && isOpening(i) && closingIndex(i) < 0) {
-                return true
-            }
-            if (word(i) == ";" || word(i) == "{" || word(i) == "}") {
-                break
-            }
-        }
-        return false
+        return closingIndex(opening, pairs) < 0 || pairs.hasUnmatchedBefore(opening)
     }
 
-    private fun word(index: Int): String {
-        return tokens.getOrNull(index)?.text.orEmpty()
+    private fun word(index: Int, tape: GenericTokens = tokens): String {
+        return tape.word(index)
     }
 
     companion object {
+        private const val NOT_PAIRED = -1
+        private const val UNMATCHED_OPENING = -2
+        private const val CONTINUES_PAST_BOUNDARY = -3
         private val PARAMETER_LIST_END = setOf("{", "}", ";")
         private val GENERIC_INTRODUCERS = mutableSetOf<String?>("__generic", "extension", "__init", "__subscript")
         private val NAMED_DECLARATIONS =
@@ -516,3 +873,68 @@ internal class GenericContext {
                 "TriangleStream")
     }
 }
+
+/** Replaced expression tokens have no syntax entries. Unchanged anchors retain their original indices. */
+private class TokenCoordinates(
+    private val previous: TokenCoordinates?,
+    private val from: Int,
+    private val until: Int,
+    private val newUntil: Int,
+) {
+    val depth: Int = (previous?.depth ?: 0) + 1
+
+    fun toSyntax(index: Int): Int {
+        val old = translate(index, newUntil, until)
+        return previous?.toSyntax(old) ?: old
+    }
+
+    fun toSource(index: Int): Int = translate(previous?.toSource(index) ?: index, until, newUntil)
+
+    private fun translate(index: Int, end: Int, movedEnd: Int): Int = when {
+        index < from -> index
+        index < end -> -1
+        else -> index + movedEnd - end
+    }
+}
+
+/** Classify physical lines only when an angle is queried, reusing the last checked prefix. */
+private class DirectiveLines(private val text: CharSequence) {
+    private data class Line(val start: Int, val through: Int, val directive: Boolean)
+
+    @Volatile private var last: Line? = null
+
+    fun contains(offset: Int): Boolean {
+        val line = last
+        if (line != null && offset in line.start..line.through) return line.directive
+        val previous = line?.takeIf { it.through < offset }
+        val limit = previous?.through ?: 0
+        var start = offset
+        while (start > limit && text[start - 1] != '\n') {
+            if (start and 1023 == 0) ProgressManager.checkCanceled()
+            start--
+        }
+        if (previous != null && start == limit) {
+            last = previous.copy(through = offset)
+            return previous.directive
+        }
+
+        var first = start
+        while (first < offset && (text[first] == ' ' || text[first] == '\t')) {
+            if (first and 1023 == 0) ProgressManager.checkCanceled()
+            first++
+        }
+        val directive = text[first] == '#'
+        last = Line(start, offset, directive)
+        return directive
+    }
+}
+
+private val TYPE_SCOPE_DECLARATIONS = setOf("struct", "class", "interface", "namespace")
+private val ANCHORED_NAMES = TYPE_SCOPE_DECLARATIONS + setOf("typealias", "import")
+private val SYNTAX_ANCHORS = ANCHORED_NAMES + setOf("{", "}", ";", "(", ")", "<", ">", "__generic")
+private val EXPRESSION_SEPARATORS = setOf("=", ",", "+", "-", "*", "/", "%", "&", "|", "^", "!", "~", "?", ":")
+private val EXPRESSION_ENDS = setOf(";", ")", "]", "}")
+private const val MAX_COORDINATE_EDITS = 16
+private val VALUE_DECLARATIONS = setOf("let", "var", "each", "typename")
+private val NON_TYPE_PREFIXES =
+    setOf("return", "throw", "case", "import", "module", "where", "new", "else", "yield", "discard", "break", "continue")

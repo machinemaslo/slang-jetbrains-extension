@@ -6,25 +6,6 @@ import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.time.Duration
 import java.util.regex.Pattern
-import kotlin.AssertionError
-import kotlin.Int
-import kotlin.Long
-import kotlin.Throws
-import kotlin.require
-import kotlin.synchronized
-import kotlin.text.StringBuilder
-import kotlin.text.contains
-import kotlin.text.isBlank
-import kotlin.text.isEmpty
-import kotlin.text.lowercase
-import kotlin.text.replaceFirst
-import kotlin.text.split
-import kotlin.text.startsWith
-import kotlin.text.substring
-import kotlin.text.toRegex
-import kotlin.text.trim
-import kotlin.text.trimEnd
-import kotlin.text.trimStart
 
 /** Searches the official LLM corpus locally and fetches selected official source pages. */
 internal object OfficialSlangDocs {
@@ -32,13 +13,16 @@ internal object OfficialSlangDocs {
     const val REFERENCE: String = "https://shader-slang.org/docs/llms-full.txt"
     private const val MAX_BYTES = 256 * 1024
     private val CACHE_NANOS = Duration.ofHours(12).toNanos()
+    private val STALE_RETRY_NANOS = Duration.ofMinutes(1).toNanos()
     private const val MAX_CACHED_PAGES = 24
-    private val PAGES: LinkedHashMap<String?, CachedPage?> = LinkedHashMap(32, 0.75f, true)
+    private val LINE_BREAK = Pattern.compile("\\R")
     private val HEADING: Pattern = Pattern.compile("^#{1,6}\\s+(.+)$")
     private val WORD: Pattern = Pattern.compile("[\\p{L}\\p{N}_]+")
     private val LINK: Pattern = Pattern.compile("\\[([^]]+)]\\((https://[^\\s)]+)\\)(.*)")
+    private val LINK_DESCRIPTION_PREFIX = Pattern.compile("^\\s*:\\s*")
+    private val PARAGRAPH_BREAK = Regex("\\n\\s*\\n")
     private val COMMON =
-        mutableSetOf<String?>(
+        setOf(
             "about",
             "and",
             "can",
@@ -56,52 +40,35 @@ internal object OfficialSlangDocs {
             "using",
             "what",
             "with")
-    private var cached: Corpus? = null
-    private var loadedAt: Long = 0
+    private val downloads by lazy { Downloads(LinkedDocs.Fetcher(::download)) }
 
     @Throws(IOException::class, InterruptedException::class)
     fun lookup(query: String, sdkVersion: String?): String {
         require(!(query.isBlank() || query.length > 240)) { "Use a Slang topic or identifier (1–240 characters)." }
         val tag = LinkedDocs.releaseTag(sdkVersion)
-        return search(load(), query, tag, LinkedDocs.Fetcher(::cachedDownload))
+        return search(downloads.corpus(), query, tag, downloads)
     }
 
-    @Throws(IOException::class, InterruptedException::class)
-    private fun cachedDownload(url: String): String {
-        synchronized(PAGES) {
-            val page = PAGES[url]
-            if (page != null && System.nanoTime() - page.loadedAt < CACHE_NANOS) {
-                return page.text
-            }
-        }
-        val text = download(url)
-        synchronized(PAGES) {
-            PAGES[url] = CachedPage(text, System.nanoTime())
-            if (PAGES.size > MAX_CACHED_PAGES) {
-                PAGES.pollFirstEntry()
-            }
-        }
-        return text
-    }
+    internal class Downloads(
+        private val download: LinkedDocs.Fetcher,
+        nanoTime: () -> Long = System::nanoTime,
+    ) : LinkedDocs.Fetcher {
+        private val corpusCache = DocumentationCache<Unit, Corpus>(nanoTime, 1, CACHE_NANOS, STALE_RETRY_NANOS)
+        private val pages = DocumentationCache<String, CachedPage>(nanoTime, MAX_CACHED_PAGES, CACHE_NANOS)
 
-    @Synchronized
-    @Throws(IOException::class, InterruptedException::class)
-    private fun load(): Corpus {
-        if (cached != null && System.nanoTime() - loadedAt < CACHE_NANOS) {
-            cached?.let {
-                return it
-            }
+        @Throws(IOException::class, InterruptedException::class)
+        fun corpus(): Corpus = corpusCache.get(Unit) {
+            parse(download.fetch(REFERENCE), download.fetch(INDEX))
         }
-        try {
-            val corpus = parse(download(REFERENCE), download(INDEX))
-            cached = corpus
-            loadedAt = System.nanoTime()
-            return corpus
-        } catch (failure: IOException) {
-            cached?.let {
-                return it
-            }
-            throw failure
+
+        override fun fetch(url: String): String = page(url).text
+
+        override fun intrinsicIndex(): Map<String, String> = page(LinkedDocs.INTRINSIC_INDEX).intrinsicNames
+
+        private fun page(url: String): CachedPage = pages.get(url) {
+            val text = download.fetch(url)
+            val names = if (url == LinkedDocs.INTRINSIC_INDEX) LinkedDocs.parseIntrinsicIndex(text) else emptyMap()
+            CachedPage(text, names)
         }
     }
 
@@ -135,35 +102,45 @@ internal object OfficialSlangDocs {
         var heading = ""
         val section = StringBuilder()
         var fenced = false
-        for (line in reference.split("\\R".toRegex()).dropLastWhile { it.isEmpty() }.toTypedArray()) {
-            val match = HEADING.matcher(line)
-            if (!fenced && match.matches()) {
-                addSection(entries, heading, section)
-                heading = match.group(1)
-                section.setLength(0)
-            } else {
-                section.append(line).append('\n')
-                if (line.trimStart().startsWith("```")) {
-                    fenced = !fenced
+        val headingMatcher = HEADING.matcher("")
+        LINE_BREAK.splitAsStream(reference).use { lines ->
+            for (line in lines.iterator()) {
+                if (!fenced && headingMatcher.reset(line).matches()) {
+                    addSection(entries, heading, section)
+                    heading = headingMatcher.group(1)
+                    section.setLength(0)
+                } else {
+                    section.append(line).append('\n')
+                    if (line.trimStart().startsWith("```")) {
+                        fenced = !fenced
+                    }
                 }
             }
         }
         addSection(entries, heading, section)
-        val links = HashSet<String?>()
-        for (line in index.split("\\R".toRegex()).dropLastWhile { it.isEmpty() }.toTypedArray()) {
-            val match = LINK.matcher(line)
-            if (match.find() && links.add(match.group(2))) {
-                entries.add(
-                    Entry(
-                        match.group(1), match.group(3).replaceFirst("^\\s*:\\s*".toRegex(), "").trim(), match.group(2)))
+        val links = HashSet<String>()
+        val linkMatcher = LINK.matcher("")
+        val descriptionPrefix = LINK_DESCRIPTION_PREFIX.matcher("")
+        LINE_BREAK.splitAsStream(index).use { lines ->
+            for (line in lines.iterator()) {
+                if (linkMatcher.reset(line).find()) {
+                    val url = linkMatcher.group(2)
+                    if (links.add(url)) {
+                        val description = descriptionPrefix.reset(linkMatcher.group(3)).replaceFirst("").trim()
+                        entries.add(Entry(linkMatcher.group(1), description, url))
+                    }
+                }
             }
         }
         return Corpus(entries.toList())
     }
 
     private fun addSection(entries: MutableList<Entry>, heading: String, section: StringBuilder) {
-        if (heading.isNotBlank() && (heading != "Table of Contents") && section.toString().isNotBlank()) {
-            entries.add(Entry(heading, section.toString().trim(), REFERENCE))
+        if (heading.isNotBlank() && heading != "Table of Contents") {
+            val excerpt = section.trim().toString()
+            if (excerpt.isNotEmpty()) {
+                entries.add(Entry(heading, excerpt, REFERENCE))
+            }
         }
     }
 
@@ -177,12 +154,13 @@ internal object OfficialSlangDocs {
 
     @Throws(InterruptedException::class)
     fun search(corpus: Corpus, query: String, tag: String?, fetcher: LinkedDocs.Fetcher?): String {
-        val terms = words(query)
+        val normalizedQuery = query.lowercase()
+        val terms = words(normalizedQuery)
         terms.removeAll(COMMON)
-        val phrase = query.trim().lowercase()
+        val phrase = normalizedQuery.trim()
         val ranked =
             corpus.entries
-                .map { entry -> Match(entry, score(entry, terms, phrase)) }
+                .map { entry -> Match(entry, entry.score(terms, phrase)) }
                 .filter { it.score > 0 }
                 .sortedByDescending { it.score }
         val output = StringBuilder("Official Slang documentation. Upstream results may differ from your SDK.\n")
@@ -231,7 +209,7 @@ internal object OfficialSlangDocs {
             emitted++
             output.append("\n").append(entry.heading).append(" [upstream] — ").append(entry.url).append('\n')
             if (entry.excerpt.isNotBlank()) {
-                output.append(excerpt(entry.excerpt, terms)).append('\n')
+                output.append(entry.snippet(terms)).append('\n')
             }
         }
         return output.toString().trimEnd()
@@ -241,7 +219,7 @@ internal object OfficialSlangDocs {
         output: StringBuilder,
         heading: String?,
         page: LinkedDocs.Page,
-        terms: MutableSet<String?>,
+        terms: Set<String>,
         tag: String?
     ) {
         output
@@ -251,55 +229,77 @@ internal object OfficialSlangDocs {
             .append(" — ")
             .append(page.url)
             .append('\n')
-            .append(excerpt(page.text, terms))
+            .append(Excerpt(page.text).matching(terms))
             .append('\n')
     }
 
-    private fun score(entry: Entry, terms: MutableSet<String?>, phrase: String): Int {
-        val title = words(entry.heading)
-        val body = words(entry.excerpt)
-        var total = if (entry.heading.lowercase().contains(phrase)) 12 else 0
-        for (term in terms) {
-            total += if (title.contains(term)) 5 else if (body.contains(term)) 1 else 0
-        }
-        return total
-    }
-
-    private fun words(string: String): MutableSet<String?> {
-        val terms = LinkedHashSet<String?>()
-        val matcher = WORD.matcher(string.lowercase())
+    private fun words(normalized: String): MutableSet<String> {
+        val terms = HashSet<String>()
+        val matcher = WORD.matcher(normalized)
         while (matcher.find()) {
             terms.add(matcher.group())
         }
         return terms
     }
 
-    private fun excerpt(text: String, terms: MutableSet<String?>): String {
-        val limit = 700
-        if (text.length <= limit) {
-            return text
+    private class Excerpt(private val text: String) {
+        val terms: Set<String> by lazy { words(text.lowercase()) }
+
+        private class Paragraph(val text: String, val terms: Set<String>)
+
+        private val paragraphs by lazy {
+            text.split(PARAGRAPH_BREAK).dropLastWhile { it.isEmpty() }.map { Paragraph(it, words(it.lowercase())) }
         }
-        val paragraphs = text.split("\\n\\s*\\n".toRegex()).dropLastWhile { it.isEmpty() }.toTypedArray()
-        var best = 0
-        var most = -1
-        for (i in paragraphs.indices) {
-            val matches = words(paragraphs[i])
-            matches.retainAll(terms)
-            if (matches.size > most) {
-                most = matches.size
-                best = i
+
+        fun matching(query: Set<String>): String {
+            val limit = 700
+            if (text.length <= limit) {
+                return text
             }
+            val sections = paragraphs
+            var best = 0
+            var most = -1
+            for ((i, paragraph) in sections.withIndex()) {
+                val matches = query.count { it in paragraph.terms }
+                if (matches > most) {
+                    most = matches
+                    best = i
+                }
+            }
+            val snippet = buildString(limit + 1) {
+                for (index in best until sections.size) {
+                    if (index > best) append("\n\n")
+                    if (length > limit) break
+
+                    val paragraph = sections[index].text
+                    append(paragraph, 0, minOf(paragraph.length, limit + 1 - length))
+                    if (length > limit) break
+                }
+            }
+            return (if (best == 0) "" else "…\n") +
+                (if (snippet.length <= limit) snippet else snippet.substring(0, limit).trimEnd() + "…")
         }
-        val snippet = paragraphs.drop(best).joinToString("\n\n")
-        return (if (best == 0) "" else "…\n") +
-            (if (snippet.length <= limit) snippet else snippet.substring(0, limit).trimEnd() + "…")
     }
 
-    @JvmRecord internal data class Entry(val heading: String, val excerpt: String, val url: String)
+    internal data class Entry(val heading: String, val excerpt: String, val url: String) {
+        private val normalizedHeading = heading.lowercase()
+        private val titleTerms = words(normalizedHeading)
+        private val body = Excerpt(excerpt)
+
+        fun score(terms: Set<String>, phrase: String): Int {
+            var total = if (phrase in normalizedHeading) 12 else 0
+            for (term in terms) {
+                total += if (term in titleTerms) 5 else if (term in body.terms) 1 else 0
+            }
+            return total
+        }
+
+        fun snippet(terms: Set<String>): String = body.matching(terms)
+    }
 
     @JvmRecord internal data class Corpus(val entries: List<Entry>)
 
-    @JvmRecord private data class CachedPage(val text: String, val loadedAt: Long)
+    @JvmRecord private data class CachedPage(val text: String, val intrinsicNames: Map<String, String>)
 
     @JvmRecord private data class Match(val entry: Entry, val score: Int)
 }

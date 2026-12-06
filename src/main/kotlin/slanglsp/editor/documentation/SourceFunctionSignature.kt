@@ -80,10 +80,9 @@ internal object SourceFunctionSignature {
         return null
     }
 
-    private fun simpleType(tokens: List<PsiElement>): PsiElement? = when {
-        tokens.size == 2 && tokens.all(::isSlangIdentifier) -> tokens.first()
-        tokens.size == 3 && tokens[1].textMatches(":") &&
-            isSlangIdentifier(tokens.first()) && isSlangIdentifier(tokens.last()) -> tokens.last()
+    private fun simpleType(tokens: List<PsiElement>): PsiElement? = when (tokens.size) {
+        2 if tokens.all(::isSlangIdentifier) -> tokens.first()
+        3 if tokens[1].textMatches(":") && isSlangIdentifier(tokens.first()) && isSlangIdentifier(tokens.last()) -> tokens.last()
         else -> null
     }
 

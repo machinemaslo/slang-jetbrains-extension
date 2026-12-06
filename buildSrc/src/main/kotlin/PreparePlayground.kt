@@ -1,10 +1,13 @@
 import java.io.File
 import java.io.IOException
+import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
 import javax.inject.Inject
 import org.gradle.api.DefaultTask
 import org.gradle.api.file.DirectoryProperty
@@ -57,7 +60,11 @@ abstract class PreparePlayground : DefaultTask() {
             val activeBuilds = buildPaths.mapTo(hashSetOf(), target::resolve)
             val retiredBuilds = CMakePlaygroundState.buildDirectories(target) - activeBuilds
             clearPlayground(target, activeBuilds, retiredBuilds)
-            ideaWorkspaceFiles + buildPaths + retiredBuilds.map(target::relativize)
+            buildSet {
+                addAll(ideaWorkspaceFiles)
+                addAll(buildPaths)
+                retiredBuilds.mapTo(this, target::relativize)
+            }
         } else {
             emptySet()
         }
@@ -152,21 +159,37 @@ abstract class PreparePlayground : DefaultTask() {
         excluded: Set<Path> = emptySet(),
         excludeCMakeBuilds: Boolean = false,
     ) {
-        Files.walk(source).use { paths ->
-            for (path in paths.filter { Files.isRegularFile(it) }.toList()) {
+        fun isExcluded(relative: Path): Boolean =
+            excluded.any(relative::startsWith) ||
+                excludeCMakeBuilds && relative.getName(0).toString().startsWith("cmake-build-")
+
+        Files.walkFileTree(source, object : SimpleFileVisitor<Path>() {
+            override fun preVisitDirectory(path: Path, attributes: BasicFileAttributes): FileVisitResult =
+                if (isExcluded(source.relativize(path))) FileVisitResult.SKIP_SUBTREE else FileVisitResult.CONTINUE
+
+            override fun visitFile(path: Path, attributes: BasicFileAttributes): FileVisitResult {
                 val relative = source.relativize(path)
-                if (excluded.any(relative::startsWith) ||
-                    excludeCMakeBuilds && relative.getName(0).toString().startsWith("cmake-build-")) {
-                    continue
+                if (isExcluded(relative) ||
+                    !attributes.isRegularFile && !(attributes.isSymbolicLink && Files.isRegularFile(path))) {
+                    return FileVisitResult.CONTINUE
                 }
+
                 val destination = target.resolve(relative)
                 if (Files.isRegularFile(destination, NOFOLLOW_LINKS) && Files.mismatch(path, destination) == -1L) {
-                    continue
+                    return FileVisitResult.CONTINUE
                 }
                 Files.createDirectories(destination.parent)
                 Files.copy(path, destination, StandardCopyOption.REPLACE_EXISTING)
+                return FileVisitResult.CONTINUE
             }
-        }
+
+            override fun visitFileFailed(path: Path, exception: IOException): FileVisitResult {
+                if (isExcluded(source.relativize(path))) {
+                    return FileVisitResult.CONTINUE
+                }
+                throw exception
+            }
+        })
     }
 
     private fun findExecutable(candidate: String, name: String): String {

@@ -19,7 +19,6 @@ internal object SourceDocumentation {
     private val command = Regex("""^\s*[\\@]([a-z]+)(?:\s*(\[[^]\r\n]+]))?(?:\s+(.*))?$""")
     private val parameter = Regex("""^([\p{L}_][\p{L}\p{N}_]*)(?:\s+(.*))?$""")
     private val star = Regex("""^\s*\*(?: |$)""")
-    internal val fence = Regex("""^\s*(`{3,}|~{3,})""")
     private val overviewCommands = setOf("brief", "details")
     private val sections = mapOf(
         "param" to Section.PARAMETERS,
@@ -38,7 +37,13 @@ internal object SourceDocumentation {
     )
     val commands = overviewCommands + sections.keys
 
-    data class Comment(val range: TextRange, val owner: TextRange?, val body: String)
+    class Comment(val range: TextRange, val owner: TextRange?, val body: String, parsed: Parsed?) {
+        private val documentation by lazy { parsed ?: parse(body) }
+
+        fun render(project: Project): String = render(project, documentation, escapeHtml = true)
+
+        fun parameterDescriptions(): Map<String, String> = parseHover(body, documentation).parameterDescriptions()
+    }
 
     fun isSlang(file: PsiFile): Boolean = file.language === SlangLanguage.INSTANCE
 
@@ -53,11 +58,16 @@ internal object SourceDocumentation {
             return null
         }
         val body = text.removeSuffix("*/").removePrefix("/*").removePrefix("*").removePrefix("!")
-            .lineSequence().map { it.replaceFirst(star, "").trimEnd() }.joinToString("\n").trim()
-        if (body.isEmpty() || (!isExplicitComment(text) && !hasTags(body))) {
+            .lineSequence().joinToString("\n") { it.replaceFirst(star, "").trimEnd() }.trim()
+        if (body.isEmpty()) {
             return null
         }
-        return Comment(element.textRange, declarationAfter(element)?.textRange, body)
+        val parsed = if (isExplicitComment(text)) {
+            null
+        } else {
+            parse(body).takeIf { it.hasCommands } ?: return null
+        }
+        return Comment(element.textRange, declarationAfter(element)?.textRange, body, parsed)
     }
 
     /** Only borrow a comment if the local declaration starts immediately after it. */
@@ -116,25 +126,29 @@ internal object SourceDocumentation {
         return null
     }
 
-    fun hasTags(text: String): Boolean = split(text).hasCommands
-
-    fun parameterDescriptions(text: String): Map<String, String> =
-        split(normalizeHover(text)).tags.asSequence()
-            .filter { it.section == Section.PARAMETERS && it.name != null }
-            .groupBy({ it.name!!.substringBefore(' ') }, { it.text.toString().trim() })
-            .mapValues { (_, descriptions) -> descriptions.filter { it.isNotEmpty() }.joinToString("\n\n") }
+    fun parameterDescriptions(text: String): Map<String, String> = parseHover(text).parameterDescriptions()
 
     /** slangd can leave the block's leading stars in place, which Markdown reads as list bullets. */
-    fun normalizeHover(text: String): String {
-        if (hasTags(text)) {
-            return text
+    fun parseHover(text: String): Parsed = parseHover(text, parse(text))
+
+    private fun parseHover(text: String, parsed: Parsed): Parsed {
+        if (parsed.hasCommands || '*' !in text) {
+            return parsed
         }
-        val withoutStars = text.lineSequence().joinToString("\n") { it.replaceFirst(star, "") }
-        return if (hasTags(withoutStars)) withoutStars else text
+        var strippedStars = false
+        val withoutStars = text.lineSequence().joinToString("\n") { line ->
+            line.replaceFirst(star, "").also { strippedStars = strippedStars || it.length != line.length }
+        }
+        if (!strippedStars) {
+            return parsed
+        }
+        return parse(withoutStars).takeIf { it.hasCommands } ?: parsed
     }
 
-    fun render(project: Project, text: String, escapeHtml: Boolean = true): String {
-        val (overview, tags) = split(text)
+    fun render(project: Project, text: String): String = render(project, parse(text), escapeHtml = true)
+
+    fun render(project: Project, documentation: Parsed, escapeHtml: Boolean): String {
+        val (overview, tags) = documentation
         fun markdown(content: String): String = DocMarkdownToHtmlConverter.convert(
             project, if (escapeHtml) StringUtil.escapeXmlEntities(content) else content, SlangLanguage.INSTANCE,
         )
@@ -148,7 +162,7 @@ internal object SourceDocumentation {
                     val heading = SlangBundle.message("documentation.section.heading", SlangBundle.message(key))
                     val header = DocumentationMarkup.SECTION_HEADER_CELL.child(HtmlChunk.p().addText(heading))
                     val content = DocumentationMarkup.SECTION_CONTENT_CELL.children(entries.map { entry ->
-                        val description = entry.text.toString().trim().takeIf(String::isNotEmpty)?.let(::markdown).orEmpty()
+                        val description = entry.text.takeIf(String::isNotEmpty)?.let(::markdown).orEmpty()
                         val name = entry.name?.let { HtmlChunk.text(it).bold() }
                         HtmlChunk.raw(when {
                             name == null -> description
@@ -165,10 +179,16 @@ internal object SourceDocumentation {
         }
     }
 
-    private data class Entry(val section: Section, val name: String?, val text: StringBuilder)
-    private data class Parts(val overview: String, val tags: List<Entry>, val hasCommands: Boolean)
+    data class Parsed(val overview: String, val tags: List<Entry>, val hasCommands: Boolean) {
+        fun parameterDescriptions(): Map<String, String> = tags.asSequence()
+            .filter { it.section == Section.PARAMETERS && it.name != null }
+            .groupBy({ it.name!!.substringBefore(' ') }, Entry::text)
+            .mapValues { (_, descriptions) -> descriptions.filter { it.isNotEmpty() }.joinToString("\n\n") }
+    }
 
-    private enum class Section(val key: String, val named: Boolean = false) {
+    data class Entry(val section: Section, val name: String?, val text: String)
+
+    enum class Section(val key: String, val named: Boolean = false) {
         PARAMETERS("documentation.parameters", true),
         TYPE_PARAMETERS("documentation.type.parameters", true),
         RETURNS("documentation.returns"),
@@ -179,21 +199,15 @@ internal object SourceDocumentation {
         DEPRECATED("documentation.deprecated"),
     }
 
-    private fun split(source: String): Parts {
+    private fun parse(source: String): Parsed {
         val overview = StringBuilder()
-        val entries = mutableListOf<Entry>()
+        val entries = mutableListOf<EntryBuilder>()
         var paragraph = overview
-        var codeFence: String? = null
+        val fences = DocumentationFences()
         var hasOverviewTag = false
         for (line in source.lineSequence()) {
             ProgressManager.checkCanceled()
-            val marker = fence.find(line)?.groupValues?.get(1)
-            if (marker != null) {
-                codeFence = if (codeFence == null) marker else if (marker.startsWith(codeFence)) null else codeFence
-                paragraph.appendLine(line)
-                continue
-            }
-            val match = if (codeFence == null) command.matchEntire(line) else null
+            val match = if (fences.isProse(line)) command.matchEntire(line) else null
             val tag = match?.groupValues?.get(1)
             val description = match?.groupValues?.get(3).orEmpty()
             val section = sections[tag]
@@ -206,7 +220,7 @@ internal object SourceDocumentation {
                     val direction = match?.groupValues?.get(2).orEmpty()
                     val label = name?.let { if (direction.isEmpty()) it else "$it $direction" }
                     val body = StringBuilder(if (name == null) description else named.groupValues[2]).appendLine()
-                    entries.add(Entry(section, label, body))
+                    entries.add(EntryBuilder(section, label, body))
                     paragraph = body
                 }
                 tag in overviewCommands -> {
@@ -217,8 +231,34 @@ internal object SourceDocumentation {
                 else -> paragraph.appendLine(line)
             }
         }
-        return Parts(overview.toString().trim(), entries, hasOverviewTag || entries.isNotEmpty())
+        return Parsed(
+            overview.toString().trim(),
+            entries.map { Entry(it.section, it.name, it.text.toString().trim()) },
+            hasOverviewTag || entries.isNotEmpty(),
+        )
     }
+
+    private data class EntryBuilder(val section: Section, val name: String?, val text: StringBuilder)
 
     private val NON_DECLARATION_WORDS = setOf("return", "if", "while", "for", "switch", "case", "import", "module")
 }
+
+/** Call once per line, in order; opening and closing fence lines are part of the code block. */
+internal class DocumentationFences {
+    private var opened: String? = null
+
+    fun isProse(line: String): Boolean {
+        val marker = documentationFence.find(line)?.groupValues?.get(1)
+        val current = opened
+        if (marker == null) return current == null
+
+        opened = when {
+            current == null -> marker
+            marker.startsWith(current) -> null
+            else -> current
+        }
+        return false
+    }
+}
+
+private val documentationFence = Regex("""^\s*(`{3,}|~{3,})""")

@@ -133,6 +133,8 @@ private class SlangLspDescriptor(project: Project) : ProjectWideLspClientDescrip
                 ServerSettings.invalidateAnalysis(project)
                 // The stop callback can arrive after plugin services are disposed, while the project is still open.
                 project.getServiceIfCreated(BuiltinFiles::class.java)?.clear()
+                project.getServiceIfCreated(NativeDocumentSymbols::class.java)?.clear()
+                project.getServiceIfCreated(NativeSignatureRequests::class.java)?.clear()
                 project.messageBus.syncPublisher(serverStatusChanged).run()
             }
         }

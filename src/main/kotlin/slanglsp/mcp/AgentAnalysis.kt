@@ -44,8 +44,10 @@ object AgentAnalysis {
             paths.add(resolve(root, file))
         }
         val deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos()
+        val run = BatchDiagnostics.Run(stagePrimaryModules = false)
         val output = StringBuilder()
         val diagnostics = linkedSetOf<String>()
+        var omitted = false
         for (path in paths) {
             ProgressManager.checkCanceled()
             val relative = root.relativize(path).toString()
@@ -69,7 +71,7 @@ object AgentAnalysis {
             }
             val problems =
                 try {
-                    BatchDiagnostics.check(input, remaining.toInt())
+                    BatchDiagnostics.check(input, remaining.toInt(), run = run)
                 } catch (cancelled: ProcessCanceledException) {
                     throw cancelled
                 } catch (failure: Exception) {
@@ -83,15 +85,23 @@ object AgentAnalysis {
             if (problems.isEmpty()) {
                 output.append(relative).append(": clean\n")
             }
+            if (omitted) continue
+
             for ((file, line, column, _, _, severity, message) in problems) {
                 val diagnosticPath = if ("<stdin>" == file) relative else file
-                diagnostics.add("$diagnosticPath:$line:$column: $severity: ${clip(message, 350)}")
+                val rendered = "$diagnosticPath:$line:$column: $severity: ${clip(message, 350)}"
+                if (diagnostics.size < MAX_DIAGNOSTICS) {
+                    diagnostics.add(rendered)
+                } else if (rendered !in diagnostics) {
+                    omitted = true
+                    break
+                }
             }
         }
-        for (problem in diagnostics.take(MAX_DIAGNOSTICS)) {
+        for (problem in diagnostics) {
             output.appendLine(problem)
         }
-        if (diagnostics.size > MAX_DIAGNOSTICS) {
+        if (omitted) {
             output.append("Additional diagnostics omitted; check individual files for more.\n")
         }
         return output.toString().trimEnd()
@@ -121,7 +131,16 @@ object AgentAnalysis {
 
         val output = StringBuilder()
         AnalysisDeadline.open().use {
-            val definitions = UsageSearch.definitions(source.file, source.document, source.offset, verify = true)
+            val verified = if (references) {
+                UsageSearch.verifiedDefinitions(source.file, source.document, source.stamp, source.offset)
+            } else {
+                null
+            }
+            val definitions = if (references) {
+                verified?.locations.orEmpty()
+            } else {
+                UsageSearch.definitions(source.file, source.document, source.offset, verify = true)
+            }
             if (definitions.isEmpty()) {
                 output.append("No Slang definition resolved at this position.\n")
             }
@@ -157,6 +176,7 @@ object AgentAnalysis {
                         UsageSearch.process(
                             element,
                             GlobalSearchScope.projectScope(project),
+                            verified,
                             Processor { usage: UsageInfo? ->
                                 val reference = runReadActionBlocking {
                                     val target = usage!!.element

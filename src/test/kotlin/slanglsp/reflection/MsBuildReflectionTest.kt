@@ -16,11 +16,12 @@ import org.junit.jupiter.api.Assertions.assertInstanceOf
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
-import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
 import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import slanglsp.TestDependencies
 import slanglsp.editor.rename.MsBuildReflectionProducer
 import slanglsp.reflection.ReflectionMetadataLookup.Result
@@ -30,18 +31,38 @@ import slanglsp.reflection.ReflectionNavigation.Lookup
 @EnabledOnOs(OS.WINDOWS)
 @EnabledIfEnvironmentVariable(named = "SLANG_MSBUILD_FIXTURE_TESTS", matches = "1")
 internal class MsBuildReflectionTest {
-    @Test
-    fun buildsTheProjectConfigurationsSelectedByTheSolution(@TempDir temporary: Path) {
+    @ParameterizedTest
+    @ValueSource(strings = ["sln", "slnx"])
+    fun buildsTheProjectConfigurationsSelectedByTheSolution(extension: String, @TempDir temporary: Path) {
         val source = Path.of("dev/playground-msbuild").toRealPath()
         val root = Files.createDirectory(temporary.resolve("solution with spaces")).toRealPath()
+        val solutionFile = root.resolve("Reflection.$extension")
         val files = listOf(
-            "Reflection.sln", "reflection.slang", "PublishAssociation.ps1",
+            "reflection.slang", "PublishAssociation.ps1",
             "host/ReflectionHost.vcxproj", "tool/ReflectionTool.vcxproj",
         ) + listOf("Checked", "Optimized").flatMap { listOf("host/$it/main.cpp", "host/$it/material.cpp") }
         for (file in files) {
             val destination = root.resolve(file)
             Files.createDirectories(destination.parent)
             Files.copy(source.resolve(file), destination)
+        }
+        if (extension == "sln") {
+            Files.copy(source.resolve("Reflection.sln"), solutionFile)
+        } else {
+            Files.writeString(solutionFile, """
+                <Solution>
+                  <Configurations>
+                    <BuildType Name="Editor" />
+                    <BuildType Name="Shipping" />
+                    <Platform Name="Mixed Platforms" />
+                  </Configurations>
+                  <Project Path="host/ReflectionHost.vcxproj">
+                    <BuildType Solution="Editor|*" Project="Checked" />
+                    <BuildType Solution="Shipping|*" Project="Optimized" />
+                    <Platform Project="x64" />
+                  </Project>
+                </Solution>
+            """.trimIndent())
         }
         val sdk = Path.of(TestDependencies.slangd()).parent.parent.parent
         val shared = Path.of("dev/playground-clion/reflection").toRealPath()
@@ -72,7 +93,7 @@ internal class MsBuildReflectionTest {
                     )
                 }
                 command(temporary.resolve("msbuild-$solutionConfiguration.log"), "MSBuild.exe",
-                    root.resolve("Reflection.sln").toString(), "/nologo", "/m:1", "/t:Build",
+                    solutionFile.toString(), "/nologo", "/m:1", "/t:Build",
                     "/p:Configuration=$solutionConfiguration", "/p:Platform=Mixed Platforms", environment = environment)
                 val config = choice.identity.configuration
                 val intermediate = root.resolve("host/artifacts/intermediate/$config/x64")
@@ -130,6 +151,7 @@ internal class MsBuildReflectionTest {
                 val task = request.task
                 val engine = checkNotNull(task.tool).toString()
                 assertEquals(root.resolve("host/ReflectionHost.vcxproj").toString(), task.arguments().first())
+                assertTrue("/property:SolutionExt=.$extension" in task.arguments())
                 assertEquals(listOf("/target:jb_slanglsp_reflection_bindings"), task.arguments().filter { it.startsWith("/target:") })
                 assertTrue(task.evaluationArguments().none { it.startsWith("/target:") })
                 val evaluation = command(temporary.resolve("evaluate-$configuration.log"), engine,
@@ -193,6 +215,18 @@ internal class MsBuildReflectionTest {
             assertNull(navigation.checkCurrent(refreshed, indicator))
         } finally {
             Files.write(path, original)
+        }
+
+        val solution = root.resolve(choice.solution)
+        val observed = Files.readAllBytes(solution)
+        try {
+            // The chosen tuple still exists, but its association no longer describes the solution bytes.
+            Files.write(solution, observed + "\n".encodeToByteArray())
+            assertEquals(Lookup.Rejected(Result.Unavailable.STALE), navigation.findCpp(declaration, indicator, selected))
+            assertEquals(Result.Unavailable.BUILD_CHANGED, navigation.checkCurrent(forward, indicator))
+            assertEquals(Result.Unavailable.BUILD_CHANGED, navigation.checkCurrent(reverse, indicator))
+        } finally {
+            Files.write(solution, observed)
         }
     }
 

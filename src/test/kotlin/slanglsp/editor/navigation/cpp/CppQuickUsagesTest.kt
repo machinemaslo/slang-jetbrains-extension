@@ -37,7 +37,7 @@ internal class CppQuickUsagesTest {
             val header = myFixture.addFileToProject("generated.hpp", "struct Material {};").virtualFile
             val editors = FileEditorManagerEx.getInstanceEx(project)
             editors.openFile(shader, true)
-            Assertions.assertEquals(shader, editors.currentFile)
+            Assertions.assertEquals(shader, editors.selectedFiles.single())
             Assertions.assertNull(openedTextEditor(editors, header))
 
             val opening = openBackgroundFileEditor(editors, header)
@@ -46,7 +46,7 @@ internal class CppQuickUsagesTest {
 
             val target = opened.allEditors.filterIsInstance<TextEditor>().first().editor
             Assertions.assertSame(target, openedTextEditor(editors, header))
-            Assertions.assertEquals(shader, editors.currentFile)
+            Assertions.assertEquals(shader, editors.selectedFiles.single())
 
             val originalParent = target.component.parent
             val originalRoot = SwingUtilities.getRootPane(target.contentComponent)
@@ -55,7 +55,7 @@ internal class CppQuickUsagesTest {
             try {
                 Assertions.assertSame(popupRoot.layeredPane, target.component.parent)
                 Assertions.assertSame(popupRoot, SwingUtilities.getRootPane(target.contentComponent))
-                Assertions.assertEquals(shader, editors.currentFile)
+                Assertions.assertEquals(shader, editors.selectedFiles.single())
             } finally {
                 restore()
             }

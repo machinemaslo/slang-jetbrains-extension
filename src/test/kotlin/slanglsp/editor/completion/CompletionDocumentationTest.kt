@@ -16,6 +16,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import slanglsp.TestDependencies
 import slanglsp.editor.NativeServerSupport
+import slanglsp.editor.documentation.SourceDocumentation
 
 internal class CompletionDocumentationTest {
     @Test
@@ -49,7 +50,7 @@ internal class CompletionDocumentationTest {
                 val provider = CompletionDocumentation()
                 targets = listOf("sampleSurface", "sampleIndex").map { name ->
                     val item = candidates.single { it.lookupString == name }
-                    fixture.lookup.setCurrentItem(item)
+                    fixture.lookup.currentItem = item
                     runReadActionBlocking {
                         checkNotNull(provider.documentationTarget(file, checkNotNull(fixture.lookup.currentItem), fixture.caretOffset))
                     }
@@ -66,7 +67,7 @@ internal class CompletionDocumentationTest {
             runInEdtAndWait {
                 assertEquals(sourceBeforeDocumentation, fixture.editor.document.text)
                 val selected = fixture.lookup.items.single { it.lookupString == "sampleSurface" }
-                fixture.lookup.setCurrentItem(selected)
+                fixture.lookup.currentItem = selected
                 fixture.finishLookup(Lookup.NORMAL_SELECT_CHAR)
                 val source = fixture.editor.document.text
                 val call = source.lastIndexOf("sampleSurface()")
@@ -104,6 +105,31 @@ internal class CompletionDocumentationTest {
 
                 val empty = CompletionItem("sample")
                 assertNull(completionDocumentationHtml(fixture.project, empty))
+
+                val tagged = """
+                    * Sample description.
+                    * \param material An input.
+                    * ```
+                    * \param example This is code.
+                    * ```
+                """.trimIndent()
+                item.setDocumentation(MarkupContent(MarkupKind.MARKDOWN, tagged))
+                val taggedHtml = checkNotNull(completionDocumentationHtml(fixture.project, item))
+                assertTrue("Sample description." in taggedHtml && "<b>material</b>" in taggedHtml, taggedHtml)
+                val parameters = SourceDocumentation.parameterDescriptions(tagged)
+                assertEquals(setOf("material"), parameters.keys)
+                assertTrue(parameters.getValue("material").startsWith("An input."))
+
+                item.setDocumentation(MarkupContent(MarkupKind.MARKDOWN, "* Regular Markdown list item."))
+                val listHtml = checkNotNull(completionDocumentationHtml(fixture.project, item))
+                assertTrue("<li>" in listHtml && "Regular Markdown list item." in listHtml, listHtml)
+
+                val plain = "**literal** <tag>\r\nx & y"
+                item.setDocumentation(MarkupContent(MarkupKind.PLAINTEXT, plain))
+                val plainHtml = checkNotNull(completionDocumentationHtml(fixture.project, item))
+                assertTrue("**literal** &lt;tag&gt;<br>x &amp; y" in plainHtml, plainHtml)
+                item.setDocumentation(plain)
+                assertEquals(plainHtml, completionDocumentationHtml(fixture.project, item))
             }
         } finally {
             runInEdtAndWait { fixture.tearDown() }

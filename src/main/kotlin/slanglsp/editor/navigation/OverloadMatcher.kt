@@ -6,6 +6,7 @@ import com.intellij.openapi.editor.Document
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.psi.PsiDocumentManager
+import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
 import com.intellij.psi.TokenType
 import java.util.regex.Pattern
@@ -13,7 +14,6 @@ import org.eclipse.lsp4j.Range
 import slanglsp.analysis.AnalysisDeadline
 import slanglsp.language.SlangLexer
 import slanglsp.language.adjacentCodeToken
-import slanglsp.language.matchingCodeDelimiter
 import slanglsp.server.nativeclient.NativeNavigationRequests
 import slanglsp.server.protocol.protocolOffset
 
@@ -24,11 +24,80 @@ internal object OverloadMatcher {
         Pattern.compile(
             "^(?:(?:public|private|internal|static|export|extern|inline|mutating|nonmutating|differentiable)\\s+)*func\\s+")
 
-    @JvmStatic
-    fun isFunctionDeclaration(file: PsiFile, range: Range): Boolean {
-        val document = PsiDocumentManager.getInstance(file.project).getDocument(file) ?: return false
+    /** Reuses declaration signatures across definition windows and candidate files in one search. */
+    class VerifiedSignatures {
+        private val byName = mutableMapOf<String, NativeNavigationRequests.HoverCache<String>>()
 
-        val name = file.findElementAt(document.protocolOffset(range.start))
+        fun declarations(
+            file: PsiFile,
+            document: Document,
+            stamp: Long,
+            offsets: List<Int>,
+            name: String,
+        ): List<String?>? {
+            val virtualFile = file.virtualFile ?: return null
+            val cache = byName.getOrPut(name) { NativeNavigationRequests.HoverCache { signature(it, name) } }
+            val request = file.project.service<NativeNavigationRequests>()
+                .verificationHovers(virtualFile, document, stamp, offsets, cache)
+            return AnalysisDeadline.awaitOwned(request)
+        }
+    }
+
+    /** Memoizes both matched and unfinished groups while checking one target snapshot. */
+    class DeclarationDelimiters {
+        private class Pairs(val open: String, val close: String) {
+            val matches = mutableMapOf<PsiElement, PsiElement?>()
+        }
+
+        private val angles = Pairs("<", ">")
+        private val parentheses = Pairs("(", ")")
+        private val brackets = Pairs("[", "]")
+
+        fun afterAngles(open: PsiElement): PsiElement? = closing(open, angles).adjacentCodeToken()
+
+        fun afterParameters(open: PsiElement): PsiElement? = closing(open, parentheses).adjacentCodeToken()
+
+        private fun closing(open: PsiElement, pairs: Pairs): PsiElement? {
+            val matches = pairs.matches
+            if (open in matches) return matches[open]
+
+            val pending = ArrayDeque<PsiElement>()
+            pending.addLast(open)
+            var token = open.adjacentCodeToken()
+            while (token != null) {
+                when {
+                    token.textMatches(pairs.open) -> {
+                        if (token in matches) {
+                            token = matches[token] ?: break
+                        } else {
+                            pending.addLast(token)
+                        }
+                    }
+                    token.textMatches(pairs.close) -> {
+                        matches[pending.removeLast()] = token
+                        if (pending.isEmpty()) return token
+                    }
+                    pairs === angles -> {
+                        // Comparisons inside a generic argument expression do not close its angle list.
+                        token = when (token.node.elementType) {
+                            SlangLexer.LPAREN -> closing(token, parentheses) ?: break
+                            SlangLexer.LBRACKET -> closing(token, brackets) ?: break
+                            SlangLexer.SEMICOLON, SlangLexer.LBRACE, SlangLexer.RBRACE,
+                            SlangLexer.RPAREN, SlangLexer.RBRACKET, SlangLexer.DIRECTIVE -> break
+                            else -> token
+                        }
+                    }
+                }
+                token = token.adjacentCodeToken()
+            }
+            for (opener in pending) {
+                matches[opener] = null
+            }
+            return null
+        }
+    }
+
+    fun isFunctionDeclaration(name: PsiElement, delimiters: DeclarationDelimiters = DeclarationDelimiters()): Boolean {
         val previous = name.adjacentCodeToken(forward = false)
         var next = name.adjacentCodeToken()
 
@@ -51,14 +120,14 @@ internal object OverloadMatcher {
 
         // Skip generic parameters before the ordinary parameter list.
         if (next.textMatches("<")) {
-            next = next.matchingCodeDelimiter("<", ">").adjacentCodeToken()
+            next = delimiters.afterAngles(next)
         }
 
         if (next == null || !next.textMatches("(")) {
             return false
         }
 
-        val afterParameters = next.matchingCodeDelimiter("(", ")").adjacentCodeToken()
+        val afterParameters = delimiters.afterParameters(next)
 
         return afterParameters != null &&
             (afterParameters.textMatches("{") ||
@@ -69,39 +138,63 @@ internal object OverloadMatcher {
                     afterParameters.adjacentCodeToken()?.textMatches(">") == true)
     }
 
+    class SelectedSignature(val document: Document, val stamp: Long, val value: String) {
+        fun checkCurrent() {
+            if (document.modificationStamp != stamp) throw ProcessCanceledException()
+        }
+    }
+
+    fun selectedSignature(file: PsiFile, offset: Int, name: String, verify: Boolean): SelectedSignature? {
+        val (document, stamp) = runReadActionBlocking {
+            val document = PsiDocumentManager.getInstance(file.project).getDocument(file) ?: return@runReadActionBlocking null
+            document to document.modificationStamp
+        } ?: return null
+        val signature = signatureAt(file, document, offset, name, verify) ?: return null
+        return SelectedSignature(document, stamp, signature)
+    }
+
     fun resolve(
-        source: PsiFile,
-        offset: Int,
+        selectedSignature: Lazy<SelectedSignature?>,
         target: PsiFile,
         name: String,
         declarations: List<Range>,
-        verify: Boolean = false,
+        verify: Boolean,
+        signatures: VerifiedSignatures,
     ): Range? {
-        val documents = PsiDocumentManager.getInstance(source.project)
-        val sourceDocument = runReadActionBlocking { documents.getDocument(source) }
-        val targetDocument = runReadActionBlocking { documents.getDocument(target) }
-
-        if (sourceDocument == null || targetDocument == null) {
-            return null
+        val (targetDocument, targetStamp) = runReadActionBlocking {
+            val document = PsiDocumentManager.getInstance(target.project).getDocument(target) ?: return@runReadActionBlocking null
+            document to document.modificationStamp
+        } ?: return null
+        val selected = selectedSignature.value ?: return null
+        selected.checkCurrent()
+        val declarationOffsets = runReadActionBlocking {
+            if (targetDocument.modificationStamp != targetStamp) {
+                throw ProcessCanceledException()
+            }
+            declarations.map { targetDocument.protocolOffset(it.start) }
         }
-
-        val sourceStamp = sourceDocument.modificationStamp
-        val targetStamp = targetDocument.modificationStamp
-        val selected = signatureAt(source, sourceDocument, offset, name, verify) ?: return null
+        val verified = if (verify) {
+            signatures.declarations(target, targetDocument, targetStamp, declarationOffsets, name)
+                ?: return null
+        } else {
+            null
+        }
 
         var match: Range? = null
 
-        for (declaration in declarations) {
+        for ((index, declaration) in declarations.withIndex()) {
             ProgressManager.checkCanceled()
-            val declarationOffset = runReadActionBlocking {
-                targetDocument.protocolOffset(declaration.start)
+            val signature = if (verified == null) {
+                signatureAt(target, targetDocument, declarationOffsets[index], name, verify = false)
+            } else {
+                verified[index]
             }
-            val signature =
-                signatureAt(target, targetDocument, declarationOffset, name, verify)
-                    ?: // An unknown candidate might have the same signature as the apparent match.
-                    return null
+            // An unknown candidate might have the same signature as the apparent match.
+            if (signature == null) {
+                return null
+            }
 
-            if (selected == signature) {
+            if (selected.value == signature) {
                 if (match != null) {
                     return null
                 }
@@ -110,7 +203,8 @@ internal object OverloadMatcher {
             }
         }
 
-        if (sourceStamp != sourceDocument.modificationStamp || targetStamp != targetDocument.modificationStamp) {
+        selected.checkCurrent()
+        if (targetStamp != targetDocument.modificationStamp) {
             throw ProcessCanceledException()
         }
 
@@ -177,13 +271,7 @@ internal object OverloadMatcher {
     ): String? {
         val virtualFile = file.virtualFile ?: return null
         val request = file.project.service<NativeNavigationRequests>().hover(virtualFile, document, offset, verify)
-        try {
-            val text = AnalysisDeadline.await(request)?.value ?: return null
-            return signature(text, name)
-        } finally {
-            if (!request.isDone) {
-                request.cancel(true)
-            }
-        }
+        val text = AnalysisDeadline.awaitOwned(request)?.value ?: return null
+        return signature(text, name)
     }
 }

@@ -39,7 +39,6 @@ internal class InlayHintTypesConfigurable(private val project: Project) :
         )
         if (next != previous) {
             settings.setState(next)
-            project.getServiceIfCreated(PushToHint::class.java)?.settingsChanged()
             ServerSettings.notifySettingsChanged(project)
             DaemonCodeAnalyzer.getInstance(project).settingsChanged()
         }

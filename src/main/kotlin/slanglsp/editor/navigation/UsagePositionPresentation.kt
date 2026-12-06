@@ -6,11 +6,11 @@ import com.intellij.usages.TextChunk
 import com.intellij.usages.UsageInfo2UsageAdapter
 import com.intellij.usageView.UsageInfo
 import java.awt.Font
-import javax.swing.Icon
 import slanglsp.SlangBundle
 
-internal class UsagePositionPresentation(usage: UsageInfo, private val symbolIcon: Icon? = null) : UsageInfo2UsageAdapter(usage) {
-    public override fun computeIcon(): Icon? = symbolIcon ?: super.computeIcon()
+internal class UsagePositionPresentation(usage: UsageInfo) : UsageInfo2UsageAdapter(usage) {
+    public override fun computeIcon() =
+        usageInfo.file?.let { UsageSiteIcon.at(it, navigationOffset) } ?: super.computeIcon()
 
     public override fun computeText(): Array<TextChunk> {
         val chunks = super.computeText()

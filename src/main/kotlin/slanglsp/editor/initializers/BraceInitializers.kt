@@ -7,8 +7,10 @@ import com.intellij.psi.util.CachedValueProvider
 import com.intellij.psi.util.CachedValuesManager
 import slanglsp.editor.navigation.isSlangIdentifier
 import slanglsp.language.CallSite
+import slanglsp.language.InitializerSite
 import slanglsp.language.SlangLexer
 import slanglsp.language.adjacentCodeToken
+import slanglsp.language.argumentSiteAt
 import slanglsp.language.matchingCodeDelimiter
 
 /** Source model for positional struct initializers. Unknown field order means no hints. */
@@ -48,42 +50,16 @@ internal object BraceInitializers {
         return structures(file)[typeName]
     }
 
-    fun slotAt(file: PsiFile, offset: Int): Slot? {
-        if (offset <= 0) {
+    fun slotAt(file: PsiFile, offset: Int): Slot? =
+        (argumentSiteAt(file, offset, includeCall = false) as? InitializerSite)?.let(::slot)
+
+    fun slot(site: InitializerSite): Slot? {
+        val opening = site.opening
+        val type = typeAt(opening)?.let { DeclaredType(it.textOffset, it.text) }
+        if (type == null && opening.adjacentCodeToken(forward = false)?.text !in argumentDelimiters) {
             return null
         }
-        var token = file.findElementAt(offset - 1) ?: return null
-        if (token.textOffset < offset && token.textRange.endOffset > offset) {
-            token = token.adjacentCodeToken(forward = false) ?: return null
-        }
-        val closers = ArrayDeque<String>()
-        var index = 0
-        var current: PsiElement? = token
-        while (current != null) {
-            when (val text = current.text) {
-                "}", ")", "]" -> closers.addLast(openings.getValue(text))
-                "{", "(", "[" -> {
-                    if (closers.isNotEmpty()) {
-                        if (closers.removeLast() != text) {
-                            return null
-                        }
-                    } else if (text == "{") {
-                        val type = typeAt(current)?.let { DeclaredType(it.textOffset, it.text) }
-                        if (type == null && current.adjacentCodeToken(forward = false)?.text !in argumentDelimiters) {
-                            return null
-                        }
-                        return Slot(current.textOffset, type, index)
-                    } else {
-                        // Inside an unfinished nested expression: leave its own Parameter Info alone.
-                        return null
-                    }
-                }
-                "," -> if (closers.isEmpty()) index++
-                ";", "<", ">" -> if (closers.isEmpty()) return null
-            }
-            current = current.adjacentCodeToken(forward = false)
-        }
-        return null
+        return Slot(opening.textOffset, type, site.index)
     }
 
     fun hints(file: PsiFile): List<Hint> = buildList {

@@ -9,6 +9,8 @@ import com.intellij.codeInsight.hints.declarative.InlineInlayPosition
 import com.intellij.codeInsight.hints.declarative.OwnBypassCollector
 import com.intellij.openapi.editor.Editor
 import com.intellij.psi.PsiFile
+import com.intellij.psi.util.CachedValueProvider
+import com.intellij.psi.util.CachedValuesManager
 import slanglsp.editor.inlay.shouldLabelArgument
 import slanglsp.settings.project.ProjectSettings
 
@@ -18,14 +20,14 @@ internal class InitializerInlayHints : InlayHintsProvider {
             if (!ProjectSettings.getInstance(file.project).showInlaysAlways()) {
                 return
             }
-            for (hint in initializerHints(file)) {
+            for ((offset, name) in initializerHints(file)) {
                 sink.addPresentation(
-                    InlineInlayPosition(hint.offset, relatedToPrevious = false),
+                    InlineInlayPosition(offset, relatedToPrevious = false),
                     hintFormat = HintFormat.default
                         .withColorKind(HintColorKind.Parameter)
                         .withFontSize(HintFontSize.ABitSmallerThanInEditor),
                 ) {
-                    text("${hint.name}:")
+                    text("$name:")
                 }
             }
         }
@@ -35,4 +37,8 @@ internal class InitializerInlayHints : InlayHintsProvider {
 internal const val INITIALIZER_HINT_PROVIDER_ID = "slang.initializer.fields"
 
 internal fun initializerHints(file: PsiFile): List<BraceInitializers.Hint> =
-    BraceInitializers.hints(file).filter { shouldLabelArgument(file.viewProvider.contents, it.offset, it.name) }
+    CachedValuesManager.getCachedValue(file) {
+        val source = file.viewProvider.contents
+        val hints = BraceInitializers.hints(file).filter { shouldLabelArgument(source, it.offset, it.name) }
+        CachedValueProvider.Result.create(hints, file)
+    }

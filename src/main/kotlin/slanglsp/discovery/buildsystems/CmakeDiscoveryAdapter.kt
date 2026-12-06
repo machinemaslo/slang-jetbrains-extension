@@ -85,6 +85,14 @@ internal class CmakeDiscoveryAdapter : DiscoveryAdapter() {
     private class PresetCatalog(private val context: DiscoveryContext) {
         private val files = mutableSetOf<Path>()
         private val definitions = linkedMapOf<String, JsonObject>()
+        private val parents by lazy {
+            definitions.mapValues { (_, definition) ->
+                // The first parent wins, so merge parents from lowest to highest precedence.
+                definition["inherits"].items().asReversed().mapNotNull { it.literal()?.takeIf(definitions::containsKey) }
+            }
+        }
+        private val acyclic = mutableMapOf<String, Boolean>()
+        private val merges = mutableMapOf<Pair<String, Int>, JsonObject>()
 
         fun visiblePresets(): List<Preset> {
             load(context.root.resolve("CMakePresets.json"))
@@ -123,15 +131,31 @@ internal class CmakeDiscoveryAdapter : DiscoveryAdapter() {
         }
 
         private fun merged(name: String, visiting: MutableSet<String>): JsonObject {
-            val own = definitions[name]
-            if (own == null || visiting.size >= 16 || !visiting.add(name)) {
+            val depth = visiting.size
+            if (depth >= 16 || name in visiting) {
                 return JsonObject()
             }
 
+            // Cyclic branches can depend on which ancestors are open, not just on the depth limit.
+            if (!isAcyclic(name)) {
+                return mergeDefinition(name, visiting)
+            }
+            return merges.getOrPut(name to depth) { mergeDefinition(name, visiting) }
+        }
+
+        private fun isAcyclic(name: String): Boolean {
+            acyclic[name]?.let { return it }
+            // Revisiting a preset while its parents are being checked also means there is a cycle.
+            acyclic[name] = false
+            return parents.getValue(name).all(::isAcyclic).also { acyclic[name] = it }
+        }
+
+        private fun mergeDefinition(name: String, visiting: MutableSet<String>): JsonObject {
+            visiting.add(name)
+            val own = definitions.getValue(name)
             val result = JsonObject()
-            // The first parent wins, so merge parents from lowest to highest precedence.
-            for (parent in own["inherits"].items().asReversed()) {
-                parent.literal()?.let { result.overlay(merged(it, visiting)) }
+            for (parent in parents.getValue(name)) {
+                result.overlay(merged(parent, visiting))
             }
             result.overlay(own)
             // Hidden presets can be used as bases, but hidden is not inherited.
@@ -211,10 +235,14 @@ internal class CmakeDiscoveryAdapter : DiscoveryAdapter() {
             for ((key, value) in source.asMap()) {
                 val previous = this[key]
 
+                // Parsed definitions and cached subtrees are read-only; copy only objects that change.
                 if (previous is JsonObject && value is JsonObject) {
-                    previous.overlay(value)
+                    val merged = JsonObject()
+                    merged.asMap().putAll(previous.asMap())
+                    merged.overlay(value)
+                    add(key, merged)
                 } else {
-                    add(key, value.deepCopy())
+                    add(key, value)
                 }
             }
         }

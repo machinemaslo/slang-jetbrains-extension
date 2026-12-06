@@ -5,6 +5,7 @@ import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Document
+import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.io.FileUtil
 import com.intellij.openapi.util.text.HtmlChunk
 import com.intellij.openapi.vfs.VfsUtilCore
@@ -53,11 +54,10 @@ internal object NativeHoverDocumentation {
             return null
         }
 
-        val text = markup?.value.orEmpty()
+        val text = markup.documentationText()
         val markdown = markup?.kind == MarkupKind.MARKDOWN
-        val enriched = if (markdown && local == null) BuiltinHoverDocumentation.enrich(project, text) else text
-        val parts = HoverParts(enriched)
-        val description = SourceDocumentation.normalizeHover(parts.description)
+        val parts = HoverParts(text)
+        val description = if (local == null) parts.description(project.takeIf { markdown }) else ""
         val name = runReadActionBlocking {
             if (file.isValid) file.findElementAt(hoverOffset)?.takeIf(::isSlangIdentifier)?.text else null
         }
@@ -111,8 +111,8 @@ internal object NativeHoverDocumentation {
             }
         }
         val aggregate = localVariable?.aggregate
-        val structTarget = aggregate?.takeIf { it.document.modificationStamp == it.stamp }?.let {
-            val type = await(requests.definitions(it.file, it.document, it.typeOffset, verify = false))
+        val structTarget = aggregate?.takeIf { it.document.modificationStamp == it.stamp }?.let { value ->
+            val type = await(requests.definitions(value.file, value.document, value.typeOffset, verify = false))
                 ?.distinct()?.singleOrNull()
             type?.let { NavigationTargets.toPsiElement(it, project) }
         }
@@ -122,8 +122,8 @@ internal object NativeHoverDocumentation {
                 return@runReadActionBlocking null
             }
             val sourceTarget = declaration?.takeIf { it.isValid }
-            val source = local?.body ?: sourceTarget?.let {
-                SourceDocumentation.forDeclaration(it.containingFile, it.textOffset)?.body
+            val source = local ?: sourceTarget?.let {
+                SourceDocumentation.forDeclaration(it.containingFile, it.textOffset)
             }
             val member = if (memberName != null) {
                 sourceTarget?.let {
@@ -170,14 +170,15 @@ internal object NativeHoverDocumentation {
                 if (presentation.signature.isNotEmpty()) {
                     append(presentation.render(project))
                 }
-                if (source != null || markdown) {
-                    append(SourceDocumentation.render(project, source ?: description, escapeHtml = source != null))
-                    if (source != null && parts.overloadNote != null) {
+                if (source != null) {
+                    append(source.render(project))
+                    if (parts.overloadNote != null) {
                         append(DocumentationMarkup.CONTENT_ELEMENT.addText(parts.overloadNote))
                     }
+                } else if (markdown) {
+                    append(SourceDocumentation.render(project, SourceDocumentation.parseHover(description), escapeHtml = false))
                 } else if (text.isNotBlank()) {
-                    val prose = text.lineSequence().joinToString("<br>") { HtmlChunk.text(it).toString() }
-                    append(DocumentationMarkup.CONTENT_ELEMENT.child(HtmlChunk.raw(prose)))
+                    append(DocumentationMarkup.CONTENT_ELEMENT.child(HtmlChunk.raw(renderPlainDocumentation(text))))
                 }
                 val fileName = parts.fileName ?: virtualFile.name.takeIf { local != null }
                 if (fileName != null) {
@@ -213,27 +214,65 @@ internal object NativeHoverDocumentation {
 
     private fun <T : Any> await(request: CompletableFuture<T?>): T? {
         return try {
-            AnalysisDeadline.await(request)
+            AnalysisDeadline.awaitOwned(request)
         } catch (unavailable: CompletionException) {
             logger.debug("Native hover unavailable", unavailable)
             null
-        } finally {
-            if (!request.isDone) {
-                request.cancel(true)
-            }
         }
     }
 
-    private class HoverParts(markdown: String) {
+    private class HoverParts(private val markdown: String) {
         private val fence = SIGNATURE.find(markdown)
         val signature = fence?.groupValues?.get(1).orEmpty()
         val isFunction = signature.lineSequence().firstOrNull()?.let(FUNCTION::containsMatchIn) == true
-        private val rest = markdown.substring(fence?.value?.length ?: 0).trim()
+        private val bodyStart = bodyStart()
+        private val bodyEnd = bodyEnd()
+        private val rest = markdown.substring(bodyStart, bodyEnd)
         private val location = definitionFooter(rest)
         val sourceLocation = location?.groupValues?.get(1)
         val fileName = sourceLocation?.substringAfterLast('/')?.substringAfterLast('\\')
-        val description = (location?.let { rest.removeRange(it.range) } ?: rest).trim()
         val overloadNote = location?.let { rest.substring(it.range.last + 1).trim().takeIf(String::isNotEmpty) }
+
+        private fun bodyStart(): Int {
+            var start = fence?.range?.let { it.last + 1 } ?: 0
+            while (start < markdown.length && markdown[start].isWhitespace()) start++
+            return start
+        }
+
+        private fun bodyEnd(): Int {
+            var end = markdown.length
+            while (end > bodyStart && markdown[end - 1].isWhitespace()) end--
+            return end
+        }
+
+        fun description(enrichIn: Project?): String {
+            val footer = location ?: return rest
+            if (enrichIn != null) {
+                recoverDescription(enrichIn, footer)?.let { return it }
+            }
+            return rest.removeRange(footer.range).trim()
+        }
+
+        private fun recoverDescription(project: Project, footer: MatchResult): String? {
+            val start = bodyStart + footer.range.first
+            // The body parser trims whitespace. Recovery still requires a footer on its own
+            // line in the original Markdown, with the original footer's trailing whitespace rules.
+            if (start > 0 && markdown[start - 1] !in "\n\r\u0085\u2028\u2029") return null
+            for (offset in bodyEnd until markdown.length) {
+                if (markdown[offset] !in " \t\r\n") return null
+            }
+
+            val recovered = BuiltinHoverDocumentation.recover(project, footer, markdown.substring(0, start))
+                ?: return null
+            return buildString {
+                if (footer.range.first > 0) {
+                    append(rest.substring(0, footer.range.first).trimEnd())
+                    append("\n\n")
+                }
+                append(recovered)
+                overloadNote?.let { append("\n\n").append(it) }
+            }
+        }
 
         fun bindingSignature(scope: String): Binding? {
             val variable = "($scope variable) "

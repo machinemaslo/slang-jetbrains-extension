@@ -30,6 +30,8 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty
 import org.junit.jupiter.api.io.TempDir
 
+private const val MCP_SESSION_ID_HEADER = "Mcp-Session-Id"
+
 /** Exercise MCP discovery, argument binding, and project context without contacting external services. */
 @EnabledIfSystemProperty(named = "slang.test.mcp", matches = "true")
 class McpCallsTest {
@@ -62,7 +64,7 @@ class McpCallsTest {
                                 .header("Accept", "application/json, text/event-stream")
                                 .POST(HttpRequest.BodyPublishers.ofString(body))
                             if (sessionId != null) {
-                                request.header("Mcp-Session-Id", sessionId)
+                                request.header(MCP_SESSION_ID_HEADER, sessionId)
                             }
                             return client.sendAsync(request.build(), HttpResponse.BodyHandlers.ofString())
                                 .get(10, TimeUnit.SECONDS)
@@ -72,7 +74,7 @@ class McpCallsTest {
                             """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"opencode","version":"test"}}}""",
                         )
                         assertEquals(200, initialized.statusCode())
-                        val sessionId = initialized.headers().firstValue("Mcp-Session-Id").orElseThrow()
+                        val sessionId = initialized.headers().firstValue(MCP_SESSION_ID_HEADER).orElseThrow()
                         send("""{"jsonrpc":"2.0","method":"notifications/initialized"}""", sessionId)
                         val response = send("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""", sessionId)
                         assertEquals(200, response.statusCode())

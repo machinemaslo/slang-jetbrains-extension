@@ -20,6 +20,8 @@ import org.eclipse.lsp4j.jsonrpc.messages.Either
 import slanglsp.editor.documentation.HoverDefinition
 import slanglsp.editor.documentation.ReferencePages
 import slanglsp.editor.documentation.SourceDocumentation
+import slanglsp.editor.documentation.documentationText
+import slanglsp.editor.documentation.renderPlainDocumentation
 import slanglsp.language.SlangLanguage
 import slanglsp.server.nativeclient.runningSlangClient
 
@@ -48,8 +50,9 @@ internal class CompletionDocumentation : LookupElementDocumentationTargetProvide
                         if (project.isDisposed) {
                             return@readAction null
                         }
-                        val definition = HoverDefinition(entry.signature).render(project)
-                        val prose = entry.documentation?.let { SourceDocumentation.render(project, it) }.orEmpty()
+                        val details = entry.details(project) ?: return@readAction null
+                        val definition = HoverDefinition(details.signature).render(project)
+                        val prose = details.documentation?.let { SourceDocumentation.render(project, it) }.orEmpty()
                         Page(definition.toString() + prose)
                     }
                 }
@@ -95,7 +98,7 @@ private suspend fun lspDocumentation(project: Project, item: CompletionItem): Co
         }
         val html = completionDocumentationHtml(project, item, resolved) ?: return@readAction null
         val signature = resolved?.detail?.takeUnless(String::isBlank) ?: item.detail.orEmpty()
-        val source = documentationText(resolved?.documentation).ifBlank { documentationText(item.documentation) }
+        val source = resolved?.documentation.documentationText().ifBlank { item.documentation.documentationText() }
         CompletionDocumentation.Page(html, ReferencePages.forCompletion(item.label, signature, source))
     }
 }
@@ -116,22 +119,17 @@ internal fun completionDocumentationHtml(project: Project, item: CompletionItem,
     }
 }
 
-private fun documentationText(documentation: Either<String, MarkupContent>?): String =
-    if (documentation?.isRight == true) documentation.right?.value.orEmpty() else documentation?.left.orEmpty()
-
 private fun description(project: Project, documentation: Either<String, MarkupContent>?): String {
-    val markup = documentation?.takeIf { it.isRight }?.right
-    val text = (markup?.value ?: documentation?.takeIf { it.isLeft }?.left)
-        ?.takeUnless(String::isBlank) ?: return ""
+    val text = documentation.documentationText().takeUnless(String::isBlank) ?: return ""
 
-    val html = if (markup?.kind == MarkupKind.MARKDOWN) {
-        val normalized = SourceDocumentation.normalizeHover(text)
-        if (SourceDocumentation.hasTags(normalized)) {
-            return SourceDocumentation.render(project, normalized, escapeHtml = false)
+    val html = if (documentation?.right?.kind == MarkupKind.MARKDOWN) {
+        val parsed = SourceDocumentation.parseHover(text)
+        if (parsed.hasCommands) {
+            return SourceDocumentation.render(project, parsed, escapeHtml = false)
         }
         DocMarkdownToHtmlConverter.convert(project, text, SlangLanguage.INSTANCE)
     } else {
-        text.lineSequence().joinToString("<br>") { HtmlChunk.text(it).toString() }
+        renderPlainDocumentation(text)
     }
     return DocumentationMarkup.CONTENT_ELEMENT.child(HtmlChunk.raw(html)).toString()
 }

@@ -72,7 +72,7 @@ internal class ManagedSlangStore(
         }
     }
 
-    /** The user approves a specific release. A concurrent install of that version or newer already satisfies it. */
+    /** The user approves a specific release. A concurrent installation of that version or newer already satisfies it. */
     @Synchronized
     fun installUpdate(version: SlangVersion): Installation =
         withFileLock {

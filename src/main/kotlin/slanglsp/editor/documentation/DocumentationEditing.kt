@@ -69,9 +69,9 @@ internal class DocumentationCompletionContributor : CompletionContributor(), Dum
                 result.stopHere()
             }
             is DocumentationEditing.Context.Parameter -> {
-                for (it in DocumentationEditing.parameters(context.comment)) {
-                    if (it.generic == context.generic) {
-                        prefix.addElement(LookupElementBuilder.create(it.name))
+                for ((name, _, generic) in DocumentationEditing.parameters(context.comment)) {
+                    if (generic == context.generic) {
+                        prefix.addElement(LookupElementBuilder.create(name))
                     }
                 }
             }
@@ -156,25 +156,19 @@ internal object DocumentationEditing {
         val declaration = SourceDocumentation.declarationAfter(comment) ?: return emptyList()
         val text = comment.containingFile.viewProvider.contents
         val start = declaration.textRange.endOffset
-        return buildList {
-            DeclarationParameters.collect(text, start, minOf(start + 4096, text.length)) { add(it) }
-        }
+        return DeclarationParameters.syntax(text, start, minOf(start + 4096, text.length)).parameters
     }
 
     private data class Line(val text: String, val offset: Int)
 
     private fun proseLines(comment: String): Sequence<Line> = sequence {
         var offset = 0
-        var fence: String? = null
+        val fences = DocumentationFences()
         // PSI normalizes line endings to LF. Retain the offsets into the original block.
         for (line in comment.splitToSequence('\n')) {
             val prefix = decoration.find(line)?.value?.length ?: 0
             val text = line.substring(prefix)
-            val marker = SourceDocumentation.fence.find(text)?.groupValues?.get(1)
-            if (marker != null) {
-                val opened = fence
-                fence = if (opened == null) marker else if (marker.startsWith(opened)) null else opened
-            } else if (fence == null) {
+            if (fences.isProse(text)) {
                 yield(Line(text, offset + prefix))
             }
             offset += line.length + 1

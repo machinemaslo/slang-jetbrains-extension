@@ -76,7 +76,7 @@ internal fun installPopupHeaderLink(
     if (extraWidth > 0 || extraHeight > 0) {
         // Grow only where the header needs room; packing the whole popup can resize the usage list or preview.
         val current = popup.size
-        popup.setSize(Dimension(current.width + extraWidth, current.height + extraHeight))
+        popup.size = Dimension(current.width + extraWidth, current.height + extraHeight)
         popup.moveToFitScreen()
     }
     return true

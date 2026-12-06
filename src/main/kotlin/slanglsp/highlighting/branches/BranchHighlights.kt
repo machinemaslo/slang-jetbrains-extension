@@ -9,62 +9,115 @@ import com.intellij.openapi.editor.event.DocumentEvent
 import com.intellij.openapi.editor.event.DocumentListener
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.fileEditor.FileEditorManagerListener
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.TextRange
+import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.VirtualFileManager
 import com.intellij.openapi.vfs.newvfs.BulkFileListener
+import com.intellij.openapi.vfs.newvfs.events.VFileCreateEvent
 import com.intellij.openapi.vfs.newvfs.events.VFileEvent
 import com.intellij.openapi.vfs.newvfs.events.VFileMoveEvent
 import com.intellij.openapi.vfs.newvfs.events.VFilePropertyChangeEvent
 import com.intellij.psi.PsiFile
+import java.lang.ref.ReferenceQueue
+import java.lang.ref.WeakReference
 import java.nio.file.Path
-import java.util.WeakHashMap
 import slanglsp.server.nativeclient.serverStatusChanged
 import slanglsp.settings.project.ProjectSettings
+import slanglsp.settings.project.SourceAnalysisSettings
 
 /** Reuse the last editor pass; restart just its consumers when a candidate include changes. */
 @Service(Service.Level.PROJECT)
 internal class BranchHighlights(private val project: Project) : Disposable {
-    class Entry(val stamp: Long, val path: Path, val settings: ProjectSettings.State) {
-        var includes: Set<Path> = emptySet()
-        var missingNames: Set<String> = emptySet()
+    class Entry(
+        file: PsiFile,
+        collected: ReferenceQueue<PsiFile>,
+        val stamp: Long,
+        val path: Path,
+        val settings: SourceAnalysisSettings,
+    ) : WeakReference<PsiFile>(file, collected) {
+        val editorFile: VirtualFile = file.virtualFile
+        var watches: WatchGroup? = null
+        val includes: Set<Path> get() = watches?.key?.paths.orEmpty()
         var ranges: List<TextRange>? = null
     }
 
-    private val entries = WeakHashMap<PsiFile, Entry>()
+    class WatchKey(val paths: Set<Path>, val missingNames: Set<String>) {
+        private val hash = 31 * paths.hashCode() + missingNames.hashCode()
+
+        override fun hashCode(): Int = hash
+
+        override fun equals(other: Any?): Boolean =
+            this === other || other is WatchKey && hash == other.hash && paths == other.paths && missingNames == other.missingNames
+    }
+
+    class WatchGroup(val key: WatchKey) {
+        val entries = mutableSetOf<Entry>()
+    }
+
+    private val entries = mutableMapOf<VirtualFile, Entry>()
+    private val collected = ReferenceQueue<PsiFile>()
+    private val groups = mutableMapOf<WatchKey, WatchGroup>()
+    private val byPath = mutableMapOf<Path, MutableSet<WatchGroup>>()
+    private val byMissingName = mutableMapOf<String, MutableSet<WatchGroup>>()
     private var revision = 0L
+    private val projectSettings = ProjectSettings.getInstance(project)
+    val headers = ProbeHeaders()
 
     init {
-        ProjectSettings.getInstance(project).onChange(this, ::clear)
-        project.messageBus.connect(this).subscribe(serverStatusChanged, Runnable(::clear))
+        projectSettings.onChange(this) { clear(onlyIfSettingsChanged = true) }
+        val connection = project.messageBus.connect(this)
+        connection.subscribe(serverStatusChanged, Runnable { clear() })
+        connection.subscribe(FileEditorManagerListener.FILE_EDITOR_MANAGER, object : FileEditorManagerListener {
+            override fun fileClosed(source: FileEditorManager, file: VirtualFile) {
+                if (!source.isFileOpen(file)) {
+                    close(file)
+                }
+            }
+        })
         EditorFactory.getInstance().eventMulticaster.addDocumentListener(object : DocumentListener {
             override fun documentChanged(event: DocumentEvent) {
                 val file = FileDocumentManager.getInstance().getFile(event.document) ?: return
-                if (file.isInLocalFileSystem) changed(setOf(file.toNioPath()), false)
+                if (file.isInLocalFileSystem) changed(setOf(file.toNioPath()))
             }
         }, this)
         ApplicationManager.getApplication().messageBus.connect(this).subscribe(
             VirtualFileManager.VFS_CHANGES, object : BulkFileListener {
-                override fun after(events: List<VFileEvent>) {
-                    val paths = buildSet {
-                        for (event in events) {
-                            if (event.fileSystem.protocol != "file") continue
-                            add(Path.of(event.path))
-                            if (event is VFileMoveEvent) add(Path.of(event.oldPath))
-                            if (event is VFilePropertyChangeEvent && event.isRename) add(Path.of(event.oldPath))
-                        }
+            override fun after(events: List<VFileEvent>) {
+                val paths = mutableSetOf<Path>()
+                val directories = mutableSetOf<Path>()
+                for (event in events) {
+                    if (event.fileSystem.protocol != "file") continue
+
+                    val directory = if (event is VFileCreateEvent) event.isDirectory else event.file?.isDirectory == true
+                    fun record(path: String) {
+                        val file = Path.of(path)
+                        paths.add(file)
+                        if (directory) directories.add(file)
                     }
-                    if (paths.isNotEmpty()) changed(paths, events.any { it.file?.isDirectory == true })
+
+                    record(event.path)
+                    if (event is VFileMoveEvent) record(event.oldPath)
+                    if (event is VFilePropertyChangeEvent && event.isRename) record(event.oldPath)
+                }
+                if (paths.isNotEmpty()) changed(paths, directories)
                 }
             },
         )
     }
 
     @Synchronized
-    fun entry(file: PsiFile, stamp: Long, path: Path, settings: ProjectSettings.State): Entry {
-        val last = entries[file]
-        if (last != null && last.stamp == stamp && last.settings == settings && last.path == path) return last
-        return Entry(stamp, path, settings).also { entries[file] = it }
+    fun entry(file: PsiFile, stamp: Long, path: Path): Entry {
+        removeCollected()
+        val virtualFile = file.virtualFile
+        val last = entries[virtualFile]
+        val settings = projectSettings.sourceAnalysisSettings()
+        if (last != null && last.get() === file && last.stamp == stamp && last.settings == settings && last.path == path) {
+            return last
+        }
+        last?.let(::unwatch)
+        return Entry(file, collected, stamp, path, settings).also { entries[virtualFile] = it }
     }
 
     @Synchronized
@@ -75,43 +128,121 @@ internal class BranchHighlights(private val project: Project) : Disposable {
 
     @Synchronized
     fun watch(file: PsiFile, entry: Entry, includes: ProbeIncludes, before: Long): Boolean {
-        if (entries[file] !== entry) return false
-        entry.includes = includes.watched
-        entry.missingNames = includes.missingNames
+        if (!owns(file, entry)) return false
+        unwatch(entry)
+        if (includes.watched.isEmpty() && includes.missingNames.isEmpty()) return true
+
         // A header may have changed between the snapshot and registering the watch.
-        if (entry.includes.isNotEmpty() && before != revision) {
-            entries.remove(file)
+        if (before != revision) {
+            entries.remove(entry.editorFile)
             restart(listOf(file))
             return false
         }
+
+        val key = WatchKey(includes.watched, includes.missingNames)
+        val group = groups[key] ?: run {
+            // Detach the key from the probe's maps, which also own disk observations.
+            val saved = WatchKey(includes.watched.toSet(), includes.missingNames.toSet())
+            WatchGroup(saved).also { watches ->
+                for (path in saved.paths) {
+                    byPath.getOrPut(path, ::mutableSetOf).add(watches)
+                }
+                for (name in saved.missingNames) {
+                    byMissingName.getOrPut(name, ::mutableSetOf).add(watches)
+                }
+                groups[saved] = watches
+            }
+        }
+        group.entries.add(entry)
+        entry.watches = group
         return true
+    }
+
+    private fun unwatch(entry: Entry) {
+        val group = entry.watches ?: return
+        entry.watches = null
+        group.entries.remove(entry)
+        if (group.entries.isNotEmpty()) return
+
+        val key = group.key
+        groups.remove(key)
+        for (path in key.paths) {
+            byPath[path]?.let { watches ->
+                watches.remove(group)
+                if (watches.isEmpty()) byPath.remove(path)
+            }
+        }
+        for (name in key.missingNames) {
+            byMissingName[name]?.let { watches ->
+                watches.remove(group)
+                if (watches.isEmpty()) byMissingName.remove(name)
+            }
+        }
+    }
+
+    private fun removeCollected() {
+        while (true) {
+            val entry = collected.poll() as? Entry ?: return
+            entries.remove(entry.editorFile, entry)
+            unwatch(entry)
+        }
+    }
+
+    @Synchronized
+    private fun close(file: VirtualFile) {
+        removeCollected()
+        entries.remove(file)?.let(::unwatch)
     }
 
     @Synchronized
     fun publish(file: PsiFile, entry: Entry, ranges: List<TextRange>) {
-        if (entries[file] === entry) entry.ranges = ranges
+        if (owns(file, entry)) entry.ranges = ranges
     }
 
     @Synchronized
-    fun current(file: PsiFile, entry: Entry) = entries[file] === entry
+    fun current(file: PsiFile, entry: Entry) = owns(file, entry)
 
-    private fun clear() {
+    private fun owns(file: PsiFile, entry: Entry): Boolean = entry.get() === file && entries[entry.editorFile] === entry
+
+    private fun clear(onlyIfSettingsChanged: Boolean = false) {
         val affected = synchronized(this) {
+            if (onlyIfSettingsChanged) {
+                val settings = projectSettings.sourceAnalysisSettings()
+                if (entries.values.all { it.settings == settings }) return
+            }
             revision++
-            entries.keys.toList().also { entries.clear() }
+            val files = entries.values.mapNotNull(Entry::get)
+            for (entry in entries.values) {
+                entry.watches = null
+            }
+            entries.clear()
+            groups.clear()
+            byPath.clear()
+            byMissingName.clear()
+            files
         }
         restart(affected)
     }
 
-    private fun changed(paths: Set<Path>, directories: Boolean) {
+    private fun changed(paths: Set<Path>, directories: Set<Path> = emptySet()) {
         val affected = synchronized(this) {
+            removeCollected()
+            headers.invalidate(paths, directories)
             revision++
-            val files = entries.filterValues { entry ->
-                paths.any { it in entry.includes || it.fileName?.toString() in entry.missingNames } ||
-                    (directories && entry.includes.any { dependency -> paths.any(dependency::startsWith) })
-            }.keys.toList()
-            files.forEach(entries::remove)
-            files
+            val affectedGroups = mutableSetOf<WatchGroup>()
+            for (path in paths) {
+                byPath[path]?.let(affectedGroups::addAll)
+                path.fileName?.let { byMissingName[it.toString()] }?.let(affectedGroups::addAll)
+            }
+            if (directories.isNotEmpty()) {
+                for ((dependency, watching) in byPath) {
+                    if (dependency.isWithin(directories)) affectedGroups.addAll(watching)
+                }
+            }
+            affectedGroups.flatMap(WatchGroup::entries).mapNotNull { entry ->
+                unwatch(entry)
+                if (entries.remove(entry.editorFile, entry)) entry.get() else null
+            }
         }
         restart(affected)
     }

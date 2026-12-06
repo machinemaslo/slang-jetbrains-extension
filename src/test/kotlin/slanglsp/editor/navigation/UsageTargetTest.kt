@@ -49,7 +49,7 @@ internal class UsageTargetTest {
         runInEdtAndWait { fixture.setUp() }
 
         try {
-            val target = arrayOfNulls<PsiElement>(2)
+            val target = arrayOfNulls<PsiElement>(3)
 
             runInEdtAndWait {
                 NativeServerSupport.configure(fixture, executable)
@@ -60,6 +60,9 @@ internal class UsageTargetTest {
                         """
                         module quartzContour;
                         public float4 quartzContour(float2 p) { return float4(p, 0, 1); }
+                        struct Material { float roughness; }
+                        ConstantBuffer<Material> material;
+                        float getRoughness(Material value) { return value.roughness; }
                         
                         """
                             .trimIndent())
@@ -77,6 +80,7 @@ internal class UsageTargetTest {
                 fixture.editor.caretModel.moveToOffset(declaration.text.lastIndexOf("quartzContour") + 3)
                 target[0] = TargetElementUtil.findTargetElement(fixture.editor, TargetElementUtil.ELEMENT_NAME_ACCEPTED)
                 Assertions.assertNotNull(target[0])
+                target[2] = declaration.findElementAt(declaration.text.indexOf("Material"))
 
                 val grid =
                     fixture.addFileToProject(
@@ -156,12 +160,17 @@ internal class UsageTargetTest {
                             Assertions.assertEquals("(2; 49)", presentation.computeText().first().text)
                         }
 
-                        val parameter = runReadActionBlocking {
-                            val file = target[0]!!.containingFile
-                            checkNotNull(file.findElementAt(file.text.indexOf("(p,") + 1))
-                        }
-                        UsageSymbolIcon.start(parameter).use {
-                            Assertions.assertSame(AllIcons.Nodes.Parameter, it.resolve())
+                        val material = checkNotNull(target[2])
+                        val materialHandler = IndexedFindUsagesHandlerFactory().createFindUsagesHandler(material, false)
+                        val materialSearch = FindUsagesManager.createUsageSearcher(materialHandler, arrayOf(material), emptyArray(), options)
+                        val materialUsages = mutableListOf<Usage>()
+                        materialSearch.generate { materialUsages.add(it) }
+                        runReadActionBlocking {
+                            Assertions.assertEquals(
+                                listOf(AllIcons.Nodes.Variable, AllIcons.Nodes.Parameter),
+                                materialUsages.filterIsInstance<UsagePositionPresentation>().sortedBy { it.navigationOffset }
+                                    .map { it.computeIcon() },
+                            )
                         }
 
                         usages.clear()
@@ -209,12 +218,40 @@ internal class UsageTargetTest {
                 val header = fixture.addFileToProject("options.slangh", "#define OPTION 1\n")
                 Assertions.assertSame(SlangFileType.icon, IconUtil.computeFileIcon(file.virtualFile, 0, fixture.project))
                 Assertions.assertSame(AllIcons.FileTypes.H, IconUtil.computeFileIcon(header.virtualFile, 0, fixture.project))
-                UsageSymbolIcon.start(checkNotNull(file.findElementAt(file.text.indexOf("Material")))).use {
-                    Assertions.assertSame(NodeIcons.struct, it.resolve())
-                }
-                val shader = fixture.addFileToProject("shader.slang", """[shader("compute")] void dispatch() {}""")
-                UsageSymbolIcon.start(checkNotNull(shader.findElementAt(shader.text.indexOf("dispatch")))).use {
-                    Assertions.assertSame(NodeIcons.entryPoint, it.resolve())
+                val sites = fixture.addFileToProject(
+                    "usageSites.slang",
+                    """
+                    struct Material {}
+                    ConstantBuffer<Material> material;
+                    struct Container { Material field; }
+                    float getRoughness(Material input) { return consume(input); }
+                    func getMetallic(input: Material) -> float { return 1; }
+                    void main() {
+                        Material local;
+                        var typed: Material;
+                        consume(Material, local);
+                        typed < Material > local;
+                    }
+                    Material makeMaterial() { return material; }
+                    [shader("compute")]
+                    Material shaderEntry() { return material; }
+                    """.trimIndent(),
+                )
+                for ((context, icon) in listOf(
+                    "Material> material" to AllIcons.Nodes.Variable,
+                    "Material field" to AllIcons.Nodes.Field,
+                    "Material input" to AllIcons.Nodes.Parameter,
+                    "Material) ->" to AllIcons.Nodes.Parameter,
+                    "Material local" to AllIcons.Nodes.Variable,
+                    "Material;" to AllIcons.Nodes.Variable,
+                    "Material, local" to SlangFileType.icon,
+                    "Material > local" to SlangFileType.icon,
+                    "Material makeMaterial" to AllIcons.Nodes.Function,
+                    "Material shaderEntry" to NodeIcons.entryPoint,
+                )) {
+                    val offset = sites.text.indexOf(context)
+                    val usage = UsagePositionPresentation(UsageInfo(sites, offset, offset + "Material".length))
+                    Assertions.assertSame(icon, usage.computeIcon(), context)
                 }
                 for ((name, position) in listOf("start" to "(0; 0)", "Material" to "(1; 7)")) {
                     val offset = file.text.indexOf(name)

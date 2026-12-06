@@ -87,7 +87,8 @@ class BuiltinFiles(private val project: Project) : Disposable {
                     val output = CapturingProcessHandler(command).runProcessWithProgressIndicator(indicator, 15000)
                     indicator.checkCanceled()
 
-                    check(!(output.isTimeout || output.getExitCode() != 0 || output.stdout.isEmpty())) {
+                    val text = if (!output.isTimeout && output.exitCode == 0) output.stdout else ""
+                    check(text.isNotEmpty()) {
                         if (output.isTimeout) {
                             SlangBundle.message("builtin.timeout")
                         } else {
@@ -95,7 +96,7 @@ class BuiltinFiles(private val project: Project) : Disposable {
                         }
                     }
 
-                    result.complete(BuiltinFile(module, output.stdout))
+                    result.complete(BuiltinFile(module, text))
                 } catch (canceled: ProcessCanceledException) {
                     result.cancel(false)
                     throw canceled

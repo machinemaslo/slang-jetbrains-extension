@@ -34,6 +34,7 @@ import org.junit.jupiter.api.Test
 import slanglsp.SlangBundle
 import slanglsp.language.NodeIcons
 import slanglsp.language.SlangFileType
+import slanglsp.replaceAllText
 
 internal class FilePresentationDecoratorTest {
     @BeforeEach
@@ -65,7 +66,7 @@ internal class FilePresentationDecoratorTest {
                 val manager = PsiDocumentManager.getInstance(fixture.project)
                 val document = checkNotNull(manager.getDocument(file))
                 WriteCommandAction.runWriteCommandAction(fixture.project) {
-                    document.setText(text)
+                    document.replaceAllText(text)
                 }
                 manager.commitDocument(document)
             }

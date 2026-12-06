@@ -34,7 +34,8 @@
     <ReflectionIntDir>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '$(IntDir)'))</ReflectionIntDir>
     <Generator>$(FixtureRoot)tool\artifacts\bin\$(Configuration)\$(Platform)\ReflectionTool.exe</Generator>
     <Shader>$(FixtureRoot)reflection.slang</Shader>
-    <SolutionFile>$(FixtureRoot)Reflection.sln</SolutionFile>
+    <SolutionFile Condition="'$(SolutionPath)' != '' And '$(SolutionPath)' != '*Undefined*'">$(SolutionPath)</SolutionFile>
+    <SolutionFile Condition="'$(SolutionFile)' == ''">$(FixtureRoot)Reflection.sln</SolutionFile>
     <ProjectIdentity>host/ReflectionHost.vcxproj</ProjectIdentity>
     <JbSlangLspReflectionTarget>jb_slanglsp_reflection_bindings</JbSlangLspReflectionTarget>
     <Generated>$(ReflectionIntDir)generated</Generated>

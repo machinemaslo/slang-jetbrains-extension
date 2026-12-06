@@ -29,6 +29,10 @@ class PreparePlaygroundTest {
         write(cpp, ".idea/workspace.xml", "Template author's local workspace")
         write(cpp, "$activeBuild/CMakeCache.txt", "Template author's local build")
         write(cpp, "$activeBuild/template-only.txt", "Template author's local build")
+        val unconfiguredBuildOutput = "cmake-build-unconfigured/generated/bindings.hpp"
+        write(cpp, unconfiguredBuildOutput, "Discarded build output")
+        val nestedSource = "examples/cmake-build-example/main.cpp"
+        write(cpp, nestedSource, "Example source")
         val sharedRunConfiguration = ".idea/runConfigurations/playground.xml"
         write(cpp, sharedRunConfiguration, "Shared CMake run configuration")
         val playground = directory.newFolder("staging").toPath()
@@ -72,6 +76,8 @@ class PreparePlaygroundTest {
         assertEquals("Current bindings", Files.readString(playground.resolve(activeHeader)))
         assertEquals("Current build cache", Files.readString(playground.resolve("$activeBuild/CMakeCache.txt")))
         assertFalse(Files.exists(playground.resolve("$activeBuild/template-only.txt")))
+        assertFalse(Files.exists(playground.resolve(unconfiguredBuildOutput)))
+        assertEquals("Example source", Files.readString(playground.resolve(nestedSource)))
         assertTrue(Files.isRegularFile(playground.resolve(".idea/slang-tools.path")))
 
         val nextBuild = "out/native"
@@ -160,9 +166,9 @@ class PreparePlaygroundTest {
         Files.writeString(file, text)
     }
 
-    private fun profile(buildDirectory: String): String = """
+    private fun profile(buildDirectory: String): String = $$"""
         <project version="4"><component name="CMakeSharedSettings"><configurations>
-          <configuration PROFILE_NAME="Playground" ENABLED="true" GENERATION_DIR="${'$'}PROJECT_DIR${'$'}/$buildDirectory"/>
+          <configuration PROFILE_NAME="Playground" ENABLED="true" GENERATION_DIR="$PROJECT_DIR$/$$buildDirectory"/>
         </configurations></component></project>
     """.trimIndent()
 }

@@ -1,6 +1,11 @@
 package slanglsp.analysis
 
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ex.ApplicationEx
+import com.intellij.openapi.progress.EmptyProgressIndicator
 import com.intellij.openapi.progress.ProcessCanceledException
+import com.intellij.openapi.progress.ProgressIndicator
+import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.progress.util.ProgressIndicatorUtils
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
@@ -57,15 +62,27 @@ internal class AnalysisDeadline private constructor(budget: Duration) : AutoClos
             return remaining
         }
 
+        /** Release an owned request when cancellation or a deadline ends the wait early. */
+        fun <T> awaitOwned(request: CompletableFuture<T?>): T? {
+            return try {
+                await(request)
+            } finally {
+                if (!request.isDone) {
+                    request.cancel(true)
+                }
+            }
+        }
+
         fun <T> await(future: CompletableFuture<T?>?): T? {
             if (DEADLINE.get() == null) {
                 return open().use { await(future) }
             }
 
-            // A private dependent future avoids cancelling another consumer's shared request.
-            val bounded = future!!.copy().orTimeout(remaining().inWholeNanoseconds, TimeUnit.NANOSECONDS)
+            val nanos = remaining().inWholeNanoseconds
+            // Only pending work needs a deadline. Use a private future so it cannot cancel other consumers.
+            val bounded = if (future!!.isDone) future else future.copy().orTimeout(nanos, TimeUnit.NANOSECONDS)
             try {
-                return ProgressIndicatorUtils.awaitWithCheckCanceled(bounded)
+                return awaitWithWritePriority(bounded)
             } catch (cancelled: ProcessCanceledException) {
                 throw cancelled
             } catch (failure: RuntimeException) {
@@ -82,7 +99,32 @@ internal class AnalysisDeadline private constructor(budget: Duration) : AutoClos
                     throw CompletionException(cause)
                 }
                 throw failure
+            } finally {
+                if (!bounded.isDone) {
+                    bounded.cancel(false)
+                }
             }
+        }
+
+        private fun <T> awaitWithWritePriority(future: CompletableFuture<T>): T {
+            val app = ApplicationManager.getApplication() as? ApplicationEx
+            if (future.isDone || app == null || !app.holdsReadLock() || app.isWriteAccessAllowed) {
+                return ProgressIndicatorUtils.awaitWithCheckCanceled(future)
+            }
+
+            // Some IDE callers hold a read lock across annotation or navigation. A pending
+            // write can block the request's background read action until this caller yields.
+            val indicator = ProgressManager.getInstance().progressIndicator ?: EmptyProgressIndicator()
+            @Suppress("JavaDefaultMethodsNotOverriddenByDelegation") // The wait only calls checkCanceled.
+            val writeSensitive = object : ProgressIndicator by indicator {
+                override fun checkCanceled() {
+                    if (app.isWriteActionPending) {
+                        throw ProcessCanceledException()
+                    }
+                    ProgressManager.checkCanceled()
+                }
+            }
+            return ProgressIndicatorUtils.awaitWithCheckCanceled(future, writeSensitive)
         }
     }
 }

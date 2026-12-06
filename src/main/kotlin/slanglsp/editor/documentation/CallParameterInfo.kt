@@ -8,27 +8,35 @@ import com.intellij.lang.parameterInfo.ParameterInfoHandler
 import com.intellij.lang.parameterInfo.ParameterInfoUIContext
 import com.intellij.lang.parameterInfo.UpdateParameterInfoContext
 import com.intellij.markdown.utils.doc.DocMarkdownToHtmlConverter
+import com.intellij.openapi.Disposable
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.Document
+import com.intellij.openapi.editor.colors.EditorColorsListener
+import com.intellij.openapi.editor.colors.EditorColorsManager
+import com.intellij.openapi.editor.colors.EditorColorsScheme
 import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.openapi.editor.richcopy.HtmlSyntaxInfoUtil
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.SimpleModificationTracker
 import com.intellij.openapi.util.TextRange
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiElement
-import org.eclipse.lsp4j.MarkupContent
+import org.eclipse.lsp4j.MarkupKind
+import org.eclipse.lsp4j.ParameterInformation
 import org.eclipse.lsp4j.SignatureHelp
-import org.eclipse.lsp4j.SignatureInformation
-import org.eclipse.lsp4j.jsonrpc.messages.Either
 import slanglsp.SlangBundle
 import slanglsp.editor.initializers.BraceInitializers
 import slanglsp.editor.navigation.NavigationTargets
 import slanglsp.highlighting.SyntaxColors
 import slanglsp.language.CallSite
+import slanglsp.language.InitializerSite
 import slanglsp.language.SlangLanguage
+import slanglsp.language.argumentSiteAt
 import slanglsp.server.nativeclient.NativeNavigationRequests
 import slanglsp.server.nativeclient.NativeSignatureRequests
 
@@ -45,38 +53,50 @@ internal class CallParameterInfo : ParameterInfoHandler<PsiElement, CallParamete
         val activeParameter: Parameter? get() = parameters.getOrNull(active)
     }
 
+    data class SignatureInput(val documentation: String, val parameters: List<ParameterInformation>)
+
+    data class Style(
+        val fullSignatures: Boolean,
+        val colors: ParameterInfoColors.Revision,
+        val fieldStyle: TextAttributes? = null,
+    )
+
+    class Presentation(
+        val signatures: List<Signature>,
+        val style: Style,
+        val inputs: Map<String, SignatureInput> = emptyMap(),
+        val fields: List<BraceInitializers.Field>? = null,
+    ) {
+        private val hasDescription = signatures.any { signature -> signature.parameters.any { it.description != null } }
+        val itemCount = signatures.size + if (hasDescription) 1 else 0
+    }
+
     class State(
-        @Volatile var signatures: List<Signature>,
+        @Volatile var presentation: Presentation,
         val opening: Int,
         val initializer: BraceInitializers.Active? = null,
         val initializerCall: CallSite? = null,
     ) {
-        val itemCount: Int
-            get() {
-                val current = signatures
-                val hasDescription = current.any { signature -> signature.parameters.any { it.description != null } }
-                return current.size + if (hasDescription) 1 else 0
-            }
-
-        fun items(): Array<Item> = Array(itemCount) { Item(this, it) }
+        fun items(): Array<Item> = Array(presentation.itemCount) { Item(this, it) }
     }
 
     data class Item(val state: State, val index: Int)
 
     override fun findElementForParameterInfo(context: CreateParameterInfoContext): PsiElement? {
-        val slot = BraceInitializers.slotAt(context.file, context.offset)
-        val initializerCall = slot?.enclosingCall(context.file)
-        val initializer = slot?.let {
-            val fields = if (initializerCall == null) initializerFields(context, it)
-            else argumentInitializerFields(context, initializerCall, it.opening)
-            it.withFields(fields)
-        }
-        val state = if (initializer == null) {
-            val call = CallSite.at(context.file, context.offset) ?: return null
-            val signatures = signaturesAt(context, call, findSourceDocumentation = true) ?: return null
-            State(signatures, call.openingOffset)
-        } else {
-            State(listOf(initializerSignature(context, initializer)), initializer.opening, initializer, initializerCall)
+        val state = when (val site = argumentSiteAt(context.file, context.offset)) {
+            is CallSite -> {
+                val presentation = signaturesAt(context, site) ?: return null
+                State(presentation, site.openingOffset)
+            }
+            is InitializerSite -> {
+                val slot = BraceInitializers.slot(site) ?: return null
+                val initializerCall = slot.enclosingCall(context.file)
+                val fields = if (initializerCall == null) initializerFields(context, slot)
+                else argumentInitializerFields(context, initializerCall, slot.opening)
+                val initializer = slot.withFields(fields) ?: return null
+                State(initializerPresentation(context, initializer), initializer.opening, initializer, initializerCall)
+            }
+            null -> return null
         }
         context.itemsToShow = state.items()
         return context.file
@@ -98,18 +118,11 @@ internal class CallParameterInfo : ParameterInfoHandler<PsiElement, CallParamete
             val initializer = slot.withFields(
                 BraceInitializers.localFields(context.file, slot) ?: previousInitializer.fields,
             ) ?: return null
-            state.signatures = listOf(initializerSignature(context, initializer))
+            state.presentation = initializerPresentation(context, initializer, state.presentation)
             return context.file
         }
         val call = CallSite.at(context.file, context.offset)?.takeIf { it.openingOffset == context.parameterListStart } ?: return null
-        val signatures = signaturesAt(context, call, findSourceDocumentation = false) ?: return null
-        val previous = state.signatures.associateBy { it.label }
-        state.signatures = signatures.map { signature ->
-            val old = previous[signature.label] ?: return@map signature
-            signature.copy(parameters = signature.parameters.mapIndexed { index, parameter ->
-                parameter.copy(description = parameter.description ?: old.parameters.getOrNull(index)?.description)
-            })
-        }
+        state.presentation = signaturesAt(context, call, state.presentation) ?: return null
         return context.file
     }
 
@@ -118,7 +131,7 @@ internal class CallParameterInfo : ParameterInfoHandler<PsiElement, CallParamete
 
         val items = context.objectsToView
         val state = (items.firstOrNull() as? Item)?.state ?: return
-        if (items.size != state.itemCount) {
+        if (items.size != state.presentation.itemCount) {
             // The IDE creates one panel per item; resize when slangd changes its overload list.
             ParameterInfoControllerBase.findControllerAtOffset(context.editor, context.parameterListStart)
                 ?.setDescriptors(state.items())
@@ -127,16 +140,16 @@ internal class CallParameterInfo : ParameterInfoHandler<PsiElement, CallParamete
 
     override fun updateParameterInfo(owner: PsiElement, context: UpdateParameterInfoContext) {
         val item = context.objectsToView.firstOrNull() as? Item ?: return
-        val signatures = item.state.signatures
+        val signatures = item.state.presentation.signatures
         context.setHighlightedParameter(item.takeIf { signatures.size > 1 })
         context.setCurrentParameter(signatures.first().active)
     }
 
     override fun updateUI(item: Item, context: ParameterInfoUIContext) {
-        val signatures = item.state.signatures
+        val signatures = item.state.presentation.signatures
         val signature = signatures.getOrNull(item.index)
         if (signature == null) {
-            // Parameter Info has no documentation field; keep Markdown in its own row.
+            // Parameter Info has no documentation field; keep descriptions in their own row.
             val description = signatures.first().activeParameter?.description
             context.setUIComponentVisible(description != null)
             if (description != null) {
@@ -230,14 +243,14 @@ internal class CallParameterInfo : ParameterInfoHandler<PsiElement, CallParamete
     private fun signaturesAt(
         context: ParameterInfoContext,
         call: CallSite,
-        findSourceDocumentation: Boolean,
-    ): List<Signature>? {
+        previous: Presentation? = null,
+    ): Presentation? {
         val file = context.file.virtualFile ?: return null
         val document = context.editor.document
         val project = context.project
         val requests = project.service<NativeSignatureRequests>()
         fun request(offset: Int): SignatureHelp? =
-            requests.inEditor(file, document, offset, REQUEST_TIMEOUT_MS)?.takeIf { it.signatures.isNotEmpty() }
+            requests.inEditor(file, document, offset, REQUEST_TIMEOUT_MS)?.takeIf { !it.signatures.isNullOrEmpty() }
 
         // slangd can miss a call at a position inside a partially typed argument.
         val argumentStart = call.argumentStartOffset
@@ -246,51 +259,67 @@ internal class CallParameterInfo : ParameterInfoHandler<PsiElement, CallParamete
             ?: return null
         val activeIndex = (help.activeSignature ?: 0).takeIf { it in help.signatures.indices } ?: 0
         val ordered = listOf(help.signatures[activeIndex]) + help.signatures.filterIndexed { index, _ -> index != activeIndex }
-        val showFullSignatures = CodeInsightSettings.getInstance().SHOW_FULL_SIGNATURES_IN_PARAMETER_INFO
-        val sourceDocs = if (findSourceDocumentation && help.signatures.size == 1 &&
-            SourceDocumentation.parameterDescriptions(documentation(ordered.first().documentation)).isEmpty()
-        ) {
-            val element = uniqueDefinition(project, file, document, call.calleeOffset)
-            val body = element?.let { SourceDocumentation.forDeclaration(it.containingFile, it.textOffset)?.body }
-            body?.let(SourceDocumentation::parameterDescriptions).orEmpty()
-        } else {
-            emptyMap()
-        }
-        return ordered.distinctBy { it.label }.map { signature ->
-            val serverDocumentation = documentation(signature.documentation)
-            val docs = SourceDocumentation.parameterDescriptions(serverDocumentation).ifEmpty {
-                if (findSourceDocumentation && serverDocumentation.isNotBlank()) {
-                    SourceDocumentation.parameterDescriptions(BuiltinHoverDocumentation.enrich(project, serverDocumentation))
+        val style = Style(
+            CodeInsightSettings.getInstance().SHOW_FULL_SIGNATURES_IN_PARAMETER_INFO,
+            service<ParameterInfoColors>().revision(),
+        )
+        val oldSignatures = previous?.signatures?.associateBy(Signature::label).orEmpty()
+        val inputs = linkedMapOf<String, SignatureInput>()
+        val signatures = ordered.distinctBy { it.label }.map { signature ->
+            val label = signature.label
+            val input = SignatureInput(signature.documentation.documentationText(), signature.parameters.orEmpty())
+            inputs[label] = input
+            val active = signature.activeParameter ?: help.activeParameter ?: 0
+            val old = oldSignatures[label]
+            if (old != null && previous?.style?.colors == style.colors && previous.inputs[label] == input) {
+                val updated = old.copy(active = active)
+                return@map if (previous.style == style) updated else updated.withCallStyle(project, style)
+            }
+
+            var docs = SourceDocumentation.parameterDescriptions(input.documentation)
+            if (previous == null && docs.isEmpty()) {
+                val sourceDocs = if (help.signatures.size == 1) {
+                    val element = uniqueDefinition(project, file, document, call.calleeOffset)
+                    element?.let {
+                        SourceDocumentation.forDeclaration(it.containingFile, it.textOffset)?.parameterDescriptions()
+                    }.orEmpty()
                 } else {
                     emptyMap()
                 }
-            }
-            val described = describe(signature, signature.activeParameter ?: help.activeParameter ?: 0, sourceDocs + docs) { name, text ->
-                val markdown = DocMarkdownToHtmlConverter.convert(project, escape(text), SlangLanguage.INSTANCE)
-                if (name == null) markdown else {
-                    val named = SlangBundle.message("documentation.parameter.description", "<b>${escape(name)}</b>", markdown.removePrefix("<p>"))
-                    if (markdown.startsWith("<p>")) "<p>$named" else "<p>$named</p>"
+                if (input.documentation.isNotBlank()) {
+                    val enriched = BuiltinHoverDocumentation.enrich(project, input.documentation)
+                    if (enriched != input.documentation) {
+                        docs = SourceDocumentation.parameterDescriptions(enriched)
+                    }
                 }
+                docs = sourceDocs + docs
             }
-            val arguments = if (showFullSignatures) null else CallablePreview.parameters(described.label)
-            described.copy(argumentList = arguments).withSyntaxColors(project)
+            val updated = describe(project, label, input.parameters, active, docs, old)
+            if (old != null && previous?.style == style &&
+                updated.parameters.map(Parameter::range) == old.parameters.map(Parameter::range)) {
+                updated.copy(argumentList = old.argumentList, coloredParameters = old.coloredParameters)
+            } else {
+                updated.withCallStyle(project, style)
+            }
         }
+        return Presentation(signatures, style, inputs)
     }
 
     private fun describe(
-        signature: SignatureInformation,
+        project: Project,
+        label: String,
+        input: List<ParameterInformation>,
         active: Int,
         docs: Map<String, String>,
-        render: (String?, String) -> String,
+        previous: Signature?,
     ): Signature {
-        val label = signature.label
         var searchFrom = label.indexOf('(').coerceAtLeast(0)
-        val parameters = signature.parameters.orEmpty().map { parameter ->
+        val parameters = input.mapIndexed { index, parameter ->
             val range = parameter.label?.let { part ->
                 if (part.isRight) {
                     val start = part.right.first
                     val end = part.right.second
-                    if (start >= 0 && end > start && end <= label.length) TextRange(start, end) else null
+                    if (end in 0..label.length && start in 0..<end) TextRange(start, end) else null
                 } else {
                     val start = label.indexOf(part.left, searchFrom)
                     if (start >= 0) TextRange.from(start, part.left.length) else null
@@ -300,17 +329,34 @@ internal class CallParameterInfo : ParameterInfoHandler<PsiElement, CallParamete
                 searchFrom = range.endOffset
             }
             val name = range?.substring(label)?.let(::parameterName)
-            val description = documentation(parameter.documentation).takeIf { it.isNotBlank() } ?: docs[name]
-            Parameter(range, description?.takeIf { it.isNotBlank() }?.let { render(name, it) })
+            val documentation = parameter.documentation
+            val serverText = documentation.documentationText().takeUnless(String::isBlank)
+            val description = serverText ?: docs[name]?.takeUnless(String::isBlank)
+            val plaintext = serverText != null && documentation?.right?.kind == MarkupKind.PLAINTEXT
+            val html = description?.let { renderDescription(project, name, it, plaintext) }
+            // Some updates omit documentation supplied by the initial request or source lookup.
+            Parameter(range, html ?: previous?.parameters?.getOrNull(index)?.description)
         }
         return Signature(label, parameters, active)
     }
 }
 
-private fun initializerSignature(
+private fun initializerPresentation(
     context: ParameterInfoContext,
     initializer: BraceInitializers.Active,
-): CallParameterInfo.Signature {
+    previous: CallParameterInfo.Presentation? = null,
+): CallParameterInfo.Presentation {
+    // slangd classifies ordinary struct fields as variables, regardless of how their names are spelled.
+    val style = CallParameterInfo.Style(
+        false,
+        service<ParameterInfoColors>().revision(),
+        context.editor.colorsScheme.getAttributes(SyntaxColors.VARIABLE)?.clone(),
+    )
+    if (previous?.fields == initializer.fields && previous.style == style) {
+        val signature = previous.signatures.single().copy(active = initializer.index)
+        return CallParameterInfo.Presentation(listOf(signature), style, fields = initializer.fields)
+    }
+
     val label = StringBuilder("{ ")
     val parameters = initializer.fields.mapIndexed { index, field ->
         if (index > 0) {
@@ -323,10 +369,47 @@ private fun initializerSignature(
         CallParameterInfo.Parameter(TextRange(start, label.length), null, TextRange(nameStart, label.length))
     }
     label.append(" }")
-    // slangd classifies ordinary struct fields as variables, regardless of how their names are spelled.
-    val variableStyle = context.editor.colorsScheme.getAttributes(SyntaxColors.VARIABLE)
-    return CallParameterInfo.Signature(label.toString(), parameters, initializer.index)
-        .withSyntaxColors(context.project, variableStyle)
+    val signature = CallParameterInfo.Signature(label.toString(), parameters, initializer.index)
+        .withSyntaxColors(context.project, style.fieldStyle)
+    return CallParameterInfo.Presentation(listOf(signature), style, fields = initializer.fields)
+}
+
+@Service
+internal class ParameterInfoColors : Disposable {
+    private val changes = SimpleModificationTracker()
+
+    init {
+        ApplicationManager.getApplication().messageBus.connect(this).subscribe(
+            EditorColorsManager.TOPIC,
+            EditorColorsListener { changes.incModificationCount() },
+        )
+    }
+
+    // The change event also covers edits to the active scheme. A switch may publish its event later on the EDT.
+    fun revision(): Revision = Revision(EditorColorsManager.getInstance().globalScheme, changes.modificationCount)
+
+    override fun dispose() = Unit
+
+    data class Revision(val scheme: EditorColorsScheme, val changes: Long)
+}
+
+private fun CallParameterInfo.Signature.withCallStyle(project: Project, style: CallParameterInfo.Style): CallParameterInfo.Signature =
+    copy(
+        argumentList = if (style.fullSignatures) null else CallablePreview.parameters(label),
+        coloredParameters = null,
+    ).withSyntaxColors(project)
+
+private fun renderDescription(project: Project, name: String?, text: String, plaintext: Boolean): String {
+    val html = if (plaintext) {
+        "<p>${renderPlainDocumentation(text)}</p>"
+    } else {
+        DocMarkdownToHtmlConverter.convert(project, escape(text), SlangLanguage.INSTANCE)
+    }
+    if (name == null) {
+        return html
+    }
+    val named = SlangBundle.message("documentation.parameter.description", "<b>${escape(name)}</b>", html.removePrefix("<p>"))
+    return if (html.startsWith("<p>")) "<p>$named" else "<p>$named</p>"
 }
 
 private fun CallParameterInfo.Signature.withSyntaxColors(
@@ -384,8 +467,5 @@ private fun parameterName(label: String): String? =
     modernName.find(label)?.groupValues?.get(1) ?: trailingName.find(
         label.substringBefore('=').substringBefore('[').substringBefore(':').trimEnd(),
     )?.groupValues?.get(1)
-
-private fun documentation(value: Either<String, MarkupContent>?): String =
-    if (value?.isLeft == true) value.left.orEmpty() else value?.right?.value.orEmpty()
 
 private fun escape(value: String): String = StringUtil.escapeXmlEntities(value)

@@ -9,7 +9,6 @@ import com.intellij.openapi.vfs.VirtualFileManager
 import com.intellij.openapi.vfs.newvfs.BulkFileListener
 import com.intellij.openapi.vfs.newvfs.events.VFileEvent
 import com.intellij.util.EnvironmentUtil
-import java.nio.file.Path
 import kotlin.io.path.Path
 import kotlin.time.Duration.Companion.minutes
 import slanglsp.discovery.ExecutableLocator.isExecutable
@@ -19,11 +18,7 @@ import slanglsp.server.ServerRecovery
 class VcpkgDiscoveryService(private val project: Project) : Disposable {
     private val discovery = VcpkgDiscovery(ExecutableLocator.slangdName, SystemInfo.OS_NAME, SystemInfo.OS_ARCH)
     private val cache = DiscoveryCache(
-        discover = {
-            project.basePath?.let { base ->
-                discovery.find(Path(base), EnvironmentUtil.getEnvironmentMap())
-            }
-        },
+        discover = { discoveryAttempt()?.findExecutable() },
         lifetime = 1.minutes,
     )
 
@@ -63,8 +58,11 @@ class VcpkgDiscoveryService(private val project: Project) : Disposable {
         cache.invalidate()
     }
 
-    internal fun importManifest(source: Path?): Path? =
-        project.basePath?.let { discovery.importManifest(Path(it), source, EnvironmentUtil.getEnvironmentMap()) }
+    internal fun discoveryAttempt(): VcpkgDiscovery.Attempt? =
+        project.basePath?.let { discovery.newAttempt(Path(it), EnvironmentUtil.getEnvironmentMap()) }
+
+    internal fun refreshExecutable(attempt: VcpkgDiscovery.Attempt?): String? =
+        cache.refresh { attempt?.findExecutable() }
 
     override fun dispose() {
         // The message bus disconnects the listener when this service is disposed.

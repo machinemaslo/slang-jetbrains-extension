@@ -1,27 +1,32 @@
 package slanglsp.language
 
-import com.intellij.openapi.progress.ProgressManager
-import com.intellij.psi.TokenType
-
 internal object ModuleDirectives {
     data class Header(val primary: Boolean, val name: String)
     data class Reference(val implementing: Boolean, val offset: Int)
+    data class FileLookup(val names: List<String>, val identifiers: List<String>)
 
     private data class Operand(val path: String, val quoted: Boolean) {
-        fun fileNames(): List<String> {
-            val paths = if (quoted) listOf(path) else listOf(path, path.replace('_', '-')).distinct()
-            return paths.flatMap { name ->
-                when {
-                    name.endsWith(".slang.md") -> listOf(name)
-                    name.endsWith(".slang") -> listOf(name, "$name.md")
-                    else -> listOf("$name.slang", "$name.slang.md")
-                }
-            }
+        fun fileNames(): List<String> = when {
+            !quoted -> sourceFileNames(path)
+            path.endsWith(".slang.md") -> listOf(path)
+            path.endsWith(".slang") -> sourceSpellings(path)
+            else -> sourceSpellings("$path.slang")
         }
     }
 
-    fun header(text: CharSequence): Header? {
-        val tokens = tokens(text).iterator()
+    fun sourceFileNames(module: String): List<String> = moduleSourcePaths(module).flatMap(::sourceSpellings)
+
+    private fun moduleSourcePaths(module: String): List<String> {
+        val hyphenated = module.replace('_', '-')
+        return if (hyphenated == module) listOf("$module.slang") else listOf("$module.slang", "$hyphenated.slang")
+    }
+
+    private fun sourceSpellings(path: String): List<String> = listOf(path, "$path.md")
+
+    fun header(text: CharSequence): Header? = header(directiveAwareTokens(text).iterator())
+
+    fun header(source: Iterator<CodeToken>): Header? {
+        val tokens = source.asSequence().map(CodeToken::text).filter { it != "\uFEFF" }.iterator()
         var command = if (tokens.hasNext()) tokens.next() else return null
         while (isModuleHeaderDirective(command)) {
             command = if (tokens.hasNext()) tokens.next() else return null
@@ -36,6 +41,8 @@ internal object ModuleDirectives {
 
     /** Candidate filenames; preprocessing and path resolution are checked by the compiler. */
     fun includeFileNames(text: CharSequence): List<List<String>>? {
+        if ("__include" !in text) return emptyList()
+
         val tokens = tokens(text).iterator()
         val includes = mutableListOf<List<String>>()
         var depth = 0
@@ -54,9 +61,35 @@ internal object ModuleDirectives {
         return includes
     }
 
+    /** Possible file spellings for literal module requests, including precompiled import candidates. */
+    fun fileLookups(text: CharSequence): List<FileLookup>? {
+        val tokens = tokens(text).iterator()
+        return buildList {
+            while (tokens.hasNext()) {
+                val command = tokens.next()
+                if (command !in fileLookupCommands) continue
+                val operand = operand(tokens) ?: return null
+                val path = operand.path
+                // Literal Markdown operands can load fenced code and use a different binary-module spelling.
+                if (path.endsWith(".md", ignoreCase = true)) return null
+
+                val explicit = path.endsWith(".slang", ignoreCase = true)
+                val sourceNames = if (explicit) listOf(path) else moduleSourcePaths(path)
+                val names = sourceNames.flatMap { source ->
+                    val spellings = sourceSpellings(source)
+                    if (command == "__include") {
+                        spellings
+                    } else {
+                        spellings + "${source.dropLast(".slang".length)}.slang-module"
+                    }
+                }
+                add(FileLookup(names, if (operand.quoted) emptyList() else path.split('/')))
+            }
+        }
+    }
+
     /** Positions for definition requests; slangd decides which conditional references are active. */
-    fun references(text: CharSequence): List<Reference> {
-        val tokens = locatedTokens(text).iterator()
+    fun references(tokens: Iterator<CodeToken>): List<Reference> {
         val result = mutableListOf<Reference>()
         var current = if (tokens.hasNext()) tokens.next() else return result
         while (tokens.hasNext()) {
@@ -74,7 +107,7 @@ internal object ModuleDirectives {
                     continue
                 }
                 if (next.text == ";") {
-                    val offset = if (quoted) first.offset + 1 else current.offset + current.text.lastIndex
+                    val offset = if (quoted) first.start + 1 else current.start + current.text.lastIndex
                     result.add(Reference(command == "implementing", offset))
                 }
                 current = next
@@ -99,7 +132,7 @@ internal object ModuleDirectives {
         var part = first
         while (true) {
             val names = part.split('.')
-            if (names.any { !identifier.matches(it) } || !tokens.hasNext()) {
+            if (names.any { !it.isAsciiIdentifier() } || !tokens.hasNext()) {
                 return null
             }
             components.addAll(names)
@@ -112,31 +145,10 @@ internal object ModuleDirectives {
         return Operand(components.joinToString("/"), quoted = false)
     }
 
-    private data class Token(val text: String, val offset: Int)
+    private fun tokens(text: CharSequence): Sequence<String> = directiveAwareTokens(text).map(CodeToken::text)
 
-    private fun tokens(text: CharSequence): Sequence<String> = locatedTokens(text).map(Token::text)
-
-    private fun locatedTokens(text: CharSequence): Sequence<Token> = sequence {
-        val lexer = SlangLexer()
-        lexer.start(text)
-        while (true) {
-            ProgressManager.checkCanceled()
-            when (lexer.tokenType) {
-                null -> break
-                TokenType.WHITE_SPACE, SlangLexer.COMMENT, SlangLexer.BLOCK_COMMENT -> Unit
-                SlangLexer.DIRECTIVE -> {
-                    yield(Token(lexer.tokenText, lexer.tokenStart))
-                    lexer.start(text, afterPreprocessorDirective(text, lexer.tokenEnd), text.length, 0)
-                    continue
-                }
-                else -> if (lexer.tokenText != "\uFEFF") yield(Token(lexer.tokenText, lexer.tokenStart))
-            }
-            lexer.advance()
-        }
-    }
-
-    private val identifier = Regex("""[A-Za-z_]\w*""")
     private val quotedPath = Regex("""[A-Za-z0-9_./ -]+""")
+    private val fileLookupCommands = setOf("import", "__import", "__include")
 }
 
 private val headerDirectives = setOf("language", "pragma", "line", "define", "undef")
@@ -144,7 +156,11 @@ private val headerDirectives = setOf("language", "pragma", "line", "define", "un
 internal fun isModuleHeaderDirective(text: String): Boolean =
     text.startsWith('#') && text.drop(1).trim() in headerDirectives
 
-internal fun afterPreprocessorDirective(text: CharSequence, start: Int): Int {
+internal fun afterPreprocessorDirective(text: CharSequence, start: Int): Int =
+    preprocessorDirectiveEnd(text, start).let { end -> if (end < text.length) end + 1 else end }
+
+/** End of the logical directive, excluding its final newline. */
+internal fun preprocessorDirectiveEnd(text: CharSequence, start: Int): Int {
     var offset = start
     while (true) {
         val newline = text.indexOf('\n', offset)
@@ -152,9 +168,9 @@ internal fun afterPreprocessorDirective(text: CharSequence, start: Int): Int {
             return text.length
         }
         val lineEnd = if (text.getOrNull(newline - 1) == '\r') newline - 1 else newline
-        offset = newline + 1
         if (text.getOrNull(lineEnd - 1) != '\\') {
-            return offset
+            return newline
         }
+        offset = newline + 1
     }
 }

@@ -32,6 +32,7 @@ import java.util.concurrent.TimeUnit
 import org.junit.jupiter.api.Assertions.assertAll
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotSame
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -94,6 +95,30 @@ internal class ReflectionMetadataContractTest {
     }
 
     @Test
+    fun mapsLargeUnicodeFilesInBothDirections(@TempDir temporary: Path) = withWorkspace(temporary) {
+        // The emoji starts at byte 1023, leaving different UTF-8 byte and UTF-16 editor offsets.
+        val prefix = "\uFEFF//${" ".repeat(1018)}🧪\r\n" + "// Café € 🧪\r\n".repeat(300) + "// CR only\r"
+        Files.writeString(shader, prefix + Files.readString(shader).removePrefix("\uFEFF"))
+        configure()
+        build("Debug")
+        val alternate = addDestination("Debug", prefix)
+
+        val source = document(shader)
+        val sourceOffset = source.text.indexOf("PlaygroundMaterial")
+        val result = read("Debug", source = source, offset = sourceOffset + 2) as Result.Mapped
+        val target = result.matches.single { it.text == "AlternatePayload" }
+        val output = document(alternate)
+        val outputOffset = output.text.indexOf(target.text)
+        assertEquals(outputOffset, target.location.offset)
+        assertEquals(outputOffset + target.text.length, target.location.endOffset)
+
+        val origin = reverse("Debug", target.location.copy(offset = outputOffset + 2)).single()
+        assertEquals(shader, origin.file.toNioPath())
+        assertEquals(sourceOffset, origin.offset)
+        assertEquals(sourceOffset + origin.name.length, origin.location.endOffset)
+    }
+
+    @Test
     fun navigatesANonStructDeclarationAndAMultilineValueWithTwoOrigins(@TempDir temporary: Path) = withWorkspace(temporary) {
         configure()
         build("Debug")
@@ -112,8 +137,20 @@ internal class ReflectionMetadataContractTest {
         assertEquals(fieldOffset, origins.first().offset)
         assertEquals(source.text.indexOf(" material;") + 1, origins.last().offset)
         assertTrue(origins.all { it.relationship == ReflectionRelationship.DERIVED_VALUE })
+        assertEquals(listOf("roughness"), reverse("Debug", value.location).map { it.name })
         assertTrue(reverse("Debug", value.location.copy(offset = value.location.endOffset)).isEmpty())
         assertEquals(Unavailable.NOT_MAPPED, read("Debug", source = source, offset = source.text.lastIndexOf("roughness")))
+    }
+
+    @Test
+    fun rejectsReverseEntriesThatDisagreeWithTheSourceRecord(@TempDir temporary: Path) = withWorkspace(temporary) {
+        configure()
+        build("Debug")
+        val cpp = (read("Debug") as Result.Mapped).matches.single().location
+        assertEquals("PlaygroundMaterial", reverse("Debug", cpp).single().name)
+
+        redirectFirstReverseEntry("Debug")
+        assertEquals(Unavailable.CONFLICTING, reverseResult("Debug", cpp))
     }
 
     @Test
@@ -169,13 +206,20 @@ internal class ReflectionMetadataContractTest {
             when (problem) {
                 InvalidMetadata.STALE_SHADER -> Files.writeString(shader, Files.readString(shader) + "\n// edited\n")
                 InvalidMetadata.STALE_OUTPUT -> changeOutputWithoutChangingMtime()
-                InvalidMetadata.STALE_INPUT -> Files.writeString(root.resolve("generator-input.txt"), "regenerated\n")
+                InvalidMetadata.STALE_INPUT -> {
+                    // Visit another binding so the next lookup must validate the pack's inputs again.
+                    assertTrue(read("Debug", name = "roughness;") is Result.Mapped)
+                    val input = root.resolve("generator-input.txt")
+                    val modified = Files.getLastModifiedTime(input)
+                    Files.writeString(input, Files.readString(input).replace("v1", "v2"))
+                    Files.setLastModifiedTime(input, modified)
+                }
                 InvalidMetadata.DUPLICATE_BINDING -> duplicateBinding("Debug")
                 InvalidMetadata.WRONG_VARIANT -> replaceVariant("Debug", "Other")
                 InvalidMetadata.CORRUPT_INDEX -> corruptIndex("Debug")
                 InvalidMetadata.UNKNOWN_OUTPUT_ID -> corruptFirstDestination("Debug") { it.putInt(Int.MAX_VALUE) }
                 InvalidMetadata.UNKNOWN_RELATIONSHIP -> corruptFirstDestination("Debug") { it.put(it.position() + 20, 2) }
-                InvalidMetadata.RANGE_OUTSIDE_FILE -> corruptFirstDestination("Debug") { it.putLong(it.position() + 12, Long.MAX_VALUE) }
+                InvalidMetadata.RANGE_OUTSIDE_FILE -> corruptFirstDestination("Debug") { it.putInt(it.position() + 8, Int.MAX_VALUE) }
                 InvalidMetadata.ESCAPED_OUTPUT -> escapeOutput("Debug")
             }
 
@@ -202,13 +246,16 @@ internal class ReflectionMetadataContractTest {
         val result = read("Debug") as Result.Mapped
         assertEquals(listOf("DebugPayload", "AlternatePayload"), result.matches.map { it.text })
         assertSame(result, read("Debug"))
+        val cpp = result.matches.first().location
+        assertEquals(listOf("PlaygroundMaterial"), reverse("Debug", cpp).map { it.name })
 
         Files.writeString(alternate, "// stale\n")
         assertEquals(Unavailable.STALE, read("Debug"))
+        assertEquals(Unavailable.STALE, reverseResult("Debug", cpp))
     }
 
     @Test
-    fun reusesAValidatedMappingAndRejectsUnsavedSourceAndOutput(@TempDir temporary: Path) = withWorkspace(temporary) {
+    fun reusesOnlyTheLastValidatedMappingAndRejectsUnsavedSourceAndOutput(@TempDir temporary: Path) = withWorkspace(temporary) {
         configure()
         build("Debug")
         val source = document(shader)
@@ -216,9 +263,21 @@ internal class ReflectionMetadataContractTest {
         assertBinding("Debug", original)
         assertSame(original, read("Debug", source = source), "An unchanged revision should reuse validation")
 
+        val input = document(root.resolve("generator-input.txt"))
+        edit(input)
+        assertEquals(Unavailable.STALE, read("Debug", source = source), "An edited dependency invalidates a warm mapping")
+        runInEdtAndWait { FileDocumentManager.getInstance().reloadFromDisk(input) }
+
+        assertTrue(read("Debug", source = source, offset = source.text.indexOf("roughness;")) is Result.Mapped)
+        val repeated = read("Debug", source = source)
+        assertNotSame(original, repeated, "A different binding replaces the previous validated result")
+        assertBinding("Debug", repeated)
+
         val output = document(output("Debug"))
         edit(output)
         assertEquals(Unavailable.STALE, read("Debug", source = source))
+        val cpp = (original as Result.Mapped).matches.single().location
+        assertEquals(Unavailable.STALE, reverseResult("Debug", cpp))
         runInEdtAndWait { FileDocumentManager.getInstance().reloadFromDisk(output) }
         assertBinding("Debug", read("Debug", source = source))
 
@@ -388,14 +447,14 @@ internal class ReflectionMetadataContractTest {
             }, indicator)
         }
 
-        fun reverse(variant: String, location: ReflectionLocation): List<ReflectionMetadataLookup.SlangTarget> {
+        fun reverse(variant: String, location: ReflectionLocation): List<ReflectionMetadataLookup.SlangTarget> =
+            (reverseResult(variant, location) as? Result.Mapped)?.matches.orEmpty()
+
+        fun reverseResult(variant: String, location: ReflectionLocation): Result<ReflectionMetadataLookup.SlangTarget> {
             val active = configuration(variant)
             val indicator = EmptyProgressIndicator()
-            return ProgressManager.getInstance().runProcess<List<ReflectionMetadataLookup.SlangTarget>>({
-                when (val result = project.service<ReflectionMetadataLookup>().findSlangTargets(root, active, location, indicator)) {
-                    is Result.Mapped -> result.matches
-                    is Unavailable -> emptyList()
-                }
+            return ProgressManager.getInstance().runProcess<Result<ReflectionMetadataLookup.SlangTarget>>({
+                project.service<ReflectionMetadataLookup>().findSlangTargets(root, active, location, indicator)
             }, indicator)
         }
 
@@ -448,45 +507,61 @@ internal class ReflectionMetadataContractTest {
             val lengthField = pack.seekBindingCount()
             val countField = pack.position()
             assertEquals(3, pack.int)
-            val binding = bytes.copyOfRange(pack.position(), pack.position() + 16 + 4 + 21)
+            val binding = bytes.copyOfRange(pack.position(), pack.position() + 8 + 4 + 13)
+            val recordEnd = Math.toIntExact(pack.getLong(lengthField - 8) + pack.getLong(lengthField))
             pack.putInt(countField, 4)
             pack.putLong(lengthField, pack.getLong(lengthField) + binding.size)
-            Files.write(path, bytes + binding)
+            Files.write(path, bytes.copyOfRange(0, recordEnd) + binding + bytes.copyOfRange(recordEnd, bytes.size))
         }
 
-        fun addDestination(variant: String): Path {
+        fun addDestination(variant: String, prefix: String = ""): Path {
             val name = "AlternatePayload"
             val relative = "generated/$variant/alternate.hpp"
-            val contents = "struct $name {};\n".encodeToByteArray()
+            val declarationStart = "${prefix}struct "
+            val contents = "$declarationStart$name {};\n".encodeToByteArray()
             val output = Files.write(buildDirectory.resolve(relative), contents)
             val path = packPath(variant)
             val bytes = Files.readAllBytes(path)
             val pack = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
             val lengthField = pack.seekBindingCount()
             assertEquals(3, pack.int)
-            pack.position(pack.position() + 16)
+            pack.position(pack.position() + 8)
             val countField = pack.position()
             assertEquals(1, pack.int)
 
-            val insert = pack.position() + 21
-            val snapshot = ByteBuffer.allocate(1 + 4 + relative.length + 32)
+            val insert = pack.position() + 13
+            val editorContents = contents.decodeToString().removePrefix("\uFEFF").replace("\r\n", "\n").replace('\r', '\n')
+            val snapshot = ByteBuffer.allocate(1 + 4 + relative.length + 32 + 4 + 32)
                 .order(ByteOrder.LITTLE_ENDIAN)
                 .put(1).putInt(relative.length).put(relative.encodeToByteArray())
                 .put(MessageDigest.getInstance("SHA-256").digest(contents))
+                .putInt(editorContents.length)
+                .put(MessageDigest.getInstance("SHA-256").digest(editorContents.encodeToByteArray()))
                 .array()
-            val destination = ByteBuffer.allocate(21).order(ByteOrder.LITTLE_ENDIAN)
-                .putInt(3).putLong(7).putLong(7L + name.length).put(0).array()
+            val offset = editorContents.indexOf(name)
+            val destination = ByteBuffer.allocate(13).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(3).putInt(offset).putInt(offset + name.length).put(0).array()
+            val reverse = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(offset).putInt(offset + name.length).putInt(0).putInt(0).putInt(1).array()
+            val directory = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(3).putInt(reverse.size).array()
             pack.putInt(countField, 2)
             pack.putLong(lengthField, pack.getLong(lengthField) + destination.size)
-            pack.putLong(lengthField - 8, pack.getLong(lengthField - 8) + snapshot.size)
+            pack.putLong(lengthField - 8, pack.getLong(lengthField - 8) + snapshot.size + directory.size)
             pack.seekFileTable()
             val tableLengthField = pack.position()
             val tableEnd = tableLengthField + 4 + pack.int
             assertEquals(3, pack.getInt(pack.position()))
             pack.putInt(pack.position(), 4)
             pack.putInt(tableLengthField, pack.getInt(tableLengthField) + snapshot.size)
-            Files.write(path, bytes.copyOfRange(0, tableEnd) + snapshot + bytes.copyOfRange(tableEnd, insert) +
-                destination + bytes.copyOfRange(insert, bytes.size))
+            pack.seekReverseDirectory(tableEnd)
+            val directoryCount = pack.position()
+            assertEquals(1, pack.int)
+            val directoryEnd = pack.position() + 8
+            pack.putInt(directoryCount, 2)
+            Files.write(path, bytes.copyOfRange(0, tableEnd) + snapshot +
+                bytes.copyOfRange(tableEnd, directoryEnd) + directory + bytes.copyOfRange(directoryEnd, insert) +
+                destination + bytes.copyOfRange(insert, bytes.size) + reverse)
             return output
         }
 
@@ -528,8 +603,20 @@ internal class ReflectionMetadataContractTest {
             val bytes = Files.readAllBytes(path)
             val pack = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
             pack.seekBindingCount()
-            pack.position(pack.position() + 4 + 16 + 4)
+            pack.position(pack.position() + 4 + 8 + 4)
             edit(pack)
+            Files.write(path, bytes)
+        }
+
+        fun redirectFirstReverseEntry(variant: String) {
+            val path = packPath(variant)
+            val bytes = Files.readAllBytes(path)
+            val pack = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            val lengthField = pack.seekBindingCount()
+            val endOfSourceRecord = Math.toIntExact(pack.getLong(lengthField - 8) + pack.getLong(lengthField))
+            val bindingOrdinal = endOfSourceRecord + 8 + 4
+            assertEquals(0, pack.getInt(bindingOrdinal))
+            pack.putInt(bindingOrdinal, 1)
             Files.write(path, bytes)
         }
 
@@ -541,7 +628,13 @@ internal class ReflectionMetadataContractTest {
         private fun ByteBuffer.seekIndex() {
             seekFileTable()
             val tableSize = int
-            position(position() + tableSize)
+            seekReverseDirectory(position() + tableSize)
+            val count = int
+            position(position() + count * 8)
+        }
+
+        private fun ByteBuffer.seekReverseDirectory(tableEnd: Int) {
+            position(tableEnd)
             val inputs = int
             position(position() + inputs * 4)
         }
@@ -567,7 +660,8 @@ internal class ReflectionMetadataContractTest {
         private fun digest(value: String): String =
             HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.encodeToByteArray()))
 
-        private fun editorText(path: Path): String = Files.readString(path).removePrefix("\uFEFF").replace("\r\n", "\n")
+        private fun editorText(path: Path): String =
+            Files.readString(path).removePrefix("\uFEFF").replace("\r\n", "\n").replace('\r', '\n')
     }
 
     private class VariantFixtureType : ConfigurationTypeBase(
@@ -590,7 +684,7 @@ internal class ReflectionMetadataContractTest {
         RunConfigurationBase<Any>(project, factory, "Slang contract fixture") {
         var build: FixtureCMakeBuild? = null
 
-        @Suppress("UNUSED_PARAMETER")
+        @Suppress("unused", "UnusedParameters") // ActiveCppConfiguration looks up this exact signature.
         fun getBuildAndRunConfigurations(target: ExecutionTarget): FixtureCMakeSelection? = build?.let(::FixtureCMakeSelection)
 
         override fun getConfigurationEditor() = error("The fixture has no configuration editor")
@@ -598,11 +692,18 @@ internal class ReflectionMetadataContractTest {
         override fun getState(executor: Executor, environment: ExecutionEnvironment) = null
     }
 
-    @Suppress("unused") // Read through ActiveCppConfiguration's reflected CMake model.
-    class FixtureCMakeSelection(@JvmField val buildConfiguration: FixtureCMakeBuild)
+    class FixtureCMakeSelection(
+        @Suppress("unused") // ActiveCppConfiguration reads this field by name.
+        @JvmField
+        val buildConfiguration: FixtureCMakeBuild,
+    )
 
-    @Suppress("unused") // Read through ActiveCppConfiguration's reflected CMake model.
-    class FixtureCMakeBuild(val configurationGenerationDir: File, val buildType: String) {
+    class FixtureCMakeBuild(
+        @Suppress("unused") // ActiveCppConfiguration calls this getter by name.
+        val configurationGenerationDir: File,
+        @Suppress("unused")
+        val buildType: String,
+    ) {
         val target = FixtureCMakeTarget("host")
     }
 

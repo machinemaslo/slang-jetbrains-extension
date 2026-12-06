@@ -43,9 +43,10 @@ class SmartTypingActions : DefaultTypingActionsExtension() {
             val first = document.getLineNumber(start)
             val last = document.getLineNumber(max(start, end - 1))
             val tabSize = max(1, CodeStyle.getIndentOptions(project, document).TAB_SIZE)
-            val oldIndent = PasteState.indentWidth(editor, first, tabSize)
+            val lineStart = document.getLineStartOffset(first)
+            val oldIndent = indentationWidth(document.immutableCharSequence, lineStart, tabSize)
             EditorIndent.adjustLine(project, editor, first)
-            val delta = PasteState.indentWidth(editor, first, tabSize) - oldIndent
+            val delta = indentationWidth(document.immutableCharSequence, lineStart, tabSize) - oldIndent
             for (line in first + 1..last) {
                 EditorActionUtil.indentLine(project, editor, line, delta)
             }
@@ -67,28 +68,10 @@ class SmartTypingActions : DefaultTypingActionsExtension() {
         val document = editor.document
         val first = document.getLineNumber(startOffset)
         val last = document.getLineNumber(endOffset)
-        for (line in first..last) {
-            EditorIndent.adjustLine(project, editor, line)
-        }
+        EditorIndent.adjustLines(project, editor, first..last)
     }
 
     private object PasteState {
         val PASTING = Key.create<Boolean?>("slang.editor.pasting")
-
-        fun indentWidth(editor: Editor, line: Int, tabSize: Int): Int {
-            val document = editor.document
-            val text = document.immutableCharSequence
-            var width = 0
-            for (i in document.getLineStartOffset(line)..<document.getLineEndOffset(line)) {
-                if (text[i] == ' ') {
-                    width++
-                } else if (text[i] == '\t') {
-                    width = (width / tabSize + 1) * tabSize
-                } else {
-                    break
-                }
-            }
-            return width
-        }
     }
 }

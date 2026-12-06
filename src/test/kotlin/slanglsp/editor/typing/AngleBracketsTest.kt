@@ -5,6 +5,7 @@ import com.intellij.codeInsight.CodeInsightSettings
 import com.intellij.openapi.actionSystem.IdeActions
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.command.undo.UndoManager
+import com.intellij.openapi.components.service
 import com.intellij.openapi.fileEditor.impl.text.TextEditorProvider.Companion.getInstance
 import com.intellij.openapi.roots.ModuleRootModificationUtil
 import com.intellij.psi.PsiDocumentManager
@@ -22,7 +23,9 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import slanglsp.editor.typing.GenericResolver.parsed
 import slanglsp.language.SlangFileType
+import slanglsp.language.SourceEdit
 import slanglsp.language.generics.GenericContext
+import slanglsp.language.generics.GenericDocuments
 import slanglsp.replaceAllText
 import slanglsp.useTemporarySettings
 
@@ -67,17 +70,27 @@ internal class AngleBracketsTest {
     @Test
     fun reusesLargeDocumentParseUntilItChanges() {
         runInEdtAndWait {
-            fixture!!.configureByText("large.slang", "float4 color;\n".repeat(4000))
+            val file = fixture!!.addFileToProject("large.slang", "float4 color;\n".repeat(4000) + "Optional<float> tail;\n")
+            fixture!!.configureFromExistingVirtualFile(file.virtualFile)
             val document = fixture!!.editor.document
+            val documents = service<GenericDocuments>()
             val initial = parsed(document)
             Assertions.assertSame(initial, parsed(document))
+            Assertions.assertSame(initial, documents.committed(file))
             WriteCommandAction.runWriteCommandAction(fixture!!.project) {
                 document.insertString(0, "import lighting;\n")
+                document.insertString(document.textLength, "Optional<int> next;\n")
+                Assertions.assertSame(initial, documents.committed(file))
             }
             val updated = parsed(document)
             Assertions.assertNotSame(initial, updated)
             Assertions.assertEquals(mutableSetOf<String?>("lighting"), updated.imports())
             Assertions.assertSame(updated, parsed(document))
+            val angle = document.immutableCharSequence.lastIndexOf('<')
+            Assertions.assertTrue(updated.isOpening(updated.tokenAt(angle)))
+            Assertions.assertNotSame(updated, documents.committed(file))
+            PsiDocumentManager.getInstance(fixture!!.project).commitDocument(document)
+            Assertions.assertSame(updated, documents.committed(file))
         }
     }
 
@@ -158,6 +171,118 @@ internal class AngleBracketsTest {
     }
 
     @Test
+    fun genericLookupRespectsScopesAndDeclarationOrder() {
+        val source = """
+            T convert<T>(T value);
+            float convert(float value);
+            void compare(float convert) {
+                if (convert < 1) {}
+            }
+            void call() {
+                { float convert; }
+                convert<float>(1);
+                float convert;
+                if (convert < 2) {}
+                transform<float>(1);
+                T transform<T>(T value);
+            }
+        """.trimIndent()
+        val context = GenericContext(source)
+
+        fun opensGeneric(expression: String): Boolean {
+            val angle = source.indexOf(expression) + expression.indexOf('<')
+            return context.isOpening(context.tokenAt(angle))
+        }
+
+        Assertions.assertFalse(opensGeneric("convert < 1"))
+        Assertions.assertTrue(opensGeneric("convert<float>"))
+        Assertions.assertFalse(opensGeneric("convert < 2"))
+        Assertions.assertTrue(opensGeneric("transform<float>"))
+    }
+
+    @Test
+    fun thisQualifiedLookupPreservesNestedScopesAndRepeatedTypeNames() {
+        val source = """
+            struct Repeated {
+                T stale<T>();
+                void call() { { this.stale<int>(); } }
+            }
+            struct Repeated {
+                T current<T>();
+                void call() { { this.current<int>(); } }
+            }
+            struct Outer {
+                T pick<T>();
+                struct Inner {
+                    float pick(float value);
+                    void compare() { this.pick < 1; }
+                }
+                void call() { { this.pick<int>(); } }
+            }
+        """.trimIndent()
+        val context = GenericContext(source)
+
+        fun opensGeneric(expression: String): Boolean {
+            val angle = source.indexOf(expression) + expression.indexOf('<')
+            return context.isOpening(context.tokenAt(angle))
+        }
+
+        Assertions.assertFalse(opensGeneric("this.stale<int>"))
+        Assertions.assertTrue(opensGeneric("this.current<int>"))
+        Assertions.assertFalse(opensGeneric("this.pick < 1"))
+        Assertions.assertTrue(opensGeneric("this.pick<int>"))
+    }
+
+    @Test
+    fun genericOverloadSummaryKeepsShadowingAndExcludesTheReference() {
+        val source = """
+            T choose<T>(T value);
+            float choose(float value);
+            void dispatch() { choose<float>(1); }
+            void use() {
+                float choose;
+                if (choose < 2) {}
+                float choose(float value);
+                if (choose < 3) {}
+            }
+            void other() {
+                float choose;
+                choose<int>(4);
+                T choose<T>(T value);
+            }
+            let external < 5;
+            let ordinary < 6;
+            float ordinary(float value);
+        """.trimIndent()
+        val context = GenericContext(source) { name, _ -> name == "external" || name == "ordinary" }
+
+        fun opensGeneric(expression: String): Boolean {
+            val angle = source.indexOf(expression) + expression.indexOf('<')
+            return context.isOpening(context.tokenAt(angle))
+        }
+
+        Assertions.assertTrue(opensGeneric("choose<float>"))
+        Assertions.assertFalse(opensGeneric("choose < 2"))
+        Assertions.assertFalse(opensGeneric("choose < 3"))
+        Assertions.assertTrue(opensGeneric("choose<int>"))
+        Assertions.assertTrue(opensGeneric("external < 5"))
+        Assertions.assertFalse(opensGeneric("ordinary < 6"))
+    }
+
+    @Test
+    fun recoveredNestedParameterListsKeepShadowingInsideTheirScope() {
+        val depth = 1024
+        val incomplete = "float f(".repeat(depth) + "int Texture2D; Texture2D < 1"
+        val recovered = GenericContext(incomplete)
+        Assertions.assertFalse(recovered.isOpening(recovered.tokenAt(incomplete.indexOf('<'))))
+
+        val complete = incomplete + ")".repeat(depth) + "; Texture2D<float>"
+        val closed = GenericContext(complete)
+        Assertions.assertFalse(closed.isOpening(closed.tokenAt(complete.indexOf('<'))))
+        Assertions.assertTrue(closed.isOpening(closed.tokenAt(complete.lastIndexOf('<'))))
+    }
+
+    @Test
     fun nestedAnglesTypeOverAndTabOut() {
         runInEdtAndWait {
             type("StructuredBuffer<caret>", "<vector<float, 4>>", "StructuredBuffer<vector<float, 4>><caret>")
@@ -175,6 +300,79 @@ internal class AngleBracketsTest {
             fixture!!.type('<')
             fixture!!.checkResult("vector<<selection>float</selection>>")
         }
+    }
+
+    @Test
+    fun pairsDeepGenericsAndKeepsComparisonAndStatementBoundaries() {
+        val depth = 128
+        for (separator in listOf("", "\n")) {
+            val nested = "Optional<$separator".repeat(depth) + "float$separator" + ">$separator".repeat(depth)
+            val context = GenericContext(nested)
+            val openings = nested.indices.filter { nested[it] == '<' }
+            val closings = nested.indices.filter { nested[it] == '>' }.reversed()
+            for ((opening, closing) in openings.zip(closings)) {
+                Assertions.assertEquals(context.tokenAt(closing), context.closingIndex(context.tokenAt(opening)))
+                Assertions.assertTrue(context.isClosing(context.tokenAt(closing)))
+            }
+        }
+
+        val source = "Optional<(a > b), Optional<float>>;\nOptional<Optional<float>;\nOptional<(work({ value; }))>"
+        val parsed = GenericContext(source)
+        val comparison = source.indexOf('>')
+        Assertions.assertFalse(parsed.isClosing(parsed.tokenAt(comparison)))
+        val incomplete = source.indexOf('<', source.indexOf(';'))
+        val inner = source.indexOf('<', incomplete + 1)
+        Assertions.assertTrue(parsed.needsClosing(parsed.tokenAt(inner)), "The inner edit must preserve the outer closer")
+        val acrossBlock = parsed.tokenAt(source.lastIndexOf('<'))
+        Assertions.assertEquals(parsed.tokenAt(source.lastIndexOf('>')), parsed.closingIndex(acrossBlock))
+        Assertions.assertFalse(parsed.isClosing(parsed.tokenAt(source.lastIndexOf('>'))))
+
+        val external = "import lib;\nmake<float>();"
+        val imports = GenericContext(external)
+        val importedCloser = imports.tokenAt(external.indexOf('>'))
+        Assertions.assertFalse(imports.isClosing(importedCloser))
+        Assertions.assertTrue(imports.withExternalLookup { name, _ -> name == "make" }.isClosing(importedCloser))
+        Assertions.assertFalse(imports.isClosing(importedCloser))
+
+        val unfinished = "func f({ x) { Unknown < int >"
+        val malformed = GenericContext(unfinished)
+        Assertions.assertFalse(malformed.isClosing(malformed.tokenAt(unfinished.lastIndexOf('>'))))
+    }
+
+    @Test
+    fun directiveAnglesUsePhysicalLines() {
+        val source = " \t#define CHOICE Optional<Optional<float>>\r\n" +
+            "/* comment\n # still in the comment */ Optional<float> example;\n" +
+            "  Optional<float> other;\n" +
+            "#define VALUE \\\nOptional<float>"
+        val context = GenericContext(source)
+        val openings = source.indices.filter { source[it] == '<' }
+        Assertions.assertEquals(
+            listOf(false, false, false, true, true),
+            openings.map { context.isOpening(context.tokenAt(it)) },
+        )
+    }
+
+    @Test
+    fun recoversNestedGenericsAcrossStatementsWithoutClassifyingOuterClosers() {
+        val depth = 128
+        val source = "Optional<".repeat(depth) + "(work({ value; }))" + ">".repeat(depth)
+        val context = GenericContext(source)
+        val openings = source.indices.filter { source[it] == '<' }
+        val closings = source.indices.filter { source[it] == '>' }.reversed()
+        for ((opening, closing) in openings.zip(closings)) {
+            Assertions.assertEquals(context.tokenAt(closing), context.closingIndex(context.tokenAt(opening)))
+            Assertions.assertFalse(context.isClosing(context.tokenAt(closing)))
+        }
+        Assertions.assertFalse(context.needsClosing(context.tokenAt(openings.last())))
+
+        val incomplete = GenericContext(source.dropLast(1))
+        Assertions.assertTrue(incomplete.needsClosing(incomplete.tokenAt(openings.last())))
+
+        val laterGeneric = "Optional<(work({ value; })), Optional<float>>"
+        val later = GenericContext(laterGeneric)
+        Assertions.assertEquals(later.tokenAt(laterGeneric.lastIndexOf('>')), later.closingIndex(later.tokenAt(laterGeneric.indexOf('<'))))
+        Assertions.assertTrue(later.isClosing(later.tokenAt(laterGeneric.indexOf('>'))))
     }
 
     @Test
@@ -277,6 +475,57 @@ internal class AngleBracketsTest {
             WriteCommandAction.runWriteCommandAction(fixture!!.project) { document!!.replaceAllText("struct box {}") }
             manager.commitAllDocuments()
             type("import changing;\nbox<caret>", "<", "import changing;\nbox<<caret>")
+        }
+    }
+
+    @Test
+    fun reusesLiveImportedGenericContextUntilItsInputsChange() {
+        runInEdtAndWait {
+            val editorFixture = checkNotNull(fixture)
+            val project = editorFixture.project
+            val library = editorFixture.addFileToProject("cached.slang", "struct box<T> {}")
+            val javaFile = editorFixture.addFileToProject("Unrelated.java", "class Unrelated {}")
+            val source = "import cached;\nbox<int>"
+            editorFixture.configureByText("consumer.slang", source)
+            val editor = editorFixture.editor
+            val closing = source.lastIndexOf('>')
+            val initial = GenericResolver.context(editor)
+            Assertions.assertTrue(initial.isClosing(initial.tokenAt(closing)))
+            Assertions.assertSame(initial, GenericResolver.context(editor))
+
+            val moduleStart = source.indexOf("cached")
+            val moduleEnd = moduleStart + "cached".length
+            val draft = source.replaceRange(moduleStart, moduleEnd, "absent")
+            val speculative = GenericResolver.context(
+                editor, draft, SourceEdit(moduleStart, moduleEnd, moduleEnd),
+            )
+            Assertions.assertFalse(speculative.isClosing(speculative.tokenAt(closing)))
+            Assertions.assertSame(initial, GenericResolver.context(editor))
+
+            val manager = PsiDocumentManager.getInstance(project)
+            val javaDocument = checkNotNull(manager.getDocument(javaFile))
+            WriteCommandAction.runWriteCommandAction(project) { javaDocument.insertString(0, "// Java-only edit\n") }
+            manager.commitDocument(javaDocument)
+            Assertions.assertSame(initial, GenericResolver.context(editor))
+
+            val libraryDocument = checkNotNull(manager.getDocument(library))
+            val liveDocument = editor.document
+            val stamp = liveDocument.modificationStamp
+            WriteCommandAction.runWriteCommandAction(project) {
+                libraryDocument.replaceAllText("struct box {}")
+                Assertions.assertNotSame(initial, GenericResolver.context(editor))
+            }
+            manager.commitDocument(libraryDocument)
+            Assertions.assertEquals(stamp, liveDocument.modificationStamp)
+            val updated = GenericResolver.context(editor)
+            Assertions.assertNotSame(initial, updated)
+            Assertions.assertFalse(updated.isClosing(updated.tokenAt(closing)))
+            Assertions.assertSame(updated, GenericResolver.context(editor))
+
+            WriteCommandAction.runWriteCommandAction(project) { liveDocument.replaceString(moduleStart, moduleEnd, "absent") }
+            val edited = GenericResolver.context(editor)
+            Assertions.assertNotSame(updated, edited)
+            Assertions.assertEquals(setOf("absent"), edited.imports())
         }
     }
 
