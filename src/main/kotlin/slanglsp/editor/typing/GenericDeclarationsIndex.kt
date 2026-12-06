@@ -14,14 +14,21 @@ class GenericDeclarationsIndex : ScalarIndexExtension<String?>() {
 
     override fun getIndexer(): DataIndexer<String?, Void?, FileContent?> {
         return DataIndexer { input: FileContent? ->
-            val context = GenericContext(input!!.contentAsText)
+            val text = input!!.contentAsText
+            if ('<' !in text && "__generic" !in text) return@DataIndexer emptyMap()
+
+            val context = GenericContext(text)
             val declarations = context.genericDeclarations()
+            if (declarations.isEmpty()) {
+                return@DataIndexer emptyMap()
+            }
             val result = HashMap<String?, Void?>()
             val filename = input.file.nameWithoutExtension
+            val module = context.moduleName()
             for (symbol in declarations) {
-                result[GenericDeclarations.key(filename, symbol!!)] = null
-                if (context.moduleName() != null) {
-                    result[GenericDeclarations.key(context.moduleName(), symbol)] = null
+                result[GenericDeclarations.key(filename, symbol)] = null
+                if (module != null && module != filename) {
+                    result[GenericDeclarations.key(module, symbol)] = null
                 }
             }
             result

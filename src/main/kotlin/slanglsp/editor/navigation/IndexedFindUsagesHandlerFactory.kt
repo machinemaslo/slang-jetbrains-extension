@@ -22,11 +22,8 @@ class IndexedFindUsagesHandlerFactory : FindUsagesHandlerFactory() {
                 processor: Processor<in UsageInfo?>,
                 options: FindUsagesOptions
             ): Boolean {
-                if (options.fastTrack != null) {
-                    // The native search pipeline also calls IndexedUsageSearcher, which supplies the usage rows.
-                    return true
-                }
-                return UsageSearch.process(target, options.searchScope, processor)
+                // The native search pipeline also calls IndexedUsageSearcher, which supplies the usage rows.
+                return options.fastTrack != null || UsageSearch.process(target, options.searchScope, processor)
             }
         }
     }
@@ -41,14 +38,8 @@ internal class IndexedUsageSearcher : CustomUsageSearcher() {
         if (!runReadActionBlocking { isSlangIdentifier(element) }) {
             return
         }
-        val icon by lazy(LazyThreadSafetyMode.NONE) {
-            UsageSymbolIcon.start(element).use { it.resolve() }
-        }
         UsageSearch.process(element, options.searchScope) { usage ->
-            if (usage == null) return@process true
-            // Only request an icon if the search produces a row; never make a request per hit.
-            val resolved = icon
-            processor.process(runReadActionBlocking { UsagePositionPresentation(usage, resolved) })
+            usage == null || processor.process(runReadActionBlocking { UsagePositionPresentation(usage) })
         }
     }
 }

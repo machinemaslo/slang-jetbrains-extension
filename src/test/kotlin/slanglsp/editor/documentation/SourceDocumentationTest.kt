@@ -54,7 +54,7 @@ internal class SourceDocumentationTest {
         }
     }
 
-    private fun withVariableHovers(check: VariableHovers.() -> Unit) {
+    private fun withVariableHovers(verify: VariableHovers.() -> Unit) {
         val fixture = NativeServerSupport.isolatedFixture("SlangVariableDocumentation")
         runInEdtAndWait { fixture.setUp() }
         try {
@@ -88,7 +88,7 @@ internal class SourceDocumentationTest {
                 FileEditorManager.getInstance(fixture.project).openFile(file.virtualFile, true)
             }
             NativeServerSupport.awaitLiveSymbols(file)
-            VariableHovers(file, code).check()
+            verify(VariableHovers(file, code))
         } finally {
             try {
                 NativeServerSupport.stop(fixture.project)

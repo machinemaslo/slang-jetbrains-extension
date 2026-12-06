@@ -5,8 +5,8 @@ import java.nio.file.Path
 import org.junit.jupiter.api.Assertions
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import slanglsp.editor.documentation.BuiltinHoverDocumentation.CommentIndex
 import slanglsp.editor.documentation.BuiltinHoverDocumentation.builtinModuleAtLocation
-import slanglsp.editor.documentation.BuiltinHoverDocumentation.documentationAtLine
 
 internal class BuiltinHoverDocumentationTest {
     @Test
@@ -70,7 +70,7 @@ internal class BuiltinHoverDocumentationTest {
                 
                 """
                 .trimIndent()
-        val docs = documentationAtLine(source, 12)
+        val docs = CommentIndex(source).atLine(12)
         Assertions.assertTrue(docs.startsWith("A read-only buffer of `T` elements."))
         Assertions.assertTrue(docs.contains("@param T The element type."))
         Assertions.assertTrue(docs.contains("@remarks"))
@@ -96,10 +96,26 @@ internal class BuiltinHoverDocumentationTest {
                 
                 """
                 .trimIndent()
-        Assertions.assertTrue(documentationAtLine(source, 6).contains("@return The sine of `x`."))
-        Assertions.assertEquals("", documentationAtLine(source, 7))
-        Assertions.assertEquals("", documentationAtLine(source, 10))
-        Assertions.assertEquals("", documentationAtLine(source, 0))
-        Assertions.assertEquals("", documentationAtLine(source, 100))
+        val comments = CommentIndex(source)
+        Assertions.assertTrue(comments.atLine(6).contains("@return The sine of `x`."))
+        Assertions.assertEquals("", comments.atLine(7))
+        Assertions.assertEquals("", comments.atLine(10))
+        Assertions.assertEquals("", comments.atLine(0))
+        Assertions.assertEquals("", comments.atLine(100))
+    }
+
+    @Test
+    fun keepsLineBoundariesAndResetsAtNonDocumentationTokens() {
+        val source = "/// First\r\n/// Second\r\nfloat f();\r\n/** Block\n * documentation.\n */\n" +
+            "#define ENABLED 1\nfloat g();\n/// Last.\n\n"
+        val comments = CommentIndex(source)
+        Assertions.assertEquals("Last.", comments.atLine(10))
+        Assertions.assertEquals("Block\ndocumentation.", comments.atLine(5))
+        Assertions.assertEquals("First\r\nSecond", comments.atLine(3))
+        Assertions.assertEquals("First", comments.atLine(2))
+        Assertions.assertEquals("", comments.atLine(1))
+        Assertions.assertEquals("", comments.atLine(4))
+        Assertions.assertEquals("", comments.atLine(8))
+        Assertions.assertEquals("", comments.atLine(11))
     }
 }

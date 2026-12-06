@@ -11,6 +11,7 @@ import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.colors.CodeInsightColors
 import com.intellij.openapi.progress.ProcessCanceledException
+import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.DumbService.Companion.isDumb
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.TextRange
@@ -19,20 +20,19 @@ import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
 import com.intellij.psi.SmartPointerManager
-import com.intellij.psi.util.PsiModificationTracker
 import kotlin.math.min
-import org.eclipse.lsp4j.DocumentSymbol
 import org.eclipse.lsp4j.SymbolKind
 import slanglsp.SlangBundle
 import slanglsp.analysis.AnalysisDeadline
 import slanglsp.analysis.AnalysisTiming
 import slanglsp.analysis.DocumentSymbolRequests
-import slanglsp.editor.inspections.unused.UnusedDeclarations
+import slanglsp.editor.inspections.DeclarationFacts
+import slanglsp.editor.inspections.DeclarationPrefixes
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator
 import slanglsp.editor.rename.RenamePlan
 import slanglsp.editor.rename.VerifiedRenameHandler
+import slanglsp.language.DeclarationParameters
 import slanglsp.server.BuiltinFiles.BuiltinFile
-import slanglsp.server.protocol.protocolOffset
 import slanglsp.settings.codestyle.NamingRule
 import slanglsp.settings.codestyle.SlangCodeStyleSettings
 
@@ -48,11 +48,13 @@ class NamingAnnotator : ExternalAnnotator<NamingAnnotator.Input, NamingAnnotator
 
     @JvmRecord data class Candidate(val name: String, @JvmField val category: NamingRule.Category, val range: TextRange)
 
+    @JvmRecord data class Violation(val candidate: Candidate, val ruleName: String, val suggestion: String)
+
     @JvmRecord
     data class Result(
         val input: Input,
-        @JvmField val candidates: List<Candidate>,
-        val unusedMessages: Map<Int, String>,
+        val violations: List<Violation>,
+        val unusedOffsets: Set<Int>,
         @JvmField val failure: String?
     )
 
@@ -78,12 +80,7 @@ class NamingAnnotator : ExternalAnnotator<NamingAnnotator.Input, NamingAnnotator
         val document = PsiDocumentManager.getInstance(file.project).getDocument(file) ?: return null
         val settings = CodeStyle.getSettings(file).getCustomSettings(SlangCodeStyleSettings::class.java)
         return Input(
-            UnusedSymbolsAnnotator.Input(
-                file,
-                document,
-                document.modificationStamp,
-                PsiModificationTracker.getInstance(file.project).modificationCount,
-                document.text),
+            UnusedSymbolsAnnotator.Input(file, document, document.text, batchOnly),
             settings.namingRules,
             settings.NAMING_ABBREVIATIONS,
             batchOnly)
@@ -99,38 +96,40 @@ class NamingAnnotator : ExternalAnnotator<NamingAnnotator.Input, NamingAnnotator
         val source = input.source
         try {
             AnalysisDeadline.open().use {
-                val future = DocumentSymbolRequests.get(source.file, source.document, source.stamp, input.batchOnly)
-                val symbols = AnalysisDeadline.await(future)
+                val symbols = DocumentSymbolRequests.await(source.file, source.document, source.stamp, input.batchOnly)
                 if (symbols == null) {
                     check(!input.batchOnly) { SlangBundle.message("analysis.server.unavailable") }
                     return null
                 }
-                val candidates = runReadActionBlocking {
-                    if (source.document.modificationStamp != source.stamp) {
-                        return@runReadActionBlocking null
-                    }
-                    val collected: MutableMap<Int?, Candidate?> = LinkedHashMap()
-                    for (symbol in symbols) {
-                        Analysis.collect(source, symbol, null, collected, onTheFly = !input.batchOnly)
-                    }
-                    collected.values.filterNotNull()
-                } ?: return null
-
-                val unusedAnnotator = UnusedSymbolsAnnotator()
-                val unusedInput = if (input.batchOnly) null else {
-                    runReadActionBlocking { unusedAnnotator.collectForEditor(source.file) }
-                }
-                val unusedMessages = mutableMapOf<Int, String>()
-                if (unusedInput != null &&
-                    unusedInput.stamp == source.stamp &&
-                    unusedInput.projectStamp == source.projectStamp) {
-                    val unused = unusedAnnotator.doAnnotate(unusedInput)
-                    unused?.unused?.forEach { candidate ->
-                        unusedMessages[candidate.range.startOffset] = candidate.message()
+                val declarations = DeclarationFacts.get(source, symbols)
+                val unusedAnnotator = if (input.batchOnly) {
+                    null
+                } else {
+                    UnusedSymbolsAnnotator().takeIf { annotator ->
+                        runReadActionBlocking { annotator.editorAnalysisEnabled(source.file) }
                     }
                 }
-                return Result(input, candidates, unusedMessages, null)
+                val collected: MutableMap<Int?, Candidate?> = LinkedHashMap()
+                val prefixes = source.prefixes()
+                for (symbol in declarations) {
+                    Analysis.collect(
+                        source.text, symbol, null, collected, onTheFly = !input.batchOnly,
+                        shareUnusedInputs = unusedAnnotator != null, prefixes = prefixes,
+                    )
+                }
+                val abbreviations = NamingRule.Abbreviations(input.abbreviations)
+                val violations = collected.values.mapNotNull { candidate ->
+                    candidate?.let { Analysis.violation(input.rules, abbreviations, it) }
+                }
+                val unusedOffsets = if (unusedAnnotator != null && violations.isNotEmpty()) {
+                    unusedOffsets(unusedAnnotator, source, violations)
+                } else {
+                    emptySet()
+                }
+                return Result(input, violations, unusedOffsets, null)
             }
+        } catch (_: UnusedSymbolsAnnotator.StaleInput) {
+            return null
         } catch (canceled: ProcessCanceledException) {
             throw canceled
         } catch (failure: RuntimeException) {
@@ -139,17 +138,24 @@ class NamingAnnotator : ExternalAnnotator<NamingAnnotator.Input, NamingAnnotator
                 Result(
                     input,
                     emptyList(),
-                    emptyMap(),
+                    emptySet(),
                     SlangBundle.message("analysis.batch.failed", "Naming", failure.message))
             else null
         }
     }
 
+    private fun unusedOffsets(
+        annotator: UnusedSymbolsAnnotator,
+        source: UnusedSymbolsAnnotator.Input,
+        violations: List<Violation>,
+    ): Set<Int> {
+        val unused = annotator.doAnnotate(source)?.unused ?: return emptySet()
+        val offsets = violations.mapTo(hashSetOf()) { it.candidate.range.startOffset }
+        return unused.mapNotNullTo(hashSetOf()) { it.range.startOffset.takeIf(offsets::contains) }
+    }
+
     override fun apply(file: PsiFile, result: Result?, holder: AnnotationHolder) {
-        if (result == null ||
-            Analysis.disabled(file) ||
-            result.input.source.document.modificationStamp != result.input.source.stamp ||
-            (PsiModificationTracker.getInstance(file.project).modificationCount != result.input.source.projectStamp)) {
+        if (result == null || Analysis.disabled(file) || !result.input.source.source.declarationsCurrent()) {
             return
         }
         val current = CodeStyle.getSettings(file).getCustomSettings(SlangCodeStyleSettings::class.java)
@@ -163,27 +169,24 @@ class NamingAnnotator : ExternalAnnotator<NamingAnnotator.Input, NamingAnnotator
         val key = HighlightDisplayKey.find(InconsistentNamingInspection.ID) ?: return
         val severity =
             InspectionProfileManager.getInstance(file.project).currentProfile.getErrorLevel(key, file).severity
-        for (candidate in result.candidates) {
-            val rule: NamingRule = Analysis.rule(result.input, candidate) ?: continue
-            val suggestion = rule.suggest(candidate.name, result.input.abbreviations)
-            if (suggestion == candidate.name || !RenamePlan.validName(suggestion)) {
-                continue
-            }
+        val unusedOffsets = result.unusedOffsets.takeIf {
+            it.isNotEmpty() && result.input.source.source.isCurrent()
+        }.orEmpty()
+        for ((candidate, ruleName, suggestion) in result.violations) {
             val element = file.findElementAt(candidate.range.startOffset)
             if (element == null || element.text != candidate.name) {
                 continue
             }
             // Informational styling must not compete with the unused warning for hover selection.
             // Its fix remains available through Alt+Enter over the entire identifier.
-            val unusedMessage = result.unusedMessages[candidate.range.startOffset]
             val annotation =
-                if (unusedMessage != null)
+                if (candidate.range.startOffset in unusedOffsets)
                     holder
                         .newSilentAnnotation(HighlightSeverity.INFORMATION)
                         .textAttributes(CodeInsightColors.WARNINGS_ATTRIBUTES)
                 else
                     holder.newAnnotation(
-                        severity, SlangBundle.message("naming.warning", candidate.name, rule.name, suggestion))
+                        severity, SlangBundle.message("naming.warning", candidate.name, ruleName, suggestion))
             annotation
                 .range(TextRange.from(candidate.range.startOffset, min(2, candidate.name.length)))
                 .newFix(NamingRenameFix(element, suggestion))
@@ -201,69 +204,53 @@ class NamingAnnotator : ExternalAnnotator<NamingAnnotator.Input, NamingAnnotator
         }
 
         fun collect(
-            input: UnusedSymbolsAnnotator.Input,
-            symbol: DocumentSymbol?,
+            text: String,
+            symbol: DeclarationFacts.Symbol,
             parent: SymbolKind?,
             result: MutableMap<Int?, Candidate?>,
             onTheFly: Boolean,
+            shareUnusedInputs: Boolean,
+            prefixes: DeclarationPrefixes = DeclarationPrefixes(text),
         ) {
-            if (symbol?.selectionRange == null || symbol.range == null) {
-                return
-            }
-            val position = symbol.selectionRange.start
-            val start = input.document.protocolOffset(position)
-            val end = start + symbol.name.length
-            if (start < 0 || end > input.text.length || (input.text.substring(start, end) != symbol.name)) {
-                return
-            }
-            var boundary = start
-            while (boundary > 0 && ";{}".indexOf(input.text[boundary - 1]) < 0) {
-                boundary--
-            }
-            val prefix = input.text.substring(boundary, start)
-            val external = UnusedDeclarations.isExternal(symbol.name, prefix)
-            val category: NamingRule.Category? = category(symbol.kind, parent, prefix)
-            val function = symbol.kind == SymbolKind.Function || symbol.kind == SymbolKind.Method
-            val symbolEnd = input.document.protocolOffset(symbol.range.end)
-            if (onTheFly && function && !NamingDeclarationSyntax.hasParameterList(input.text, end, symbolEnd)) {
+            ProgressManager.checkCanceled()
+            val end = symbol.range.endOffset
+            val category = category(symbol.kind, parent, symbol.staticConstant)
+            val function = symbol.function
+            val parameterSyntax = function?.parameterSyntax(text)
+            if (onTheFly && parameterSyntax != null && parameterSyntax.close == null) {
                 return // Recovered parameter and local symbols are provisional too.
             }
-            if (!external && category != null && parent != SymbolKind.Interface && !symbol.name.startsWith("__") &&
-                (!onTheFly || function || NamingDeclarationSyntax.isComplete(input.text, end, category))) {
-                result.putIfAbsent(start, Candidate(symbol.name, category, TextRange(start, end)))
+            if (!symbol.external && category != null && parent != SymbolKind.Interface && !symbol.name.startsWith("__") &&
+                (!onTheFly || function != null || NamingDeclarationSyntax.isComplete(text, end, category))) {
+                result.putIfAbsent(symbol.range.startOffset, Candidate(symbol.name, category, symbol.range))
             }
-            if (function) {
-                val bodyEnd = min(input.text.length, symbolEnd)
-                for ((name, _, range) in UnusedDeclarations.locals(input.text, end, bodyEnd)) {
-                    result[range.startOffset] =
-                        Candidate(name, localCategory(input.text, end, range.startOffset), range)
+            val prepareUnusedInputs = shareUnusedInputs && !symbol.external && symbol.kind != SymbolKind.Interface
+            if (function != null) {
+                for ((name, _, range) in function.localDeclarations(text, prepareUnusedInputs)) {
+                    val category = if (prefixes.at(range.startOffset, end).staticConstant) {
+                        NamingRule.Category.CONSTANTS
+                    } else {
+                        NamingRule.Category.LOCALS
+                    }
+                    result[range.startOffset] = Candidate(name, category, range)
                 }
-                NamingParameters.collect(input.text, end, bodyEnd, result)
+            }
+            if (parameterSyntax != null) {
+                NamingParameters.collect(parameterSyntax.parameters, result)
             } else if (symbol.kind == SymbolKind.Struct ||
                 symbol.kind == SymbolKind.Class ||
                 symbol.kind == SymbolKind.Interface) {
-                NamingParameters.collect(
-                    input.text,
-                    end,
-                    min(input.text.length, symbolEnd),
-                    result)
+                NamingParameters.collect(DeclarationParameters.syntax(text, end, symbol.bodyEnd).parameters, result)
             }
-            if (symbol.children != null) {
-                var childParent = symbol.kind
-                if (childParent == SymbolKind.Struct || childParent == SymbolKind.Class) {
-                    val body = input.text.indexOf('{', end)
-                    if (body >= end && input.text.substring(end, body).contains(":")) {
-                        // Members may fulfill interface requirements without an explicit override modifier.
-                        childParent = SymbolKind.Interface
-                    }
-                }
-                for (child in symbol.children) {
-                    collect(input, child, childParent, result, onTheFly)
-                }
+            // Members may fulfill interface requirements without an explicit override modifier.
+            val childParent = if (symbol.implementsInterface) SymbolKind.Interface else symbol.kind
+            val shareChildUnusedInputs = prepareUnusedInputs && !symbol.implementsInterface
+            for (child in symbol.children) {
+                collect(text, child, childParent, result, onTheFly, shareChildUnusedInputs, prefixes)
             }
         }
 
-        private fun category(kind: SymbolKind, parent: SymbolKind?, prefix: String): NamingRule.Category? {
+        private fun category(kind: SymbolKind, parent: SymbolKind?, staticConstant: Boolean): NamingRule.Category? {
             val category =
                 when (kind) {
                     SymbolKind.Struct,
@@ -291,7 +278,7 @@ class NamingAnnotator : ExternalAnnotator<NamingAnnotator.Input, NamingAnnotator
 
                     else -> null
                 }
-            if (isStaticConstant(prefix) &&
+            if (staticConstant &&
                 (category == NamingRule.Category.GLOBALS ||
                     category == NamingRule.Category.FIELDS ||
                     category == NamingRule.Category.LOCALS)) {
@@ -300,21 +287,12 @@ class NamingAnnotator : ExternalAnnotator<NamingAnnotator.Input, NamingAnnotator
             return category
         }
 
-        private fun localCategory(text: String, bodyStart: Int, start: Int): NamingRule.Category {
-            var boundary = start
-            while (boundary > bodyStart && ";{}".indexOf(text[boundary - 1]) < 0) {
-                boundary--
-            }
-            return if (isStaticConstant(text.substring(boundary, start))) NamingRule.Category.CONSTANTS
-            else NamingRule.Category.LOCALS
-        }
-
-        private fun isStaticConstant(prefix: String): Boolean {
-            return prefix.matches("(?s).*\\bstatic\\b.*".toRegex()) && prefix.matches("(?s).*\\bconst\\b.*".toRegex())
-        }
-
-        fun rule(input: Input, candidate: Candidate): NamingRule? {
-            return input.rules.firstOrNull { it.matches(candidate.category) }
+        fun violation(rules: List<NamingRule>, abbreviations: NamingRule.Abbreviations, candidate: Candidate): Violation? {
+            ProgressManager.checkCanceled()
+            val rule = rules.firstOrNull { it.matches(candidate.category) } ?: return null
+            val suggestion = rule.suggest(candidate.name, abbreviations)
+            if (suggestion == candidate.name || !RenamePlan.validName(suggestion)) return null
+            return Violation(candidate, rule.name, suggestion)
         }
     }
 }

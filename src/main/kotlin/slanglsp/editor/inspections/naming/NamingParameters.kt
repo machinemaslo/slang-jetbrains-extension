@@ -4,10 +4,10 @@ import slanglsp.language.DeclarationParameters
 import slanglsp.settings.codestyle.NamingRule
 
 internal object NamingParameters {
-    fun collect(text: CharSequence, start: Int, end: Int, result: MutableMap<Int?, NamingAnnotator.Candidate?>) {
-        DeclarationParameters.collect(text, start, end) { parameter ->
-            val category = if (parameter.generic) NamingRule.Category.GENERIC_PARAMETERS else NamingRule.Category.PARAMETERS
-            result[parameter.range.startOffset] = NamingAnnotator.Candidate(parameter.name, category, parameter.range)
+    fun collect(parameters: List<DeclarationParameters.Parameter>, result: MutableMap<Int?, NamingAnnotator.Candidate?>) {
+        for ((name, range, generic) in parameters) {
+            val category = if (generic) NamingRule.Category.GENERIC_PARAMETERS else NamingRule.Category.PARAMETERS
+            result[range.startOffset] = NamingAnnotator.Candidate(name, category, range)
         }
     }
 }

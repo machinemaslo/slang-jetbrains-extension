@@ -16,6 +16,7 @@ import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
@@ -43,8 +44,9 @@ import kotlin.time.TimeSource
 import org.eclipse.lsp4j.CompletionParams
 import org.eclipse.lsp4j.SemanticTokensParams
 import org.junit.jupiter.api.Assertions.assertEquals
-import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNotSame
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.parallel.Isolated
@@ -56,14 +58,17 @@ import slanglsp.editor.NativeServerSupport
 import slanglsp.editor.completion.CompletionCommitCharacters
 import slanglsp.editor.completion.CompletionPresentation
 import slanglsp.editor.completion.completionDocumentationHtml
+import slanglsp.editor.documentation.CallParameterInfo
 import slanglsp.editor.documentation.NativeHoverDocumentation
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator
 import slanglsp.editor.navigation.SymbolDeclarationHandler
 import slanglsp.editor.navigation.UsageSearch
 import slanglsp.editor.rename.RenamePlan
+import slanglsp.server.ServerSettings
 import slanglsp.editor.rename.VerifiedRenameHandler
 import slanglsp.highlighting.SyntaxColors
 import slanglsp.highlighting.semanticColor
+import slanglsp.replaceAllText
 import slanglsp.settings.project.ProjectSettings
 
 @Isolated
@@ -93,7 +98,7 @@ internal class SlangNativeLspTest {
                 fixture.configureFromExistingVirtualFile(file.virtualFile)
                 val member = fixture.completeBasic().orEmpty().single { it.lookupString == "roughness" }
                 val lookup = fixture.lookup
-                lookup.setCurrentItem(member)
+                lookup.currentItem = member
                 val editorSettings = CodeInsightSettings.getInstance()
                 val original = editorSettings.isSelectAutopopupSuggestionsByChars
                 val filter = CompletionCommitCharacters()
@@ -144,7 +149,7 @@ internal class SlangNativeLspTest {
                 ModuleRootModificationUtil.addContentRoot(fixture.module, fixture.tempDirPath)
 
                 val settings = ProjectSettings.getInstance(fixture.project)
-                val state = settings.getState()
+                val state = settings.state
                 state.explicitSlangdLocation = Path.of(executable).parent.toString()
                 state.useLocalVcpkgSlangd = false
                 settings.loadState(state)
@@ -159,7 +164,7 @@ internal class SlangNativeLspTest {
             fun requestSymbols() = runReadActionBlocking {
                 val document = checkNotNull(PsiDocumentManager.getInstance(fixture.project).getDocument(file))
                 DocumentSymbolRequests.get(file, document, document.modificationStamp, batch = false)
-            }
+            }.thenApply { it?.nested }
 
             // The client can report Running before it has sent didOpen for the editor.
             val started = TimeSource.Monotonic.markNow()
@@ -196,6 +201,17 @@ internal class SlangNativeLspTest {
                 options.SHOW_FULL_SIGNATURES_IN_PARAMETER_INFO = original
             }
 
+            runReadActionBlocking {
+                val requests = fixture.project.service<NativeSignatureRequests>()
+                fun help(offset: Int) = checkNotNull(requests.inEditor(file.virtualFile, editor.document, offset, 2000))
+                val builtin = help(builtinArgument)
+                assertSame(builtin, help(builtinArgument))
+                assertNotSame(builtin, help(argumentOffset))
+                assertSame(builtin, help(builtinArgument))
+                ServerSettings.invalidateAnalysis(fixture.project)
+                assertNotSame(builtin, help(builtinArgument))
+            }
+
             val client = checkNotNull(runningSlangClient(fixture.project))
             val active = checkNotNull(activeSlangServer(fixture.project))
             assertEquals(client.initializeResult?.serverInfo?.version, active.version)
@@ -225,9 +241,8 @@ internal class SlangNativeLspTest {
             }
             assertEquals(SyntaxColors.FIELD, semanticColor("property", emptyList()))
             val params = SemanticTokensParams(client.getDocumentIdentifier(file.virtualFile))
-            val tokens = client.sendRequestSync { it.textDocumentService.semanticTokensFull(params) }
-            assertNotNull(tokens)
-            assertTrue(tokens!!.data.isNotEmpty())
+            val tokens = checkNotNull(client.sendRequestSync { it.textDocumentService.semanticTokensFull(params) })
+            assertTrue(tokens.data.isNotEmpty())
 
             val typeHover = NativeHoverDocumentation.html(file, source.lastIndexOf("Material"))
             assertTrue(typeHover?.contains("Material") == true, typeHover)
@@ -287,7 +302,7 @@ internal class SlangNativeLspTest {
                 val documents = PsiDocumentManager.getInstance(fixture.project)
                 val document = checkNotNull(documents.getDocument(consumer))
                 WriteCommandAction.runWriteCommandAction(fixture.project) {
-                    document.setText(editedConsumer)
+                    document.replaceAllText(editedConsumer)
                 }
                 documents.commitDocument(document)
                 assertTrue(FileDocumentManager.getInstance().isDocumentUnsaved(document))
@@ -328,7 +343,7 @@ internal class SlangNativeLspTest {
                 val document = checkNotNull(documents.getDocument(file))
 
                 WriteCommandAction.runWriteCommandAction(fixture.project) {
-                    document.setText("struct Updated { float value; };\n")
+                    document.replaceAllText("struct Updated { float value; };\n")
                 }
 
                 documents.commitDocument(document)
@@ -336,6 +351,28 @@ internal class SlangNativeLspTest {
 
             assertEquals(listOf("Updated"), requestSymbols().get(12, TimeUnit.SECONDS)?.map { it.name })
             assertStructure(file, listOf("Updated"), "value")
+
+            val unresolved = "void unresolvedCall() { unknown(1.0, par); }\n"
+            var unresolvedOffset = -1
+            runInEdtAndWait {
+                val document = editor.document
+                unresolvedOffset = document.textLength
+                WriteCommandAction.runWriteCommandAction(fixture.project) { document.insertString(unresolvedOffset, unresolved) }
+                PsiDocumentManager.getInstance(fixture.project).commitDocument(document)
+            }
+            assertTrue(requestSymbols().get(12, TimeUnit.SECONDS)?.any { it.name == "unresolvedCall" } == true)
+            runReadActionBlocking {
+                val requests = fixture.project.service<NativeSignatureRequests>()
+                val argument = unresolvedOffset + unresolved.indexOf("par")
+                val offset = argument + 1
+                fun help(at: Int) = checkNotNull(requests.inEditor(file.virtualFile, editor.document, at, 2000))
+                val empty = help(offset)
+                assertTrue(empty.signatures.isNullOrEmpty())
+                assertTrue(help(argument).signatures.isNullOrEmpty())
+                assertSame(empty, help(offset))
+                ServerSettings.invalidateAnalysis(fixture.project)
+                assertNotSame(empty, help(offset))
+            }
         } finally {
             runInEdtAndWait {
                 LspClientManager.getInstance(fixture.project).stopClients<SlangLspProvider>()
@@ -402,7 +439,7 @@ internal class SlangNativeLspTest {
             handler.showParameterInfo(owner, context)
             assertTrue(hintShown)
 
-            var html: String? = null
+            val documentation = mutableListOf<String>()
             val signatures = mutableListOf<Pair<String, String>>()
             var activeParameter = 0
             var descriptionRow = false
@@ -423,7 +460,7 @@ internal class SlangNativeLspTest {
                     "setupRawUIComponentPresentation" -> {
                         val content = args!![0] as String
                         if (descriptionRow) {
-                            html = content
+                            documentation.add(content)
                             descriptionRow = false
                         } else {
                             val label = StringUtil.unescapeXmlEntities(StringUtil.removeHtmlTags(content))
@@ -448,12 +485,14 @@ internal class SlangNativeLspTest {
             if (description != null) {
                 assertTrue(highlighted.contains(checkNotNull(parameter)), highlighted)
                 assertTrue(highlighted.contains("<span style="), highlighted)
-                val docs = checkNotNull(html)
+                val docs = documentation.single()
                 assertTrue(docs.contains("<b>$parameter</b>"), docs)
                 assertTrue(docs.contains(description), docs)
                 assertFalse(docs.contains("font-family:"), docs)
             }
             if (nextArgument != null) {
+                val item = items.first() as CallParameterInfo.Item
+                val rendered = item.state.presentation.signatures.first()
                 val update = testContext<UpdateParameterInfoContext> { _, method, args ->
                     when (method.name) {
                         "getFile" -> file
@@ -471,13 +510,16 @@ internal class SlangNativeLspTest {
                     }
                 }
                 val updatedOwner = checkNotNull(handler.findElementForUpdatingParameterInfo(update))
+                val updated = item.state.presentation.signatures.first()
+                assertSame(rendered.coloredParameters, updated.coloredParameters)
+                assertSame(rendered.parameters, updated.parameters)
                 handler.updateParameterInfo(updatedOwner, update)
                 signatures.clear()
-                html = null
+                documentation.clear()
                 items.forEach { handler.updateUI(it, presentation) }
                 assertEquals(1, activeParameter)
                 assertTrue(signatures.first().second.contains("weight"), signatures.toString())
-                val docs = checkNotNull(html)
+                val docs = documentation.single()
                 assertTrue(docs.contains("<b>weight</b>"), docs)
                 assertTrue(docs.contains("Scales the roughness."), docs)
             }

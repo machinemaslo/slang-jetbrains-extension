@@ -54,9 +54,8 @@ internal object MsBuildReflectionProducer {
         indicator: ProgressIndicator,
     ): List<Request> {
         val published = linkedMapOf<Path, MutableList<Pair<Choice, Association.Found>>>()
-        for (choice in MsBuildReflectionConfiguration.choices(workspace, indicator)) {
+        for ((choice, association) in MsBuildReflectionConfiguration.renameAssociations(project, workspace, indicator)) {
             indicator.checkCanceled()
-            val association = resolve(project, workspace, choice) ?: continue
             val file = pack(association)
             if (!Files.isRegularFile(file, NOFOLLOW_LINKS)) {
                 continue

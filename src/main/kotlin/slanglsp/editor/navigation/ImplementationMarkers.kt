@@ -6,6 +6,7 @@ import com.intellij.codeInsight.daemon.RelatedItemLineMarkerProvider
 import com.intellij.codeInsight.navigation.NavigationGutterIconBuilder
 import com.intellij.execution.ExecutionException
 import com.intellij.icons.AllIcons
+import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.components.Service
@@ -13,11 +14,12 @@ import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.ex.EditorSettingsExternalizable
 import com.intellij.openapi.fileEditor.FileEditorManager
-import com.intellij.openapi.progress.ProgressManager
+import com.intellij.openapi.fileEditor.FileEditorManagerListener
 import com.intellij.openapi.progress.coroutineToIndicator
 import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.NotNullLazyValue
+import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
 import com.intellij.psi.PsiManager
@@ -66,7 +68,7 @@ internal class ImplementationMarkers : RelatedItemLineMarkerProvider() {
                         if (match !in analysis.targets(file, refresh = false)[match.source.offset].orEmpty()) {
                             return@runReadActionBlocking emptyList()
                         }
-                        match.targets.mapNotNull { ConformanceNavigation.leaf(project, it) }
+                        ConformanceNavigation.leaves(project, match.targets)
                     }
                 }
                 result.add(
@@ -90,7 +92,7 @@ internal class ImplementationMarkers : RelatedItemLineMarkerProvider() {
 
 /** One debounced refresh per project revision, outside the daemon's read action. */
 @Service(Service.Level.PROJECT)
-internal class ImplementationMarkerAnalysis(private val project: Project, private val scope: CoroutineScope) {
+internal class ImplementationMarkerAnalysis(private val project: Project, private val scope: CoroutineScope) : Disposable {
     data class Match(
         val source: NavigationSite,
         val direction: ImplementationMarkers.Direction,
@@ -98,34 +100,85 @@ internal class ImplementationMarkerAnalysis(private val project: Project, privat
     )
 
     private class Entry(var revision: ConformanceIndex.GutterRevision) {
-        var matches: Map<Path, Map<Int, List<Match>>> = emptyMap()
+        var view: ConformanceView? = null
         var task: Job? = null
     }
 
     private val lock = Any()
     private var current: Entry? = null
-    private var publishedFiles = emptySet<Path>()
+    private val publishedFiles = mutableSetOf<VirtualFile>()
+    private val markerMatches = mutableMapOf<VirtualFile, ConformanceView.MarkerSnapshot>()
+
+    init {
+        project.messageBus.connect(this).subscribe(
+            FileEditorManagerListener.FILE_EDITOR_MANAGER,
+            object : FileEditorManagerListener {
+                override fun fileClosed(source: FileEditorManager, file: VirtualFile) {
+                    if (source.isFileOpen(file)) return
+                    synchronized(lock) {
+                        markerMatches.remove(file)
+                        publishedFiles.remove(file)
+                        if (source.openFiles.none(::isSource)) {
+                            clearEntry()
+                            publishedFiles.clear()
+                            markerMatches.clear()
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    override fun dispose() {
+        synchronized(lock) {
+            clearEntry()
+            publishedFiles.clear()
+            markerMatches.clear()
+        }
+    }
+
+    private fun clearEntry() {
+        val obsolete = current
+        current = null
+        obsolete?.task?.cancel()
+    }
 
     fun targets(psi: PsiFile, refresh: Boolean): Map<Int, List<Match>> {
         val file = psi.virtualFile ?: return emptyMap()
-        if (file.fileType !== SlangFileType || !file.isInLocalFileSystem ||
-            DumbService.isDumb(project) || !ProjectTrust.isTrusted(project)) return emptyMap()
+        if (!isSource(file) || DumbService.isDumb(project) || !ProjectTrust.isTrusted(project)) return emptyMap()
 
-        val path = file.toNioPath().toAbsolutePath().normalize()
         val index = project.service<ConformanceIndex>()
-        val revision = index.gutterRevision()
-        return synchronized(lock) {
+        val editors = FileEditorManager.getInstance(project)
+        val (entry, view, revision) = synchronized(lock) {
+            val revision = index.gutterRevision()
             val entry = current
-            if (entry?.revision == revision) return@synchronized entry.matches[path].orEmpty()
-            if (refresh && FileEditorManager.getInstance(project).isFileOpen(file) &&
-                EditorSettingsExternalizable.getInstance().areGutterIconsShown() &&
-                TYPE_DECLARATION.containsMatchIn(psi.viewProvider.contents)) {
-                entry?.task?.cancel()
-                val next = Entry(revision)
-                current = next
-                next.task = scope.launch(Dispatchers.IO) { refresh(index, next) }
+            if (entry?.revision != revision) {
+                if (refresh && editors.isFileOpen(file) && EditorSettingsExternalizable.getInstance().areGutterIconsShown() &&
+                    typeDeclaration.containsMatchIn(psi.viewProvider.contents)) {
+                    clearEntry()
+                    val next = Entry(revision)
+                    current = next
+                    next.task = scope.launch(Dispatchers.IO) { refresh(index, next) }
+                } else if (entry?.view != null) {
+                    // A pending refresh will resample the revision after its debounce.
+                    clearEntry()
+                }
+                return emptyMap()
             }
-            emptyMap()
+            val view = entry.view ?: return emptyMap()
+            markerMatches[file]?.let { return it.matches }
+            Triple(entry, view, revision)
+        }
+
+        // A file opened after publication can use the same graph.
+        val markers = view.markerSnapshot(path(file), null)
+        return synchronized(lock) {
+            if (current !== entry || index.gutterRevision() != revision) return@synchronized emptyMap()
+            if (editors.isFileOpen(file)) {
+                markerMatches[file] = markers
+                if (markers.matches.isNotEmpty()) publishedFiles.add(file)
+            }
+            markers.matches
         }
     }
 
@@ -133,16 +186,19 @@ internal class ImplementationMarkerAnalysis(private val project: Project, privat
         delay(750.milliseconds)
         if (DumbService.isDumb(project) || !ProjectTrust.isTrusted(project)) return
 
-        val revision = index.gutterRevision()
-        synchronized(lock) {
+        val (revision, previousMatches) = synchronized(lock) {
             if (current !== entry) return
-            // Opening an editor can finish indexing or start slangd during the debounce.
-            entry.revision = revision
+            // Opening an editor can finish indexing or start slangd during debounce.
+            index.gutterRevision().also { entry.revision = it } to markerMatches.toMap()
         }
 
-        val matches = try {
+        val (view, matches) = try {
             coroutineToIndicator {
-                AnalysisDeadline.open().use { collectMatches(index.graphs()) }
+                AnalysisDeadline.open().use {
+                    val view = index.view()
+                    val paths = runReadActionBlocking { openSources().associateWith(::path) }
+                    view to paths.mapValues { (file, path) -> view.markerSnapshot(path, previousMatches[file]) }
+                }
             }
         } catch (failure: IOException) {
             return unavailable(failure)
@@ -155,57 +211,47 @@ internal class ImplementationMarkerAnalysis(private val project: Project, privat
         }
 
         withContext(Dispatchers.EDT) {
+            val openFiles = openSources()
             val changedFiles = synchronized(lock) {
-                if (current !== entry || index.gutterRevision() != revision) return@withContext
-                entry.matches = matches
-                (publishedFiles + matches.keys).also { publishedFiles = matches.keys }
+                if (current !== entry) return@withContext
+                if (openFiles.isEmpty() || index.gutterRevision() != revision) {
+                    current = null
+                    return@withContext
+                }
+                entry.view = view
+                val previous = publishedFiles.toSet()
+                publishedFiles.clear()
+                markerMatches.clear()
+                openFiles.filter { file ->
+                    val markers = matches[file]
+                    if (markers != null) markerMatches[file] = markers
+                    val hasMarkers = markers?.matches?.isNotEmpty() ?: view.hasSites(path(file))
+                    if (hasMarkers) publishedFiles.add(file)
+                    hasMarkers || file in previous
+                }
             }
-            for (file in FileEditorManager.getInstance(project).openFiles) {
-                if (!file.isValid || file.fileType !== SlangFileType || !file.isInLocalFileSystem ||
-                    file.toNioPath().toAbsolutePath().normalize() !in changedFiles) continue
+            for (file in changedFiles) {
                 val psi = PsiManager.getInstance(project).findFile(file) ?: continue
                 DaemonCodeAnalyzer.getInstance(project).restart(psi, this@ImplementationMarkerAnalysis)
             }
         }
     }
 
-    private fun collectMatches(graphs: List<ConformanceGraph>): Map<Path, Map<Int, List<Match>>> {
-        val targets = mutableMapOf<Pair<NavigationSite, ImplementationMarkers.Direction>, MutableSet<NavigationSite>>()
-        for (graph in graphs) {
-            ProgressManager.checkCanceled()
-            for ((site, implementations) in graph.implementations) {
-                val matches = targets.getOrPut(site to ImplementationMarkers.Direction.IMPLEMENTATIONS, ::linkedSetOf)
-                implementations.mapTo(matches, TargetSite::site)
-            }
-            for ((site, requirements) in graph.requirements) {
-                val matches = targets.getOrPut(site to ImplementationMarkers.Direction.REQUIREMENTS, ::linkedSetOf)
-                requirements.mapTo(matches, TargetSite::site)
-            }
-            for ((site, children) in graph.children) {
-                val direction = if (site in graph.interfaces) {
-                    ImplementationMarkers.Direction.IMPLEMENTATIONS
-                } else {
-                    ImplementationMarkers.Direction.SUBTYPES
-                }
-                targets.getOrPut(site to direction, ::linkedSetOf).addAll(children)
-            }
-            for ((site, parents) in graph.parents) {
-                targets.getOrPut(site to ImplementationMarkers.Direction.SUPERTYPES, ::linkedSetOf).addAll(parents)
-            }
-        }
-        return targets.mapNotNull { (key, sites) ->
-            val (source, direction) = key
-            sites.remove(source)
-            if (sites.isEmpty()) null else Match(source, direction, sites)
-        }.groupBy { it.source.path }.mapValues { (_, matches) -> matches.groupBy { it.source.offset } }
-    }
+    private fun openSources(): List<VirtualFile> =
+        FileEditorManager.getInstance(project).openFiles.filter(::isSource)
+
+    private fun isSource(file: VirtualFile): Boolean =
+        file.isValid && file.isInLocalFileSystem && file.fileType === SlangFileType
+
+    private fun path(file: VirtualFile): Path = file.toNioPath().toAbsolutePath().normalize()
 
     private fun unavailable(failure: Exception) {
         LOG.debug("Slang implementation gutter markers unavailable", failure)
     }
 
     private companion object {
-        val TYPE_DECLARATION = Regex("""\b(interface|struct|class|enum|extension|__include|implementing)\b""")
         val LOG = Logger.getInstance(ImplementationMarkerAnalysis::class.java)
     }
 }
+
+private val typeDeclaration = Regex("""\b(interface|struct|class|enum|extension|__include|implementing)\b""")

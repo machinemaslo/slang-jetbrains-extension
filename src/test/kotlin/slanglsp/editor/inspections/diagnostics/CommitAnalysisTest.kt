@@ -26,6 +26,7 @@ import slanglsp.editor.NativeServerSupport
 import slanglsp.editor.inspections.naming.InconsistentNamingInspection
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator
 import slanglsp.editor.inspections.unused.UnusedSymbolsInspection
+import slanglsp.replaceAllText
 import slanglsp.settings.project.ProjectSettings
 
 @Isolated
@@ -46,7 +47,7 @@ internal class CommitAnalysisTest {
                 ModuleRootModificationUtil.addContentRoot(fixture.module, fixture.tempDirPath)
                 fixture.enableInspections(
                     BatchDiagnosticsInspection(), InconsistentNamingInspection(), UnusedSymbolsInspection())
-                val state = ProjectSettings.getInstance(fixture.project).getState()
+                val state = ProjectSettings.getInstance(fixture.project).state
                 state.explicitSlangdLocation = Path.of(TestDependencies.slangd()).parent.toString()
                 state.useLocalVcpkgSlangd = false
                 ProjectSettings.getInstance(fixture.project).loadState(state)
@@ -69,7 +70,7 @@ internal class CommitAnalysisTest {
                 val documents = PsiDocumentManager.getInstance(fixture.project)
                 val document = checkNotNull(documents.getDocument(edited))
                 WriteCommandAction.runWriteCommandAction(fixture.project) {
-                    document.setText("import shared;\nfloat UnsavedName() { float unusedLocal; return usedByUnsaved(); }\n")
+                    document.replaceAllText("import shared;\nfloat UnsavedName() { float unusedLocal; return usedByUnsaved(); }\n")
                 }
                 documents.commitDocument(document)
                 Assertions.assertTrue(FileDocumentManager.getInstance().isDocumentUnsaved(document))

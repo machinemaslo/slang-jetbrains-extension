@@ -152,7 +152,7 @@ private class MissingDaemonChoiceDialog(
 
         val applyButton = checkNotNull(getButton(okAction))
         applyButton.isFocusable = true
-        list.addListSelectionListener { setOKActionEnabled(!list.isSelectionEmpty) }
+        list.addListSelectionListener { isOKActionEnabled = !list.isSelectionEmpty }
         list.registerKeyboardAction(
             { applyButton.doClick(0) },
             KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0, true),

@@ -16,10 +16,16 @@ internal enum class DeclarationKind {
 }
 
 /** Reads source declarations for presentation without resolving build flags or running Slang. */
-internal class SourceDeclarations(text: CharSequence) {
-    private val source = withoutInactiveBranches(text)
+internal class SourceDeclarations(
+    text: CharSequence,
+    directives: List<Directive> = PreprocessorDirectives.scan(text).directives,
+) {
+    private val source = withoutInactiveBranches(text, directives)
 
     fun entryPoints(): List<ShaderEntryPoint> {
+        if (SHADER_ATTRIBUTE !in source) {
+            return emptyList()
+        }
         val cursor = Cursor(source)
         val entries = mutableListOf<ShaderEntryPoint>()
 
@@ -201,7 +207,7 @@ internal class SourceDeclarations(text: CharSequence) {
             val stages = mutableListOf<String>()
 
             while (take(SlangLexer.LBRACKET)) {
-                if (type != null && text == "shader") {
+                if (type != null && text == SHADER_ATTRIBUTE) {
                     advance()
                     if (take(SlangLexer.LPAREN) && type === SlangLexer.STRING) {
                         val stage = stageName(lexer.tokenText)
@@ -334,8 +340,7 @@ internal class SourceDeclarations(text: CharSequence) {
 
         // Keep unknown conditions for ordinary declaration classification. Both of their
         // branches may contain source-level entry points; only known dead code is hidden.
-        fun withoutInactiveBranches(text: CharSequence): CharSequence {
-            val directives = PreprocessorDirectives.scan(text, allowIncomplete = true).orEmpty()
+        fun withoutInactiveBranches(text: CharSequence, directives: List<Directive>): CharSequence {
             if (directives.isEmpty()) return text
 
             val conditionals = ArrayDeque<Conditional>()
@@ -351,17 +356,17 @@ internal class SourceDeclarations(text: CharSequence) {
                 }
             }
 
-            for (directive in directives) {
-                if (!possiblyActive) mask(codeStart, directive.hash)
-                val condition = when (directive.name) {
+            for ((name, _, hash, _, operand, end) in directives) {
+                if (!possiblyActive) mask(codeStart, hash)
+                val condition = when (name) {
                     "if", "elif" -> {
-                        val operand = text.subSequence(directive.operand, directive.end).toString()
-                        Cursor(operand.replace("\\\n", "")).readLiteralCondition()
+                        val expression = text.subSequence(operand, end).toString()
+                        Cursor(expression.replace("\\\n", "")).readLiteralCondition()
                     }
                     else -> null
                 }
                 val conditional = conditionals.lastOrNull()
-                val hideDirective = when (directive.name) {
+                val hideDirective = when (name) {
                     "if", "ifdef", "ifndef" -> {
                         val branch = Conditional(possiblyActive)
                         conditionals.addLast(branch)
@@ -369,7 +374,7 @@ internal class SourceDeclarations(text: CharSequence) {
                         !branch.uncertain
                     }
                     "elif", "elifdef", "elifndef", "else" -> if (conditional != null) {
-                        val alternative = if (directive.name == "else") true else condition
+                        val alternative = if (name == "else") true else condition
                         possiblyActive = conditional.takeBranch(alternative)
                         !conditional.uncertain
                     } else {
@@ -384,8 +389,8 @@ internal class SourceDeclarations(text: CharSequence) {
                     }
                     else -> !possiblyActive
                 }
-                if (hideDirective) mask(directive.hash, directive.end)
-                codeStart = directive.end
+                if (hideDirective) mask(hash, end)
+                codeStart = end
             }
 
             if (!possiblyActive) mask(codeStart, text.length)
@@ -406,3 +411,5 @@ internal class SourceDeclarations(text: CharSequence) {
         }
     }
 }
+
+private const val SHADER_ATTRIBUTE = "shader"

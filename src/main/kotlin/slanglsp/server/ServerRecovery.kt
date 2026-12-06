@@ -13,9 +13,11 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.wm.IdeFrame
 import com.intellij.util.Alarm
 import javax.swing.SwingUtilities
+import slanglsp.discovery.ExecutableLocator
 import slanglsp.discovery.VcpkgDiscoveryService
 import slanglsp.language.SlangFileType
 import slanglsp.server.nativeclient.restartSlangClient
+import slanglsp.settings.project.ProjectSettings
 
 /** Retries only after startup failed to locate slangd, without polling. */
 @Service(Service.Level.PROJECT)
@@ -79,12 +81,16 @@ class ServerRecovery(private val project: Project) : Disposable, ApplicationActi
             return
         }
         vcpkg.invalidate()
-        val found = ServerConnection.findExecutable(project) != null
+        val discovery by lazy(LazyThreadSafetyMode.NONE, vcpkg::discoveryAttempt)
+        val settings = ProjectSettings.getInstance(project).sourceAnalysisSettings()
+        val found = ExecutableLocator.locateSlangd(project, settings) {
+            vcpkg.refreshExecutable(discovery)
+        } != null
         val manifest = if (found) {
             null
         } else {
             val file = FileEditorManager.getInstance(project).selectedFiles.firstOrNull()
-            vcpkg.importManifest(file?.takeIf { it.isInLocalFileSystem }?.toNioPath())
+            discovery?.importManifest(file?.takeIf { it.isInLocalFileSystem }?.toNioPath())
         }
         ApplicationManager.getApplication()
             .invokeLater(

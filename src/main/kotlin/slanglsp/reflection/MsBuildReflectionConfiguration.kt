@@ -12,6 +12,8 @@ import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.util.HexFormat
+import slanglsp.analysis.WeightedCache
+import slanglsp.analysis.sha256
 import slanglsp.reflection.ReflectionMetadataLookup.Result.Unavailable
 
 /** Uses explicit solution mappings and build-published IntDir associations, never build recency. */
@@ -36,13 +38,15 @@ internal object MsBuildReflectionConfiguration {
     data class Producer(val target: String, val executable: Path)
 
     fun choices(workspace: Path, indicator: ProgressIndicator): List<Choice> {
-        return Files.list(workspace).use { paths ->
+        val solutions = Files.list(workspace).use { paths ->
             paths.filter {
-                it.fileName.toString().endsWith(".sln", ignoreCase = true) && Files.isRegularFile(it, NOFOLLOW_LINKS)
-            }.sorted().limit(MAX_SOLUTIONS + 1L).toList()
-        }.also { requireMetadata(it.size <= MAX_SOLUTIONS) }.flatMap { solution ->
+                solutionKind(it.fileName.toString()) != null && Files.isRegularFile(it, NOFOLLOW_LINKS)
+            }.limit(MAX_SOLUTIONS + 1L).toList()
+        }
+        requireMetadata(solutions.size <= MAX_SOLUTIONS)
+        return solutions.sorted().flatMap { solution ->
             indicator.checkCanceled()
-            parse(solution.fileName.toString(), read(solution, MAX_SOLUTION_BYTES), indicator)
+            loadChoices(solution, indicator)
         }
     }
 
@@ -52,11 +56,43 @@ internal object MsBuildReflectionConfiguration {
         if (!Files.isRegularFile(solution, NOFOLLOW_LINKS)) {
             return null
         }
-        return parse(choice.solution, read(solution, MAX_SOLUTION_BYTES), indicator)
+        return loadChoices(solution, indicator)
             .singleOrNull { it.identity == choice.identity }
     }
 
-    fun resolve(project: Project, workspace: Path, choice: Choice, selection: String? = null): Association = try {
+    /** Shares input hashes from this planning pass. Execution revalidates through [resolve]. */
+    fun renameAssociations(
+        project: Project,
+        workspace: Path,
+        indicator: ProgressIndicator,
+    ): List<Pair<Choice, Association.Found>> {
+        val projects = mutableMapOf<Path, String>()
+        return choices(workspace, indicator).mapNotNull { choice ->
+            indicator.checkCanceled()
+            val association = resolveAssociation(
+                project, workspace, choice, selection = "", observedSolutionHash = choice.solutionHash,
+            ) { path ->
+                projects.getOrPut(path) { inputHash(path) }
+            }
+            (association as? Association.Found)?.let { choice to it }
+        }
+    }
+
+    fun resolve(project: Project, workspace: Path, choice: Choice, selection: String? = null): Association =
+        resolveAssociation(project, workspace, choice, selection)
+
+    /** A choice parsed in this phase already contains the digest of the bytes used to select its mapping. */
+    fun resolveFreshChoice(project: Project, workspace: Path, choice: Choice): Association =
+        resolveAssociation(project, workspace, choice, selection = null, observedSolutionHash = choice.solutionHash)
+
+    private fun resolveAssociation(
+        project: Project,
+        workspace: Path,
+        choice: Choice,
+        selection: String?,
+        observedSolutionHash: String? = null,
+        hashProject: (Path) -> String = ::inputHash,
+    ): Association = try {
         val solution = workspace.resolve(choice.solution)
         val projectFile = workspace.resolve(choice.identity.target)
         val file = associationPath(workspace, choice)
@@ -67,10 +103,10 @@ internal object MsBuildReflectionConfiguration {
         val parts = decodeMetadataText(associationBytes).lineSequence().toList()
         requireMetadata(parts.lastOrNull() == "" &&
             ((parts.size == 5 && parts[0] == MAGIC_V1) || (parts.size == 7 && parts[0] == MAGIC_V2)))
-        val solutionBytes = read(solution, MAX_SOLUTION_BYTES)
-        val projectBytes = read(projectFile, MAX_SOLUTION_BYTES)
-        if (choice.solutionHash != parts[1] || hexDigest(solutionBytes) != choice.solutionHash ||
-            hexDigest(projectBytes) != parts[2] || hasUnsavedDocuments(solution, projectFile)) {
+        val solutionHash = observedSolutionHash ?: hexDigest(read(solution, MAX_SOLUTION_BYTES, noFollow = true))
+        val projectHash = hashProject(projectFile)
+        if (choice.solutionHash != parts[1] || solutionHash != choice.solutionHash ||
+            projectHash != parts[2] || hasUnsavedDocuments(solution, projectFile)) {
             Association.Rejected(Unavailable.STALE)
         } else {
             val directory = Path.of(parts[3])
@@ -102,7 +138,7 @@ internal object MsBuildReflectionConfiguration {
     }
 
     private fun producer(target: String, tool: String): Producer? {
-        if (!GENERATION_TARGET.matches(target)) {
+        if (!isReflectionGenerationTarget(target)) {
             return null
         }
         val executable = try {
@@ -117,12 +153,32 @@ internal object MsBuildReflectionConfiguration {
         return Producer(target, executable)
     }
 
-    private fun parse(solution: String, bytes: ByteArray, indicator: ProgressIndicator): List<Choice> {
+    private data class SolutionProject(val path: String, val order: Int)
+
+    private fun loadChoices(path: Path, indicator: ProgressIndicator): List<Choice> {
+        val solution = path.fileName.toString()
         requireMetadata(isReflectionPath(solution))
+        val kind = solutionKind(solution) ?: throw InvalidReflectionMetadata()
+        val bytes = read(path, MAX_SOLUTION_BYTES, noFollow = true)
+        indicator.checkCanceled()
+        val hash = hexDigest(bytes)
+        val variants = when (kind) {
+            SolutionKind.SLN -> parseSln(bytes, indicator)
+            SolutionKind.SLNX -> parsedSlnx[hash] ?: SlnxReflectionConfigurations.parse(bytes, indicator, MAX_VARIANTS).also { parsed ->
+                val weight = parsed.entries.sumOf { (identity, labels) ->
+                    256L + 2L * identity.target.length + labels.sumOf { 32L + 2L * it.length }
+                }
+                parsedSlnx.put(hash, parsed, bytes.size + weight + 128)
+            }
+        }
+        return variants.map { (identity, labels) -> Choice(solution, hash, identity, labels) }
+    }
+
+    private fun parseSln(bytes: ByteArray, indicator: ProgressIndicator): Map<ReflectionBuildIdentity, List<String>> {
         val text = decodeMetadataText(bytes).removePrefix("\uFEFF")
-        val projects = mutableMapOf<String, String>()
+        val projects = mutableMapOf<String, SolutionProject>()
         val configurations = linkedSetOf<String>()
-        val mappings = mutableMapOf<Pair<String, String>, Pair<String, String>>()
+        val mappings = mutableMapOf<String, MutableMap<String, Pair<String, String>>>()
         var section = ""
         for (line in text.lineSequence()) {
             indicator.checkCanceled()
@@ -132,7 +188,8 @@ internal object MsBuildReflectionConfiguration {
                 val path = entry.groupValues[1].replace('\\', '/')
                 if (path.endsWith(".vcxproj", ignoreCase = true)) {
                     requireMetadata(isReflectionPath(path))
-                    requireMetadata(projects.put(entry.groupValues[2].lowercase(), path) == null)
+                    val guid = entry.groupValues[2].lowercase()
+                    requireMetadata(projects.put(guid, SolutionProject(path, projects.size)) == null)
                 }
                 continue
             }
@@ -148,21 +205,31 @@ internal object MsBuildReflectionConfiguration {
                     val project = assignment.groupValues[1].lowercase()
                     val label = assignment.groupValues[2]
                     val mapped = configuration(assignment.groupValues[3]) ?: throw InvalidReflectionMetadata()
-                    requireMetadata(mappings.put(project to label, mapped) == null)
+                    requireMetadata(mappings.getOrPut(label) { mutableMapOf() }.put(project, mapped) == null)
                 }
             }
         }
         val choices = linkedMapOf<ReflectionBuildIdentity, MutableList<String>>()
         for (label in configurations) {
-            for ((guid, path) in projects) {
-                val (configuration, platform) = mappings[guid to label] ?: continue
-                val identity = ReflectionBuildIdentity("msbuild", path, configuration, platform)
+            indicator.checkCanceled()
+            val assignments = mappings[label] ?: continue
+            // Present actual assignments in project declaration order, independent of their order in the mapping section.
+            val projectIds = assignments.keys.filter { guid ->
+                indicator.checkCanceled()
+                guid in projects
+            }.sortedBy { guid ->
+                indicator.checkCanceled()
+                projects.getValue(guid).order
+            }
+            for (guid in projectIds) {
+                indicator.checkCanceled()
+                val (configuration, platform) = assignments.getValue(guid)
+                val identity = ReflectionBuildIdentity("msbuild", projects.getValue(guid).path, configuration, platform)
                 choices.getOrPut(identity) { mutableListOf() }.add(label)
                 requireMetadata(choices.size <= MAX_VARIANTS)
             }
         }
-        val hash = hexDigest(bytes)
-        return choices.map { (identity, labels) -> Choice(solution, hash, identity, labels) }
+        return choices
     }
 
     private fun configuration(text: String): Pair<String, String>? {
@@ -173,8 +240,12 @@ internal object MsBuildReflectionConfiguration {
         return parts[0] to parts[1]
     }
 
-    private fun read(path: Path, limit: Int): ByteArray =
-        Files.newInputStream(path).use { stream -> stream.readNBytes(limit + 1).also { requireMetadata(it.size <= limit) } }
+    private fun read(path: Path, limit: Int, noFollow: Boolean = false): ByteArray {
+        val input = if (noFollow) Files.newInputStream(path, NOFOLLOW_LINKS) else Files.newInputStream(path)
+        return input.use { stream -> stream.readNBytes(limit + 1).also { requireMetadata(it.size <= limit) } }
+    }
+
+    private fun inputHash(path: Path): String = hexDigest(read(path, MAX_SOLUTION_BYTES))
 
     private fun hasUnsavedDocuments(vararg files: Path): Boolean {
         val vfs = LocalFileSystem.getInstance()
@@ -185,11 +256,19 @@ internal object MsBuildReflectionConfiguration {
         }
     }
 
-    private fun hexDigest(bytes: ByteArray): String = HexFormat.of().formatHex(reflectionDigest(bytes))
+    private fun hexDigest(bytes: ByteArray): String = HexFormat.of().formatHex(sha256(bytes))
 
+    private enum class SolutionKind { SLN, SLNX }
+
+    private fun solutionKind(name: String): SolutionKind? = when {
+        name.endsWith(".sln", ignoreCase = true) -> SolutionKind.SLN
+        name.endsWith(".slnx", ignoreCase = true) -> SolutionKind.SLNX
+        else -> null
+    }
+
+    private val parsedSlnx = WeightedCache<String, Map<ReflectionBuildIdentity, List<String>>>(8L * 1024 * 1024, MAX_SOLUTIONS)
     private val PROJECT = Regex("""Project\("\{[^}]+}"\)\s*=\s*"[^"]*",\s*"([^"]+)",\s*"(\{[^}]+})["]""")
     private val MAPPING = Regex("""(\{[^}]+})\.(.+)\.ActiveCfg\s*=\s*(.+)""")
-    private val GENERATION_TARGET = Regex("jb_slanglsp_reflection_[A-Za-z0-9_]{1,96}")
     private const val MAGIC_V1 = "JB-SLANGLSP-MSBUILD-1"
     private const val MAGIC_V2 = "JB-SLANGLSP-MSBUILD-2"
     private const val MAX_SOLUTIONS = 16

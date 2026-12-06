@@ -20,14 +20,7 @@ class CodeStyleProvider : LanguageCodeStyleSettingsProvider() {
     override fun createCustomSettings(settings: CodeStyleSettings) = SlangCodeStyleSettings(settings)
 
     override fun customizeDefaults(common: CommonCodeStyleSettings, indent: CommonCodeStyleSettings.IndentOptions) {
-        common.RIGHT_MARGIN = 100
-        indent.INDENT_SIZE = 4
-        indent.CONTINUATION_INDENT_SIZE = 4
-        indent.TAB_SIZE = 4
-        indent.USE_TAB_CHARACTER = false
-        common.ELSE_ON_NEW_LINE = true
-        common.CATCH_ON_NEW_LINE = true
-        common.WHILE_ON_NEW_LINE = true
+        applySlangFormattingDefaults(common, indent)
         common.CALL_PARAMETERS_WRAP = CommonCodeStyleSettings.WRAP_AS_NEEDED
         common.ASSIGNMENT_WRAP = CommonCodeStyleSettings.WRAP_AS_NEEDED
         common.KEEP_BLANK_LINES_IN_CODE = 2

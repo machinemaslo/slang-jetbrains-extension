@@ -20,7 +20,7 @@ class NamingRule(val name: String, categories: Set<Category>, variants: List<Var
                     Style.SCREAMING_SNAKE_CASE -> "screaming_snake_case"
                     Style.ANY -> "sampleName"
                 }
-            return checkNotNull(format(this, sample, ""))
+            return checkNotNull(format(this, sample, Abbreviations("")))
         }
     }
 
@@ -65,16 +65,24 @@ class NamingRule(val name: String, categories: Set<Category>, variants: List<Var
         ANY
     }
 
-    fun suggest(identifier: String, abbreviations: String): String {
+    fun suggest(identifier: String, abbreviations: String): String =
+        if (enabled) suggest(identifier, Abbreviations(abbreviations)) else identifier
+
+    internal fun suggest(identifier: String, abbreviations: Abbreviations): String {
         if (!enabled) {
             return identifier
         }
-        for (variant in variants) {
-            if (suggest(variant, identifier, abbreviations) == identifier) {
+
+        val first = suggest(variants.first(), identifier, abbreviations)
+        if (first == identifier) {
+            return identifier
+        }
+        for (index in 1 until variants.size) {
+            if (suggest(variants[index], identifier, abbreviations) == identifier) {
                 return identifier
             }
         }
-        return suggest(variants.first(), identifier, abbreviations)
+        return first
     }
 
     val categories: Set<Category> = if (Category.ALL in categories) setOf(Category.ALL) else categories.toSet()
@@ -101,7 +109,7 @@ class NamingRule(val name: String, categories: Set<Category>, variants: List<Var
         private val WORDS: Pattern = Pattern.compile("[A-Z]+(?=[A-Z][a-z]|[0-9]|$)|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
         private val ACRONYM_SEPARATOR = Regex("[,;\\s]+")
 
-        private fun suggest(variant: Variant, identifier: String, abbreviations: String): String {
+        private fun suggest(variant: Variant, identifier: String, abbreviations: Abbreviations): String {
             val (_, prefix, suffix) = variant
             var base = identifier
             val prefixBoundary = prefix.length > 1 || prefix == "_" || (base.getOrNull(1)?.isUpperCase() == true)
@@ -115,24 +123,18 @@ class NamingRule(val name: String, categories: Set<Category>, variants: List<Var
             return format(variant, base, abbreviations) ?: identifier
         }
 
-        private fun format(variant: Variant, base: String, abbreviations: String): String? {
+        private fun format(variant: Variant, base: String, abbreviations: Abbreviations): String? {
             val (style, prefix, suffix) = variant
-            val acronyms =
-                abbreviations.split(ACRONYM_SEPARATOR).filter { it.isNotEmpty() }.mapTo(hashSetOf()) { it.uppercase() }
-            val words = mutableListOf<String>()
-            val acronymPattern =
-                acronyms
-                    .sortedByDescending { it.length }
-                    .joinToString("|") {
-                        "(?i:${Pattern.quote(it)})(?=[A-Z_0-9]|$)"
-                    }
-            val pattern = if (acronymPattern.isEmpty()) WORDS else Pattern.compile("$acronymPattern|${WORDS.pattern()}")
-            val matcher = pattern.matcher(base)
-            while (matcher.find()) {
-                words.add(matcher.group().lowercase())
-            }
-            if (words.isEmpty() && style != Style.ANY) {
-                return null
+            val words = if (style == Style.ANY) {
+                emptyList()
+            } else {
+                val parts = mutableListOf<String>()
+                val matcher = abbreviations.pattern.matcher(base)
+                while (matcher.find()) {
+                    parts.add(matcher.group().lowercase())
+                }
+                if (parts.isEmpty()) return null
+                parts
             }
             val converted =
                 when (style) {
@@ -146,7 +148,7 @@ class NamingRule(val name: String, categories: Set<Category>, variants: List<Var
                                 append(
                                     when {
                                         i == 0 && style == Style.LOWER_CAMEL_CASE -> word
-                                        uppercase in acronyms -> uppercase
+                                        uppercase in abbreviations.words -> uppercase
                                         else -> word.replaceFirstChar { it.uppercaseChar() }
                                     })
                             }
@@ -252,6 +254,18 @@ class NamingRule(val name: String, categories: Set<Category>, variants: List<Var
                 Style.SCREAMING_SNAKE_CASE -> SlangBundle.message("naming.style.screaming_snake_case")
                 Style.ANY -> SlangBundle.message("naming.style.any")
             }
+        }
+    }
+
+    internal class Abbreviations(text: String) {
+        val words: Set<String> = text.split(ACRONYM_SEPARATOR).filter { it.isNotEmpty() }.mapTo(hashSetOf()) { it.uppercase() }
+        val pattern: Pattern = if (words.isEmpty()) {
+            WORDS
+        } else {
+            val alternatives = words.sortedByDescending(String::length).joinToString("|") {
+                "(?i:${Pattern.quote(it)})(?=[A-Z_0-9]|$)"
+            }
+            Pattern.compile("$alternatives|${WORDS.pattern()}")
         }
     }
 }

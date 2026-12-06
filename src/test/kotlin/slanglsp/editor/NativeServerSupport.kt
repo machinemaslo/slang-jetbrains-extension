@@ -79,7 +79,7 @@ internal object NativeServerSupport {
             runReadActionBlocking {
                 val document = checkNotNull(PsiDocumentManager.getInstance(file.project).getDocument(file))
                 DocumentSymbolRequests.get(file, document, document.modificationStamp, batch = false)
-            }.get(11, TimeUnit.SECONDS)?.takeIf { it.isNotEmpty() }
+            }.get(11, TimeUnit.SECONDS)?.takeIf { it.nested.isNotEmpty() }
         }) { "slangd did not return live symbols for ${file.name}" }
     }
 }

@@ -13,6 +13,104 @@ static void write_file(const m::fs::path& path, std::string_view bytes) {
     output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
 }
 
+static void check_editor_offsets() {
+    const auto rejects_boundary = [](const m::detail::Snapshot& file, std::size_t boundary) {
+        try {
+            file.editor.offset(file.bytes, boundary);
+            return false;
+        } catch (const std::runtime_error&) {
+            return true;
+        }
+    };
+
+    const std::string prefix(1020, ' ');
+    const m::detail::Snapshot ascii({}, prefix + "ASCII\rByteRange\n");
+    const auto after_cr = prefix.size() + std::string_view{"ASCII\r"}.size();
+    assert(ascii.editor.length == ascii.bytes.size());
+    assert(ascii.editor.offset(ascii.bytes, 0) == 0);
+    assert(ascii.editor.offset(ascii.bytes, after_cr) == after_cr);
+    assert(ascii.editor.offset(ascii.bytes, ascii.bytes.size()) == ascii.bytes.size());
+    assert(rejects_boundary(ascii, ascii.bytes.size() + 1));
+    assert(ascii.editor.hash == m::detail::sha256(prefix + "ASCII\nByteRange\n"));
+
+    const m::detail::Snapshot unicode({}, "\xef\xbb\xbf" + prefix + "\xc3\xa9\r\n\xf0\x9f\xa7\xaa\r");
+    const auto first_unicode = 3 + prefix.size();
+    assert(unicode.editor.offset(unicode.bytes, 3) == 0);
+    assert(unicode.editor.offset(unicode.bytes, first_unicode) == prefix.size());
+    assert(unicode.editor.offset(unicode.bytes, first_unicode + 4) == prefix.size() + 2);
+    assert(unicode.editor.offset(unicode.bytes, unicode.bytes.size()) == prefix.size() + 5);
+    assert(unicode.editor.length == prefix.size() + 5);
+    assert(unicode.editor.hash == m::detail::sha256(prefix + "\xc3\xa9\n\xf0\x9f\xa7\xaa\n"));
+    assert(rejects_boundary(unicode, 2));
+    assert(rejects_boundary(unicode, first_unicode + 1));
+    assert(rejects_boundary(unicode, first_unicode + 3));
+    assert(rejects_boundary(unicode, first_unicode + 5));
+
+    assert(rejects_boundary(m::detail::Snapshot({}, "\xc3"), 0));
+}
+
+static void check_captured_file(const m::fs::path& workspace) {
+    const auto file = workspace / "captured.slang";
+    const auto path = m::detail::path_text(file);
+    const std::string original = "\xef\xbb\xbfint First;\r\n\r\n/*\xc3\xa9*/ int Middle;\n\rint Last;";
+    write_file(file, original);
+
+    Slang::ComPtr<m::detail::CaptureFileSystem> filesystem(new m::detail::CaptureFileSystem(nullptr));
+    Slang::ComPtr<ISlangBlob> blob;
+    assert(SLANG_SUCCEEDED(filesystem->loadFile(path.c_str(), blob.writeRef())));
+    const auto* source = filesystem->captured_source(path.c_str()).second;
+    assert(source->bytes().data() == blob->getBufferPointer());
+    slang::SourceLocation location{};
+    location.line = 4;
+    location.column = 5;
+    assert(source->identifier_offset(location, "Last") == original.find("Last"));
+    location.line = 1;
+    assert(source->identifier_offset(location, "First") == original.find("First"));
+    location.line = 3;
+    location.column = 11;
+    assert(source->identifier_offset(location, "Middle") == original.find("Middle"));
+
+    std::string wide = "/*";
+    for (int i = 0; i < 140; ++i) {
+        wide += "\xc3\xa9\xf0\x9f\xa7\xaa";
+    }
+    wide += "*/ int Wide;\r" + std::string(4096, ' ') +
+        "int Ascii; #define VALUE \\\r\nint Hidden;\n\rint Visible;";
+    Slang::ComPtr<ISlangBlob> wide_blob(new m::detail::FileBlob(wide));
+    const m::detail::CapturedFile generated(wide_blob);
+    location.line = 1;
+    location.column = 290;
+    assert(generated.identifier_offset(location, "Wide") == wide.find("Wide"));
+    location.line = 2;
+    location.column = 4101;
+    assert(generated.identifier_offset(location, "Ascii") == wide.find("Ascii"));
+    location.line = 4;
+    location.column = 5;
+    assert(generated.identifier_offset(location, "Visible") == wide.find("Visible"));
+    location.line = 3;
+    bool directive_rejected = false;
+    try {
+        generated.identifier_offset(location, "Hidden");
+    } catch (const std::runtime_error& error) {
+        directive_rejected = std::string_view(error.what()) == "Slang declaration location points into a preprocessor directive";
+    }
+    assert(directive_rejected);
+
+    filesystem->clearCache();
+    blob.setNull();
+    assert(source->bytes() == original);
+    write_file(file, "int Changed;\n");
+    assert(SLANG_SUCCEEDED(filesystem->loadFile(path.c_str(), blob.writeRef())));
+    assert(m::detail::blob_bytes(*blob) == "int Changed;\n");
+    bool rejected = false;
+    try {
+        filesystem->captured_source(path.c_str());
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    assert(rejected);
+}
+
 static void record_source_file(
     m::ReflectionMetadata& recorder,
     slang::IGlobalSession& global,
@@ -66,12 +164,14 @@ static void check_recorder(
     const auto entry = workspace / "recorder_entry.slang";
     const auto imported = workspace / "recorder_shared.slang";
     const auto memory = workspace / "recorder_memory.slang";
-    write_file(entry, "import recorder_shared;\nRecordedPaint value;\n");
+    constexpr std::string_view entry_bytes = "import recorder_shared;\r\nRecordedPaint value;\r\n";
+    write_file(entry, entry_bytes);
     write_file(imported, "public struct RecordedPaint { public float shade; };\n");
     const std::string memory_bytes = "\xef\xbb\xbfstruct /* caf\xc3\xa9 */ MemoryPaint { float shade; };\r\n";
     write_file(memory, memory_bytes);
 
     m::ReflectionMetadata recorder({workspace, recorder_build, m::CMakeTarget{"render target", "Recorder"}});
+    assert(recorder.readInput(recorder_output) == output_bytes);
     const auto search_path = workspace.string();
     const char* search_paths[] = {search_path.c_str()};
     slang::SessionDesc description;
@@ -112,10 +212,14 @@ static void check_recorder(
     }
     const auto pack = m::fs::directory_iterator(recorder_build / ".jb-slanglsp/reflection/v1")->path();
     const auto committed = m::read_binary(pack);
-    write_file(entry, "import recorder_shared;\nRecordedPaint changed_after_compile;\n");
+    write_file(entry, "import recorder_shared;\r\nRecordedPaint changed_after_compile;\r\n");
     assert(!recorder.publish());
     assert(m::read_binary(pack) == committed);
-    write_file(entry, "import recorder_shared;\nRecordedPaint value;\n");
+    write_file(entry, entry_bytes);
+    write_file(recorder_output, "// generated output changed\n");
+    assert(!recorder.publish());
+    assert(m::read_binary(pack) == committed);
+    write_file(recorder_output, output_bytes);
 
     m::ReflectionMetadata custom_recorder({workspace, recorder_build, m::CMakeTarget{"render target", "Custom"}});
     Slang::ComPtr<ISlangFileSystem> custom_filesystem(new FixtureFileSystem);
@@ -152,7 +256,7 @@ static void check_typed_origins(
         "namespace Left { struct Twin { float shade; }; }\n"
         "namespace Right { struct Twin { int shade; }; }\n"
         "typealias TwinAlias = Left::Twin;\n"
-        "struct Box<T> { T item; };\n"
+        "struct Box<T> { T item; T weight; struct Nested { T element; }; };\n"
         "enum PaintKind { Flat, Glossy }\n"
         "ConstantBuffer<Left::Twin> paintParameters;\n"
         "int shade(int value) { return value; }\n"
@@ -163,8 +267,9 @@ static void check_typed_origins(
     const auto output = build_directory / "recorder" / "typed-origins.hpp";
     const std::string output_bytes =
         "struct CppLeft {};\nstruct CppRight {};\nstruct CppBox {};\nstruct CppKind {};\n"
+        "struct CppBoxView {};\nstruct CppBoxNested {};\n"
         "int cppField, cppFloatBoxField, cppIntBoxField, cppKindMember, cppParameter, cppFunction, cppEntry, unresolved;\n"
-        "int cppLeftIdentity, cppRightIdentity;\n";
+        "int cppLeftIdentity, cppRightIdentity, cppFloatBoxWeight, cppIntBoxWeight;\n";
     write_file(output, output_bytes);
     const auto destination = [&](std::string_view name) {
         const auto begin = output_bytes.find(name);
@@ -180,6 +285,8 @@ static void check_typed_origins(
     description.targetCount = 1;
     Slang::ComPtr<slang::ISession> session;
     assert(SLANG_SUCCEEDED(recorder.createSession(global, description, session.writeRef())));
+    m::detail::DeclarationIndex declarations;
+    declarations.update(*session);
     auto* module = recorder.loadModuleFromSource(*session, "typed", source, source_bytes);
     assert(module);
 
@@ -199,18 +306,28 @@ static void check_typed_origins(
     auto* right = layout->findTypeByName("Right::Twin");
     auto* float_box = layout->findTypeByName("Box<float>");
     auto* int_box = layout->findTypeByName("Box<int>");
+    auto* nested_box = layout->findTypeByName("Box<float>::Nested");
     auto* kind = layout->findTypeByName("PaintKind");
-    assert(right && float_box && int_box && kind);
+    assert(right && float_box && int_box && nested_box && kind);
     auto* int_box_layout = layout->getTypeLayout(int_box);
-    assert(int_box_layout && int_box_layout->getFieldCount() == 1);
+    assert(int_box_layout && int_box_layout->getFieldCount() == 2);
+
+    // An exact type miss before indexing a module must not survive the module update.
+    assert(!declarations.resolve(float_box).declaration);
+    declarations.update(*session);
+    assert(declarations.resolve(float_box).declaration == float_box->getGenericContainer()->getInnerDecl());
 
     recorder.record(*session, left_layout, destination("CppLeft"));
     recorder.record(*session, layout->findTypeByName("TwinAlias"), destination("CppLeft"));
     recorder.record(*session, right, destination("CppRight"));
     recorder.record(*session, float_box, destination("CppBox"));
+    recorder.record(*session, nested_box, destination("CppBoxNested"));
+    recorder.record(*session, float_box, destination("CppBoxView"));
     recorder.record(*session, float_box->getGenericContainer(), destination("CppBox"));
     recorder.record(*session, float_box->getFieldByIndex(0), destination("cppFloatBoxField"));
     recorder.record(*session, int_box_layout->getFieldByIndex(0), destination("cppIntBoxField"));
+    recorder.record(*session, float_box->getFieldByIndex(1), destination("cppFloatBoxWeight"));
+    recorder.record(*session, int_box_layout->getFieldByIndex(1), destination("cppIntBoxWeight"));
     recorder.record(*session, kind, destination("CppKind"));
     for (auto* declaration : module->getModuleReflection()->getChildrenOfKind<slang::DeclReflection::Kind::Enum>()) {
         recorder.record(*session, declaration->getChild(0), destination("cppKindMember"));
@@ -287,6 +404,8 @@ int main(int argc, char** argv) {
     }
     const m::fs::path workspace(argv[1]);
     const m::fs::path build_directory(argv[2]);
+    check_editor_offsets();
+    check_captured_file(workspace);
     const m::BuildVariant build{workspace, build_directory, m::CMakeTarget{"render target", "Debug"}};
     const auto output = build_directory / "bindings.hpp";
     const std::string cpp_bytes =
@@ -302,7 +421,7 @@ int main(int argc, char** argv) {
     const auto shader = workspace / "caf\xc3\xa9 material.slang";
     const auto retired_shader = workspace / "retired.slang";
     const auto input = workspace / "build receipt.bin";
-    const std::string receipt(130, '\0');
+    const std::string receipt(128 * 1024 + 17, '\0');
     write_file(shader, initial_source);
     write_file(retired_shader, retired_source);
     write_file(input, receipt);
@@ -344,6 +463,15 @@ int main(int argc, char** argv) {
     const auto committed = m::read_binary(pack);
     assert(rebuilt.publish());
     assert(m::read_binary(pack) == committed);
+
+    auto modified_receipt = receipt;
+    modified_receipt.back() = '\1';
+    for (const auto& bytes : {receipt.substr(0, receipt.size() - 1), std::move(modified_receipt), receipt + 'x'}) {
+        write_file(input, bytes);
+        assert(!rebuilt.publish());
+        assert(m::read_binary(pack) == committed);
+    }
+    write_file(input, receipt);
 
     const std::string oversized_configuration(64 * 1024 + 1, 'x');
     const m::BuildVariant oversized_build{

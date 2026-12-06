@@ -7,6 +7,8 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import slanglsp.discovery.DiscoveryContext
 
 class SavedBuildMetadataTest {
@@ -24,6 +26,11 @@ class SavedBuildMetadataTest {
                 {"name":"first","hidden":true,"cacheVariables":{"VCPKG_INSTALLED_DIR":{"value":"$env{SDK_ROOT}"}}},
                 {"name":"second","hidden":true,"cacheVariables":{"VCPKG_INSTALLED_DIR":"unused"}},
                 {
+                  "name":"release",
+                  "inherits":"first",
+                  "cacheVariables":{"VCPKG_INSTALLED_DIR":{"value":"release-sdk"}}
+                },
+                {
                   "name":"debug",
                   "inherits":["first","second"],
                   "environment":{"SDK_ROOT":"selected"},
@@ -38,8 +45,51 @@ class SavedBuildMetadataTest {
         CmakeDiscoveryAdapter().discover(context)
 
         assertEquals(
-            listOf(directory.resolve("selected"), directory.resolve("parent/installed")),
+            listOf("release-sdk", "selected", "parent/installed").map(directory::resolve),
             context.installations.keys.toList(),
+        )
+    }
+
+    @Test
+    fun cmakeClipsSharedAncestorsAtTheDepthLimit() {
+        val chain = (1..14).map { depth ->
+            val parent = if (depth < 14) "step${depth + 1}" else "shared"
+            """{"name":"step$depth","hidden":true,"inherits":"$parent"}"""
+        }
+        val presets = listOf(
+            """{"name":"boundary","inherits":"step2"}""",
+            """{"name":"clipped","inherits":"step1"}""",
+            """{"name":"shared","inherits":"base"}""",
+            $$"""{"name":"base","hidden":true,"binaryDir":"output/${presetName}"}""",
+        ) + chain
+        write("CMakePresets.json", """{"configurePresets":[${presets.joinToString()}]}""")
+
+        assertEquals(
+            listOf("", "build", "output/boundary", "output/shared").map(directory::resolve),
+            CmakeDiscoveryAdapter.configuredBuildDirectories(directory).toList(),
+        )
+    }
+
+    @Test
+    fun cmakeClipsCyclesAtTheActiveAncestor() {
+        write(
+            "CMakePresets.json",
+            $$"""
+            {
+              "configurePresets": [
+                {"name":"a","inherits":["shared","fallback-a"]},
+                {"name":"b","inherits":["shared","fallback-b"]},
+                {"name":"shared","hidden":true,"inherits":["a","b"]},
+                {"name":"fallback-a","hidden":true,"binaryDir":"from-a/${presetName}"},
+                {"name":"fallback-b","hidden":true,"binaryDir":"from-b/${presetName}"}
+              ]
+            }
+            """.trimIndent(),
+        )
+
+        assertEquals(
+            listOf("", "build", "from-b/a", "from-a/b").map(directory::resolve),
+            CmakeDiscoveryAdapter.configuredBuildDirectories(directory).toList(),
         )
     }
 
@@ -83,6 +133,85 @@ class SavedBuildMetadataTest {
             listOf("selected", "src/sdk", "src/vcpkg_installed").map(directory::resolve),
             context.installations.keys.toList(),
         )
+    }
+
+    @Test
+    fun msbuildExpandsSharedPropertyFilesForEachProject() {
+        write(
+            "game.sln",
+            """
+            Project("{type}") = "First", "first/game.vcxproj", "{first}"
+            Project("{type}") = "Second", "second/game.vcxproj", "{second}"
+            """.trimIndent(),
+        )
+        for (project in listOf("first", "second")) {
+            write("$project/game.vcxproj", "<Project/>")
+        }
+        write(
+            "Directory.Build.props",
+            """
+            <Project>
+                <Import Project="metadata/shared.props"/>
+                <PropertyGroup><VcpkgInstalledDir>$(SdkDir)</VcpkgInstalledDir></PropertyGroup>
+            </Project>
+            """.trimIndent(),
+        )
+        write(
+            "metadata/shared.props",
+            """
+            <Project><PropertyGroup><SdkDir>$(MSBuildProjectDirectory)/sdk</SdkDir></PropertyGroup></Project>
+            """.trimIndent(),
+        )
+        val context = DiscoveryContext(directory, emptyMap())
+
+        MsbuildDiscoveryAdapter().discover(context)
+
+        assertEquals(
+            listOf("first/sdk", "first/vcpkg_installed", "second/sdk", "second/vcpkg_installed").map(directory::resolve),
+            context.installations.keys.toList(),
+        )
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun msbuildKeepsItsMetadataBudgetForProjectsAfterReachingTheProjectCap(rootProjectsFillCap: Boolean) {
+        write(
+            "p0.vcxproj",
+            "<Project><PropertyGroup><VcpkgInstalledDir>root-sdk</VcpkgInstalledDir></PropertyGroup></Project>",
+        )
+        for (index in 1..30) {
+            write("p$index.vcxproj", "<Project/>")
+        }
+        if (rootProjectsFillCap) {
+            write(
+                "root.csproj",
+                "<Project><PropertyGroup><VcpkgInstalledDir>csharp-sdk</VcpkgInstalledDir></PropertyGroup></Project>",
+            )
+        }
+
+        write(
+            "first.slnx",
+            """
+            <Solution>
+                <Project Path="p0.vcxproj"/>
+                <Project Path="nested/game.vcxproj"/>
+                <Project Path="ignored/game.vcxproj"/>
+            </Solution>
+            """.trimIndent(),
+        )
+        write("nested/game.vcxproj", "<Project/>")
+        write("ignored/game.vcxproj", "<Project/>")
+        for (index in 1..128) {
+            write("unused$index.slnx", "<Solution/>")
+            write("unused$index.sln", "")
+        }
+
+        val context = DiscoveryContext(directory, emptyMap())
+        MsbuildDiscoveryAdapter().discover(context)
+
+        val expected = listOf("root-sdk", "vcpkg_installed") +
+            if (rootProjectsFillCap) "csharp-sdk" else "nested/vcpkg_installed"
+        assertEquals(expected.map(directory::resolve), context.installations.keys.toList())
     }
 
     @Test

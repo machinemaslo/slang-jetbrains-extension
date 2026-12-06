@@ -26,6 +26,20 @@ file(SHA256 "${shader}" source_hash)
 file(SHA256 "${header}" cpp_hash)
 file(SHA256 "${SOURCE_ROOT}/generator-input.txt" input_hash)
 
+function(editor_hash path result)
+    file(READ "${path}" text)
+    string(ASCII 239 187 191 bom)
+    string(REGEX REPLACE "^${bom}" "" text "${text}")
+    string(REPLACE "\r\n" "\n" text "${text}")
+    string(REPLACE "\r" "\n" text "${text}")
+    string(SHA256 hash "${text}")
+    set(${result} "${hash}" PARENT_SCOPE)
+endfunction()
+
+editor_hash("${shader}" source_editor_hash)
+editor_hash("${header}" cpp_editor_hash)
+editor_hash("${SOURCE_ROOT}/generator-input.txt" input_editor_hash)
+
 set(output "${BUILD_ROOT}/${PACK}")
 get_filename_component(output_directory "${output}" DIRECTORY)
 file(MAKE_DIRECTORY "${output_directory}")
@@ -33,6 +47,7 @@ execute_process(
     COMMAND "${PACK_WRITER}" "${output}.tmp" "${CONFIG}"
         "${shader_key}" "${SOURCE_PATH}" "${source_hash}" "${shader}" "${slang_name}"
         "${header_path}" "${cpp_hash}" "${header}" "${cpp_name}" "generator-input.txt" "${input_hash}"
+        "${source_editor_hash}" "${cpp_editor_hash}" "${input_editor_hash}" "${SOURCE_ROOT}/generator-input.txt"
     COMMAND_ERROR_IS_FATAL ANY
 )
 file(RENAME "${output}.tmp" "${output}")

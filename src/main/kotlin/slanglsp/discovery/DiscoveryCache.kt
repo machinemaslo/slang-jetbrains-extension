@@ -22,6 +22,11 @@ internal class DiscoveryCache(
             return cached.executable
         }
 
+        return refresh(discover)
+    }
+
+    @Synchronized
+    fun refresh(discover: () -> String?): String? {
         val expiresAt = clock.markNow() + lifetime
         val executable = discover()
         entry = Entry(executable, expiresAt)

@@ -50,7 +50,9 @@ internal class FormattingConfigurationCacheTest {
         Assertions.assertEquals("file:$config", validate(nested.resolve("other.slang"), executable, launches))
         Assertions.assertEquals(1, launches.get())
 
+        val modified = Files.getLastModifiedTime(parent)
         Files.writeString(parent, "IndentWidth: 8\n")
+        Files.setLastModifiedTime(parent, modified)
         validate(source, executable, launches)
         Assertions.assertEquals(2, launches.get())
 
@@ -58,6 +60,29 @@ internal class FormattingConfigurationCacheTest {
         Assertions.assertThrows<IOException?>(IOException::class.java) { validate(source, executable, launches) }
         Assertions.assertThrows<IOException?>(IOException::class.java) { validate(source, executable, launches) }
         Assertions.assertEquals(4, launches.get())
+    }
+
+    @Test
+    fun doesNotCacheValidationIfImplicitDiscoveryChangesDuringTheProcess(@TempDir root: Path) {
+        val nested = Files.createDirectory(root.resolve("nested"))
+        val parent = Files.writeString(root.resolve("_clang-format"), "IndentWidth: 2\n")
+        val nearer = nested.resolve(".clang-format")
+        val source = nested.resolve("shader.slang")
+        val executable = TestDependencies.clangFormat()
+        val launches = AtomicInteger()
+        val style = "slang.format.clangFormatStyle"
+        val settings = hashMapOf<String?, Any?>(style to "file")
+
+        validate(source, executable, settings) {
+            launches.incrementAndGet()
+            Files.writeString(nearer, "IndentWidth: 4\n")
+        }
+        Assertions.assertEquals("file:$parent", settings[style])
+
+        Files.delete(nearer)
+        Assertions.assertEquals("file:$parent", validate(source, executable, launches))
+        Assertions.assertEquals("file:$parent", validate(source, executable, launches))
+        Assertions.assertEquals(2, launches.get())
     }
 
     companion object {

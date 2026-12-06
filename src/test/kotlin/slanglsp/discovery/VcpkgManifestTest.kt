@@ -23,12 +23,33 @@ internal class VcpkgManifestTest {
     fun discoversTheNearestManifestAndOffersAProjectManifestOnlyWhenVcpkgIsDetected(@TempDir root: Path) {
         val discovery = VcpkgDiscovery(slangdName, System.getProperty("os.name"), System.getProperty("os.arch"))
         val source = Files.createDirectories(root.resolve("shaders")).resolve("test.slang")
-        assertNull(discovery.importManifest(root, source, emptyMap()))
+        assertNull(discovery.newAttempt(root, emptyMap()).importManifest(source))
         Files.createDirectories(root.resolve("vcpkg_installed"))
-        assertEquals(root.resolve("vcpkg.json"), discovery.importManifest(root, source, emptyMap()))
+        val rootManifest = root.resolve("vcpkg.json")
+        assertEquals(rootManifest, discovery.newAttempt(root, emptyMap()).importManifest(source))
 
+        Files.writeString(rootManifest, "{}")
         val manifest = Files.writeString(source.resolveSibling("vcpkg.json"), "{}")
-        assertEquals(manifest, discovery.importManifest(root, source, emptyMap()))
+        assertEquals(manifest, discovery.newAttempt(root, emptyMap()).importManifest(source))
+    }
+
+    @Test
+    fun sharesSavedBuildObservationsWithinOneRecoveryAttempt(@TempDir root: Path) {
+        val discovery = VcpkgDiscovery(slangdName, System.getProperty("os.name"), System.getProperty("os.arch"))
+        val source = Files.createDirectories(root.resolve("shaders")).resolve("test.slang")
+        val attempt = discovery.newAttempt(root, emptyMap())
+        assertNull(attempt.findExecutable())
+
+        val metadataManifest = Files.writeString(Files.createDirectory(root.resolve("dependencies")).resolve("vcpkg.json"), "{}")
+        val build = Files.createDirectory(root.resolve("cmake-build-new"))
+        Files.writeString(build.resolve("CMakeCache.txt"), "VCPKG_MANIFEST_DIR:PATH=../dependencies\n")
+        assertNull(attempt.importManifest(source))
+
+        val retry = discovery.newAttempt(root, emptyMap())
+        assertNull(retry.findExecutable())
+        assertEquals(metadataManifest, retry.importManifest(source))
+        val nearest = Files.writeString(source.resolveSibling("vcpkg.json"), "{}")
+        assertEquals(nearest, retry.importManifest(source))
     }
 
     @Test
@@ -77,8 +98,8 @@ internal class VcpkgManifestTest {
         }
     }
 
+    @Suppress("UnstableApiUsage") // Wait for this file's queued VFS write before asserting its physical contents.
     private fun readSavedManifest(file: VirtualFile): String {
-        // The IntelliJ VFS can finish saving after the write action returns.
         ManagingFS.getInstance().flushPendingUpdates(file)
         return Files.readString(file.toNioPath())
     }

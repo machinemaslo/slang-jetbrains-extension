@@ -15,25 +15,25 @@ internal class AnalysisTiming private constructor(
 ) : AutoCloseable {
     private val id = NEXT_ID.fetchAndAdd(1)
     private val started = TimeSource.Monotonic.markNow()
-    private var references = 0
+    private var referenceBatches = 0
     private var referenceTime = Duration.ZERO
 
     init {
         LOG.debug("Slang analysis #$id started: $operation file=$file thread=${Thread.currentThread().name}")
     }
 
-    fun referenceCompleted(elapsedNanos: Long) {
-        references++
+    fun referenceBatchCompleted(elapsedNanos: Long) {
+        referenceBatches++
         referenceTime += elapsedNanos.nanoseconds
     }
 
     override fun close() {
         val elapsedMs = started.elapsedNow().inWholeMilliseconds
         val referenceStats =
-            if (references == 0) {
+            if (referenceBatches == 0) {
                 ""
             } else {
-                " referenceChecks=$references referenceMs=${referenceTime.inWholeMilliseconds}"
+                " referenceBatches=$referenceBatches referenceMs=${referenceTime.inWholeMilliseconds}"
             }
 
         LOG.debug("Slang analysis #$id finished: $operation elapsedMs=$elapsedMs$referenceStats")

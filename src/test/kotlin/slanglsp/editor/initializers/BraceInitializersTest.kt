@@ -21,6 +21,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import slanglsp.TestDependencies
@@ -76,6 +77,7 @@ internal class BraceInitializersTest {
                 handler.showParameterInfo(owner, create)
                 assertEquals(opening, hintOffset)
                 assertHighlightedField(handler, item, "roughness")
+                val colored = item.state.presentation.signatures.single().coloredParameters
 
                 val update = proxy<UpdateParameterInfoContext> { method, _ ->
                     when (method) {
@@ -90,6 +92,7 @@ internal class BraceInitializersTest {
                 }
                 assertNotNull(handler.findElementForUpdatingParameterInfo(update))
                 assertHighlightedField(handler, item, "Metallic")
+                assertSame(colored, item.state.presentation.signatures.single().coloredParameters)
                 assertNull(BraceInitializers.slotAt(file, source.indexOf("0.5,") + 4))
                 assertNull(BraceInitializers.slotAt(file, source.indexOf("}; }") + 1))
             }

@@ -20,12 +20,22 @@ internal class InactiveBranchAnnotator : ExternalAnnotator<InactiveBranchAnnotat
     class Input(val file: PsiFile, val document: Document, val text: CharSequence, val entry: BranchHighlights.Entry)
 
     override fun collectInformation(file: PsiFile, editor: Editor, hasErrors: Boolean): Input? {
+        if (editor.isDisposed) return null
+
         val virtual = file.virtualFile ?: return null
-        val text = editor.document.immutableCharSequence
-        if (!virtual.isInLocalFileSystem || '#' !in text || !ProjectTrust.isTrusted(file.project)) return null
-        val entry = file.project.service<BranchHighlights>().entry(file, editor.document.modificationStamp,
-            virtual.toNioPath().normalize(), ProjectSettings.getInstance(file.project).state)
-        return Input(file, editor.document, text, entry)
+        val document = editor.document
+        val stamp = document.modificationStamp
+        val text = document.immutableCharSequence
+        if (!virtual.isInLocalFileSystem || '#' !in text || !ProjectTrust.isTrusted(file.project) ||
+            document.modificationStamp != stamp) return null
+        val path = virtual.toNioPath().normalize()
+        val cache = file.project.service<BranchHighlights>()
+        val entry = synchronized(cache) {
+            if (editor.isDisposed) return null
+
+            cache.entry(file, stamp, path)
+        }
+        return Input(file, document, text, entry)
     }
 
     override fun doAnnotate(input: Input): Input? {
@@ -34,8 +44,8 @@ internal class InactiveBranchAnnotator : ExternalAnnotator<InactiveBranchAnnotat
         val cache = file.project.service<BranchHighlights>()
         if (!ProjectTrust.isTrusted(file.project)) return null
         if (cache.cached(entry) != null) return input
-        val text = input.text.toString()
-        val directives = PreprocessorDirectives.scan(text)
+        val text = input.text
+        val directives = PreprocessorDirectives.scan(input.document, entry.stamp, input.text).completeDirectives
         val probe = directives?.let { BranchProbe.create(text, entry.path, it) }
         if (probe == null) {
             cache.publish(file, entry, emptyList())
@@ -43,12 +53,12 @@ internal class InactiveBranchAnnotator : ExternalAnnotator<InactiveBranchAnnotat
         }
         try {
             val compiler = Compiler.forProject(file.project, entry.path, entry.settings)
-            val includes = ProbeIncludes()
+            val includes = ProbeIncludes(cache.headers)
             val before = cache.revision()
             val ready = directives.none { it.name == "include" } ||
                 includes.collect(entry.path, text, directives, compiler.searchPaths)
             if (!cache.watch(file, entry, includes, before)) return null
-            val ranges = if (ready) includes.run(compiler, entry.path, probe) else emptyList()
+            val ranges = if (ready) includes.run(compiler, entry.path, text, probe) else emptyList()
             cache.publish(file, entry, ranges)
             return input
         } catch (cancelled: ProcessCanceledException) {
@@ -61,7 +71,7 @@ internal class InactiveBranchAnnotator : ExternalAnnotator<InactiveBranchAnnotat
 
     override fun apply(file: PsiFile, result: Input?, holder: AnnotationHolder) {
         if (result == null || result.document.modificationStamp != result.entry.stamp ||
-            ProjectSettings.getInstance(file.project).state != result.entry.settings) return
+            ProjectSettings.getInstance(file.project).sourceAnalysisSettings() != result.entry.settings) return
         val cache = file.project.service<BranchHighlights>()
         if (!cache.current(file, result.entry)) return
         for (range in cache.cached(result.entry).orEmpty()) {

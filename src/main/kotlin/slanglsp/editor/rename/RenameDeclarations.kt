@@ -2,81 +2,121 @@ package slanglsp.editor.rename
 
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.editor.Document
+import com.intellij.openapi.progress.ProgressManager
 import com.intellij.psi.PsiFile
 import kotlin.math.min
 import org.eclipse.lsp4j.DocumentSymbol
 import org.eclipse.lsp4j.SymbolKind
 import slanglsp.analysis.AnalysisDeadline
 import slanglsp.analysis.DocumentSymbolRequests
-import slanglsp.editor.inspections.naming.NamingAnnotator
-import slanglsp.editor.inspections.naming.NamingParameters
+import slanglsp.analysis.OffsetRangeIndex
 import slanglsp.editor.inspections.unused.UnusedDeclarations
+import slanglsp.language.DeclarationParameters
 import slanglsp.server.protocol.protocolOffset
 
 /** Declaration-site definition requests are optional in slangd; document symbols are independent evidence. */
-internal object RenameDeclarations {
-    fun contains(file: PsiFile, document: Document, text: String, name: String, offset: Int, check: Runnable): Boolean {
-        val future = runReadActionBlocking {
-            check.run()
-            DocumentSymbolRequests.get(file, document, document.modificationStamp, batch = true)
-        }
-        val symbols = try {
-            AnalysisDeadline.await(future)
-        } finally {
-            if (!future.isDone) {
-                future.cancel(true)
+internal class RenameDeclarations(private val name: String) {
+    // One instance per rename, used only with that operation's immutable source snapshots.
+    private val indexes = mutableMapOf<PsiFile, Index>()
+
+    fun contains(
+        file: PsiFile,
+        document: Document,
+        stamp: Long,
+        text: CharSequence,
+        offset: Int,
+        check: () -> Unit,
+    ): Boolean {
+        indexes[file]?.let { index ->
+            return runReadActionBlocking {
+                check()
+                index.contains(offset)
             }
         }
+
+        val future = runReadActionBlocking {
+            check()
+            DocumentSymbolRequests.get(file, document, stamp, batch = true)
+        }
+        val symbols = AnalysisDeadline.awaitOwned(future)?.nested
         return runReadActionBlocking {
-            check.run()
-            symbols.orEmpty().any {
-                contains(it, document, text, name, offset)
+            check()
+            if (symbols == null) {
+                false
+            } else {
+                val index = Index(document, text, name, symbols)
+                indexes[file] = index
+                index.contains(offset)
             }
         }
     }
 
-    private fun contains(
-        symbol: DocumentSymbol?,
+    internal class Index(
         document: Document,
-        text: String,
+        text: CharSequence,
         name: String,
-        offset: Int
-    ): Boolean {
-        if (symbol?.selectionRange == null || symbol.range == null) {
-            return false
-        }
-        val position = symbol.selectionRange.start
-        val start = document.protocolOffset(position)
-        val end = start + symbol.name.length
-        if (start < 0 || end > text.length || (text.substring(start, end) != symbol.name)) {
-            return false
-        }
-        if (start == offset && name == symbol.name) {
-            return true
-        }
-        val endPosition = symbol.range.end
-        val bodyEnd = min(text.length, document.protocolOffset(endPosition))
-        if (bodyEnd > end) {
-            if (symbol.kind == SymbolKind.Function || symbol.kind == SymbolKind.Method) {
-                if (UnusedDeclarations.locals(text, end, bodyEnd).any { local ->
-                    local.range.startOffset == offset && local.name == name
-                }) {
-                    return true
+        symbols: List<DocumentSymbol>,
+    ) {
+        private val declarations = HashSet<Int>()
+        private val ranges: OffsetRangeIndex<DeclarationRange>
+
+        init {
+            val candidates = mutableListOf<DeclarationRange>()
+            val pending = ArrayDeque<DocumentSymbol?>()
+            pending.addAll(symbols)
+            while (pending.isNotEmpty()) {
+                ProgressManager.checkCanceled()
+                val symbol = pending.removeLast() ?: continue
+                val selection = symbol.selectionRange?.start ?: continue
+                val range = symbol.range ?: continue
+                val start = document.protocolOffset(selection)
+                val symbolName = symbol.name ?: continue
+                if (start < 0 || !text.regionMatches(start, symbolName, 0, symbolName.length)) {
+                    // Children of a mismatched symbol are also unverified.
+                    continue
                 }
-            }
-            if (symbol.kind == SymbolKind.Function ||
-                symbol.kind == SymbolKind.Method ||
-                symbol.kind == SymbolKind.Struct ||
-                symbol.kind == SymbolKind.Class ||
-                symbol.kind == SymbolKind.Interface) {
-                val parameters = LinkedHashMap<Int?, NamingAnnotator.Candidate?>()
-                NamingParameters.collect(text, end, bodyEnd, parameters)
-                val parameter = parameters[offset]
-                if (parameter != null && parameter.name == name) {
-                    return true
+                if (symbolName == name) {
+                    declarations.add(start)
                 }
+                when (symbol.kind) {
+                    SymbolKind.Function, SymbolKind.Method, SymbolKind.Struct, SymbolKind.Class, SymbolKind.Interface -> {
+                        val end = start + symbolName.length
+                        val bodyEnd = range.end?.let { min(text.length, document.protocolOffset(it)) } ?: -1
+                        if (bodyEnd > end) {
+                            val function = symbol.kind == SymbolKind.Function || symbol.kind == SymbolKind.Method
+                            candidates.add(DeclarationRange(text, name, end, bodyEnd, function))
+                        }
+                    }
+                    else -> Unit
+                }
+                pending.addAll(symbol.children.orEmpty())
+            }
+            ranges = OffsetRangeIndex(candidates.sortedBy { it.start }, DeclarationRange::start, DeclarationRange::end)
+        }
+
+        fun contains(offset: Int): Boolean {
+            ProgressManager.checkCanceled()
+            // Prefer later starts, as before, so enclosing declarations stay lazy when an inner one matches.
+            return offset in declarations || ranges.anyAt(offset, descending = true) { it.contains(offset) }
+        }
+    }
+
+    private class DeclarationRange(text: CharSequence, name: String, val start: Int, val end: Int, function: Boolean) {
+        private val parameters by lazy(LazyThreadSafetyMode.NONE) {
+            DeclarationParameters.syntax(text, start, end).parameters.asSequence()
+                .filter { it.name == name }
+                .mapTo(hashSetOf()) { it.range.startOffset }
+        }
+        private val locals by lazy(LazyThreadSafetyMode.NONE) {
+            if (function) {
+                UnusedDeclarations.locals(text, start, end).asSequence()
+                    .filter { it.name == name }
+                    .mapTo(hashSetOf()) { it.range.startOffset }
+            } else {
+                emptySet()
             }
         }
-        return symbol.children.orEmpty().any { contains(it, document, text, name, offset) }
+
+        fun contains(offset: Int): Boolean = offset in parameters || offset in locals
     }
 }

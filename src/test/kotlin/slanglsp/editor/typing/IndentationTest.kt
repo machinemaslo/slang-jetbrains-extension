@@ -4,7 +4,15 @@ import com.intellij.application.options.CodeStyle
 import com.intellij.codeInsight.CodeInsightSettings
 import com.intellij.codeInsight.editorActions.SmartBackspaceMode
 import com.intellij.openapi.actionSystem.IdeActions
+import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.command.undo.UndoManager
+import com.intellij.openapi.editor.Document
+import com.intellij.openapi.editor.colors.EditorColorsScheme
+import com.intellij.openapi.editor.event.DocumentEvent
+import com.intellij.openapi.editor.ex.EditorEx
+import com.intellij.openapi.editor.highlighter.EditorHighlighter
+import com.intellij.openapi.editor.highlighter.EditorHighlighterFactory
+import com.intellij.openapi.editor.highlighter.HighlighterIterator
 import com.intellij.openapi.fileEditor.impl.text.TextEditorProvider.Companion.getInstance
 import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.psi.codeStyle.CodeStyleSettingsManager
@@ -16,9 +24,84 @@ import org.junit.jupiter.api.Assertions
 import org.junit.jupiter.api.Test
 import slanglsp.copyText
 import slanglsp.language.SlangFileType
+import slanglsp.language.SlangLanguage
 import slanglsp.useTemporarySettings
 
 internal class IndentationTest {
+    @Test
+    fun reusesComparisonCheckpointsUntilTheirGenericClassificationChanges() = runInEdtAndWait {
+        val factory = IdeaTestFixtureFactory.getFixtureFactory()
+        val fixture = factory.createCodeInsightFixture(
+            factory.createLightFixtureBuilder("ComparisonIndentation").getFixture(), TempDirTestFixtureImpl(),
+        )
+        fixture.setUp()
+        try {
+            val settings = CodeStyle.createTestSettings()
+            val indent = settings.getIndentOptions(SlangFileType)
+            indent.INDENT_SIZE = 4
+            indent.CONTINUATION_INDENT_SIZE = 8
+            indent.USE_TAB_CHARACTER = false
+            CodeStyleSettingsManager.getInstance(fixture.project).useTemporarySettings(settings)
+
+            val comparisons = "    bool less = left < right;\n".repeat(80)
+            val file = fixture.configureByText("comparisons.slang", "void work() {\n$comparisons    lookup<value;\n\n}\n")
+            val editor = fixture.editor as EditorEx
+            val document = editor.document
+            val line = document.lineCount - 3
+            val delegate = EditorHighlighterFactory.getInstance().createEditorHighlighter(fixture.project, file.virtualFile)
+            var retreats = 0
+            editor.highlighter = object : EditorHighlighter by delegate {
+                override fun setText(text: CharSequence) = delegate.setText(text)
+
+                override fun setColorScheme(scheme: EditorColorsScheme) = delegate.setColorScheme(scheme)
+
+                override fun beforeDocumentChange(event: DocumentEvent) = delegate.beforeDocumentChange(event)
+
+                override fun documentChanged(event: DocumentEvent) = delegate.documentChanged(event)
+
+                override fun bulkUpdateStarting(document: Document) = delegate.bulkUpdateStarting(document)
+
+                override fun bulkUpdateFinished(document: Document) = delegate.bulkUpdateFinished(document)
+
+                @Suppress("JavaDefaultMethodsNotOverriddenByDelegation") // The scan does not use highlighting attributes.
+                override fun createIterator(startOffset: Int): HighlighterIterator {
+                    val iterator = delegate.createIterator(startOffset)
+                    return object : HighlighterIterator by iterator {
+                        override fun retreat() {
+                            retreats++
+                            iterator.retreat()
+                        }
+                    }
+                }
+            }
+
+            val provider = EditorIndentProvider()
+            fun indentLine() = provider.getLineIndent(
+                fixture.project, editor, SlangLanguage.INSTANCE, document.getLineStartOffset(line),
+            )
+
+            Assertions.assertEquals("    ", indentLine())
+            retreats = 0
+            Assertions.assertEquals("    ", indentLine())
+            Assertions.assertTrue(retreats < 16, "The next lookup should use the nearby checkpoint")
+
+            WriteCommandAction.runWriteCommandAction(fixture.project) {
+                document.insertString(document.getLineStartOffset(line), " ")
+            }
+            retreats = 0
+            Assertions.assertEquals("    ", indentLine())
+            Assertions.assertTrue(retreats < 16, "A whitespace edit after the checkpoint leaves its syntax current")
+
+            WriteCommandAction.runWriteCommandAction(fixture.project) {
+                document.insertString(document.textLength, "func lookup<T>() {}\n")
+            }
+            Assertions.assertEquals("            ", indentLine(), "A later declaration can turn an operator into a generic opener")
+        } finally {
+            CodeStyleSettingsManager.getInstance(fixture.project).dropTemporarySettings()
+            fixture.tearDown()
+        }
+    }
+
     @Test
     @Throws(Exception::class)
     fun nativeBackspaceAndEnterUseSlangIndentation() {
@@ -31,7 +114,7 @@ internal class IndentationTest {
         try {
             runInEdtAndWait {
                 val settings = CodeInsightSettings.getInstance()
-                val oldMode = settings.getBackspaceMode()
+                val oldMode = settings.backspaceMode
                 val oldPairBrackets = settings.AUTOINSERT_PAIR_BRACKET
                 val oldPairQuotes = settings.AUTOINSERT_PAIR_QUOTE
                 val oldSmartIndent = settings.SMART_INDENT_ON_ENTER
@@ -99,6 +182,25 @@ internal class IndentationTest {
                     backspace(fixture, "void f() {\n\t\t<caret>work();\n}", "void f() {\n\t<caret>work();\n}")
                     backspace(fixture, "void f() {\n\t<caret>work();\n}", "void f() { <caret>work();\n}")
                     options.USE_TAB_CHARACTER = false
+
+                    val body = "        work();\n".repeat(80)
+                    fixture.configureByText("test.slang", "switch (value) {\n    case 1:\n$body<caret>\n}")
+                    val editor = fixture.editor
+                    val document = editor.document
+                    val provider = EditorIndentProvider()
+                    fun indentLastLine(): String? = provider.getLineIndent(
+                        fixture.project, editor, SlangLanguage.INSTANCE,
+                        document.getLineStartOffset(document.lineCount - 2),
+                    )
+                    Assertions.assertEquals("        ", indentLastLine())
+                    WriteCommandAction.runWriteCommandAction(fixture.project) {
+                        document.insertString(editor.caretModel.offset, "        work();\n")
+                    }
+                    Assertions.assertEquals("        ", indentLastLine())
+                    WriteCommandAction.runWriteCommandAction(fixture.project) {
+                        document.deleteString(document.getLineStartOffset(1), document.getLineStartOffset(2))
+                    }
+                    Assertions.assertEquals("    ", indentLastLine())
 
                     settings.backspaceMode = SmartBackspaceMode.INDENT
                     backspace(fixture, "void f() {\n    <caret>work();\n}", "void f() {\n<caret>work();\n}")
@@ -176,6 +278,36 @@ internal class IndentationTest {
                     fixture.configureByText("test.slang", "void f() {\n        return;\n    <caret>}")
                     fixture.type('}')
                     fixture.checkResult("void f() {\n    return;\n}<caret>")
+
+                    val block = """
+                        void f() {
+                         if (ready) {
+                          Optional<
+                          vector<float, 4>
+                          > value;
+                        #define KEEP 1
+                         string text = "}";
+                          if (ready)
+                          work();
+                         }
+                         }
+                    """.trimIndent()
+                    fixture.configureByText("test.slang", block)
+                    val sequential = fixture.editor
+                    WriteCommandAction.runWriteCommandAction(fixture.project) {
+                        for (line in 1 until sequential.document.lineCount) {
+                            EditorIndent.adjustLine(fixture.project, sequential, line)
+                        }
+                    }
+                    val expected = sequential.document.text
+                    fixture.configureByText("test.slang", block)
+                    val batch = fixture.editor
+                    WriteCommandAction.runWriteCommandAction(fixture.project) {
+                        EditorIndent.adjustLines(fixture.project, batch, 1 until batch.document.lineCount)
+                    }
+                    Assertions.assertEquals(expected, batch.document.text)
+                    Assertions.assertTrue("        Optional<\n                vector<float, 4>\n        > value;" in expected)
+                    Assertions.assertTrue("#define KEEP 1\n string text" in expected)
 
                     fixture.configureByText(
                         "test.slang",

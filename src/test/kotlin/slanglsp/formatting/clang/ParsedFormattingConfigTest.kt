@@ -11,9 +11,27 @@ internal class ParsedFormattingConfigTest {
     @Test
     @Throws(Exception::class)
     fun reusesParsedYamlUntilTheFileChanges() {
-        val file = LightVirtualFile(".clang-format", "IndentWidth: 2\n")
+        val file = LightVirtualFile(".clang-format", """
+            BasedOnStyle: InheritParentConfig
+            IndentWidth: 2
+            IncludeCategories:
+              - Regex: '.*'
+                Priority: 1
+            BraceWrapping:
+              AfterFunction: true
+              AfterExternBlock: true
+        """.trimIndent())
         val first = readOptions(file)
         Assertions.assertSame(first, readOptions(file))
+        Assertions.assertEquals(
+            mapOf(
+                "BasedOnStyle" to "InheritParentConfig",
+                "IndentWidth" to 2,
+                "BraceWrapping" to mapOf("AfterFunction" to true),
+            ),
+            first,
+        )
+
         runInEdtAndWait {
             WriteAction.run<RuntimeException?> { file.setContent(this, "IndentWidth: 6\n", true) }
         }

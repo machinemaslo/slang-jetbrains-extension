@@ -7,7 +7,9 @@ import com.intellij.icons.AllIcons
 import com.intellij.openapi.components.service
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiElement
+import com.intellij.psi.PsiFile
 import com.intellij.psi.PsiManager
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap
 import slanglsp.SlangBundle
 
 class ForwardDeclarationMarkers : RelatedItemLineMarkerProvider() {
@@ -23,18 +25,39 @@ class ForwardDeclarationMarkers : RelatedItemLineMarkerProvider() {
         if (matches.isEmpty()) {
             return
         }
-        val anchors = elements.asSequence().filter { it.firstChild == null }.associateBy { it.textOffset }
+        // Only record offsets with a match, keeping the last supplied leaf at each offset.
+        val anchors = Int2ObjectOpenHashMap<PsiElement?>(matches.size)
+        for (offset in matches.keys) {
+            anchors.put(offset, null)
+        }
+        for (element in elements) {
+            if (element.firstChild == null) {
+                anchors.replace(element.textOffset, element)
+            }
+        }
+
         val documents = PsiDocumentManager.getInstance(file.project)
         val manager = PsiManager.getInstance(file.project)
+        val sources = mutableMapOf<ForwardDeclarationAnalysis.SourceVersion, PsiFile?>()
+        val resolved = mutableMapOf<ForwardDeclarationAnalysis.Location, PsiElement?>()
+
+        fun checkedFile(source: ForwardDeclarationAnalysis.SourceVersion): PsiFile? {
+            val target = manager.findFile(source.file) ?: return null
+            val document = documents.getDocument(target) ?: return null
+            return target.takeIf { source.matches(document) && documents.isCommitted(document) }
+        }
+
         for ((offset, match) in matches) {
-            val anchor = anchors[offset] ?: continue
+            val anchor = anchors.get(offset) ?: continue
             val targets = match.locations.mapNotNull { location ->
-                val target = manager.findFile(location.file) ?: return@mapNotNull null
-                val document = documents.getDocument(target) ?: return@mapNotNull null
-                if (document.modificationStamp != location.stamp || !documents.isCommitted(document)) {
-                    return@mapNotNull null
+                if (location !in resolved) {
+                    val source = location.source
+                    if (source !in sources) {
+                        sources[source] = checkedFile(source)
+                    }
+                    resolved[location] = sources[source]?.findElementAt(location.offset)
                 }
-                target.findElementAt(location.offset)
+                resolved[location]
             }
             if (targets.size == match.locations.size) {
                 result.add(marker(anchor, match.toBody, targets))

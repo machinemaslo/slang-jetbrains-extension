@@ -14,12 +14,12 @@ import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.HexFormat
 
-private const val repository = "shader-slang/slang"
+private const val REPOSITORY = "shader-slang/slang"
 
 @JvmInline
 internal value class SlangVersion private constructor(val text: String) : Comparable<SlangVersion> {
     val releaseNotesUrl: String
-        get() = "https://github.com/$repository/releases/tag/v$text"
+        get() = "https://github.com/$REPOSITORY/releases/tag/v$text"
 
     override fun compareTo(other: SlangVersion): Int = number().compareTo(other.number())
 
@@ -76,8 +76,8 @@ internal class SlangReleases(private val platform: SlangPlatform) {
     fun tagged(version: SlangVersion): LatestSlangRelease = fetch("tags/v${version.text}", null)
 
     private fun fetch(endpoint: String, etag: String?): LatestSlangRelease =
-        HttpRequests.request("https://api.github.com/repos/$repository/releases/$endpoint")
-            .userAgent(userAgent)
+        HttpRequests.request("https://api.github.com/repos/$REPOSITORY/releases/$endpoint")
+            .userAgent(USER_AGENT)
             .connectTimeout(10_000)
             .readTimeout(15_000)
             .tuner { connection ->
@@ -92,8 +92,8 @@ internal class SlangReleases(private val platform: SlangPlatform) {
                 if (connection.responseCode == HttpURLConnection.HTTP_NOT_MODIFIED) {
                     LatestSlangRelease(null, null, responseTag)
                 } else {
-                    val json = request.inputStream.readNBytes(metadataLimit + 1)
-                    if (json.size > metadataLimit) {
+                    val json = request.inputStream.readNBytes(METADATA_LIMIT + 1)
+                    if (json.size > METADATA_LIMIT) {
                         throw IOException("Slang release metadata is too large")
                     }
                     parseLatest(json.decodeToString(), responseTag)
@@ -115,7 +115,7 @@ internal class SlangReleases(private val platform: SlangPlatform) {
                 val details = assets[name] ?: return@firstNotNullOfOrNull null
                 val size = details.get("size")?.asLong ?: return@firstNotNullOfOrNull null
                 val checksum = details.get("digest")?.asString?.takeIf { it.startsWith("sha256:") }?.substring(7)
-                if (size in 1..archiveLimit && checksum != null && digestPattern.matches(checksum)) {
+                if (size in 1..ARCHIVE_LIMIT && checksum != null && digestPattern.matches(checksum)) {
                     SlangAsset(name, size, checksum)
                 } else {
                     null
@@ -134,8 +134,8 @@ internal class SlangReleases(private val platform: SlangPlatform) {
     }
 
     fun download(version: SlangVersion, asset: SlangAsset, destination: Path) {
-        HttpRequests.request("https://github.com/$repository/releases/download/v${version.text}/${asset.name}")
-            .userAgent(userAgent)
+        HttpRequests.request("https://github.com/$REPOSITORY/releases/download/v${version.text}/${asset.name}")
+            .userAgent(USER_AGENT)
             .connectTimeout(10_000)
             .readTimeout(30_000)
             .connect { request ->
@@ -144,9 +144,9 @@ internal class SlangReleases(private val platform: SlangPlatform) {
     }
 
     private companion object {
-        const val userAgent = "Slang-JetBrains"
-        const val metadataLimit = 1024 * 1024
-        const val archiveLimit = 256L * 1024 * 1024
+        const val USER_AGENT = "Slang-JetBrains"
+        const val METADATA_LIMIT = 1024 * 1024
+        const val ARCHIVE_LIMIT = 256L * 1024 * 1024
         val digestPattern = Regex("[a-fA-F0-9]{64}")
     }
 }

@@ -19,16 +19,18 @@ import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.progress.EmptyProgressIndicator
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.ui.popup.JBPopupFactory
+import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiFile
 import com.intellij.psi.search.GlobalSearchScope
+import com.intellij.psi.search.LocalSearchScope
 import com.intellij.testFramework.runInEdtAndWait
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.usageView.UsageInfo
 import com.intellij.util.Processor
+import java.net.URI
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 import org.junit.jupiter.api.Assertions
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
@@ -177,41 +179,82 @@ internal class NavigationTest {
                         usage.file === files[0] &&
                         usage.navigationOffset == code.lastIndexOf("sharedValue")
                 })
+            val localOffset = code.lastIndexOf("sharedValue")
+            val localScope = runReadActionBlocking {
+                LocalSearchScope(checkNotNull(files[0]!!.findElementAt(localOffset)))
+            }
+            val localUsages = mutableListOf<Int>()
+            ProgressManager.getInstance().runProcess({
+                Assertions.assertTrue(process(declaration, localScope) { usage ->
+                    localUsages.add(checkNotNull(usage).navigationOffset)
+                })
+            }, EmptyProgressIndicator())
+            Assertions.assertEquals(listOf(localOffset), localUsages)
 
-            // Exercise more than one request window and downstream early termination.
-            val doc = runReadActionBlocking { PsiDocumentManager.getInstance(fixture.project).getDocument(files[0]!!) }
-            val offsets = List(19) { code.lastIndexOf("sharedValue") }
-            val verified = AtomicInteger()
-            ProgressManager.getInstance()
-                .runProcess(
-                    {
-                        Assertions.assertTrue(
-                            UsageSearch.processDefinitions(files[0]!!, checkNotNull(doc), offsets, check = {}) {
-                                _,
-                                locations ->
-                                Assertions.assertFalse(locations.isEmpty())
-                                verified.incrementAndGet()
-                                true
-                            })
-                    },
-                    EmptyProgressIndicator())
-            Assertions.assertEquals(19, verified.get())
-            verified.set(0)
-            ProgressManager.getInstance()
-                .runProcess(
-                    {
-                        Assertions.assertFalse(
-                            UsageSearch.processDefinitions(files[0]!!, checkNotNull(doc), offsets, check = {}) { _, _ ->
-                                verified.incrementAndGet()
-                                false
-                            })
-                    },
-                    EmptyProgressIndicator())
-            Assertions.assertEquals(1, verified.get())
-
-            // A local with one reference should navigate directly, without a usage chooser.
             val localDeclaration = code.indexOf("sharedValue = 2")
             val localUsage = code.indexOf("return sharedValue") + "return ".length
+            val globalUsage = code.lastIndexOf("sharedValue")
+            val source = checkNotNull(files[0])
+            val doc = runReadActionBlocking { checkNotNull(PsiDocumentManager.getInstance(fixture.project).getDocument(source)) }
+            val offsets = List(19) { if (it % 2 == 0) localUsage else globalUsage }
+
+            // Both the live client and the verification server must deliver more than one
+            // window in source order and stop delivering as soon as the consumer says so.
+            ProgressManager.getInstance().runProcess({
+                for (verify in listOf(false, true)) {
+                    val received = mutableListOf<Int>()
+                    Assertions.assertTrue(UsageSearch.processDefinitions(source, doc, offsets, verify, check = {}) { offset, locations ->
+                        val target = locations.single().range.start
+                        val expected = if (offset == localUsage) localDeclaration else code.indexOf("sharedValue")
+                        Assertions.assertEquals(expected, doc.getLineStartOffset(target.line) + target.character)
+                        received.add(offset)
+                        true
+                    })
+                    Assertions.assertEquals(offsets, received)
+                    received.clear()
+                    Assertions.assertFalse(UsageSearch.processDefinitions(source, doc, offsets, verify, check = {}) { offset, _ ->
+                        received.add(offset)
+                        false
+                    })
+                    Assertions.assertEquals(offsets.take(1), received)
+                }
+            }, EmptyProgressIndicator())
+
+            val edited = checkNotNull(files[1])
+            val documents = PsiDocumentManager.getInstance(fixture.project)
+            val editedDoc = runReadActionBlocking { checkNotNull(documents.getDocument(edited)) }
+            val unsavedName = "onlyUnsaved"
+            runInEdtAndWait {
+                WriteCommandAction.runWriteCommandAction(fixture.project) {
+                    doc.insertString(doc.textLength, "\npublic float $unsavedName = 3;\n")
+                    editedDoc.insertString(editedDoc.textLength, "\nfloat twice() { return $unsavedName + $unsavedName; }\n")
+                    documents.commitDocument(doc)
+                    documents.commitDocument(editedDoc)
+                }
+            }
+            val visited = mutableListOf<VirtualFile>()
+            Assertions.assertTrue(
+                IndexedSourceFiles.processWordCandidates(
+                    fixture.project, setOf(unsavedName), source.virtualFile, IndexedSourceFiles.WordPostings(), visited::add,
+                ),
+            )
+            Assertions.assertEquals(listOf(edited.virtualFile), visited)
+            // After an early stop, a different file gets a fresh window that sees unsaved imported code.
+            ProgressManager.getInstance().runProcess({
+                val editedText = editedDoc.immutableCharSequence
+                val editedOffsets = listOf(editedText.indexOf(unsavedName), editedText.lastIndexOf(unsavedName))
+                val declarationOffset = doc.immutableCharSequence.indexOf(unsavedName)
+                val completed = UsageSearch.processDefinitions(edited, editedDoc, editedOffsets, verify = true, check = {}) { _, locations ->
+                    val location = locations.single()
+                    Assertions.assertEquals(source.virtualFile.toNioPath().toUri(), URI.create(location.uri))
+                    val target = location.range.start
+                    Assertions.assertEquals(declarationOffset, doc.getLineStartOffset(target.line) + target.character)
+                    true
+                }
+                Assertions.assertTrue(completed)
+            }, EmptyProgressIndicator())
+
+            // A local with one reference should navigate directly, without a usage chooser.
             val navigated = CountDownLatch(1)
             val caretListener: CaretListener =
                 object : CaretListener {

@@ -1,21 +1,20 @@
 package slanglsp.formatting.clang
 
 import com.intellij.execution.configurations.GeneralCommandLine
-import com.intellij.execution.process.CapturingProcessHandler
+import com.intellij.execution.process.OSProcessHandler
 import com.intellij.openapi.progress.EmptyProgressIndicator
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.ProgressManager
 import java.io.IOException
 import java.nio.file.Path
-import java.nio.file.attribute.BasicFileAttributes
-import java.nio.file.attribute.FileTime
 import java.security.MessageDigest
 import java.security.NoSuchAlgorithmException
 import kotlin.io.path.Path
-import kotlin.io.path.inputStream
 import kotlin.io.path.isRegularFile
-import kotlin.io.path.readAttributes
 import kotlin.time.Duration.Companion.seconds
+import slanglsp.analysis.DiskRevision
+import slanglsp.analysis.WeightedCache
+import slanglsp.analysis.captureWithStreamingStdout
 
 /** Compatibility for slangd 2026.22: config discovery and discarded clang-format errors. */
 internal object FormattingConfiguration {
@@ -26,25 +25,35 @@ internal object FormattingConfiguration {
     private val CONFIG_NAMES = listOf(".clang-format", "_clang-format")
     private val VALIDATION_TIMEOUT = 10.seconds
     private val VALIDATED = LinkedHashMap<Validation, Unit>(16, 0.75f, true)
+    private val FINGERPRINTS = WeightedCache<ConfigContent, String>(64L * 1024, MAX_CACHED)
 
     fun validate(
         source: Path,
         executable: String,
         settings: MutableMap<String?, Any?>,
-        started: (CapturingProcessHandler) -> Unit,
+        started: (OSProcessHandler) -> Unit,
     ) {
-        var style = settings[STYLE] as String
+        val directory = source.parent
+        val requestedStyle = settings[STYLE] as String
+        val fallback = settings[FALLBACK]
 
-        if (style == "file") {
-            // slangd checks "_clang_format" instead of clang-format's "_clang-format".
-            // An explicit path also makes discovery independent of the server working directory.
-            val configuration = findConfiguration(source.parent)
-            style = configuration?.let { "file:$it" } ?: (settings[FALLBACK] as String)
+        fun observe(): Pair<String, Validation?> {
+            ProgressManager.checkCanceled()
+            val visited = hashSetOf<Path>()
+            val sourceConfigs = if (requestedStyle == "file") configFiles(directory, visited).toList() else emptyList()
+            val style = if (requestedStyle == "file") {
+                // slangd checks "_clang_format" instead of clang-format's "_clang-format".
+                // An explicit path also makes discovery independent of the server working directory.
+                sourceConfigs.firstOrNull()?.let { "file:$it" } ?: (fallback as String)
+            } else {
+                requestedStyle
+            }
+
+            return style to revision(directory, executable, style, sourceConfigs, visited)
         }
 
+        val (style, revision) = observe()
         settings[STYLE] = style
-        ProgressManager.checkCanceled()
-        val revision = revision(source.parent, executable, style)
 
         synchronized(VALIDATED) {
             if (revision != null && VALIDATED[revision] != null) {
@@ -54,7 +63,7 @@ internal object FormattingConfiguration {
 
         validateUncached(source, executable, style, started)
 
-        if (revision != null && revision == revision(source.parent, executable, style)) {
+        if (revision != null && revision == observe().second) {
             synchronized(VALIDATED) {
                 VALIDATED[revision] = Unit
 
@@ -65,40 +74,44 @@ internal object FormattingConfiguration {
         }
     }
 
-    private fun revision(directory: Path, executable: String, style: String): Validation? {
+    private fun revision(
+        directory: Path,
+        executable: String,
+        style: String,
+        sourceConfigs: List<Path>,
+        visited: MutableSet<Path>,
+    ): Validation? {
         if (!style.startsWith("file:") && style.contains("InheritParentConfig")) {
             return null
         }
 
         return try {
             val binary = Path(executable).toRealPath()
-            val attributes = binary.readAttributes<BasicFileAttributes>()
-            val configs = mutableListOf<ConfigRevision>()
+            val attributes = DiskRevision.read(binary, followLinks = true)?.takeIf(DiskRevision::regularFile) ?: return null
+            val configs = linkedSetOf<Path>()
 
             if (style.startsWith("file:")) {
                 val requested = directory.resolve(style.removePrefix("file:"))
                 val config = requested.toRealPath()
-                configs.add(fingerprint(config))
+                configs.add(config)
+                configs.addAll(sourceConfigs)
 
                 // InheritParentConfig can depend on both the explicit config location and the source tree.
-                fingerprintAncestors(requested.parent, configs)
-                if (config.parent != requested.parent) {
-                    fingerprintAncestors(config.parent, configs)
-                }
-                if (directory != requested.parent) {
-                    fingerprintAncestors(directory, configs)
+                for (parent in listOf(requested.parent, config.parent, directory)) {
+                    configFiles(parent, visited).toCollection(configs)
                 }
             }
 
+            val fingerprints = mutableMapOf<Path, String>()
             Validation(
                 directory,
                 binary,
-                attributes.lastModifiedTime(),
-                attributes.creationTime(),
-                attributes.size(),
-                attributes.fileKey(),
+                attributes,
                 style,
-                configs.toList(),
+                configs.mapTo(linkedSetOf()) { path ->
+                    val real = path.toRealPath()
+                    ConfigRevision(path, real, fingerprints.getOrPut(real) { fingerprint(real) })
+                },
             )
         } catch (_: IOException) {
             // Let clang-format report missing or invalid files; don't cache ambiguous inputs.
@@ -108,21 +121,25 @@ internal object FormattingConfiguration {
         }
     }
 
-    private fun fingerprintAncestors(directory: Path?, configs: MutableList<ConfigRevision>) {
-        configFiles(directory).map(::fingerprint).toCollection(configs)
-    }
+    private fun fingerprint(file: Path): String {
+        val revision = DiskRevision.read(file, followLinks = true)?.takeIf(DiskRevision::regularFile)
+            ?: throw IOException("clang-format config is not a regular file: $file")
+        if (revision.size > MAX_CONFIG_BYTES) {
+            throw IOException("clang-format config exceeds validation cache limit")
+        }
 
-    private fun fingerprint(file: Path): ConfigRevision {
+        // A restored mtime is insufficient to identify config contents. On those providers
+        // keep hashing every observation, including the checks around the subprocess.
+        val key = if (revision.canReuseBytes) ConfigContent(file, revision) else null
+        val cached = key?.let { FINGERPRINTS[it] }
+        if (cached != null) return cached
+
         return try {
-            file.inputStream().use { input ->
-                val bytes = input.readNBytes(MAX_CONFIG_BYTES + 1)
-
-                if (bytes.size > MAX_CONFIG_BYTES) {
-                    throw IOException("clang-format config exceeds validation cache limit")
+            val bytes = revision.readBytes(file, followLinks = true)
+            MessageDigest.getInstance("SHA-256").digest(bytes).toHexString().also { digest ->
+                if (key != null) {
+                    FINGERPRINTS.put(key, digest, 384L + 2L * file.toString().length)
                 }
-
-                val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-                ConfigRevision(file, digest.toHexString())
             }
         } catch (impossible: NoSuchAlgorithmException) {
             throw IllegalStateException(impossible)
@@ -133,7 +150,7 @@ internal object FormattingConfiguration {
         source: Path,
         executable: String,
         style: String,
-        started: (CapturingProcessHandler) -> Unit,
+        started: (OSProcessHandler) -> Unit,
     ) {
         // Only validate configuration here. Slangd owns the formatting invocation and Slang-specific edits.
         // Its formatSource currently discards both the exit code and stderr, returning an empty edit list.
@@ -142,12 +159,13 @@ internal object FormattingConfiguration {
                 .withCharset(Charsets.UTF_8)
                 .withWorkDirectory(source.parent.toFile())
                 .withParameters("--assume-filename=$source.cs", "--style=$style", "--dump-config")
-        val process = CapturingProcessHandler(command)
-        started(process)
+        val process = OSProcessHandler(command)
 
         try {
+            val runner = process.captureWithStreamingStdout()
+            started(process)
             val indicator = ProgressManager.getInstance().progressIndicator ?: EmptyProgressIndicator()
-            val output = process.runProcessWithProgressIndicator(
+            val output = runner.runProcess(
                 indicator,
                 VALIDATION_TIMEOUT.inWholeMilliseconds.toInt(),
                 true,
@@ -170,26 +188,21 @@ internal object FormattingConfiguration {
         }
     }
 
-    private fun findConfiguration(directory: Path?): Path? {
-        return configFiles(directory).firstOrNull()
-    }
-
-    private fun configFiles(directory: Path?): Sequence<Path> {
+    private fun configFiles(directory: Path?, visited: MutableSet<Path>): Sequence<Path> {
         return generateSequence(directory) { it.parent }
+            .takeWhile(visited::add)
             .flatMap { parent -> CONFIG_NAMES.asSequence().map(parent::resolve) }
             .filter { it.isRegularFile() }
     }
 
-    private data class ConfigRevision(val path: Path, val digest: String)
+    private data class ConfigContent(val path: Path, val revision: DiskRevision)
+    private data class ConfigRevision(val path: Path, val realPath: Path, val digest: String)
 
     private data class Validation(
         val directory: Path,
         val executable: Path,
-        val modified: FileTime?,
-        val created: FileTime?,
-        val size: Long,
-        val fileKey: Any?,
+        val revision: DiskRevision,
         val style: String,
-        val configs: List<ConfigRevision>,
+        val configs: Set<ConfigRevision>,
     )
 }

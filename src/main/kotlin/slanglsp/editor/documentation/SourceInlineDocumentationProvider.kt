@@ -36,7 +36,7 @@ internal class SourceInlineDocumentationProvider : InlineDocumentationProvider {
 
         val ownerRange: TextRange? get() = comment.owner
 
-        fun html(): String = SourceDocumentation.render(file.project, comment.body)
+        fun html(): String = comment.render(file.project)
 
         fun target(): DocumentationTarget? = ownerRange?.let {
             NativeDocumentationTargetProvider().documentationTargets(file, it.startOffset).firstOrNull()

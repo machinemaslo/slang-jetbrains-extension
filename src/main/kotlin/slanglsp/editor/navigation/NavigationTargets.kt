@@ -8,9 +8,9 @@ import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiManager
 import org.eclipse.lsp4j.Location
-import org.eclipse.lsp4j.Position
 import slanglsp.server.BuiltinFiles
 import slanglsp.server.protocol.DocumentUris
+import slanglsp.server.protocol.navigationOffset
 
 internal object NavigationTargets {
     fun toPsiElement(location: Location, project: Project): PsiElement? {
@@ -29,18 +29,8 @@ internal object NavigationTargets {
             val document = PsiDocumentManager.getInstance(project).getDocument(psi) ?: return@runReadActionBlocking null
             val range = location.range ?: return@runReadActionBlocking null
 
-            fun offset(position: Position): Int? {
-                if (position.line !in 0..<document.lineCount || position.character < 0) {
-                    return null
-                }
-
-                val start = document.getLineStartOffset(position.line)
-                val end = document.getLineEndOffset(position.line)
-                return start + position.character.coerceAtMost(end - start)
-            }
-
-            val start = range.start?.let(::offset) ?: return@runReadActionBlocking null
-            val end = range.end?.let(::offset) ?: return@runReadActionBlocking null
+            val start = range.start?.let(document::navigationOffset) ?: return@runReadActionBlocking null
+            val end = range.end?.let(document::navigationOffset) ?: return@runReadActionBlocking null
             if (end < start) {
                 return@runReadActionBlocking null
             }

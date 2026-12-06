@@ -1,6 +1,8 @@
 package slanglsp.editor.navigation
 
 import com.intellij.openapi.application.runReadActionBlocking
+import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.components.service
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.progress.EmptyProgressIndicator
 import com.intellij.openapi.progress.ProgressManager
@@ -20,6 +22,7 @@ import org.junit.jupiter.api.Assertions
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import slanglsp.TestDependencies
+import slanglsp.analysis.AnalysisDeadline
 import slanglsp.editor.NativeServerSupport
 import slanglsp.editor.navigation.OverloadMatcher.isFunctionDeclaration
 import slanglsp.editor.navigation.OverloadMatcher.signature
@@ -27,6 +30,7 @@ import slanglsp.editor.navigation.UsageCandidates.find
 import slanglsp.editor.navigation.UsageSearch.isUnused
 import slanglsp.editor.navigation.UsageSearch.process
 import slanglsp.editor.rename.RenamePlan.Companion.collect
+import slanglsp.server.nativeclient.NativeNavigationRequests
 
 internal class OverloadMatcherTest {
     @Test
@@ -64,9 +68,9 @@ internal class OverloadMatcherTest {
                     val candidates = find(code, "f")
 
                     Assertions.assertEquals(3, candidates.size)
-                    Assertions.assertTrue(isFunctionDeclaration(file, range(0, candidates[0], 1)))
-                    Assertions.assertFalse(isFunctionDeclaration(file, range(0, candidates[1], 1)))
-                    Assertions.assertTrue(isFunctionDeclaration(file, range(0, candidates[2], 1)))
+                    Assertions.assertEquals(listOf(true, false, true), candidates.map { offset ->
+                        isFunctionDeclaration(checkNotNull(file.findElementAt(offset)))
+                    })
                 }
             }
         } finally {
@@ -84,11 +88,11 @@ internal class OverloadMatcherTest {
         runInEdtAndWait { fixture.setUp() }
 
         try {
-            val files = arrayOfNulls<PsiFile>(2)
+            val files = arrayOfNulls<PsiFile>(3)
             val declarations =
                 """
-                    module overloads;
-                    public float calculate(int x) { return float(x); } public float calculate(float x) { return x * 2; }
+                    module overloads; import factors;
+                    public float calculate(int x) { return float(x); } public float calculate(float x) { return x * factor; }
                     
                     """
                     .trimIndent()
@@ -106,6 +110,7 @@ internal class OverloadMatcherTest {
 
                 files[0] = fixture.addFileToProject("overloads.slang", declarations)
                 files[1] = fixture.addFileToProject("consumer.slang", calls)
+                files[2] = fixture.addFileToProject("factors.slang", "module factors;\npublic float factor = 2;\n")
                 FileDocumentManager.getInstance().saveAllDocuments()
             }
 
@@ -123,6 +128,7 @@ internal class OverloadMatcherTest {
                         Assertions.assertEquals(2, declarationOffsets.size)
                         Assertions.assertEquals(3, callOffsets.size)
 
+                        val definitions = DefinitionLocations()
                         for (i in callOffsets.indices) {
                             val callOffset = callOffsets[i]
                             val chosen = if (i == 0) 0 else 1
@@ -140,12 +146,15 @@ internal class OverloadMatcherTest {
 
                             // Test both a nonsense column and one landing exactly on the OTHER overload.
                             val otherColumn = declarationOffsets[1 - chosen] - declarations.indexOf('\n') - 1
-
+                            
                             for (wrongColumn in intArrayOf(0, otherColumn)) {
-                                val corrupted = Location(locations.first().uri, range(1, wrongColumn, "calculate".length))
+                                val wrongRange = Range(Position(1, wrongColumn), Position(1, wrongColumn + "calculate".length))
+                                val corrupted = Location(locations.first().uri, wrongRange)
                                 val corrected =
-                                    DefinitionLocations.normalize(
-                                        files[1]!!, callOffset, "calculate", listOf(corrupted), verify = true)
+                                    definitions.normalize(
+                                        files[1]!!, callOffset, "calculate", listOf(corrupted),
+                                        verify = true,
+                                    )
 
                                 Assertions.assertEquals(1, corrected.size)
                                 Assertions.assertEquals(expected, corrected.first().range)
@@ -168,18 +177,48 @@ internal class OverloadMatcherTest {
                         }
                     },
                     EmptyProgressIndicator())
+
+            val target = checkNotNull(files[0])
+            val dependency = checkNotNull(files[2])
+            val documents = PsiDocumentManager.getInstance(fixture.project)
+            val targetDocument = runReadActionBlocking { checkNotNull(documents.getDocument(target)) }
+            val offsets = find(declarations, "calculate")
+            var parsed = 0
+            val cache = NativeNavigationRequests.HoverCache {
+                parsed++
+                signature(it, "calculate")
+            }
+            fun hovers(order: List<Int>): List<String?>? = ProgressManager.getInstance().runProcess<List<String?>?>({
+                val request = fixture.project.service<NativeNavigationRequests>()
+                    .verificationHovers(target.virtualFile, targetDocument, targetDocument.modificationStamp, order, cache)
+                AnalysisDeadline.await(request)
+            }, EmptyProgressIndicator())
+
+            val first = checkNotNull(hovers(offsets + offsets.first()))
+            Assertions.assertNotNull(first[0])
+            Assertions.assertNotNull(first[1])
+            Assertions.assertNotEquals(first[0], first[1])
+            Assertions.assertEquals(first[0], first[2])
+            Assertions.assertEquals(listOf(first[1], first[0]), hovers(offsets.reversed()))
+            Assertions.assertNull(hovers(offsets + -1), "A cached reply must not hide an invalid offset")
+            Assertions.assertEquals(2, parsed, "Each declaration hover should be fetched and parsed once")
+
+            runInEdtAndWait {
+                WriteCommandAction.runWriteCommandAction(fixture.project) {
+                    val document = checkNotNull(documents.getDocument(dependency))
+                    val offset = document.text.indexOf('2')
+                    document.replaceString(offset, offset + 1, "3")
+                    Assertions.assertTrue(FileDocumentManager.getInstance().isDocumentUnsaved(document))
+                }
+            }
+            Assertions.assertEquals(first.take(2), hovers(offsets))
+            Assertions.assertEquals(4, parsed, "An unsaved import changes the verification snapshot")
         } finally {
             try {
                 NativeServerSupport.stop(fixture.project)
             } finally {
                 runInEdtAndWait { fixture.tearDown() }
             }
-        }
-    }
-
-    companion object {
-        private fun range(line: Int, column: Int, length: Int): Range {
-            return Range(Position(line, column), Position(line, column + length))
         }
     }
 }

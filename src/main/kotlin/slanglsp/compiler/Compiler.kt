@@ -1,38 +1,35 @@
 package slanglsp.compiler
 
 import com.intellij.execution.configurations.GeneralCommandLine
-import com.intellij.execution.process.CapturingProcessHandler
+import com.intellij.execution.process.CapturingProcessRunner
+import com.intellij.execution.process.OSProcessHandler
 import com.intellij.execution.process.ProcessOutput
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.runReadActionBlocking
+import com.intellij.openapi.components.service
 import com.intellij.openapi.progress.EmptyProgressIndicator
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.roots.ProjectRootModificationTracker
-import com.intellij.openapi.util.Key
 import com.intellij.openapi.util.SystemInfo
-import com.intellij.openapi.vfs.VirtualFileManager
-import com.intellij.psi.search.FilenameIndex
-import com.intellij.psi.search.GlobalSearchScope
-import com.intellij.psi.util.CachedValue
-import com.intellij.psi.util.CachedValueProvider
-import com.intellij.psi.util.CachedValuesManager
 import java.io.IOException
 import java.io.UncheckedIOException
 import java.nio.charset.StandardCharsets
-import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.ExecutionException
 import slanglsp.SlangBundle
 import slanglsp.analysis.AnalysisTiming
+import slanglsp.analysis.captureWithStreamingStdout
+import slanglsp.analysis.resolveAgainstProject
 import slanglsp.discovery.ExecutableLocator
 import slanglsp.settings.project.ProjectSettings
+import slanglsp.settings.project.SourceAnalysisSettings
 
 /** Project-configured Slang CLI. Callers choose the operation and interpret its output. */
 internal class Compiler private constructor(
     val executable: Path,
     val searchPaths: List<Path>,
-    private val macros: List<String>,
+    val macros: List<String>,
 ) {
     fun command(workingDirectory: Path, includes: List<Path> = searchPaths): GeneralCommandLine {
         val command = GeneralCommandLine(executable.toString())
@@ -49,86 +46,112 @@ internal class Compiler private constructor(
     }
 
     companion object {
-        private val WORKSPACE_PATHS = Key.create<CachedValue<List<String>>>("slang.compiler.workspace.paths")
+        private const val STDIN_CHUNK_CHARS = 8 * 1024
 
         fun forProject(
             project: Project,
             source: Path,
-            settings: ProjectSettings.State = ProjectSettings.getInstance(project).state,
+            settings: SourceAnalysisSettings = ProjectSettings.getInstance(project).sourceAnalysisSettings(),
             searchPathSnapshot: List<String>? = null,
         ): Compiler {
             ProgressManager.checkCanceled()
             val executable = AnalysisTiming.start("compiler discovery", source.toString()).use {
-                val server = ExecutableLocator.findSlangd(project, settings)
-                    ?: throw IOException(SlangBundle.message("compiler.installation.not.found"))
-                val compiler = Path.of(server).toRealPath().resolveSibling(if (SystemInfo.isWindows) "slangc.exe" else "slangc")
-                if (!Files.isRegularFile(compiler) || !Files.isExecutable(compiler)) {
-                    throw IOException(SlangBundle.message("compiler.executable.not.found", compiler))
-                }
-                compiler
+                executable(project, settings)
             }
-            val base = project.basePath?.let(Path::of)
-            val paths = searchPathSnapshot ?: searchPaths(project, source, settings)
-            val includes = paths.map { path ->
-                val include = Path.of(path)
-                if (include.isAbsolute || base == null) include else base.resolve(include)
-            }
-            return Compiler(executable, includes, settings.predefinedMacros.filterNotNull().filter(String::isNotBlank))
+            return forExecutable(project, executable, searchPathSnapshot ?: searchPaths(project, source, settings), settings)
         }
 
-        fun searchPaths(project: Project, source: Path, settings: ProjectSettings.State): List<String> = buildSet {
+        fun forExecutable(project: Project, executable: Path, paths: List<String>, settings: SourceAnalysisSettings): Compiler {
+            val macros = settings.predefinedMacros.filterNotNull().filter(String::isNotBlank)
+            return Compiler(executable, resolveSearchPaths(project, paths), macros)
+        }
+
+        fun resolveSearchPaths(project: Project, paths: List<String>): List<Path> {
+            val base = project.basePath?.let(Path::of)
+            return paths.map { Path.of(it).resolveAgainstProject(base) }
+        }
+
+        fun executable(project: Project, settings: SourceAnalysisSettings): Path {
+            val path = siblingCompiler(locateServer(project, settings))
+            if (!ExecutableLocator.isExecutable(path)) {
+                throw IOException(SlangBundle.message("compiler.executable.not.found", path))
+            }
+            return path
+        }
+
+        fun locateServer(project: Project, settings: SourceAnalysisSettings): Path =
+            ExecutableLocator.findSlangd(project, settings)?.let(Path::of)
+                ?: throw IOException(SlangBundle.message("compiler.installation.not.found"))
+
+        fun siblingCompiler(server: Path): Path =
+            server.toRealPath().resolveSibling(if (SystemInfo.isWindows) "slangc.exe" else "slangc")
+
+        fun searchPaths(
+            project: Project,
+            source: Path,
+            settings: SourceAnalysisSettings,
+            workspace: List<String> = workspaceSearchPaths(project, settings),
+        ): List<String> = buildSet {
             add(source.parent.toString())
             addAll(settings.additionalIncludePaths.filterNotNull().filter(String::isNotBlank))
             project.basePath?.let(::add)
-            if (settings.enableSearchingSubDirectoriesOfWorkspace) {
-                addAll(runReadActionBlocking { workspacePaths(project) })
-            }
+            addAll(workspace)
         }.toList()
 
-        private fun workspacePaths(project: Project): List<String> =
-            CachedValuesManager.getManager(project).getCachedValue(
-                project,
-                WORKSPACE_PATHS,
-                {
-                    val scope = GlobalSearchScope.projectScope(project)
-                    val directories = buildSet {
-                        for (extension in listOf("slang", "slangh")) {
-                            for (file in FilenameIndex.getAllFilesByExt(project, extension, scope)) {
-                                if (file.isInLocalFileSystem) {
-                                    add(file.parent.path)
+        fun workspaceSearchPaths(project: Project, settings: SourceAnalysisSettings): List<String> =
+            if (settings.enableSearchingSubDirectoriesOfWorkspace) {
+                runReadActionBlocking { project.service<WorkspaceSearchPaths>().get() }
+            } else {
+                emptyList()
+            }
+
+        /** If supplied, [onStdout] receives stdout instead of retaining it in the returned output. */
+        fun run(
+            command: GeneralCommandLine,
+            source: String?,
+            timeoutMillis: Int,
+            onStdout: ((String) -> Unit)? = null,
+        ): ProcessOutput {
+            ProgressManager.checkCanceled()
+            val handler = AnalysisTiming.start("compiler process startup", command.exePath).use {
+                OSProcessHandler(command)
+            }
+            val runner = if (onStdout == null) {
+                CapturingProcessRunner(handler)
+            } else {
+                handler.captureWithStreamingStdout(onStdout)
+            }
+            val writer = source?.takeUnless(String::isEmpty)?.let { text ->
+                ApplicationManager.getApplication().executeOnPooledThread {
+                    try {
+                        val output = handler.processInput
+                        if (text.length <= STDIN_CHUNK_CHARS) {
+                            output.use { it.write(text.toByteArray(StandardCharsets.UTF_8)) }
+                        } else {
+                            output.bufferedWriter(StandardCharsets.UTF_8).use { stream ->
+                                for (start in text.indices step STDIN_CHUNK_CHARS) {
+                                    stream.write(text, start, minOf(STDIN_CHUNK_CHARS, text.length - start))
                                 }
                             }
                         }
+                    } catch (failure: IOException) {
+                        throw UncheckedIOException(failure)
                     }
-                    CachedValueProvider.Result.create(
-                        directories.toList(),
-                        VirtualFileManager.VFS_STRUCTURE_MODIFICATIONS,
-                        ProjectRootModificationTracker.getInstance(project),
-                    )
-                },
-                false,
-            )
-
-        /** Returns completed output, including nonzero exits; cancellation and timeouts stop the process. */
-        fun run(command: GeneralCommandLine, source: String?, timeoutMillis: Int): ProcessOutput {
-            ProgressManager.checkCanceled()
-            val handler = AnalysisTiming.start("compiler process startup", command.exePath).use {
-                CapturingProcessHandler(command)
-            }
-            val writer = ApplicationManager.getApplication().executeOnPooledThread {
-                try {
-                    handler.processInput.use { stream ->
-                        if (source != null) {
-                            stream.write(source.toByteArray(StandardCharsets.UTF_8))
-                        }
-                    }
-                } catch (failure: IOException) {
-                    throw UncheckedIOException(failure)
                 }
             }
             try {
+                val closeFailure = if (writer == null) {
+                    try {
+                        handler.processInput.close()
+                        null
+                    } catch (failure: IOException) {
+                        failure
+                    }
+                } else {
+                    null
+                }
                 val indicator = ProgressManager.getInstance().progressIndicator ?: EmptyProgressIndicator()
-                val output = handler.runProcessWithProgressIndicator(indicator, timeoutMillis, true)
+                val output = runner.runProcess(indicator, timeoutMillis, true)
                 ProgressManager.checkCanceled()
                 if (output.isCancelled) {
                     throw ProcessCanceledException()
@@ -137,8 +160,10 @@ internal class Compiler private constructor(
                     throw IOException(SlangBundle.message("compiler.timeout"))
                 }
                 if (output.exitCode == 0) {
+                    // Report stdin failures only if the compiler itself succeeded.
+                    if (closeFailure != null) throw ExecutionException(UncheckedIOException(closeFailure))
                     try {
-                        writer.get()
+                        writer?.get()
                     } catch (_: InterruptedException) {
                         Thread.currentThread().interrupt()
                         throw ProcessCanceledException()
@@ -147,7 +172,7 @@ internal class Compiler private constructor(
                 return output
             } finally {
                 handler.destroyProcess()
-                writer.cancel(true)
+                writer?.cancel(true)
             }
         }
     }

@@ -1,9 +1,10 @@
 package slanglsp.language
 
 import com.intellij.lexer.LexerBase
+import com.intellij.openapi.util.text.Strings
 import com.intellij.psi.TokenType
 import com.intellij.psi.tree.IElementType
-import java.util.regex.Pattern
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap
 
 class SlangLexer : LexerBase() {
     private var buffer: CharSequence? = null
@@ -48,13 +49,16 @@ class SlangLexer : LexerBase() {
         tokenState = state
         tokenStart = position
         val c = buffer!![position]
+        var nextState = 0
 
         if (Character.isWhitespace(c)) {
+            nextState = state
             while (position < endOffset && Character.isWhitespace(buffer!![position])) {
                 position++
             }
             tokenType = TokenType.WHITE_SPACE
         } else if (c == '/' && position + 1 < endOffset && buffer!![position + 1] == '/') {
+            nextState = state
             while (position < endOffset) {
                 if (buffer!![position] == '\n') {
                     val lineEnd = if (buffer!![position - 1] == '\r') position - 1 else position
@@ -64,6 +68,7 @@ class SlangLexer : LexerBase() {
             }
             tokenType = COMMENT
         } else if (c == '/' && position + 1 < endOffset && buffer!![position + 1] == '*') {
+            nextState = state
             position += 2
 
             while (position < endOffset) {
@@ -110,8 +115,6 @@ class SlangLexer : LexerBase() {
                 (Character.isLetterOrDigit(buffer!![position]) || buffer!![position] == '_')) {
                 position++
             }
-            val word = buffer!!.subSequence(tokenStart, position).toString()
-
             if (state == MODULE_PATH) {
                 while (position + 1 < endOffset &&
                     buffer!![position] == '.' &&
@@ -123,26 +126,32 @@ class SlangLexer : LexerBase() {
                 }
 
                 tokenType = MODULE_NAME
-            } else if (isBuiltinType(word)) {
+            } else if (isBuiltinType(buffer!!, tokenStart, position)) {
                 tokenType = BUILTIN_TYPE
-            } else if (KEYWORDS.contains(word)) {
-                tokenType = KEYWORD
             } else {
-                var peek = position
-
-                while (peek < endOffset && Character.isWhitespace(buffer!![peek])) {
-                    peek++
+                val source = buffer!!
+                val hash = Strings.stringHashCode(source, tokenStart, position)
+                val keyword = KEYWORDS[hash]?.firstOrNull {
+                    it.length == position - tokenStart && Strings.startsWith(source, tokenStart, it)
                 }
-                val isFunction = peek < endOffset && buffer!![peek] == '('
-
-                tokenType =
-                    if (isFunction) {
-                        FUNCTION
-                    } else if (Character.isUpperCase(word[0])) {
-                        TYPE
-                    } else {
-                        VARIABLE
+                if (keyword != null) {
+                    tokenType = KEYWORD
+                    if (keyword == "import" || keyword == "module" || keyword == "implementing") {
+                        nextState = MODULE_PATH
                     }
+                } else {
+                    var peek = position
+
+                    while (peek < endOffset && Character.isWhitespace(buffer!![peek])) {
+                        peek++
+                    }
+
+                    tokenType = when {
+                        peek < endOffset && buffer!![peek] == '(' -> FUNCTION
+                        Character.isUpperCase(c) -> TYPE
+                        else -> VARIABLE
+                    }
+                }
             }
         } else {
             position++
@@ -183,15 +192,7 @@ class SlangLexer : LexerBase() {
                 }
         }
 
-        if (tokenType !== TokenType.WHITE_SPACE && tokenType !== COMMENT && tokenType !== BLOCK_COMMENT) {
-            val text = buffer!!.subSequence(tokenStart, position).toString()
-            state = if (tokenType === KEYWORD && (text == "import" || text == "module" || text == "implementing")) {
-                MODULE_PATH
-            } else {
-                0
-            }
-        }
-
+        state = nextState
         tokenEnd = position
     }
 
@@ -248,10 +249,21 @@ class SlangLexer : LexerBase() {
 
     companion object {
         private const val MODULE_PATH = 1
-        private val BUILTIN_TYPE_PATTERN: Pattern = Pattern.compile("(int|float|uint|bool|half|double)[1-4]?(x[1-4])?")
-
-        fun isBuiltinType(word: String): Boolean {
-            return BUILTIN_TYPE_PATTERN.matcher(word).matches()
+        private fun isBuiltinType(text: CharSequence, start: Int, end: Int): Boolean {
+            if (end - start !in 3..9) return false
+            val base = when (text[start]) {
+                'i' -> "int"
+                'f' -> "float"
+                'u' -> "uint"
+                'b' -> "bool"
+                'h' -> "half"
+                'd' -> "double"
+                else -> return false
+            }
+            var suffix = start + base.length
+            if (suffix > end || !text.startsWith(base, start)) return false
+            if (suffix < end && text[suffix] in '1'..'4') suffix++
+            return suffix == end || suffix + 2 == end && text[suffix] == 'x' && text[suffix + 1] in '1'..'4'
         }
 
         val MODULE_NAME: IElementType = IElementType("MODULE_NAME", SlangLanguage.INSTANCE)
@@ -278,8 +290,8 @@ class SlangLexer : LexerBase() {
         val TEXT: IElementType = IElementType("TEXT", SlangLanguage.INSTANCE)
 
         // Lexical keywords mirror the official VS Code grammar; slangd does not emit all of them.
-        private val KEYWORDS =
-            mutableSetOf<String?>(
+        private val KEYWORDS = Int2ObjectOpenHashMap(
+            listOf(
                 "struct",
                 "interface",
                 "enum",
@@ -335,7 +347,6 @@ class SlangLexer : LexerBase() {
                 "inline",
                 "extern",
                 "export",
-                "class",
                 "namespace",
                 "using",
                 "typedef",
@@ -434,7 +445,9 @@ class SlangLexer : LexerBase() {
                 "__trimLast",
                 "__packBranch",
                 "__getAddress",
-                "__floatAsInt")
+                "__floatAsInt",
+            ).groupBy(String::hashCode),
+        )
 
         private fun isDigit(c: Char): Boolean {
             return c in '0'..'9'

@@ -32,7 +32,7 @@ class CMakePlaygroundStateTest {
                 "cmake.initial.project.configuration" to "false",
                 "run.shouldGenerateConfigs" to "false",
             ),
-            elements(advanced, "entry").associate { it.getAttribute("key") to it.getAttribute("value") },
+            entries(advanced).associate { it.getAttribute("key") to it.getAttribute("value") },
         )
     }
 
@@ -41,10 +41,10 @@ class CMakePlaygroundStateTest {
         val project = directory.newFolder("playground").toPath()
         val shared = project.resolve(".idea/cmake.xml")
         Files.createDirectories(shared.parent)
-        Files.writeString(shared, """
+        Files.writeString(shared, $$"""
             <project version="4"><component name="CMakeSharedSettings"><configurations>
-              <configuration PROFILE_NAME="Playground Debug" ENABLED="true" GENERATION_DIR="${'$'}PROJECT_DIR${'$'}/debug"/>
-              <configuration PROFILE_NAME="Playground Release" ENABLED="false" GENERATION_DIR="${'$'}PROJECT_DIR${'$'}/release"/>
+              <configuration PROFILE_NAME="Playground Debug" ENABLED="true" GENERATION_DIR="$PROJECT_DIR$/debug"/>
+              <configuration PROFILE_NAME="Playground Release" ENABLED="false" GENERATION_DIR="$PROJECT_DIR$/release"/>
             </configurations></component></project>
         """.trimIndent())
 
@@ -74,9 +74,9 @@ class CMakePlaygroundStateTest {
         assertFalse(Files.exists(project.resolve(".idea/workspace.xml")))
     }
 
-    private fun elements(path: Path, tag: String): List<Element> {
+    private fun entries(path: Path): List<Element> {
         val document = DocumentBuilderFactory.newDefaultInstance().newDocumentBuilder().parse(path.toFile())
-        val nodes = document.getElementsByTagName(tag)
+        val nodes = document.getElementsByTagName("entry")
         return (0 until nodes.length).map { nodes.item(it) as Element }
     }
 }

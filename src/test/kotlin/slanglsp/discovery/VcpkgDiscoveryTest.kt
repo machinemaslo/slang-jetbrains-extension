@@ -6,6 +6,8 @@ import java.nio.file.Path
 import org.junit.jupiter.api.Assertions
 import org.junit.jupiter.api.Assumptions
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.condition.EnabledOnOs
+import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.CsvSource
@@ -173,6 +175,21 @@ internal class VcpkgDiscoveryTest {
                 "\nVCPKG_TARGET_TRIPLET:STRING=arm64-linux\n")
         executable("custom-install/arm64-linux/tools/shader-slang/slangd")
         Assertions.assertEquals(tool.toString(), discover())
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    fun environmentHostPreservesEarlierMetadataCandidate() {
+        val first = executable("first/x64-custom/tools/shader-slang/slangd")
+        val second = executable("second/x64-linux/tools/shader-slang/slangd")
+        val firstInstallation = root!!.resolve("first").toString()
+        file("CMakeCache.txt", "VCPKG_INSTALLED_DIR:PATH=$firstInstallation\n")
+        file("build/CMakeCache.txt", "VCPKG_INSTALLED_DIR:PATH=${root!!.resolve("second")}\n")
+
+        val discovery = VcpkgDiscovery("slangd", "Linux", "amd64")
+        Assertions.assertEquals(second.toString(), discovery.find(root!!))
+        val environment = mapOf("VCPKG_INSTALLED_DIR" to firstInstallation, "VCPKG_HOST_TRIPLET" to "x64-custom")
+        Assertions.assertEquals(first.toString(), discovery.find(root!!, environment))
     }
 
     @Test

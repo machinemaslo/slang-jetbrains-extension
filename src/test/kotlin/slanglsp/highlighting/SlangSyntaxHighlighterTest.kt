@@ -12,7 +12,7 @@ internal class SlangSyntaxHighlighterTest {
     @Test
     fun colorsModernSlangKeywordsWithoutColoringLookalikeIdentifiers() {
         val source = "__include library; func name(f: functype() -> float) { let value = f(); var funcValue = value; }"
-        val lexer = SlangSyntaxHighlighter.getHighlightingLexer()
+        val lexer = SlangSyntaxHighlighter.highlightingLexer
         lexer.start(source)
         val keywords = buildList {
             while (true) {

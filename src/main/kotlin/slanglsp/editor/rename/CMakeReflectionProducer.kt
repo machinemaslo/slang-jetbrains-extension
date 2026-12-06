@@ -233,7 +233,7 @@ internal object CMakeReflectionProducer {
     /** CMake specifies the lexicographically largest reply index as current. */
     private fun currentIndex(reply: Path): String? =
         Files.newDirectoryStream(reply, "index-*.json").use { files ->
-            files.map { it.fileName.toString() }.maxOrNull()
+            files.maxOfOrNull { it.fileName.toString() }
         }
 
     private fun read(reply: Path, name: String?): JsonObject? {

@@ -14,7 +14,7 @@ import kotlin.io.path.isExecutable as hasExecutePermission
 import kotlin.io.path.isRegularFile
 import slanglsp.discovery.managed.managedSlang
 import slanglsp.settings.ExternalSlangSettings
-import slanglsp.settings.project.ProjectSettings
+import slanglsp.settings.project.SourceAnalysisSettings
 
 object ExecutableLocator {
     // BUNDLED is the saved ID for the now-managed distribution.
@@ -25,15 +25,19 @@ object ExecutableLocator {
     internal val slangdName: String
         get() = if (SystemInfo.isWindows) "slangd.exe" else "slangd"
 
-    internal fun findSlangd(project: Project, settings: ProjectSettings.State): String? =
+    internal fun findSlangd(project: Project, settings: SourceAnalysisSettings): String? =
         locateSlangd(project, settings)?.path
 
-    internal fun locateSlangd(project: Project, settings: ProjectSettings.State): Executable? =
+    internal fun locateSlangd(
+        project: Project,
+        settings: SourceAnalysisSettings,
+        findVcpkg: () -> String? = { project.service<VcpkgDiscoveryService>().findExecutable() },
+    ): Executable? =
         locate(
             order = settings.serverSourceOrder,
             explicitDirectory = settings.explicitSlangdLocation,
             vcpkg = {
-                if (settings.useLocalVcpkgSlangd) project.service<VcpkgDiscoveryService>().findExecutable() else null
+                if (settings.useLocalVcpkgSlangd) findVcpkg() else null
             },
             path = EnvironmentUtil.getValue("PATH"),
             executableName = slangdName,

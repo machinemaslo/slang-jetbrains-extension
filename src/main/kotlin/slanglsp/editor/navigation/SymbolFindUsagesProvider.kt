@@ -4,6 +4,7 @@ import com.intellij.lang.cacheBuilder.DefaultWordsScanner
 import com.intellij.lang.cacheBuilder.WordsScanner
 import com.intellij.lang.findUsages.FindUsagesProvider
 import com.intellij.psi.PsiElement
+import com.intellij.psi.impl.source.tree.LeafElement
 import com.intellij.psi.tree.TokenSet
 import slanglsp.SlangBundle
 import slanglsp.language.SlangLanguage
@@ -45,6 +46,12 @@ internal fun isSlangIdentifier(element: PsiElement?): Boolean {
     if (file.language !== SlangLanguage.INSTANCE) {
         return false
     }
-    val type = file.findElementAt(element.textOffset)?.node?.elementType ?: return false
+    val node = element.node
+    val type = if (node is LeafElement && node.textLength > 0) {
+        node.elementType
+    } else {
+        // Navigation results can also be synthetic wrappers for a source range.
+        file.findElementAt(element.textOffset)?.node?.elementType ?: return false
+    }
     return type.isSlangIdentifierToken()
 }

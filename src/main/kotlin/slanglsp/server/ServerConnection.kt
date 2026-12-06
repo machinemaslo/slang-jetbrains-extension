@@ -9,10 +9,11 @@ import slanglsp.server.nativeclient.SlangLspProvider
 import slanglsp.server.nativeclient.restartSlangClient
 import slanglsp.settings.ExternalSlangSettings
 import slanglsp.settings.project.ProjectSettings
+import slanglsp.settings.project.SourceAnalysisSettings
 
 internal object ServerConnection {
     fun findEditorExecutable(project: Project): ExecutableLocator.Executable? {
-        val settings = ProjectSettings.getInstance(project).getState()
+        val settings = ProjectSettings.getInstance(project).sourceAnalysisSettings()
         val executable = ExecutableLocator.locateSlangd(project, settings)
         if (executable != null) {
             project.getServiceIfCreated(ServerRecovery::class.java)?.executableFound()
@@ -22,9 +23,10 @@ internal object ServerConnection {
         return executable
     }
 
-    fun findExecutable(project: Project): String? {
-        return ExecutableLocator.findSlangd(project, ProjectSettings.getInstance(project).getState())
-    }
+    fun findExecutable(
+        project: Project,
+        settings: SourceAnalysisSettings = ProjectSettings.getInstance(project).sourceAnalysisSettings(),
+    ): String? = ExecutableLocator.findSlangd(project, settings)
 
     fun setDefaultExternalDirectory(project: Project, directory: String) {
         val settings = ExternalSlangSettings.getInstance()

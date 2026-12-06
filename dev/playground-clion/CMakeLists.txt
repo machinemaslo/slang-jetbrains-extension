@@ -51,11 +51,8 @@ add_custom_command(
 )
 add_custom_target(playground_bindings DEPENDS "${pack}" "${header}" SOURCES "${pack}")
 
-add_executable(playground reflection/main.cpp reflection/material.cpp)
-target_sources(playground PRIVATE
-    FILE_SET HEADERS
-    BASE_DIRS "${generated}"
-    FILES "${header}"
-)
+# CLion Nova needs the generated header listed directly on the C++ target.
+add_executable(playground reflection/main.cpp reflection/material.cpp "${header}")
+target_include_directories(playground PRIVATE "${generated}")
 add_dependencies(playground playground_bindings)
 target_compile_features(playground PRIVATE cxx_std_17)

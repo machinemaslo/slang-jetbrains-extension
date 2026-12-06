@@ -8,10 +8,31 @@ import com.intellij.openapi.components.Storage
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
 import com.intellij.util.EventDispatcher
+import java.util.Collections
 import java.util.EventListener
 import kotlin.concurrent.Volatile
 import slanglsp.discovery.ExecutableLocator.Source
 import slanglsp.formatting.clang.ClangFormatStyle
+
+/** Project inputs shared by the compiler and headless semantic requests. */
+internal data class SourceAnalysisSettings(
+    val additionalIncludePaths: List<String?>,
+    val predefinedMacros: List<String?>,
+    val enableSearchingSubDirectoriesOfWorkspace: Boolean,
+    val explicitSlangdLocation: String,
+    val serverSourceOrder: List<Source>,
+    val useLocalVcpkgSlangd: Boolean,
+) {
+    fun serverConfiguration(): Map<String?, Any?> =
+        sourceServerConfiguration(additionalIncludePaths, predefinedMacros, enableSearchingSubDirectoriesOfWorkspace)
+}
+
+private fun sourceServerConfiguration(paths: List<String?>, macros: List<String?>, searchWorkspace: Boolean) =
+    mutableMapOf<String?, Any?>(
+        "slang.additionalSearchPaths" to paths,
+        "slang.predefinedMacros" to macros,
+        "slang.searchInAllWorkspaceDirectories" to searchWorkspace,
+    )
 
 @Service(Service.Level.PROJECT)
 @State(name = "SlangPersistentStateComponentConfig", storages = [Storage("SlangPluginSettings.xml")])
@@ -51,14 +72,20 @@ class ProjectSettings : PersistentStateComponent<ProjectSettings.State> {
         internal fun defaultInlayVisibility(): InlayVisibility =
             inlayVisibility ?: if (inlayHintsOnControl) InlayVisibility.PUSH_TO_HINT else InlayVisibility.ALWAYS
 
+        internal fun sourceAnalysisSettings(): SourceAnalysisSettings = SourceAnalysisSettings(
+            Collections.unmodifiableList(additionalIncludePaths.toList()),
+            Collections.unmodifiableList(predefinedMacros.toList()),
+            enableSearchingSubDirectoriesOfWorkspace,
+            explicitSlangdLocation,
+            Collections.unmodifiableList(serverSourceOrder.toList()),
+            useLocalVcpkgSlangd,
+        )
+
         fun createServerSettings(): MutableMap<String?, Any?> {
-            val settings: MutableMap<String?, Any?> = HashMap()
-            settings["slang.additionalSearchPaths"] = additionalIncludePaths
-            settings["slang.predefinedMacros"] = predefinedMacros
+            val settings = sourceServerConfiguration(additionalIncludePaths, predefinedMacros, enableSearchingSubDirectoriesOfWorkspace)
             settings["slang.enableCommitCharactersInAutoCompletion"] = "membersOnly"
             settings["slang.inlayHints.deducedTypes"] = enableInlayHintsForDeducedTypes
             settings["slang.inlayHints.parameterNames"] = enableInlayHintsForParameterNames
-            settings["slang.searchInAllWorkspaceDirectories"] = enableSearchingSubDirectoriesOfWorkspace
             settings["slang.format.clangFormatLocation"] = clangFormatLocation
             settings["slang.format.clangFormatStyle"] = clangFormatStyle
             settings["slang.format.clangFormatFallbackStyle"] = clangFormatFallbackStyle.ifBlank {
@@ -70,7 +97,15 @@ class ProjectSettings : PersistentStateComponent<ProjectSettings.State> {
         }
     }
 
-    @Volatile private var state = State()
+    private class Configuration(val state: State, previousAnalysis: SourceAnalysisSettings? = null) {
+        val analysis = state.sourceAnalysisSettings().let { next ->
+            // Retain the identity across display-only changes, but not a semantic change and revert.
+            previousAnalysis?.takeIf { it == next } ?: next
+        }
+    }
+
+    private val configurationLock = Any()
+    @Volatile private var configuration = Configuration(State())
     internal fun interface Listener : EventListener {
         fun settingsChanged()
     }
@@ -83,22 +118,28 @@ class ProjectSettings : PersistentStateComponent<ProjectSettings.State> {
 
     fun setState(otherState: State) {
         val next = otherState.snapshot()
-        if (state != next) {
-            state = next
-            changes.multicaster.settingsChanged()
+        synchronized(configurationLock) {
+            val current = configuration
+            if (current.state == next) {
+                return
+            }
+            configuration = Configuration(next, current.analysis)
         }
+        changes.multicaster.settingsChanged()
     }
 
     // Published states are never mutated or exposed to callers.
-    override fun getState(): State = state.snapshot()
+    override fun getState(): State = configuration.state.snapshot()
+
+    internal fun sourceAnalysisSettings(): SourceAnalysisSettings = configuration.analysis
 
     internal fun showInlaysAlways(): Boolean {
-        val current = state
+        val current = configuration.state
         return current.enableInlayHints && current.defaultInlayVisibility() == InlayVisibility.ALWAYS
     }
 
     internal fun pushToHintEnabled(): Boolean {
-        val current = state
+        val current = configuration.state
         return current.enableInlayHints && current.reservePushToHint &&
             current.defaultInlayVisibility() == InlayVisibility.PUSH_TO_HINT
     }

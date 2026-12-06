@@ -19,6 +19,8 @@ internal class SourceFoldingTest {
 
         __include leaves.first;
         __include "leaves/second";
+        __exported import exports.first;
+        __exported import "exports/second";
         #include "options.slangh"
         #include <utility.slangh>
 
@@ -55,8 +57,9 @@ internal class SourceFoldingTest {
         assertEquals(listOf(
             Fold("import ...", "import first.path; // note\nimport \"second\";"),
             Fold("__include ...", "__include leaves.first;\n__include \"leaves/second\";"),
+            Fold("__exported import ...", "__exported import exports.first;\n__exported import \"exports/second\";"),
             Fold("#include ...", "#include \"options.slangh\"\n#include <utility.slangh>"),
-        ), folds.take(3))
+        ), folds.take(4))
         assertTrue(folds.any { it.placeholder == "Example" &&
             it.text.startsWith("// region Example\n") && it.text.endsWith("// endregion") })
         assertTrue(Fold("// ...", "// First line\n// Second line") in folds)
@@ -105,6 +108,30 @@ internal class SourceFoldingTest {
         assertEquals(1, folds.count { it.placeholder == "{...}" })
         assertEquals(listOf("{", "}"), folds.filter { it.placeholder == " ..." }.map { it.text.trim() })
         assertTrue(folds.any { it.placeholder == "Examples" })
+    }
+
+    @Test
+    fun keepsMarkersFromOtherProvidersOutOfLanguageFolds() = withEditor("""
+        // region Example
+        // endregion
+        // First line
+        // Second line
+        // <editor-fold desc="Unmatched">
+        // Third line
+        // Fourth line
+        // </editor-fold>
+        // Fifth line
+        // Sixth line
+    """) { fixture ->
+        assertEquals(
+            listOf(
+                Fold("Example", "// region Example\n// endregion"),
+                Fold("// ...", "// First line\n// Second line"),
+                Fold("// ...", "// Third line\n// Fourth line"),
+                Fold("// ...", "// Fifth line\n// Sixth line"),
+            ),
+            folds(fixture),
+        )
     }
 
     private fun withEditor(source: String, test: (CodeInsightTestFixture) -> Unit) = runInEdtAndWait {

@@ -14,6 +14,7 @@ import com.intellij.openapi.actionSystem.DefaultActionGroup
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.ui.util.CompositeAppearance
 import com.intellij.psi.PsiElement
+import com.intellij.ui.tree.LeafState
 import javax.swing.JPanel
 import javax.swing.JTree
 import slanglsp.language.SlangFileType
@@ -61,13 +62,19 @@ internal class TypeHierarchy : HierarchyProvider {
             }
             val scope = currentScopeType ?: SCOPE_ALL
             return object : HierarchyTreeStructure(myProject, Node(psiElement, null)) {
+                override fun getLeafState(element: Any): LeafState =
+                    (element as? Node)?.leafState ?: super.getLeafState(element)
+
                 override fun buildChildren(descriptor: HierarchyNodeDescriptor): Array<Any> {
                     val parent = descriptor.psiElement ?: return emptyArray()
-                    val targets = ConformanceNavigation.targets(parent, getSearchScope(scope, psiElement), direction)
-                    return targets.filter { target ->
-                        generateSequence(descriptor) { it.parentDescriptor as? HierarchyNodeDescriptor }
-                            .none { it.psiElement == target }
-                    }.map { Node(it, descriptor) }.toTypedArray()
+                    val ancestors = generateSequence(descriptor) { it.parentDescriptor as? HierarchyNodeDescriptor }
+                        .mapNotNull(HierarchyNodeDescriptor::getPsiElement).toHashSet()
+                    val targets = ConformanceNavigation.hierarchyTargets(parent, getSearchScope(scope, psiElement), direction, ancestors)
+                    return targets.map { target ->
+                        // Use the graph's scoped leaf state so painting an expander does not load the branch.
+                        val state = if (target.hasChildren) LeafState.NEVER else LeafState.ALWAYS
+                        Node(target.element, descriptor, state)
+                    }.toTypedArray()
                 }
             }
         }
@@ -82,8 +89,11 @@ internal class TypeHierarchy : HierarchyProvider {
         override fun createLegendPanel(): JPanel? = null
     }
 
-    private class Node(element: PsiElement, parent: HierarchyNodeDescriptor?) :
-        HierarchyNodeDescriptor(element.project, parent, element, parent == null) {
+    private class Node(
+        element: PsiElement,
+        parent: HierarchyNodeDescriptor?,
+        val leafState: LeafState = LeafState.ASYNC,
+    ) : HierarchyNodeDescriptor(element.project, parent, element, parent == null) {
         override fun update(): Boolean {
             val changed = super.update()
             val element = psiElement ?: return invalidElement()

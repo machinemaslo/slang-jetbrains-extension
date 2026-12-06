@@ -102,6 +102,17 @@ internal class NativeFormattingTest {
     }
 
     @Test
+    fun keepsContinuedDirectivesSystemIncludesAndCommentsAlongsideGenerics() {
+        val directives = "#include <options.h>\n#define BODY(x) ((x) \\\n    + 1)"
+        val source = "$directives\n/* <keep this comment> */\nOptional<Optional<float>> value;\n"
+        val formatted = NativeFormatting.format(source, settings!!)
+        Assertions.assertTrue(formatted.startsWith("$directives\n"), formatted)
+        Assertions.assertTrue(formatted.contains("/* <keep this comment> */"), formatted)
+        Assertions.assertTrue(formatted.contains("Optional<Optional<float>>"), formatted)
+        assertFormat(source, formatted)
+    }
+
+    @Test
     fun wrappingAndTabsUseSlangSettings() {
         settings!!.setRightMargin(SlangLanguage.INSTANCE, 40)
         val indent = settings!!.getCommonSettings(SlangLanguage.INSTANCE).indentOptions

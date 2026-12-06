@@ -75,7 +75,7 @@ class SmartTypingHandler : TypedHandlerDelegate() {
             val token = editor.highlighter.createIterator(offset - 1)
             if (token.tokenType === SlangLexer.BLOCK_COMMENT &&
                 token.start == offset - 2 &&
-                !document.text.substring(token.start, token.end).endsWith("*/")) {
+                (token.end - token.start < 2 || !document.immutableCharSequence.startsWith("*/", token.end - 2))) {
                 document.insertString(offset, "*/")
             }
         }
@@ -100,9 +100,7 @@ class SmartTypingHandler : TypedHandlerDelegate() {
                     token.retreat()
                 }
             }
-            for (line in startLine..endLine) {
-                EditorIndent.adjustLine(project, editor, line)
-            }
+            EditorIndent.adjustLines(project, editor, startLine..endLine)
         }
     }
 }

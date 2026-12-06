@@ -45,10 +45,10 @@ class GotoSlangSourceAction : AnAction() {
                 private var result: Lookup<SlangTarget>? = null
 
                 override fun run(indicator: ProgressIndicator) {
-                    try {
-                        result = navigation.findSlang(source, indicator, build)
+                    result = try {
+                        navigation.findSlang(source, indicator, build)
                     } catch (_: IndexNotReadyException) {
-                        result = null
+                        null
                     }
                 }
 

@@ -2,9 +2,10 @@ package slanglsp.editor.navigation
 
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.util.TextRange
-import com.intellij.psi.TokenType
+import slanglsp.language.CodeToken
+import slanglsp.language.DelimiterPairs
 import slanglsp.language.SlangLexer
-import slanglsp.language.afterPreprocessorDirective
+import slanglsp.language.directiveAwareTokens
 import slanglsp.language.isSlangIdentifierToken
 
 /** Reads declaration boundaries and the types reported by slangd. */
@@ -28,8 +29,11 @@ internal object FunctionRedeclarations {
     )
 
     /** The server has already identified the active declaration and its owner. Read just its header. */
-    fun atSymbols(text: CharSequence, offsets: Collection<Int>): Map<Int, Site> {
-        val scanner = Scanner(tokenize(text))
+    fun atSymbols(tokens: List<CodeToken>, offsets: Collection<Int>): Map<Int, Site> {
+        if (offsets.isEmpty()) {
+            return emptyMap()
+        }
+        val scanner = Scanner(tokens, indexHeaders = offsets.size > 1)
         return offsets.mapNotNull { offset -> scanner.at(offset)?.let { offset to it } }.toMap()
     }
 
@@ -78,7 +82,7 @@ internal object FunctionRedeclarations {
 
     private fun parseHoverSignature(suffix: String): Signature? {
         val prefix = "func "
-        val site = Scanner(tokenize("${prefix}__hover_signature$suffix;")).at(prefix.length)
+        val site = Scanner(tokenize("${prefix}__hover_signature$suffix;"), indexHeaders = false).at(prefix.length)
         val signature = site?.signature ?: return null
         // Slang prints its unresolved/error type as the bare name "error".
         return signature.takeUnless { "error" in it.result || it.parameters.any { type -> "error" in type } }
@@ -87,77 +91,104 @@ internal object FunctionRedeclarations {
     private fun hoverCode(markdown: String): String = markdown.substringAfter("```", "").substringBefore("```").trim()
 
     private fun genericSubstitutions(names: List<String>): Map<String, String> =
-        names.withIndex().associate { (position, name) -> name to "\$$position" }
+        names.withIndex().associate { (position, name) -> name to "$$position" }
 
-    data class Token(val text: String, val offset: Int, val identifier: Boolean, val typeName: Boolean)
-    fun tokenize(text: CharSequence): List<Token> = buildList {
-        val lexer = SlangLexer()
-        lexer.start(text)
-        while (true) {
-            ProgressManager.checkCanceled()
-            val type = lexer.tokenType ?: break
-            val word = lexer.tokenText
-            when (type) {
-                SlangLexer.DIRECTIVE -> {
-                    add(Token("#", lexer.tokenStart, false, false))
-                    lexer.start(text, afterPreprocessorDirective(text, lexer.tokenEnd), text.length, 0)
-                    continue
-                }
-                TokenType.WHITE_SPACE, SlangLexer.COMMENT, SlangLexer.BLOCK_COMMENT -> Unit
-                else -> if (word != "\uFEFF") {
-                    val identifier = type.isSlangIdentifierToken()
-                    val typeName = identifier || type === SlangLexer.BUILTIN_TYPE || word == "void" || word == "This"
-                    add(Token(word, lexer.tokenStart, identifier, typeName))
-                }
-            }
-            lexer.advance()
-        }
-    }
+    fun tokenize(text: CharSequence): List<CodeToken> = directiveAwareTokens(text).toList()
 
-    class Scanner(private val tokens: List<Token>) {
-        private val closers = IntArray(tokens.size) { -1 }
-        private val openers = IntArray(tokens.size) { -1 }
-
-        init {
-            val opened = ArrayDeque<Int>()
-            for (index in tokens.indices) {
-                ProgressManager.checkCanceled()
-                when (word(index)) {
-                    "(", "[", "{" -> opened.addLast(index)
-                    ")", "]", "}" -> {
-                        val start = opened.removeLastOrNull() ?: continue
-                        if (delimiters[word(start)] == word(index)) {
-                            closers[start] = index
-                            openers[index] = start
-                        } else {
-                            opened.clear()
-                        }
+    class Scanner(private val tokens: List<CodeToken>, indexHeaders: Boolean = true) {
+        private val delimiters = DelimiterPairs(tokens.size, { tokens[it].type })
+        private val headers by lazy { if (indexHeaders) Headers() else null }
+        private val angleEnds by lazy {
+            // For each suffix, find the first '>' at its own angle depth. An opener skips its
+            // matching closer, so unsuccessful lookahead in a comparison chain is shared too.
+            IntArray(tokens.size + 1) { -1 }.also { ends ->
+                for (index in tokens.indices.reversed()) {
+                    ProgressManager.checkCanceled()
+                    val next = ends[index + 1]
+                    ends[index] = when (word(index)) {
+                        ">" -> index + 1
+                        "<" -> if (next < 0) -1 else ends[next]
+                        "(", "[" -> afterGroup(index, tokens.size)?.let { ends[it] } ?: -1
+                        "#", "{", "}", ";" -> -1
+                        else -> next
                     }
                 }
             }
         }
 
-        fun closingToken(index: Int): Int? = closers[index].takeIf { it >= 0 }
+        fun closingToken(index: Int): Int? = delimiters.closing(index)
 
         fun at(offset: Int): Site? {
-            val name = tokens.binarySearchBy(offset, selector = Token::offset)
+            val name = tokens.binarySearchBy(offset, selector = CodeToken::start)
             if (name < 0) {
                 return null
             }
+            val indexed = headers
+            val site = if (indexed == null) scanHeader(name) else indexed.at(name)
+            return site?.takeIf { it.offset == offset }
+        }
+
+        private fun scanHeader(name: Int): Site? {
             var start = name
-            while (start > 0 && word(start - 1) !in headerBoundaries) {
-                start = openers[start - 1].takeIf { it >= 0 } ?: (start - 1)
+            while (true) {
+                val previous = previousHeaderToken(start)
+                if (previous == start) break
+                start = previous
             }
             var end = name + 1
-            while (end < tokens.size) {
-                when (word(end)) {
-                    ";", "{" -> return function(start, end, hasBody = word(end) == "{")?.takeIf { it.offset == offset }
-                    "#", "}" -> return null
-                    "(", "[" -> end = afterGroup(end, tokens.size) ?: return null
-                    else -> end++
-                }
+            while (end >= 0 && end < tokens.size) {
+                val next = nextHeaderToken(end)
+                if (next == end) return function(start, end, hasBody = word(end) == "{")
+                end = next
             }
             return null
+        }
+
+        private fun previousHeaderToken(index: Int): Int =
+            if (index == 0 || word(index - 1) in headerBoundaries) index else delimiters.opening(index - 1) ?: (index - 1)
+
+        private fun nextHeaderToken(index: Int): Int = when (word(index)) {
+            ";", "{" -> index
+            "#", "}" -> -1
+            "(", "[" -> afterGroup(index, tokens.size) ?: -1
+            else -> index + 1
+        }
+
+        private data class Header(val start: Int, val end: Int)
+
+        private inner class Headers {
+            private val starts = IntArray(tokens.size)
+            private val ends = IntArray(tokens.size + 1) { -1 }
+            private val parsed = mutableMapOf<Header, Site?>()
+
+            init {
+                for (index in tokens.indices) {
+                    ProgressManager.checkCanceled()
+                    val previous = previousHeaderToken(index)
+                    starts[index] = if (previous == index) index else starts[previous]
+                }
+                for (index in tokens.indices.reversed()) {
+                    ProgressManager.checkCanceled()
+                    val next = nextHeaderToken(index)
+                    ends[index] = when {
+                        next == index -> index
+                        next < 0 -> -1
+                        else -> ends[next]
+                    }
+                }
+            }
+
+            fun at(name: Int): Site? {
+                val end = ends[name + 1]
+                if (end < 0) {
+                    return null
+                }
+                val header = Header(starts[name], end)
+                if (header !in parsed) {
+                    parsed[header] = function(header.start, header.end, hasBody = word(end) == "{")
+                }
+                return parsed[header]
+            }
         }
 
         private fun function(start: Int, end: Int, hasBody: Boolean): Site? {
@@ -251,8 +282,8 @@ internal object FunctionRedeclarations {
                 name.text, modifiers.intersect(receiverModifiers),
                 generics, parameters, normalize(result, substitutions), normalize(effects, substitutions),
             )
-            val last = tokens.getOrNull(if (hasBody) closers[end] else end)
-            val range = last?.let { TextRange(tokens[start].offset, it.offset + it.text.length) }
+            val last = (if (hasBody) closingToken(end) else end)?.let(tokens::getOrNull)
+            val range = last?.let { TextRange(tokens[start].start, it.end) }
             return Site(signature, name.offset, hasBody, genericNames, parameterSites.map(Parameter::offset), range)
         }
 
@@ -261,25 +292,25 @@ internal object FunctionRedeclarations {
         private fun functionName(start: Int, end: Int, constructor: Boolean, namedSyntax: Boolean): Name? {
             val token = tokens.getOrNull(start) ?: return null
             if (token.identifier || constructor) {
-                return Name(token.text, token.offset, start + 1)
+                return Name(token.text, token.start, start + 1)
             }
             if (namedSyntax || token.text != "operator") {
                 return null
             }
             var next = start + 1
             if (word(next) == "(" && word(next + 1) == ")") {
-                return Name("operator()", tokens[next].offset, next + 2)
+                return Name("operator()", tokens[next].start, next + 2)
             }
             val operator = StringBuilder()
             var name: Name? = null
             while (next < end && word(next) != "(" && operator.length < 3) {
-                if (operator.isNotEmpty() && tokens[next - 1].offset + tokens[next - 1].text.length != tokens[next].offset) {
+                if (operator.isNotEmpty() && tokens[next - 1].end != tokens[next].start) {
                     break
                 }
                 operator.append(tokens[next++].text)
                 val symbol = operator.toString()
                 if (symbol in overloadableOperators && (word(next) == "(" || word(next) == "<")) {
-                    name = Name("operator$symbol", tokens[start + 1].offset, next)
+                    name = Name("operator$symbol", tokens[start + 1].start, next)
                 }
             }
             return name
@@ -299,14 +330,14 @@ internal object FunctionRedeclarations {
                 word(index + 1) == ":" && word(index + 2) != ":"
             var nameOffset: Int? = null
             if (namedParameter) {
-                nameOffset = tokens[index].offset
+                nameOffset = tokens[index].start
                 index += 2
             }
             val afterType = typeEnd(index, end) ?: return null
             val type = words(index, afterType)
             index = afterType
             if (!namedParameter && index < end && tokens[index].identifier) {
-                nameOffset = tokens[index].offset
+                nameOffset = tokens[index].start
                 index++
             }
             val arrays = index
@@ -317,7 +348,13 @@ internal object FunctionRedeclarations {
             if (word(index) == ":") {
                 index = semanticEnd(index, end) ?: return null
             }
-            return Parameter(modifiers + type + dimensions, nameOffset).takeIf { index == end }
+            if (index != end) return null
+            val fullType = buildList {
+                addAll(modifiers)
+                addAll(type)
+                addAll(dimensions)
+            }
+            return Parameter(fullType, nameOffset)
         }
 
         private fun semanticEnd(colon: Int, end: Int): Int? {
@@ -414,23 +451,8 @@ internal object FunctionRedeclarations {
             return null
         }
 
-        private fun afterAngles(open: Int, end: Int): Int? {
-            var depth = 1
-            var index = open + 1
-            while (index < end) {
-                when (word(index)) {
-                    "<" -> depth++
-                    ">" -> if (--depth == 0) return index + 1
-                    "(", "[" -> {
-                        index = afterGroup(index, end) ?: return null
-                        continue
-                    }
-                    "#", "{", "}", ";" -> return null
-                }
-                index++
-            }
-            return null
-        }
+        private fun afterAngles(open: Int, end: Int): Int? =
+            angleEnds[open + 1].takeIf { it in 0..end }
 
         private fun afterAttributes(start: Int, end: Int): Int {
             var index = start
@@ -441,20 +463,23 @@ internal object FunctionRedeclarations {
         }
 
         private fun afterGroup(open: Int, end: Int): Int? =
-            closers[open].takeIf { it in (open + 1) until end }?.plus(1)
+            closingToken(open)?.takeIf { it < end }?.plus(1)
 
-        private fun word(index: Int): String? = tokens.getOrNull(index)?.text
+        private fun word(index: Int): String? = tokens.getOrNull(index)?.headerWord
 
-        private fun words(from: Int, until: Int): List<String> = tokens.subList(from, until).map(Token::text)
+        private fun words(from: Int, until: Int): List<String> = tokens.subList(from, until).map(CodeToken::headerWord)
     }
 
     private fun normalize(words: List<String>, substitutions: Map<String, String>): List<String> =
         words.mapIndexed { index, word ->
-            if (words.getOrNull(index - 1) == "." || words.getOrNull(index - 1) == ":" &&
-                words.getOrNull(index - 2) == ":") word else substitutions[word] ?: word
+            val qualified = when (words.getOrNull(index - 1)) {
+                "." -> true
+                ":" -> words.getOrNull(index - 2) == ":"
+                else -> false
+            }
+            if (qualified) word else substitutions[word] ?: word
         }
 
-    private val delimiters = mapOf("(" to ")", "[" to "]", "{" to "}")
     private val headerBoundaries = setOf("#", ";", "{", "}")
     private val explicitReceiverModifiers = setOf("static", "mutating", "nonmutating", "constref", "ref", "__prefix", "__postfix")
     private val receiverModifiers = explicitReceiverModifiers + "const"
@@ -475,3 +500,10 @@ internal object FunctionRedeclarations {
         "^", "&", "|", "++", "--", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "|=", "&=", "^=", ",", "=", "?:",
     )
 }
+
+private val CodeToken.identifier: Boolean get() = type.isSlangIdentifierToken()
+
+private val CodeToken.headerWord: String get() = if (type === SlangLexer.DIRECTIVE) "#" else text
+
+private val CodeToken.typeName: Boolean
+    get() = identifier || type === SlangLexer.BUILTIN_TYPE || text == "void" || text == "This"

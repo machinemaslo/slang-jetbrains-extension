@@ -41,11 +41,12 @@ class SmartEnterHandler : EnterHandlerDelegateAdapter() {
             val closingLine = document.getLineNumber(token.end - 1)
             val currentLine = document.getLineNumber(offset)
             val start = document.getLineStartOffset(openingLine)
-            val prefix = document.text.substring(start, token.start)
+            val prefix = document.immutableCharSequence.subSequence(start, token.start)
             if (prefix.isBlank() && currentLine > openingLine) {
-                EnterEdits.indentCommentLine(editor, currentLine, "$prefix ")
+                val indent = "$prefix "
+                EnterEdits.indentCommentLine(editor, currentLine, indent)
                 if (currentLine + 1 <= closingLine) {
-                    EnterEdits.indentCommentLine(editor, currentLine + 1, "$prefix ")
+                    EnterEdits.indentCommentLine(editor, currentLine + 1, indent)
                 }
             }
         }

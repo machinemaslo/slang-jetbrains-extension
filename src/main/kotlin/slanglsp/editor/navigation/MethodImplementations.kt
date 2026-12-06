@@ -17,11 +17,11 @@ import com.intellij.psi.PsiManager
 import com.intellij.psi.search.PsiSearchScopeUtil
 import com.intellij.psi.search.SearchScope
 import com.intellij.psi.search.searches.DefinitionsScopedSearch
-import com.intellij.psi.util.PsiModificationTracker
 import com.intellij.util.Processor
 import com.intellij.util.QueryExecutor
 import java.io.IOException
 import java.nio.file.InvalidPathException
+import java.nio.file.Path
 import java.util.concurrent.CompletionException
 import slanglsp.analysis.AnalysisDeadline
 import slanglsp.analysis.ProjectTrust
@@ -36,69 +36,94 @@ internal class MethodImplementations : QueryExecutor<PsiElement, DefinitionsScop
 internal object ConformanceNavigation {
     enum class Direction { IMPLEMENTATIONS, SUBTYPES, SUPERTYPES }
 
+    data class HierarchyTarget(val element: PsiElement, val hasChildren: Boolean)
+
     fun targets(
         element: PsiElement,
         scope: SearchScope,
         direction: Direction = Direction.IMPLEMENTATIONS,
         deep: Boolean = false,
-    ): List<PsiElement> {
+    ): List<PsiElement> = search(element, scope, direction, deep) { _, target, leaf, source, _ ->
+        if (direction == Direction.IMPLEMENTATIONS) {
+            ImplementationTarget(source.psi, source.document, leaf.textRange, target.label)
+        } else {
+            leaf
+        }
+    }
+
+    fun hierarchyTargets(
+        element: PsiElement,
+        scope: SearchScope,
+        direction: Direction,
+        ancestors: Set<PsiElement>,
+    ): List<HierarchyTarget> =
+        search(element, scope, direction, deep = false) { view, target, leaf, _, resolver ->
+            if (leaf in ancestors) return@search null
+
+            val edges = if (direction == Direction.SUBTYPES) view.children(target.site) else view.parents(target.site)
+            val hasChildren = edges.any { next ->
+                ProgressManager.checkCanceled()
+                val child = resolver.neighbor(next) ?: return@any false
+                child !in ancestors && child != leaf && PsiSearchScopeUtil.isInScope(scope, child)
+            }
+            HierarchyTarget(leaf, hasChildren)
+        }
+
+    private fun <T : Any> search(
+        element: PsiElement,
+        scope: SearchScope,
+        direction: Direction,
+        deep: Boolean,
+        result: (ConformanceView, TargetSite, PsiElement, TargetFile, SiteResolver) -> T?,
+    ): List<T> {
         val origin = runReadActionBlocking { site(element) } ?: return emptyList()
         val project = element.project
         if (DumbService.isDumb(project) || !ProjectTrust.isTrusted(project)) return emptyList()
-        val revision = PsiModificationTracker.getInstance(project).modificationCount
+        val index = project.service<ConformanceIndex>()
+        val revision = index.gutterRevision()
         return try {
             AnalysisDeadline.open().use {
-                val graphs = project.service<ConformanceIndex>().graphs()
+                val view = index.view()
                 var selected = origin
-                if (graphs.none { selected in it.implementations || selected in it.requirements || selected in it.interfaces ||
-                        selected in it.parents || selected in it.children }) {
+                if (selected !in view) {
                     val target = definition(element) ?: return emptyList()
                     selected = runReadActionBlocking { site(target) } ?: return emptyList()
                 }
                 val choices = linkedSetOf<TargetSite>()
                 if (direction == Direction.IMPLEMENTATIONS) {
-                    for (graph in graphs) {
-                        choices.addAll(graph.implementations[selected].orEmpty())
-                        choices.addAll(graph.requirements[selected].orEmpty())
-                    }
+                    choices.addAll(view.methods(selected))
                 }
-                fun collectTypes(edges: (ConformanceGraph) -> Map<NavigationSite, Set<NavigationSite>>) {
+                fun collectTypes(edges: (NavigationSite) -> Sequence<NavigationSite>) {
                     val queue = ArrayDeque(listOf(selected))
                     val found = mutableSetOf(selected)
                     while (queue.isNotEmpty()) {
                         ProgressManager.checkCanceled()
                         val from = queue.removeFirst()
-                        for (graph in graphs) {
-                            for (to in edges(graph)[from].orEmpty()) {
-                                if (found.add(to)) {
-                                    choices.add(TargetSite(to, to.name))
-                                    if (deep) queue.addLast(to)
-                                }
+                        for (to in edges(from)) {
+                            if (found.add(to)) {
+                                choices.add(TargetSite(to, to.name))
+                                if (deep) queue.addLast(to)
                             }
                         }
                     }
                 }
                 if (direction != Direction.SUPERTYPES) {
-                    collectTypes(ConformanceGraph::children)
+                    collectTypes(view::children)
                 }
                 if (direction == Direction.SUPERTYPES ||
-                    direction == Direction.IMPLEMENTATIONS && graphs.none { selected in it.interfaces }) {
-                    collectTypes(ConformanceGraph::parents)
+                    direction == Direction.IMPLEMENTATIONS && !view.isInterface(selected)) {
+                    collectTypes(view::parents)
                 }
+                if (choices.isEmpty()) return emptyList()
+
                 runReadActionBlocking {
-                    if (revision != PsiModificationTracker.getInstance(project).modificationCount ||
-                        site(element) != origin) return@runReadActionBlocking emptyList()
-                    choices.distinctBy(TargetSite::site).mapNotNull { (target, label) ->
-                        val leaf = leaf(project, target) ?: return@mapNotNull null
+                    if (revision != index.gutterRevision() || site(element) != origin) return@runReadActionBlocking emptyList()
+                    val resolver = SiteResolver(project)
+                    choices.distinctBy(TargetSite::site).mapNotNull { target ->
+                        val source = resolver.file(target.site.path) ?: return@mapNotNull null
+                        val leaf = source.leaf(target.site) ?: return@mapNotNull null
                         if (!PsiSearchScopeUtil.isInScope(scope, leaf)) return@mapNotNull null
-                        if (direction == Direction.IMPLEMENTATIONS) {
-                            val psi = leaf.containingFile
-                            val document = PsiDocumentManager.getInstance(project).getDocument(psi) ?: return@mapNotNull null
-                            ImplementationTarget(psi, document, leaf.textRange, label)
-                        } else {
-                            // The hierarchy model creates smart pointers for each node.
-                            leaf
-                        }
+                        result(view, target, leaf, source, resolver)
                     }
                 }
             }
@@ -113,7 +138,7 @@ internal object ConformanceNavigation {
         }
     }
 
-    private fun unavailable(failure: Exception): List<PsiElement> {
+    private fun unavailable(failure: Exception): List<Nothing> {
         Logger.getInstance(ConformanceNavigation::class.java).debug("Slang implementation search unavailable", failure)
         return emptyList()
     }
@@ -139,13 +164,46 @@ internal object ConformanceNavigation {
         return NavigationSite(virtual.toNioPath().toAbsolutePath().normalize(), leaf.textOffset, leaf.text)
     }
 
-    fun leaf(project: Project, target: NavigationSite): PsiElement? {
-        val file = LocalFileSystem.getInstance().findFileByNioFile(target.path) ?: return null
-        val psi = PsiManager.getInstance(project).findFile(file) ?: return null
-        val documents = PsiDocumentManager.getInstance(project)
-        val document = documents.getDocument(psi) ?: return null
-        if (!documents.isCommitted(document)) return null
-        return psi.findElementAt(target.offset)?.takeIf { it.textOffset == target.offset && it.textMatches(target.name) }
+    fun leaves(project: Project, targets: Collection<NavigationSite>): List<PsiElement> {
+        val resolver = SiteResolver(project)
+        return targets.mapNotNull(resolver::leaf)
+    }
+
+    private class TargetFile(val psi: PsiFile, val document: Document) {
+        fun leaf(target: NavigationSite): PsiElement? =
+            psi.findElementAt(target.offset)?.takeIf { it.textOffset == target.offset && it.textMatches(target.name) }
+    }
+
+    /** One read action owns the file and leaf observations. */
+    private class SiteResolver(project: Project) {
+        private val vfs = LocalFileSystem.getInstance()
+        private val psi = PsiManager.getInstance(project)
+        private val documents = PsiDocumentManager.getInstance(project)
+        private val files = mutableMapOf<Path, TargetFile?>()
+        private val neighbors by lazy(LazyThreadSafetyMode.NONE) { mutableMapOf<NavigationSite, PsiElement?>() }
+
+        fun file(path: Path): TargetFile? {
+            files[path]?.let { return it }
+            if (path in files) return null
+
+            val source = vfs.findFileByNioFile(path)?.let(psi::findFile)
+            val target = source?.let { file ->
+                documents.getDocument(file)?.takeIf(documents::isCommitted)?.let { TargetFile(file, it) }
+            }
+            if (files.size < MAX_CACHED_SITES) files[path] = target
+            return target
+        }
+
+        fun leaf(target: NavigationSite): PsiElement? = file(target.path)?.leaf(target)
+
+        fun neighbor(target: NavigationSite): PsiElement? {
+            neighbors[target]?.let { return it }
+            if (target in neighbors) return null
+
+            val leaf = leaf(target)
+            if (neighbors.size < MAX_CACHED_SITES) neighbors[target] = leaf
+            return leaf
+        }
     }
 
     val ACCESSORS = setOf("get", "set", "ref", "__subscript")
@@ -168,3 +226,5 @@ internal object ConformanceNavigation {
         override fun hashCode(): Int = 31 * file.hashCode() + range.hashCode()
     }
 }
+
+private const val MAX_CACHED_SITES = 1024

@@ -11,6 +11,7 @@ import com.intellij.psi.search.GlobalSearchScope
 import java.io.IOException
 import java.nio.file.Files
 import java.util.HexFormat
+import slanglsp.analysis.sha256
 
 /** The checked-in header is the registration; the cached VFS file follows moves within the project. */
 @Service(Service.Level.PROJECT)
@@ -135,7 +136,7 @@ internal class ReflectionHeaderRegistry(private val project: Project) {
         private fun versionIn(text: String): Int? =
             versionMarker.findAll(text).singleOrNull()?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it > 0 }
 
-        private fun digest(bytes: ByteArray): String = HexFormat.of().formatHex(reflectionDigest(bytes))
+        private fun digest(bytes: ByteArray): String = HexFormat.of().formatHex(sha256(bytes))
 
         private fun templateBytes(): ByteArray =
             ReflectionHeaderRegistry::class.java.getResourceAsStream("/reflection/$HEADER_NAME")?.use { it.readBytes() }

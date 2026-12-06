@@ -142,10 +142,12 @@ internal class PlaygroundTest {
 
         val playground = targetModel("playground")
         val sources = playground.getAsJsonArray("sources").map { it.asJsonObject }
-        assertTrue(sources.any {
-            workspace.resolve(it.get("path").asString).normalize() == header &&
-                it.get("isGenerated")?.asBoolean == true
-        })
+        val generated = sources.single { workspace.resolve(it.get("path").asString).normalize() == header }
+        assertTrue(generated.get("isGenerated").asBoolean)
+        assertFalse(
+            generated.has("fileSetIndex") || generated.has("fileSetIndexes"),
+            "CLion Nova needs the generated header as a direct target source",
+        )
         val compileGroups = playground.getAsJsonArray("compileGroups")
         for (path in listOf("reflection/main.cpp", "reflection/material.cpp")) {
             val source = sources.single { it.get("path").asString == path }

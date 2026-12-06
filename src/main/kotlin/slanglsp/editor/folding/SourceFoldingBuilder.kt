@@ -23,8 +23,11 @@ internal class SourceFoldingBuilder : CustomFoldingBuilder() {
         document: Document,
         quick: Boolean,
     ) {
-        val directives = PreprocessorDirectives.scan(document.immutableCharSequence, allowIncomplete = true).orEmpty()
-        Collector(document, descriptors).collect(root.node, directives.iterator())
+        val stamp = document.modificationStamp
+        val text = document.immutableCharSequence
+        if (document.modificationStamp != stamp) return
+        val directives = PreprocessorDirectives.scan(document, stamp, text).directives
+        Collector(document, text, descriptors).collect(root.node, directives.iterator())
     }
 
     override fun isCustomFoldingCandidate(node: ASTNode): Boolean =
@@ -35,8 +38,11 @@ internal class SourceFoldingBuilder : CustomFoldingBuilder() {
 
     override fun isRegionCollapsedByDefault(node: ASTNode): Boolean = false
 
-    private class Collector(private val document: Document, private val folds: MutableList<FoldingDescriptor>) {
-        private val text = document.immutableCharSequence
+    private class Collector(
+        private val document: Document,
+        private val text: CharSequence,
+        private val folds: MutableList<FoldingDescriptor>,
+    ) {
         private val conditionals = ArrayDeque<Conditional>()
         private val rootBraces = Braces()
         private val braces: Braces get() = conditionals.lastOrNull()?.braces ?: rootBraces
@@ -108,13 +114,15 @@ internal class SourceFoldingBuilder : CustomFoldingBuilder() {
                 addToRun(node, "//", start, end)
                 return end
             }
-            if (node.elementType == SlangLexer.KEYWORD && atLineStart(start)) {
-                val keyword = when (val word = node.text) {
-                    "import", "__include" -> word
-                    "__exported" -> "__exported import"
+            if (node.elementType == SlangLexer.KEYWORD) {
+                val chars = node.chars
+                val keyword = when {
+                    chars.contentEquals("import") -> "import"
+                    chars.contentEquals("__include") -> "__include"
+                    chars.contentEquals("__exported") -> "__exported import"
                     else -> null
                 }
-                if (keyword != null) {
+                if (keyword != null && atLineStart(start)) {
                     val last = moduleStatementEnd(node, keyword)
                     if (last != null) {
                         val statementEnd = withTrailingComment(last)
@@ -145,7 +153,7 @@ internal class SourceFoldingBuilder : CustomFoldingBuilder() {
 
         private fun moduleStatementEnd(node: ASTNode, keyword: String): ASTNode? {
             val command = if (keyword == "__exported import") {
-                node.nextNonSpace()?.takeIf { it.text == "import" } ?: return null
+                node.nextNonSpace()?.takeIf { it.chars.contentEquals("import") } ?: return null
             } else {
                 node
             }
@@ -205,6 +213,7 @@ internal class SourceFoldingBuilder : CustomFoldingBuilder() {
         }
 
         private fun ASTNode.isRegionMarker(): Boolean {
+            // The platform records only paired markers from the selected provider.
             val comment = text
             return CustomFoldingProvider.getAllProviders().any {
                 it.isCustomRegionStart(comment) || it.isCustomRegionEnd(comment)

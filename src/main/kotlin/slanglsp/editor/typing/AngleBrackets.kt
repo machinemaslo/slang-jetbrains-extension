@@ -3,6 +3,8 @@ package slanglsp.editor.typing
 import com.intellij.codeInsight.CodeInsightSettings
 import com.intellij.codeInsight.editorActions.TabOutScopesTracker
 import com.intellij.openapi.editor.Editor
+import com.intellij.util.text.ImmutableCharSequence
+import slanglsp.language.SourceEdit
 
 /** Angle brackets are contextual operators in the lexer, unlike (), [] and {}. */
 internal object AngleBrackets {
@@ -17,9 +19,15 @@ internal object AngleBrackets {
         val start = selection.selectionStart
         val end = selection.selectionEnd
         val document = editor.document
-        val text = document.text
-        val surrounded = text.substring(0, start) + "<" + text.substring(start, end) + ">" + text.substring(end)
-        val context = GenericResolver.context(editor, surrounded)
+        val text = document.immutableCharSequence
+        val surrounded = if (text is ImmutableCharSequence) {
+            text.insert(end, ">").insert(start, "<")
+        } else {
+            buildString(text.length + 2) {
+                append(text, 0, start).append('<').append(text, start, end).append('>').append(text, end, text.length)
+            }
+        }
+        val context = GenericResolver.context(editor, surrounded, SourceEdit(start, end, end + 2))
         if (!context.isOpening(context.tokenAt(start))) {
             return false
         }

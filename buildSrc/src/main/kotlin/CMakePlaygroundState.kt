@@ -17,7 +17,7 @@ internal object CMakePlaygroundState {
             ?.child("configurations")?.elements("configuration").orEmpty()
         return profiles.filter { it.getAttribute("ENABLED") == "true" }
             .mapNotNull { profile ->
-                val value = profile.getAttribute("GENERATION_DIR").removePrefix("\$PROJECT_DIR\$/")
+                val value = profile.getAttribute("GENERATION_DIR").removePrefix($$"$PROJECT_DIR$/")
                 if (value.isBlank() || '$' in value) {
                     return@mapNotNull null
                 }

@@ -18,20 +18,22 @@ internal class SlangInlayHints(private val project: Project) : LspInlayHintSuppo
         if (!ProjectSettings.getInstance(project).showInlaysAlways()) {
             return false
         }
+        if (inlayHint.kind != InlayHintKind.Parameter) {
+            return true
+        }
         val document = FileDocumentManager.getInstance().getCachedDocument(file) ?: return true
-        return shouldShowSlangHint(document.immutableCharSequence, document.protocolOffset(inlayHint.position), inlayHint)
+        return shouldShowSlangParameterHint(
+            document.immutableCharSequence, document.protocolOffset(inlayHint.position), inlayHint.labelText(),
+        )
     }
 }
 
 internal fun InlayHint.labelText(): String? =
     label?.let { if (it.isLeft) it.left else it.right?.joinToString("") { part -> part.value } }
 
-internal fun shouldShowSlangHint(source: CharSequence, offset: Int, hint: InlayHint): Boolean {
-    if (hint.kind != InlayHintKind.Parameter) {
-        return true
-    }
+internal fun shouldShowSlangParameterHint(source: CharSequence, offset: Int, label: String?): Boolean {
     // Keep slangd's explicit out/inout/ref markers; these convey more than the parameter name.
-    val name = hint.labelText()?.trim()?.removeSuffix(":")?.takeIf(parameterName::matches)
+    val name = label?.trim()?.removeSuffix(":")?.takeIf(parameterName::matches)
     return shouldLabelArgument(source, offset, name, checkSetter = true)
 }
 

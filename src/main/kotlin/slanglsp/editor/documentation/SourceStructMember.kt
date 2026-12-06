@@ -30,14 +30,15 @@ internal object SourceStructMember {
         return Member(SourceDeclarationSignature.at(name, range, serverSignature), owner, method)
     }
 
-    private fun enclosingStruct(name: PsiElement): String? {
+    fun enclosingStruct(name: PsiElement, limit: Int = Int.MAX_VALUE): String? {
         var token = name.adjacentCodeToken(forward = false)
-        while (token != null) {
-            when (token.node.elementType) {
+        repeat(limit) {
+            val current = token ?: return null
+            when (current.node.elementType) {
                 SlangLexer.RBRACE -> {
-                    token = token.matchingCodeDelimiter("}", "{", forward = false) ?: return null
+                    token = current.matchingCodeDelimiter("}", "{", forward = false, limit = limit) ?: return null
                 }
-                SlangLexer.LBRACE -> return structName(token)
+                SlangLexer.LBRACE -> return structName(current)
             }
             token = token.adjacentCodeToken(forward = false)
         }

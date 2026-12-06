@@ -28,8 +28,10 @@ import org.junit.jupiter.api.Timeout
 import slanglsp.TestDependencies
 import slanglsp.editor.AnnotationRecorder
 import slanglsp.editor.NativeServerSupport
+import slanglsp.editor.inspections.DeclarationFacts
 import slanglsp.editor.inspections.naming.NamingParameters.collect
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator
+import slanglsp.language.DeclarationParameters
 import slanglsp.settings.codestyle.NamingRule
 import slanglsp.settings.codestyle.NamingRule.Companion.defaults
 import slanglsp.settings.codestyle.SlangCodeStyleSettings
@@ -46,13 +48,21 @@ internal class NamingInspectionTest {
                 val name = "testFunction"
                 val start = "float ".length
                 val end = start + name.length
-                fun collect(text: String, kind: SymbolKind, onTheFly: Boolean): List<NamingAnnotator.Candidate> {
+                fun collect(
+                    text: String,
+                    kind: SymbolKind,
+                    onTheFly: Boolean,
+                    symbolEnd: Int = text.length,
+                ): List<NamingAnnotator.Candidate> {
                     val document = EditorFactory.getInstance().createDocument(text)
-                    val input = UnusedSymbolsAnnotator.Input(file, document, document.modificationStamp, 0, text)
+                    val input = UnusedSymbolsAnnotator.Input(file, document, text)
                     val selection = Range(Position(0, start), Position(0, end))
-                    val symbol = DocumentSymbol(name, kind, Range(Position(0, 0), Position(0, text.length)), selection)
+                    val symbol = DocumentSymbol(name, kind, Range(Position(0, 0), Position(0, symbolEnd)), selection)
                     val candidates = linkedMapOf<Int?, NamingAnnotator.Candidate?>()
-                    NamingAnnotator.Analysis.collect(input, symbol, null, candidates, onTheFly)
+                    val facts = checkNotNull(DeclarationFacts.collect(input, symbol))
+                    NamingAnnotator.Analysis.collect(
+                        text, facts, null, candidates, onTheFly, shareUnusedInputs = onTheFly,
+                    )
                     return candidates.values.filterNotNull()
                 }
 
@@ -66,6 +76,16 @@ internal class NamingInspectionTest {
                 Assertions.assertEquals(
                     listOf(name, "InputValue"),
                     collect(complete, SymbolKind.Function, onTheFly = true).map { it.name },
+                )
+                val truncated = "float $name<T>(float First, float Last"
+                Assertions.assertTrue(collect(truncated, SymbolKind.Function, onTheFly = true).isEmpty())
+                Assertions.assertEquals(
+                    listOf(name, "T", "First"),
+                    collect(truncated, SymbolKind.Function, onTheFly = false).map { it.name },
+                )
+                Assertions.assertEquals(
+                    listOf(name, "T", "First"),
+                    collect("$truncated)", SymbolKind.Function, onTheFly = true, symbolEnd = truncated.length).map { it.name },
                 )
                 Assertions.assertEquals(
                     listOf(name),
@@ -85,7 +105,7 @@ internal class NamingInspectionTest {
     fun parameterDiscoverySkipsUnnamedTypesAndHandlesGenerics() {
         val text = "<element_type, let Count : int>(const MyType, MyType namedValue, float scalarValue : TEXCOORD0)"
         val candidates = LinkedHashMap<Int?, NamingAnnotator.Candidate?>()
-        collect(text, 0, text.length, candidates)
+        collect(DeclarationParameters.syntax(text, 0, text.length).parameters, candidates)
         Assertions.assertEquals(
             mutableListOf<String?>("element_type", "Count", "namedValue", "scalarValue"),
             candidates.values.filterNotNull().map { it.name })
@@ -216,9 +236,7 @@ internal class NamingInspectionTest {
                         Assertions.assertNotNull(batch, "An unopened file must not require an editor cache")
                         Assertions.assertNull(batch!!.failure)
                         Assertions.assertTrue(
-                            batch.candidates.stream().anyMatch { candidate: NamingAnnotator.Candidate? ->
-                                candidate!!.name == "testFunction"
-                            })
+                            batch.violations.any { it.candidate.name == "testFunction" })
                     },
                     EmptyProgressIndicator())
             runInEdtAndWait {
@@ -228,6 +246,12 @@ internal class NamingInspectionTest {
             runInEdtAndWait {
                 input[0] = annotator.collectInformation(files[0]!!, fixture.editor, false)
             }
+            val compliant = ProgressManager.getInstance().runProcess<NamingAnnotator.Result?>(
+                { annotator.doAnnotate(checkNotNull(input[0]).copy(rules = defaults(true))) }, EmptyProgressIndicator(),
+            )
+            Assertions.assertTrue(checkNotNull(compliant).violations.isEmpty())
+            Assertions.assertTrue(compliant.unusedOffsets.isEmpty())
+
             val result = arrayOfNulls<NamingAnnotator.Result>(1)
             ProgressManager.getInstance()
                 .runProcess({ result[0] = annotator.doAnnotate(checkNotNull(input[0])) }, EmptyProgressIndicator())
@@ -241,20 +265,17 @@ internal class NamingInspectionTest {
                     "localValue" to NamingRule.Category.LOCALS,
                 )
 
+            val candidates = result[0]!!.violations.map { it.candidate }
             for (expected in expectedCategories.entries) {
                 Assertions.assertTrue(
-                    result[0]!!.candidates.stream().anyMatch { candidate: NamingAnnotator.Candidate? ->
-                        candidate!!.name == expected.key && candidate.category == expected.value
-                    },
-                    expected.toString() + ": " + result[0]!!.candidates)
+                    candidates.any { it.name == expected.key && it.category == expected.value },
+                    "$expected: $candidates")
             }
-            Assertions.assertFalse(
-                result[0]!!.candidates.stream().anyMatch { c: NamingAnnotator.Candidate? -> c!!.name == "computeMain" })
+            Assertions.assertFalse(candidates.any { it.name == "computeMain" })
             runInEdtAndWait {
                 val holder = AnnotationRecorder()
                 annotator.apply(files[0]!!, result[0], holder.holder())
-                val unusedMessage = result[0]!!.unusedMessages[source.indexOf("TestStruct")]
-                Assertions.assertNotNull(unusedMessage)
+                Assertions.assertTrue(source.indexOf("TestStruct") in result[0]!!.unusedOffsets)
                 val unusedNaming =
                     holder
                         .stream()

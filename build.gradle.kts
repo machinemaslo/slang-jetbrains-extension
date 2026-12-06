@@ -2,7 +2,7 @@ import java.util.Properties
 import org.jetbrains.intellij.platform.gradle.tasks.PrepareSandboxTask
 import org.jetbrains.intellij.platform.gradle.tasks.VerifyPluginTask
 
-version = "0.0.24"
+version = "0.1.0"
 
 group = "slang"
 
@@ -140,6 +140,7 @@ fun registerPluginPlayground(
     val sandboxRegistration = "${taskName}Sandbox"
     val installedSlangd = testSlangd
     val stopPlayground = tasks.register<StopPlayground>("stopPlayground$suffix") {
+        description = "Stop the running ${ide.displayName} playground."
         configDirectory.set(sandbox.map { it.dir("config_$taskName") })
         systemDirectory.set(sandbox.map { it.dir("system_$taskName") })
     }

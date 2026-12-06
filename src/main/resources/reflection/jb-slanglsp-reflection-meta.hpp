@@ -1,12 +1,18 @@
 #ifndef JB_SLANGLSP_REFLECTION_META_HPP
 #define JB_SLANGLSP_REFLECTION_META_HPP
 
-// Increment for a new bundled helper release, independently of the pack format version.
+/** Version of the bundled helper header, independent of the metadata pack format version. */
 #define JB_SLANGLSP_REFLECTION_META_VERSION 1
 
 /**
  * \file
- * \brief C++17 API for writing Slang-to-C++ navigation metadata.
+ * \brief C++17 API for adding Slang-to-C++ navigation to an existing bindings generator.
+ *
+ * Create one jb_slanglsp::reflection::ReflectionMetadata object for the C++ target and
+ * configuration whose bindings you are generating. Create your Slang sessions through that
+ * object, record the generated ranges while emitting C++, and publish once after writing
+ * and closing all generated files. The helper resolves the Slang source locations and
+ * writes the metadata; your generator still decides what C++ to emit.
  */
 
 #include <slang.h>
@@ -16,9 +22,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -34,64 +42,77 @@
 #include <variant>
 #include <vector>
 
+/** API for mapping generated C++ back to Slang declarations. */
 namespace jb_slanglsp::reflection {
 
+/** Shorthand for the filesystem types used by the helper. */
 namespace fs = std::filesystem;
 
-/** Identity of a CMake target in one build configuration. */
+/** Identity of the CMake target that consumes the generated bindings. */
 struct CMakeTarget {
-    std::string_view name;
-    std::string_view configuration = {};
+    std::string_view name; ///< CMake target name of the consumer, not of the generator executable.
+    std::string_view configuration = {}; ///< Exact CMake build configuration name; empty for an unnamed configuration.
 };
 
-/** Identity of an MSBuild project in one project configuration and platform. */
+/** Identity of the MSBuild C++ project that consumes the generated bindings. */
 struct MSBuildProject {
+    /**
+     * Path to the consuming `.vcxproj`, not the generator project or the `.sln`.
+     * May be absolute or relative to BuildVariant::workspace_root.
+     */
     fs::path project_file;
-    std::string_view configuration;
-    std::string_view platform;
+    std::string_view configuration; ///< Required project configuration, such as `Debug`.
+    std::string_view platform; ///< Required project platform, such as `x64`.
 };
 
-/** The workspace, output directory, and build-system identity of one pack. */
+/** Identifies the build whose navigation metadata is being published. */
 struct BuildVariant {
-    fs::path workspace_root;
+    fs::path workspace_root; ///< Existing IDE workspace directory containing the Slang declarations to map.
+    /**
+     * Existing build directory where the helper publishes the metadata pack.
+     * Generated C++ files can live elsewhere within the build directory or workspace.
+     */
     fs::path build_directory;
-    std::variant<CMakeTarget, MSBuildProject> target;
+    std::variant<CMakeTarget, MSBuildProject> target; ///< Identity of the C++ consumer for this build.
 };
 
-/** A nonempty, half-open UTF-8 byte range in the final generated file, including any BOM and CR bytes. */
+/**
+ * A nonempty, half-open byte range in the final UTF-8 C++ file.
+ * Count bytes from the start of the file, including any BOM and carriage returns.
+ */
 struct GeneratedCppSpan {
-    fs::path file;
-    std::size_t begin;
-    std::size_t end;
+    fs::path file; ///< Generated file inside the workspace or build directory; relative paths use the working directory.
+    std::size_t begin; ///< Zero-based byte offset of the first character in the range.
+    std::size_t end; ///< Byte offset immediately after the range; both offsets must be UTF-8 character boundaries.
 };
 
 /** How a generated span relates to its Slang source declaration. */
 enum class Relationship {
-    Declaration, ///< A generated declaration identifier eligible for symbol actions.
-    DerivedValue, ///< Generated text computed from this declaration; navigation only.
+    Declaration, ///< The complete generated declaration identifier, eligible for C++ symbol actions.
+    DerivedValue, ///< Generated text such as a field-offset literal; navigation only.
 };
 
 /** Why a recorded reflection object could not be linked to source. */
 enum class MappingIssue {
-    NoSourceDeclaration,
-    AmbiguousDeclaration,
-    UnverifiedLocation,
-    UnsupportedReflection,
+    NoSourceDeclaration, ///< No source declaration could be identified for the supplied object.
+    AmbiguousDeclaration, ///< More than one declaration could match, or the function represents an overload set.
+    UnverifiedLocation, ///< The declaration location could not be verified against a captured workspace source file.
+    UnsupportedReflection, ///< This reflection object type has no supported declaration lookup.
 };
 
-/** A generated range omitted because its source declaration could not be verified. */
+/** A failed attempt to link a generated range to a Slang declaration. */
 struct MappingDiagnostic {
-    GeneratedCppSpan generated;
-    MappingIssue issue;
-    std::string message;
+    GeneratedCppSpan generated; ///< The generated range passed to ReflectionMetadata::record().
+    MappingIssue issue; ///< The reason this mapping was omitted.
+    std::string message; ///< Human-readable explanation of the omission.
 };
 
-/** Publication failure, if any, plus the diagnostics for omitted links. */
+/** Outcome of publishing a batch of navigation mappings. */
 struct MetadataWriteResult {
-    std::string error;
-    std::vector<MappingDiagnostic> diagnostics = {};
+    std::string error; ///< Publication failure message, or empty if the pack was written.
+    std::vector<MappingDiagnostic> diagnostics = {}; ///< Skipped mappings, including when publication succeeds.
 
-    /** Return true if `error` is empty. */
+    /** Return whether publication succeeded. Skipped mappings do not make this false. */
     explicit operator bool() const noexcept {
         return error.empty();
     }
@@ -99,6 +120,8 @@ struct MetadataWriteResult {
 
 /**
  * Read a file as raw bytes without newline conversion.
+ * \param path File to read; relative paths use the working directory.
+ * \return The exact file bytes.
  * \throws std::runtime_error If the file cannot be opened or read.
  */
 inline std::string read_binary(const fs::path& path);
@@ -182,6 +205,7 @@ inline constexpr std::size_t max_index_size = 32 * 1024 * 1024;
 inline constexpr std::size_t max_record_size = 16 * 1024 * 1024;
 inline constexpr std::size_t max_items_per_record = 131'072;
 inline constexpr std::size_t index_entry_size = Digest{}.size() + 8 + 8;
+inline constexpr std::size_t reverse_entry_size = 4 + 4 + 4 + 4 + 4;
 
 // SHA-256 (FIPS 180-4). Private to the writer; no crypto library or tool is needed.
 inline Digest sha256(std::string_view data) {
@@ -380,23 +404,6 @@ inline bool may_remap_locations(const fs::path& file, std::string_view bytes) {
     return false;
 }
 
-inline bool is_directive_location(std::string_view bytes, std::size_t offset) {
-    auto newline = bytes.substr(0, offset).find_last_of("\r\n");
-    while (newline != std::string_view::npos) {
-        auto start = newline;
-        if (start > 0 && (bytes[start - 1] == '\r' || bytes[start - 1] == '\n') &&
-            bytes[start - 1] != bytes[start]) {
-            --start;
-        }
-        if (start == 0 || bytes[start - 1] != '\\') {
-            break;
-        }
-        newline = bytes.substr(0, start - 1).find_last_of("\r\n");
-    }
-    const auto begin = newline == std::string_view::npos ? 0 : newline + 1;
-    return bytes.substr(begin, offset - begin).find('#') != std::string_view::npos;
-}
-
 template<class Derived, class Interface>
 class RefCounted : public Interface {
 public:
@@ -446,6 +453,156 @@ public:
 
 private:
     std::string bytes;
+};
+
+inline std::string_view blob_bytes(ISlangBlob& blob) {
+    const auto size = blob.getBufferSize();
+    return size == 0 ? std::string_view{} :
+        std::string_view(static_cast<const char*>(blob.getBufferPointer()), size);
+}
+
+inline bool same_bytes(std::string_view left, std::string_view right) {
+    return left.size() == right.size() && (left.data() == right.data() || left == right);
+}
+
+/** Owns the exact bytes seen by Slang, with a line index only for files mapped by the generator. */
+class CapturedFile {
+public:
+    explicit CapturedFile(Slang::ComPtr<ISlangBlob> contents) : contents(std::move(contents)) {}
+
+    std::string_view bytes() const {
+        return blob_bytes(*contents.get());
+    }
+
+    std::size_t identifier_offset(const slang::SourceLocation& location, std::string_view name) const {
+        const auto text = bytes();
+        std::call_once(index_source, [&] { index = build_index(text); });
+
+        require(location.line > 0 && static_cast<std::size_t>(location.line) <= index.line_ends.size(),
+                "Slang declaration line is outside the file");
+        const auto line = static_cast<std::size_t>(location.line - 1);
+        const auto begin = line == 0 ? after_bom(text) : after_newline(text, index.line_ends[line - 1]);
+        const auto end = index.line_ends[line];
+        require(location.column > 0, "Slang declaration column is outside the line");
+        const auto offset = column_offset(text, line, begin, end, static_cast<std::size_t>(location.column - 1));
+        require(name.size() <= end - offset, "Slang declaration identifier crosses a line");
+        check_name(text, {name, offset});
+
+        const auto directive = std::upper_bound(
+            index.directives.begin(), index.directives.end(), offset,
+            [](std::size_t byte, const DirectiveRange& range) { return byte < range.begin; });
+        require(directive == index.directives.begin() || offset >= std::prev(directive)->end,
+                "Slang declaration location points into a preprocessor directive");
+        return offset;
+    }
+
+private:
+    static constexpr std::size_t column_stride = 64;
+
+    struct WideLine {
+        std::size_t line;
+        std::size_t first_checkpoint;
+        std::size_t checkpoint_count;
+    };
+
+    struct DirectiveRange {
+        std::size_t begin;
+        std::size_t end;
+    };
+
+    struct SourceIndex {
+        std::vector<std::size_t> line_ends;
+        std::vector<WideLine> wide_lines;
+        std::vector<std::size_t> checkpoints;
+        std::vector<DirectiveRange> directives;
+    };
+
+    Slang::ComPtr<ISlangBlob> contents;
+    mutable std::once_flag index_source;
+    mutable SourceIndex index;
+
+    static SourceIndex build_index(std::string_view text) {
+        SourceIndex result;
+        auto begin = after_bom(text);
+        auto hash = std::string_view::npos;
+        while (true) {
+            const auto newline = text.find_first_of("\r\n", begin);
+            const auto end = std::min(newline, text.size());
+            const auto line = text.substr(begin, end - begin);
+            // A hash anywhere in the logical line's prefix makes the location ambiguous.
+            if (hash == std::string_view::npos) {
+                const auto mark = line.find('#');
+                if (mark != std::string_view::npos) {
+                    hash = begin + mark;
+                }
+            }
+            if (hash != std::string_view::npos && (end == text.size() || end == begin || text[end - 1] != '\\')) {
+                result.directives.push_back({hash + 1, end});
+                hash = std::string_view::npos;
+            }
+            // Short lines can scan their columns directly. A wide ASCII line only needs its end;
+            // a wide UTF-8 line needs sparse checkpoints to bound the number of skipped bytes.
+            if (line.size() > column_stride && std::any_of(line.begin(), line.end(), is_continuation)) {
+                const auto first = result.checkpoints.size();
+                std::size_t column = 0;
+                for (auto byte = begin; byte < end; ++byte) {
+                    if (!is_continuation(text[byte]) && column++ % column_stride == 0) {
+                        result.checkpoints.push_back(byte);
+                    }
+                }
+                result.wide_lines.push_back({result.line_ends.size(), first, result.checkpoints.size() - first});
+            }
+            result.line_ends.push_back(end);
+            if (newline == std::string_view::npos) {
+                return result;
+            }
+            begin = after_newline(text, end);
+        }
+    }
+
+    std::size_t column_offset(
+        std::string_view text, std::size_t line, std::size_t begin, std::size_t end, std::size_t column
+    ) const {
+        if (end - begin > column_stride) {
+            const auto wide = std::lower_bound(
+                index.wide_lines.begin(), index.wide_lines.end(), line,
+                [](const WideLine& candidate, std::size_t number) { return candidate.line < number; });
+            if (wide == index.wide_lines.end() || wide->line != line) {
+                require(column < end - begin, "Slang declaration column is outside the line");
+                return begin + column;
+            }
+            const auto block = column / column_stride;
+            require(block < wide->checkpoint_count, "Slang declaration column is outside the line");
+            begin = index.checkpoints[wide->first_checkpoint + block];
+            column %= column_stride;
+        }
+
+        // Slang counts code points, so a UTF-8 continuation byte does not advance the column.
+        for (auto offset = begin; offset < end; ++offset) {
+            if (is_continuation(text[offset])) {
+                continue;
+            }
+            if (column == 0) {
+                return offset;
+            }
+            --column;
+        }
+        throw std::runtime_error("Slang declaration column is outside the line");
+    }
+
+    static bool is_continuation(char byte) {
+        return (static_cast<unsigned char>(byte) & 0xc0) == 0x80;
+    }
+
+    static std::size_t after_bom(std::string_view text) {
+        return text.substr(0, 3) == "\xef\xbb\xbf" ? 3u : 0u;
+    }
+
+    static std::size_t after_newline(std::string_view text, std::size_t end) {
+        const auto next = end + 1;
+        return next < text.size() && (text[next] == '\r' || text[next] == '\n') && text[next] != text[end] ?
+            next + 1 : next;
+    }
 };
 
 class CaptureFileSystem final : public RefCounted<CaptureFileSystem, ISlangMutableFileSystem> {
@@ -501,9 +658,7 @@ public:
             }
         }
         if (*blob) {
-            const auto size = (*blob)->getBufferSize();
-            const auto* data = static_cast<const char*>((*blob)->getBufferPointer());
-            capture_source_bytes(path, size == 0 ? std::string_view{} : std::string_view(data, size));
+            capture_source(path, *blob, !delegate);
         }
         return status;
     }
@@ -616,18 +771,18 @@ public:
         return writable ? writable->createDirectory(path) : SLANG_E_NOT_IMPLEMENTED;
     }
 
-    void capture_source_bytes(const char* path, std::string_view bytes) {
+    void capture_source(const char* path, ISlangBlob* blob, bool share_blob) {
         try {
             const auto file = os_path(path);
             require(!file.empty(), "Slang source has no path on disk");
-            remember(path, file, bytes);
+            remember(path, file, blob, share_blob);
         } catch (...) {
             // Metadata errors must not change the result of a successful compiler read.
             failed = true;
         }
     }
 
-    std::pair<fs::path, std::string_view> captured_source(const char* path) {
+    std::pair<fs::path, const CapturedFile*> captured_source(const char* path) {
         require(!failed, "Could not capture consistent bytes from Slang's filesystem reads");
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -647,7 +802,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex);
         const auto captured = sources.find(canonical);
         require(captured != sources.end(), "Slang source was not captured during compilation");
-        return {file, captured->second};
+        return {file, &captured->second};
     }
 
     std::map<fs::path, std::string_view> captured_files() {
@@ -655,8 +810,8 @@ public:
         require(!failed, "Could not capture consistent bytes from Slang's filesystem reads");
         std::map<fs::path, std::string_view> captured;
         for (const auto& entry : source_paths) {
-            const auto& [path, bytes] = entry.second;
-            captured.try_emplace(path, bytes);
+            const auto& [path, source] = entry.second;
+            captured.try_emplace(path, source->bytes());
         }
         return captured;
     }
@@ -666,14 +821,14 @@ public:
     }
 
 private:
-    using CapturedSource = std::pair<fs::path, std::string_view>;
+    using CapturedSource = std::pair<fs::path, const CapturedFile*>;
 
     Slang::ComPtr<ISlangFileSystem> delegate;
     Slang::ComPtr<ISlangFileSystemExt> extended;
     Slang::ComPtr<ISlangMutableFileSystem> writable;
     std::mutex mutex;
     std::map<fs::path, Slang::ComPtr<ISlangBlob>> native_blobs;
-    std::map<fs::path, std::string> sources;
+    std::map<fs::path, CapturedFile> sources;
     std::map<std::string, CapturedSource, std::less<>> source_paths;
     std::atomic<bool> failed{false};
     std::atomic<bool> remapped{false};
@@ -707,7 +862,7 @@ private:
         return native_blobs.emplace(identity, std::move(blob)).first->second;
     }
 
-    void remember(const char* compiler_path, const fs::path& path, std::string_view bytes) {
+    void remember(const char* compiler_path, const fs::path& path, ISlangBlob* blob, bool share_blob) {
         const auto canonical = fs::canonical(path);
         auto file = fs::absolute(path).lexically_normal();
         std::error_code error;
@@ -715,12 +870,19 @@ private:
             file = canonical;
         }
         std::lock_guard<std::mutex> lock(mutex);
-        const auto [captured, inserted] = sources.try_emplace(canonical, bytes);
-        if (inserted && may_remap_locations(file, bytes)) {
-            remapped = true;
+        auto captured = sources.find(canonical);
+        if (captured == sources.end()) {
+            // Only our FileBlob guarantees immutable storage. Copy bytes from a custom filesystem.
+            Slang::ComPtr<ISlangBlob> contents(share_blob ? blob : new FileBlob(std::string(blob_bytes(*blob))));
+            captured = sources.try_emplace(canonical, std::move(contents)).first;
+            if (may_remap_locations(file, captured->second.bytes())) {
+                remapped = true;
+            }
+        } else if (!same_bytes(captured->second.bytes(), blob_bytes(*blob))) {
+            failed = true;
         }
-        const auto [alias, new_alias] = source_paths.try_emplace(compiler_path, CapturedSource{file, captured->second});
-        if ((!inserted && captured->second != bytes) || (!new_alias && alias->second.first != file)) {
+        const auto [alias, new_alias] = source_paths.try_emplace(compiler_path, CapturedSource{file, &captured->second});
+        if (!new_alias && alias->second.first != file) {
             failed = true;
         }
     }
@@ -743,40 +905,6 @@ private:
     }
 };
 
-inline std::size_t slang_identifier_offset(
-    std::string_view bytes,
-    const slang::SourceLocation& location,
-    std::string_view name
-) {
-    std::size_t begin = bytes.substr(0, 3) == "\xef\xbb\xbf" ? 3 : 0;
-    for (SlangInt line = 1; line < location.line; ++line) {
-        const auto newline = bytes.find_first_of("\r\n", begin);
-        require(newline != std::string_view::npos, "Slang declaration line is outside the file");
-        begin = newline + 1;
-        if (begin < bytes.size() && (bytes[begin] == '\r' || bytes[begin] == '\n') &&
-            bytes[begin] != bytes[newline]) {
-            ++begin;
-        }
-    }
-
-    const auto end = (std::min)(bytes.find_first_of("\r\n", begin), bytes.size());
-    // Slang counts Unicode code points, so UTF-8 continuation bytes do not start columns.
-    SlangInt column = 1;
-    for (auto offset = begin; offset < end; ++offset) {
-        const auto byte = static_cast<unsigned char>(bytes[offset]);
-        if ((byte & 0xc0) == 0x80) {
-            continue;
-        }
-        if (column == location.column) {
-            require(name.size() <= end - offset, "Slang declaration identifier crosses a line");
-            check_name(bytes, {name, offset});
-            return offset;
-        }
-        ++column;
-    }
-    throw std::runtime_error("Slang declaration column is outside the line");
-}
-
 struct DeclarationResolution {
     slang::DeclReflection* declaration = nullptr;
     MappingIssue issue = MappingIssue::NoSourceDeclaration;
@@ -788,6 +916,11 @@ public:
     void update(slang::ISession& session) {
         std::vector<slang::DeclReflection*> pending;
         const auto count = session.getLoadedModuleCount();
+        if (indexed_modules < count) {
+            specialized_fields.clear();
+            specialized_types.clear();
+            specialized_type_scopes.clear();
+        }
         for (; indexed_modules < count; ++indexed_modules) {
             if (auto* module = session.getLoadedModule(indexed_modules)) {
                 pending.push_back(module->getModuleReflection());
@@ -821,7 +954,19 @@ public:
         if (!type || direct.declaration || direct.issue == MappingIssue::AmbiguousDeclaration) {
             return direct;
         }
-        return resolve_specialized_type(type);
+
+        const auto cached = specialized_types.find(type);
+        if (cached != specialized_types.end()) {
+            return cached->second;
+        }
+
+        // The exact handle and its resolution (including misses) are valid for this session's module index.
+        const auto resolution = resolve_specialized_type(type);
+        if (specialized_types.size() == 256) {
+            specialized_types.clear();
+        }
+        specialized_types.emplace(type, resolution);
+        return resolution;
     }
 
     DeclarationResolution resolve(slang::TypeLayoutReflection* layout) const {
@@ -881,11 +1026,26 @@ private:
     template<class Reflected>
     using Identities = std::map<Reflected*, slang::DeclReflection*>;
 
+    using FieldResolutions = std::map<slang::VariableReflection*, DeclarationResolution>;
+    struct SpecializedFields {
+        slang::GenericReflection* generic;
+        FieldResolutions resolutions;
+    };
+
+    struct SpecializedTypes {
+        slang::GenericReflection* generic;
+        Identities<slang::TypeReflection> resolutions;
+        bool complete = true;
+    };
+
     SlangInt indexed_modules = 0;
     std::set<slang::DeclReflection*> declarations;
     Identities<slang::TypeReflection> types;
     Identities<slang::VariableReflection> variables;
     Identities<slang::FunctionReflection> functions;
+    mutable std::vector<SpecializedFields> specialized_fields;
+    mutable std::map<slang::TypeReflection*, DeclarationResolution> specialized_types;
+    mutable std::vector<SpecializedTypes> specialized_type_scopes;
 
     static slang::TypeReflection* declared_type(slang::DeclReflection* declaration) {
         using Kind = slang::DeclReflection::Kind;
@@ -938,41 +1098,70 @@ private:
             owner->getKind() != slang::DeclReflection::Kind::Struct) {
             return {};
         }
+        const auto cached = std::find_if(
+            specialized_fields.begin(), specialized_fields.end(),
+            [generic](const auto& entry) { return entry.generic == generic; }
+        );
+        if (cached == specialized_fields.end()) {
+            // Generators often walk all fields of a specialization together. Keep only the recent ones.
+            if (specialized_fields.size() == 8) {
+                specialized_fields.pop_back();
+            }
+            auto resolutions = index_specialized_fields(owner, generic);
+            specialized_fields.insert(specialized_fields.begin(), {generic, std::move(resolutions)});
+        } else {
+            std::rotate(specialized_fields.begin(), cached, cached + 1);
+        }
+        const auto& resolutions = specialized_fields.front().resolutions;
+        const auto found = resolutions.find(field);
+        return found == resolutions.end() ? DeclarationResolution{} : found->second;
+    }
+
+    FieldResolutions index_specialized_fields(slang::DeclReflection* owner, slang::GenericReflection* generic) const {
         auto* type = owner->getType();
-        if (!type) {
+        const auto count = type ? type->getFieldCount() : 0;
+        if (count == 0) {
             return {};
+        }
+
+        // The SDK has no variable-to-declaration conversion. Index the owner's children by name and type.
+        std::map<std::string_view, Identities<slang::TypeReflection>> children;
+        for (auto* child : owner->getChildren()) {
+            if (auto* variable = child->asVariable(); variable && variable->getName()) {
+                auto& named = children[variable->getName()];
+                const auto [entry, inserted] = named.try_emplace(variable->getType(), child);
+                if (!inserted) {
+                    entry->second = nullptr;
+                }
+            }
         }
 
         // Fields from the type carry the enclosing generic context needed to replay the substitution.
-        slang::VariableReflection* origin = nullptr;
-        for (unsigned index = 0, count = type->getFieldCount(); index < count; ++index) {
-            auto* candidate = type->getFieldByIndex(index);
-            if (candidate && candidate->applySpecializations(generic) == field) {
-                if (origin) {
-                    return ambiguous();
+        FieldResolutions resolutions;
+        for (unsigned index = 0; index < count; ++index) {
+            auto* origin = type->getFieldByIndex(index);
+            auto* field = origin ? origin->applySpecializations(generic) : nullptr;
+            if (!field) {
+                continue;
+            }
+            const auto [entry, inserted] = resolutions.try_emplace(field);
+            if (!inserted) {
+                entry->second = ambiguous();
+                continue;
+            }
+            const auto* name = origin->getName();
+            auto* field_type = origin->getType();
+            if (name && field_type) {
+                const auto named = children.find(name);
+                if (named != children.end()) {
+                    const auto child = named->second.find(field_type);
+                    if (child != named->second.end()) {
+                        entry->second = child->second ? resolve(child->second) : ambiguous();
+                    }
                 }
-                origin = candidate;
             }
         }
-        if (!origin || !origin->getName() || !origin->getType()) {
-            return {};
-        }
-
-        // The SDK has no variable-to-declaration conversion. Find the verified field in its owner.
-        const std::string_view name = origin->getName();
-        const auto* field_type = origin->getType();
-        slang::DeclReflection* match = nullptr;
-        for (auto* child : owner->getChildren()) {
-            auto* variable = child->asVariable();
-            if (variable && variable->getName() && name == variable->getName() &&
-                variable->getType() == field_type) {
-                if (match) {
-                    return ambiguous();
-                }
-                match = child;
-            }
-        }
-        return resolve(match);
+        return resolutions;
     }
 
     DeclarationResolution resolve_specialized_type(slang::TypeReflection* type) const {
@@ -981,27 +1170,65 @@ private:
         if (declarations.find(generic_declaration) == declarations.end()) {
             return {};
         }
-        // The SDK provides the generic scope but can return a different handle for
-        // a specialization. Apply the same substitution and require exact identity.
-        slang::DeclReflection* match = nullptr;
+
+        const auto cached = std::find_if(
+            specialized_type_scopes.begin(), specialized_type_scopes.end(),
+            [generic](const auto& entry) { return entry.generic == generic; }
+        );
+        if (cached != specialized_type_scopes.end()) {
+            std::rotate(specialized_type_scopes.begin(), cached, cached + 1);
+            const auto& scope = specialized_type_scopes.front();
+            return scope.complete ? find(scope.resolutions, type) :
+                scan_specialized_types(generic_declaration, generic, type, nullptr);
+        }
+
+        if (specialized_type_scopes.size() == 8) {
+            specialized_type_scopes.pop_back();
+        }
+        SpecializedTypes scope{generic, {}};
+        const auto resolution = scan_specialized_types(generic_declaration, generic, type, &scope);
+        specialized_type_scopes.insert(specialized_type_scopes.begin(), std::move(scope));
+        return resolution;
+    }
+
+    static DeclarationResolution scan_specialized_types(
+        slang::DeclReflection* owner, slang::GenericReflection* generic, slang::TypeReflection* requested,
+        SpecializedTypes* scope
+    ) {
+        // Replay the substitution once for all nested types in this scope. Only exact
+        // reflection identities can establish an origin; names can be ambiguous.
+        DeclarationResolution match;
         std::set<slang::DeclReflection*> visited;
-        std::vector<slang::DeclReflection*> pending{generic_declaration};
+        std::vector<slang::DeclReflection*> pending{owner};
         while (!pending.empty()) {
             auto* declaration = pending.back();
             pending.pop_back();
             if (!declaration || !visited.insert(declaration).second) {
                 continue;
             }
-            if (auto* candidate = declared_type(declaration);
-                candidate && candidate->applySpecializations(generic) == type) {
-                if (match) {
-                    return ambiguous();
+
+            if (auto* candidate = declared_type(declaration)) {
+                auto* type = candidate->applySpecializations(generic);
+                if (scope && scope->complete) {
+                    add(scope->resolutions, type, declaration);
+                    if (scope->resolutions.size() > 4096) {
+                        // Keep resolving the requested type, but leave very large scopes
+                        // to the bounded cache of individual query results.
+                        scope->resolutions.clear();
+                        scope->complete = false;
+                    }
                 }
-                match = declaration;
+                if (type == requested) {
+                    match = match.declaration || match.issue == MappingIssue::AmbiguousDeclaration ?
+                        ambiguous() : DeclarationResolution{declaration};
+                    if (match.issue == MappingIssue::AmbiguousDeclaration && (!scope || !scope->complete)) {
+                        return match;
+                    }
+                }
             }
             append_children(pending, declaration);
         }
-        return {match};
+        return match;
     }
 };
 
@@ -1022,18 +1249,128 @@ inline char root_tag(FileRoot root) {
 }
 
 inline void append_range(std::string& record, std::size_t begin, std::size_t end) {
-    append_le<8>(record, begin);
-    append_le<8>(record, end);
+    append_count(record, begin);
+    append_count(record, end);
 }
+
+inline bool is_range_boundary(std::string_view bytes, std::size_t offset) {
+    if (offset == bytes.size()) {
+        return true;
+    }
+    return (static_cast<unsigned char>(bytes[offset]) & 0xc0) != 0x80 &&
+        !(offset > 0 && bytes[offset - 1] == '\r' && bytes[offset] == '\n');
+}
+
+// Pack ranges count UTF-16 units after removing the UTF-8 BOM and folding CRLF and CR to LF.
+// The editor fingerprint hashes that same normalized text encoded as UTF-8.
+struct EditorText {
+    std::size_t length = 0;
+    Digest hash{};
+
+    EditorText(std::string_view bytes, bool utf8, const Digest& raw_hash) : valid(utf8) {
+        if (!utf8) {
+            return;
+        }
+        first_byte = bytes.substr(0, 3) == "\xef\xbb\xbf" ? 3 : 0;
+        const bool normalize = first_byte != 0 || bytes.find('\r') != std::string_view::npos;
+        if (first_byte == 0 && (!normalize || bytes.find("\r\n") == std::string_view::npos) &&
+            std::all_of(bytes.begin(), bytes.end(), [](unsigned char character) { return character < 0x80; })) {
+            length = bytes.size();
+            if (normalize) {
+                // Standalone CRs change the normalized hash but keep the same offsets.
+                std::string normalized(bytes);
+                std::replace(normalized.begin(), normalized.end(), '\r', '\n');
+                hash = sha256(normalized);
+            } else {
+                hash = raw_hash;
+            }
+            return;
+        }
+
+        std::string normalized;
+        if (normalize) {
+            normalized.reserve(bytes.size());
+        }
+        std::size_t skipped = first_byte;
+        for (auto byte = first_byte; byte < bytes.size();) {
+            const auto width = character_width(bytes, byte);
+            const auto code_units = width == 4 ? 2u : 1u;
+            for (std::size_t extra = code_units; extra < width; ++extra) {
+                const auto offset = byte + extra;
+                const auto block = offset / block_bytes;
+                if (corrections.empty() || corrections.back().block != block) {
+                    corrections.push_back({block, skipped, 0});
+                }
+                corrections.back().mask |= std::uint64_t{1} << (offset % block_bytes);
+                ++skipped;
+            }
+            if (normalize) {
+                if (bytes[byte] == '\r') {
+                    normalized += '\n';
+                } else {
+                    normalized += bytes.substr(byte, width);
+                }
+            }
+            length += code_units;
+            byte += width;
+        }
+        hash = normalize ? sha256(normalized) : raw_hash;
+    }
+
+    std::size_t offset(std::string_view bytes, std::size_t boundary) const {
+        require(valid && boundary >= first_byte && boundary <= bytes.size(),
+                "Range is outside the UTF-8 editor text");
+        if (corrections.empty()) {
+            return boundary - first_byte;
+        }
+
+        require(is_range_boundary(bytes, boundary), "Range splits an editor character");
+        const auto block = boundary / block_bytes;
+        const auto next = std::upper_bound(corrections.begin(), corrections.end(), block,
+            [](std::size_t value, const Correction& correction) { return value < correction.block; });
+        if (next == corrections.begin()) {
+            return boundary - first_byte;
+        }
+        const auto& prior = *std::prev(next);
+        const auto mask = prior.block == block
+            ? prior.mask & ((std::uint64_t{1} << (boundary % block_bytes)) - 1)
+            : prior.mask;
+        return boundary - prior.skipped_before - std::bitset<block_bytes>(mask).count();
+    }
+
+private:
+    static constexpr std::size_t block_bytes = 64;
+
+    // Each marked byte contributes no additional UTF-16 unit. Plain blocks need no entry.
+    struct Correction {
+        std::size_t block;
+        std::size_t skipped_before;
+        std::uint64_t mask;
+    };
+
+    bool valid;
+    std::size_t first_byte = 0;
+    std::vector<Correction> corrections;
+
+    static std::size_t character_width(std::string_view bytes, std::size_t byte) {
+        const auto lead = static_cast<unsigned char>(bytes[byte]);
+        if (lead == '\r' && byte + 1 < bytes.size() && bytes[byte + 1] == '\n') {
+            return 2;
+        }
+        return lead < 0x80 ? 1 : lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+    }
+};
 
 struct Snapshot {
     fs::path physical_path;
     std::string bytes;
     Digest hash;
     bool utf8;
+    EditorText editor;
 
     Snapshot(fs::path path, std::string contents)
-        : physical_path(std::move(path)), bytes(std::move(contents)), hash(sha256(bytes)), utf8(valid_utf8(bytes)) {}
+        : physical_path(std::move(path)), bytes(std::move(contents)), hash(sha256(bytes)),
+          utf8(valid_utf8(bytes)), editor(bytes, utf8, hash) {}
 };
 
 class Files {
@@ -1060,26 +1397,52 @@ public:
         if (const auto found = snapshots.find(key); found != snapshots.end()) {
             return found->second;
         }
-        const bool in_project = key.first == FileRoot::workspace;
-        const auto path = fs::canonical((in_project ? project : build) / utf8_path(key.second));
-        relative_to(path, in_project ? real_project : real_build);
-        require(fs::is_regular_file(path), "Reflection input is not a regular file");
-        return snapshots.try_emplace(key, path, read_binary(path)).first->second;
+        auto path = resolve_file(key);
+        auto bytes = read_binary(path);
+        return snapshots.try_emplace(key, std::move(path), std::move(bytes)).first->second;
+    }
+
+    void verify_input(const Key& key, std::string_view expected) {
+        const auto path = resolve_file(key);
+        std::ifstream input(path, std::ios::binary);
+        if (!input) {
+            throw std::runtime_error("Cannot open reflection input: " + path.string());
+        }
+        input.exceptions(std::ios::badbit);
+        std::array<char, 64 * 1024> buffer;
+        do {
+            input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+            const auto count = static_cast<std::size_t>(input.gcount());
+            require(count <= expected.size() && expected.substr(0, count) == std::string_view(buffer.data(), count),
+                    "Reflection input changed since generation");
+            expected.remove_prefix(count);
+        } while (input);
+        require(input.eof(), "Cannot read reflection input");
+        require(expected.empty(), "Reflection input changed since generation");
     }
 
     void check_pack_path(const fs::path& path) const {
         const auto parent = fs::weakly_canonical(path.parent_path());
         relative_to(parent, real_build);
         const auto real_path = fs::weakly_canonical(parent / path.filename());
-        for (const auto& entry : snapshots) {
-            require(entry.second.physical_path != real_path, "Reflection pack would replace a source, input, or output");
-        }
+        require(physical_paths.find(real_path) == physical_paths.end(),
+                "Reflection pack would replace a source, input, or output");
     }
 
 private:
     const fs::path real_project;
     const fs::path real_build;
     std::map<Key, Snapshot> snapshots;
+    std::set<fs::path> physical_paths;
+
+    fs::path resolve_file(const Key& key) {
+        const bool in_project = key.first == FileRoot::workspace;
+        auto path = fs::canonical((in_project ? project : build) / utf8_path(key.second));
+        relative_to(path, in_project ? real_project : real_build);
+        require(fs::is_regular_file(path), "Reflection input is not a regular file");
+        physical_paths.insert(path);
+        return path;
+    }
 
     static fs::path absolute_directory(const fs::path& path) {
         require(!path.empty() && fs::is_directory(path), "Expected an existing project or build directory");
@@ -1088,39 +1451,88 @@ private:
     }
 };
 
-inline void append_file(std::string& record, const Files::Key& key, const Snapshot& file) {
+inline void append_file(std::string& record, const Files::Key& key, const Digest& hash, const EditorText* editor) {
     record += root_tag(key.first);
     append_text(record, key.second);
-    append_bytes(record, file.hash);
+    append_bytes(record, hash);
+    if (editor) {
+        require(editor->length <= (std::numeric_limits<std::int32_t>::max)(),
+                "Reflection file exceeds editor offset limits");
+        append_count(record, editor->length);
+        append_bytes(record, editor->hash);
+    } else {
+        // v1's NO_EDITOR_TEXT marker for a raw-only fingerprint.
+        append_count(record, (std::numeric_limits<std::uint32_t>::max)());
+        append_bytes(record, Digest{});
+    }
 }
+
+struct ReverseRow {
+    std::uint32_t begin, end, shader, binding, destination;
+
+    bool operator<(const ReverseRow& other) const {
+        return std::tie(begin, end, shader, binding, destination) <
+            std::tie(other.begin, other.end, other.shader, other.binding, other.destination);
+    }
+};
 
 struct Record {
     Digest key;
     std::string bytes;
+    std::size_t source;
 };
 
 struct Pack {
+    struct OutputFile {
+        const Snapshot& snapshot;
+        std::size_t id;
+        std::vector<ReverseRow>& reverse;
+    };
+
     fs::path path;
     std::string header;
     std::vector<Record> records;
     std::map<Files::Key, std::size_t> file_ids;
     std::string file_table;
     std::set<std::size_t> inputs;
+    std::map<std::size_t, std::vector<ReverseRow>> reverse;
+    std::map<FileRoot, std::map<fs::path, OutputFile>> outputs;
 
     std::size_t file_id(const Files::Key& key, const Snapshot& file) {
+        return file_id(key, file.hash, file.utf8 ? &file.editor : nullptr);
+    }
+
+    const OutputFile& output(Files& files, const FilePath& file) {
+        auto& by_path = outputs[file.root];
+        if (const auto found = by_path.find(file.path); found != by_path.end()) {
+            return found->second;
+        }
+        const auto key = files.key(file);
+        const auto& snapshot = files.read(key);
+        const auto id = file_id(key, snapshot);
+        return by_path.try_emplace(file.path, OutputFile{snapshot, id, reverse[id]}).first->second;
+    }
+
+    void add_input(Files& files, const FilePath& path, std::string_view expected, bool mapped) {
+        const auto key = files.key(path);
+        if (mapped) {
+            const auto& file = files.read(key);
+            require(file.bytes == expected, "Reflection input changed since generation");
+            inputs.insert(file_id(key, file));
+        } else {
+            files.verify_input(key, expected);
+            inputs.insert(file_id(key, sha256(expected), nullptr));
+        }
+    }
+
+private:
+    std::size_t file_id(const Files::Key& key, const Digest& hash, const EditorText* editor) {
         const auto [entry, inserted] = file_ids.try_emplace(key, file_ids.size());
         if (inserted) {
-            append_file(file_table, key, file);
+            append_file(file_table, key, hash, editor);
             require(file_table.size() <= max_index_size - 4, "Reflection metadata file table exceeds 32 MiB");
         }
         return entry->second;
-    }
-
-    void add_input(Files& files, const FilePath& path, std::string_view expected) {
-        const auto key = files.key(path);
-        const auto& file = files.read(key);
-        require(file.bytes == expected, "Reflection input changed since generation");
-        inputs.insert(file_id(key, file));
     }
 };
 
@@ -1131,10 +1543,17 @@ inline void atomic_write(const Pack& pack) {
     auto temporary = pack.path;
     temporary += ".tmp-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
         "-" + std::to_string(serial.fetch_add(1, std::memory_order_relaxed));
+#if defined(__cpp_lib_ios_noreplace) && __cpp_lib_ios_noreplace >= 202207L
+    constexpr auto open_mode = std::ios::binary | std::ios::noreplace;
+#else
+    constexpr auto open_mode = std::ios::binary;
     require(fs::symlink_status(temporary).type() == fs::file_type::not_found,
             "Reflection metadata temporary file already exists");
+#endif
+    bool created = false;
     try {
-        std::ofstream output(temporary, std::ios::binary);
+        std::ofstream output(temporary, open_mode);
+        created = output.is_open();
         output.exceptions(std::ios::failbit | std::ios::badbit);
         const auto write = [&](std::string_view bytes) {
             require(bytes.size() <= static_cast<std::size_t>((std::numeric_limits<std::streamsize>::max)()),
@@ -1145,11 +1564,33 @@ inline void atomic_write(const Pack& pack) {
         for (const auto& record : pack.records) {
             write(record.bytes);
         }
+        if (!pack.reverse.empty()) {
+            constexpr auto block_size = (64 * 1024 / reverse_entry_size) * reverse_entry_size;
+            std::string block;
+            block.reserve(block_size);
+            for (const auto& [_, rows] : pack.reverse) {
+                for (const auto& [begin, end, shader, binding, destination] : rows) {
+                    append_range(block, begin, end);
+                    append_count(block, shader);
+                    append_count(block, binding);
+                    append_count(block, destination);
+                    if (block.size() == block_size) {
+                        write(block);
+                        block.clear();
+                    }
+                }
+            }
+            if (!block.empty()) {
+                write(block);
+            }
+        }
         output.close();
         fs::rename(temporary, pack.path);
     } catch (...) {
-        std::error_code ignored;
-        fs::remove(temporary, ignored);
+        if (created) {
+            std::error_code ignored;
+            fs::remove(temporary, ignored);
+        }
         throw;
     }
 }
@@ -1180,65 +1621,62 @@ struct SourceMapping {
 
 using SourceMappings = std::map<std::size_t, SourceMapping>;
 
-inline bool is_range_boundary(std::string_view bytes, std::size_t offset) {
-    if (offset == bytes.size()) {
-        return true;
-    }
-    return (static_cast<unsigned char>(bytes[offset]) & 0xc0) != 0x80 &&
-        !(offset > 0 && bytes[offset - 1] == '\r' && bytes[offset] == '\n');
-}
-
-inline Record encode_source(
+inline void add_source(
     Files& files,
     Pack& pack,
     const Files::Key& source_key,
     const Snapshot& source,
     const SourceMappings& mappings
 ) {
-    Record record{sha256(source_key.second), {}};
+    Record record{sha256(source_key.second), {}, pack.records.size()};
     append_count(record.bytes, pack.file_id(source_key, source));
     append_item_count(record.bytes, mappings.size());
     std::size_t previous_end = 0;
+    std::size_t binding_index = 0;
     for (const auto& [begin, mapping] : mappings) {
         const auto& [end, destinations] = mapping;
         require(begin >= previous_end && begin < end && end <= source.bytes.size(),
                 "Invalid or overlapping Slang declaration range");
         require(!destinations.empty(), "A mapping needs at least one generated C++ range");
         previous_end = end;
-        append_range(record.bytes, begin, end);
+        append_range(record.bytes, source.editor.offset(source.bytes, begin), source.editor.offset(source.bytes, end));
         append_item_count(record.bytes, destinations.size());
 
         std::set<std::tuple<fs::path, std::size_t, std::size_t, Relationship>> seen;
+        std::size_t destination_index = 0;
         for (const auto& destination : destinations) {
-            const auto key = files.key(destination.file);
-            const auto& output = files.read(key);
+            const auto& [output, id, reverse] = pack.output(files, destination.file);
             const auto bytes = std::string_view(output.bytes);
             const auto start = destination.begin;
             const auto stop = destination.end;
-            const auto bom = bytes.substr(0, 3) == "\xef\xbb\xbf" ? 3u : 0u;
-            require(output.utf8 && start >= bom && start < stop && stop <= bytes.size() &&
-                        is_range_boundary(bytes, start) && is_range_boundary(bytes, stop),
+            require(output.utf8 && start < stop && stop <= bytes.size(),
                     "Generated C++ range must match UTF-8 document boundaries");
+            const auto editor_begin = output.editor.offset(bytes, start);
+            const auto editor_end = output.editor.offset(bytes, stop);
             if (destination.relationship == Relationship::Declaration) {
                 check_name(bytes, {bytes.substr(start, stop - start), start});
             } else {
                 require(destination.relationship == Relationship::DerivedValue, "Unknown reflection relationship");
             }
-            require(seen.emplace(output.physical_path, start, stop, destination.relationship).second,
-                    "Duplicate generated C++ range");
-            append_count(record.bytes, pack.file_id(key, output));
-            append_range(record.bytes, start, stop);
+            if (destinations.size() > 1) {
+                require(seen.emplace(output.physical_path, start, stop, destination.relationship).second,
+                        "Duplicate generated C++ range");
+            }
+            append_count(record.bytes, id);
+            append_range(record.bytes, editor_begin, editor_end);
             record.bytes += destination.relationship == Relationship::Declaration ? '\0' : '\1';
+            require(reverse.size() < max_index_size / reverse_entry_size, "Reflection reverse record exceeds 32 MiB");
+            reverse.push_back({static_cast<std::uint32_t>(editor_begin), static_cast<std::uint32_t>(editor_end),
+                static_cast<std::uint32_t>(record.source), static_cast<std::uint32_t>(binding_index),
+                static_cast<std::uint32_t>(destination_index++)});
         }
+        ++binding_index;
     }
     require(record.bytes.size() <= max_record_size, "Reflection metadata shader record exceeds 16 MiB");
-    return record;
+    pack.records.push_back(std::move(record));
 }
 
-inline void append_index(std::string& header, std::vector<Record>& records) {
-    std::sort(records.begin(), records.end(), [](const Record& a, const Record& b) {
-        return a.key < b.key;
-    });
+inline void append_index(std::string& header, const std::vector<Record>& records) {
     const auto max_offset = (std::numeric_limits<std::uint64_t>::max)();
     std::uint64_t offset = header.size() + index_entry_size * records.size();
     const Digest* previous = nullptr;
@@ -1253,6 +1691,28 @@ inline void append_index(std::string& header, std::vector<Record>& records) {
     }
 }
 
+inline void append_reverse_directory(Pack& pack) {
+    if (pack.reverse.empty()) {
+        append_item_count(pack.header, 0);
+        return;
+    }
+
+    // Rows were grouped as sources were encoded. Resolve their ordinals after sorting source digests.
+    std::vector<std::uint32_t> ordinals(pack.records.size());
+    for (std::size_t shader = 0; shader < pack.records.size(); ++shader) {
+        ordinals[pack.records[shader].source] = static_cast<std::uint32_t>(shader);
+    }
+    append_item_count(pack.header, pack.reverse.size());
+    for (auto& [file, rows] : pack.reverse) {
+        append_count(pack.header, file);
+        append_count(pack.header, rows.size() * reverse_entry_size);
+        for (auto& row : rows) {
+            row.shader = ordinals[row.shader];
+        }
+        std::sort(rows.begin(), rows.end());
+    }
+}
+
 inline Pack start_pack(const Files& files, const std::array<std::string, 4>& fields, std::size_t source_count) {
     require(source_count <= max_index_size / index_entry_size,
             "Reflection metadata index exceeds 32 MiB");
@@ -1262,8 +1722,9 @@ inline Pack start_pack(const Files& files, const std::array<std::string, 4>& fie
     }
     const auto& [system, target, configuration, platform] = fields;
     const auto variant = hex_digest(sha256(system + "\n" + target + "\n" + configuration + "\n" + platform));
-    Pack pack{files.build / ".jb-slanglsp" / "reflection" / "v1" / (variant + ".pack"),
-              std::string("JBSLRPK\0", 8), {}, {}, {}, {}};
+    Pack pack;
+    pack.path = files.build / ".jb-slanglsp" / "reflection" / "v1" / (variant + ".pack");
+    pack.header.assign("JBSLRPK\1", 8);
     append_le<4>(pack.header, 1);
     append_count(pack.header, source_count);
     for (const auto& field : fields) {
@@ -1281,6 +1742,10 @@ inline void publish_pack(const Files& files, Pack& pack) {
     for (const auto id : pack.inputs) {
         append_count(pack.header, id);
     }
+    std::sort(pack.records.begin(), pack.records.end(), [](const Record& a, const Record& b) {
+        return a.key < b.key;
+    });
+    append_reverse_directory(pack);
     append_index(pack.header, pack.records);
     files.check_pack_path(pack.path);
     fs::create_directories(pack.path.parent_path());
@@ -1294,30 +1759,84 @@ inline std::string read_binary(const fs::path& path) {
     if (!input) {
         throw std::runtime_error("Cannot open reflection input: " + path.string());
     }
-    input.exceptions(std::ios::badbit);
-    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+
+    // Read small files without a separate size query. For larger files the size
+    // is only an allocation hint: the stream remains the source of truth.
+    std::array<char, 8192> chunk;
+    input.read(chunk.data(), chunk.size());
+    std::string bytes(chunk.data(), static_cast<std::size_t>(input.gcount()));
+    if (input && input.peek() != std::char_traits<char>::eof()) {
+        std::error_code error;
+        const auto size = fs::file_size(path, error);
+        constexpr std::uintmax_t max_preallocation = 16 * 1024 * 1024;
+        const auto target = static_cast<std::size_t>(std::min(size, max_preallocation));
+        if (!error && target > bytes.size()) {
+            const auto start = bytes.size();
+            const auto remaining = static_cast<std::streamsize>(target - start);
+#if defined(__cpp_lib_string_resize_and_overwrite) && __cpp_lib_string_resize_and_overwrite >= 202110L
+            std::exception_ptr failure;
+            bytes.resize_and_overwrite(target, [&](char* destination, std::size_t) noexcept {
+                try {
+                    input.read(destination + start, remaining);
+                    return start + static_cast<std::size_t>(input.gcount());
+                } catch (...) {
+                    failure = std::current_exception();
+                    return start;
+                }
+            });
+            if (failure) {
+                std::rethrow_exception(failure);
+            }
+#else
+            bytes.resize(target);
+            input.read(bytes.data() + start, remaining);
+            bytes.resize(start + static_cast<std::size_t>(input.gcount()));
+#endif
+        }
+
+        while (input) {
+            input.read(chunk.data(), chunk.size());
+            bytes.append(chunk.data(), static_cast<std::size_t>(input.gcount()));
+        }
+    }
+    if (input.bad() || !input.eof()) {
+        throw std::runtime_error("Cannot read reflection input: " + path.string());
+    }
+    return bytes;
 }
 
 /** \endcond */
 
-/** Captures the compiler reads and source provenance for one published build variant. */
+/**
+ * Collects Slang source provenance and generated C++ ranges for one build variant.
+ * Use the same object for all shaders and generated files that should appear in that variant's pack.
+ */
 class ReflectionMetadata {
 public:
     /**
-     * Start a batch for one build variant.
-     * \param build_variant The MSBuild project file may be absolute or relative to the workspace.
+     * Start collecting mappings for one build variant.
+     * \param build_variant Workspace, build directory, and identity of the C++ consumer.
+     * The helper copies the paths and identity strings it needs.
+     * \throws std::runtime_error If a directory is missing or the build identity is invalid.
      */
     explicit ReflectionMetadata(const BuildVariant& build_variant)
         : workspace_root(fs::absolute(build_variant.workspace_root).lexically_normal()),
           build_directory(fs::absolute(build_variant.build_directory).lexically_normal()),
           build_identity(detail::build_fields(build_variant, detail::Files(workspace_root, build_directory))) {}
 
-    ReflectionMetadata(const ReflectionMetadata&) = delete;
-    ReflectionMetadata& operator=(const ReflectionMetadata&) = delete;
+    ReflectionMetadata(const ReflectionMetadata&) = delete; ///< A metadata batch cannot be copied.
+    ReflectionMetadata& operator=(const ReflectionMetadata&) = delete; ///< A metadata batch cannot be copy-assigned.
 
     /**
-     * Create a Slang session that captures the actual bytes returned by compiler file reads.
-     * The supplied session description, including its filesystem, remains owned by the caller.
+     * Create a Slang session that captures the bytes actually read by the compiler.
+     * Use this in place of `IGlobalSession::createSession()` for every session whose
+     * reflection objects you pass to record(). Load disk-backed modules through the
+     * returned session as usual.
+     * \param global Existing Slang global session.
+     * \param description Your existing session settings. The helper wraps the supplied
+     * filesystem without modifying the description.
+     * \param[out] result Receives the Slang session reference on success; set to null otherwise.
+     * \return The result of creating the Slang session.
      */
     SlangResult createSession(
         slang::IGlobalSession& global, const slang::SessionDesc& description, slang::ISession** result
@@ -1336,8 +1855,26 @@ public:
     }
 
     /**
-     * Load an in-memory module and capture the supplied bytes at its on-disk source path.
-     * Disk-backed module loading through the session is captured automatically.
+     * Load a module from memory and capture the exact bytes given to Slang.
+     * Use this instead of calling `ISession::loadModuleFromSource()` directly.
+     * Pass your existing source buffer if it is already loaded.
+     *
+     * \code{.cpp}
+     * const auto bytes = jb_slanglsp::reflection::read_binary(sourcePath);
+     * Slang::ComPtr<slang::IBlob> diagnostics;
+     * auto* module = metadata.loadModuleFromSource(
+     *     *session, "material", sourcePath, bytes, diagnostics.writeRef());
+     * \endcode
+     *
+     * \param session Session created by createSession() on this object.
+     * \param name Slang module name.
+     * \param source_file On-disk path of the original Slang source. To map declarations,
+     * use a source file inside the workspace.
+     * \param bytes Exact source bytes to compile. They must match the saved file when
+     * publish() validates the inputs; providing a path does not map rewritten source to that file.
+     * \param[out] diagnostics Optional Slang compiler diagnostics.
+     * \return The loaded module, or null if Slang could not load it.
+     * \throws std::runtime_error If the session was not created by this object.
      */
     slang::IModule* loadModuleFromSource(
         slang::ISession& session, const char* name, const fs::path& source_file, std::string_view bytes,
@@ -1348,12 +1885,25 @@ public:
         Slang::ComPtr<slang::IBlob> source(new detail::FileBlob{std::string(bytes)});
         auto* module = session.loadModuleFromSource(name, path.c_str(), source.get(), diagnostics);
         if (module) {
-            capture.files->capture_source_bytes(path.c_str(), bytes);
+            capture.files->capture_source(path.c_str(), source.get(), true);
         }
         return module;
     }
 
-    /** Read a generator input as raw bytes and track it for freshness validation. */
+    /**
+     * Read and track a file your generator uses outside Slang, such as a C++ template.
+     * Generate from the returned bytes so publish() can verify exactly what the generator read.
+     * Repeated reads of the same normalized path return the original snapshot.
+     *
+     * \code{.cpp}
+     * const auto& templateText = metadata.readInput(templatePath);
+     * const auto output = renderBindings(templateText, reflectedTypes);
+     * \endcode
+     *
+     * \param input File inside the workspace or build directory; relative paths use the working directory.
+     * \return Raw file bytes, valid until this object is destroyed.
+     * \throws std::runtime_error If the file cannot be opened or read.
+     */
     const std::string& readInput(const fs::path& input) {
         const auto file = absolute_path(input);
         const auto found = extra_inputs.find(file);
@@ -1364,13 +1914,29 @@ public:
     }
 
     /**
-     * Record a generated range and the declaration that contributes to it.
-     * \param relationship Use DerivedValue for literals, expressions, or other
-     * generated text that should only support navigation. Call once per
-     * contributing reflection object when a range has multiple origins.
-     * \pre The reflection object belongs to the supplied session and is still alive.
-     * The declaration is resolved during this call. Unresolved objects are
-     * omitted from the pack and reported in publish()'s diagnostics.
+     * Link a generated C++ range to the Slang declaration it came from.
+     * Call once per contributing reflection object if the same range has several origins.
+     * The helper resolves the source location here; unresolved or unverified links are
+     * skipped and reported in MetadataWriteResult::diagnostics.
+     *
+     * \code{.cpp}
+     * const auto begin = output.size(); // output is the std::string written to headerPath.
+     * output += cppFieldName;
+     * metadata.record(*session, fieldLayout, {headerPath, begin, output.size()});
+     * \endcode
+     *
+     * \tparam Reflected Slang reflection type: `DeclReflection`, `TypeReflection`,
+     * `TypeLayoutReflection`, `VariableReflection`, `VariableLayoutReflection`,
+     * `FunctionReflection`, `EntryPointReflection`, `IEntryPoint`, or `GenericReflection`.
+     * For an overloaded function, pass the chosen overload rather than the overload set.
+     * \param session Session created by createSession() on this object.
+     * \param reflected Live reflection object belonging to that session.
+     * \param generated Byte range in the final generated C++ file. For a declaration,
+     * select the complete unqualified C++ identifier; it may differ from the Slang name.
+     * \param relationship Use Relationship::Declaration for a C++ declaration or
+     * Relationship::DerivedValue for literals, expressions, or other navigation-only text.
+     * \throws std::runtime_error If the session is unregistered, the range is empty or
+     * reversed, or the same source was read with conflicting contents.
      */
     template<class Reflected>
     void record(
@@ -1398,8 +1964,8 @@ public:
             return;
         }
 
-        auto& source = sources.try_emplace(origin.file, RecordedSource{origin.bytes, {}}).first->second;
-        detail::require(source.bytes == origin.bytes, "Slang sessions used different bytes for the same source file");
+        auto& source = sources.try_emplace(origin.file, RecordedSource{origin.source, {}, {}}).first->second;
+        source.verify(origin.source);
         auto& mapping = source.mappings.try_emplace(
             origin.offset, RecordedMapping{std::string(origin.name), {}}).first->second;
         detail::require(mapping.name == origin.name, "Conflicting Slang identifiers at the same byte offset");
@@ -1407,7 +1973,14 @@ public:
         capture.used = true;
     }
 
-    /** Report a missing reflection object for a generated range. */
+    /**
+     * Report that no Slang reflection object is available for a generated range.
+     * Records a diagnostic without adding a mapping.
+     * \param session Session created by createSession() on this object.
+     * \param generated Generated range for which the source object is missing.
+     * \param relationship Relationship the generator intended for this range.
+     * \throws std::runtime_error If the session is unregistered or the range is empty or reversed.
+     */
     void record(
         slang::ISession& session, std::nullptr_t, const GeneratedCppSpan& generated,
         Relationship relationship = Relationship::Declaration
@@ -1416,21 +1989,28 @@ public:
     }
 
     /**
-     * Validate the captured inputs and atomically replace the build variant's pack.
-     * \pre All generated files have been closed. No other writer owns this variant.
-     * \return On failure, `error` describes the problem and the previous pack remains in place.
+     * Validate the captured inputs and atomically replace the build variant's metadata pack.
+     * Each call writes the complete set of mappings collected by this object, without
+     * merging an existing pack. Write and close all generated files before calling this.
+     * \pre No other writer is publishing metadata for the same build variant.
+     * \return On failure, MetadataWriteResult::error describes the problem and any
+     * previous pack stays in place. Check MetadataWriteResult::diagnostics even on
+     * success for mappings that were skipped.
      */
     MetadataWriteResult publish() {
         try {
             detail::Files files(workspace_root, build_directory);
             auto pack = detail::start_pack(files, build_identity, sources.size());
+            const auto outputs = mapped_outputs();
             for (const auto& [path, bytes] : captured_dependencies()) {
-                pack.add_input(files, rooted_path(path), bytes);
+                // Reuse the validated disk snapshot for range encoding only where it will be needed.
+                const bool mapped = sources.find(path) != sources.end() || outputs.find(path) != outputs.end();
+                pack.add_input(files, rooted_path(path), bytes, mapped);
             }
             for (const auto& [source_path, recorded] : sources) {
                 const auto source_key = files.key(rooted_path(source_path));
                 const auto& source = files.read(source_key);
-                detail::require(source.utf8 && source.bytes == recorded.bytes,
+                detail::require(source.utf8 && source.bytes == recorded.original->bytes(),
                                 "Slang source is not UTF-8 or changed since generation");
 
                 detail::SourceMappings mappings;
@@ -1444,7 +2024,7 @@ public:
                         }
                     }
                 }
-                pack.records.push_back(detail::encode_source(files, pack, source_key, source, mappings));
+                detail::add_source(files, pack, source_key, source, mappings);
             }
             detail::publish_pack(files, pack);
             return {{}, diagnostics};
@@ -1463,7 +2043,7 @@ private:
 
     struct CapturedDeclaration {
         fs::path file;
-        std::string_view bytes;
+        const detail::CapturedFile* source = nullptr;
         std::string_view name;
         std::size_t offset = 0;
     };
@@ -1474,8 +2054,18 @@ private:
     };
 
     struct RecordedSource {
-        std::string_view bytes;
+        const detail::CapturedFile* original;
         std::map<std::size_t, RecordedMapping> mappings;
+        std::vector<const detail::CapturedFile*> verified;
+
+        void verify(const detail::CapturedFile* source) {
+            if (source == original || std::find(verified.begin(), verified.end(), source) != verified.end()) {
+                return;
+            }
+            detail::require(detail::same_bytes(original->bytes(), source->bytes()),
+                            "Slang sessions used different bytes for the same source file");
+            verified.push_back(source);
+        }
     };
 
     const fs::path workspace_root;
@@ -1495,13 +2085,11 @@ private:
         detail::require(SLANG_SUCCEEDED(session.getDeclSourceLocation(declaration, &location)) &&
                             location.filePath && *location.filePath && location.line > 0 && location.column > 0,
                         "Slang did not report an exact declaration location");
-        auto [file, bytes] = files.captured_source(location.filePath);
+        auto [file, source] = files.captured_source(location.filePath);
         const auto* name = declaration->getName();
         detail::require(name && *name, "Slang declaration does not have a name");
-        const auto offset = detail::slang_identifier_offset(bytes, location, name);
-        detail::require(!detail::is_directive_location(bytes, offset),
-                        "Slang declaration location points into a preprocessor directive");
-        return {std::move(file), bytes, name, offset};
+        const auto offset = source->identifier_offset(location, name);
+        return {std::move(file), source, name, offset};
     }
 
     static fs::path absolute_path(const fs::path& path) {
@@ -1521,6 +2109,18 @@ private:
         const auto relative = path.lexically_relative(build_directory);
         const bool in_build = !relative.empty() && *relative.begin() != "..";
         return {in_build ? detail::FileRoot::build_directory : detail::FileRoot::workspace, path};
+    }
+
+    std::set<fs::path> mapped_outputs() const {
+        std::set<fs::path> outputs;
+        for (const auto& [source_path, source] : sources) {
+            for (const auto& [offset, mapping] : source.mappings) {
+                for (const auto& [path, spans] : mapping.generated) {
+                    outputs.insert(path);
+                }
+            }
+        }
+        return outputs;
     }
 
     std::map<fs::path, std::string_view> captured_dependencies() const {
