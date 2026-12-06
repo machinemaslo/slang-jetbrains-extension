@@ -52,6 +52,7 @@ import slanglsp.compiler.CompilerLookups
 import slanglsp.language.SlangFileType
 import slanglsp.server.ServerConnection
 import slanglsp.server.ServerSettings
+import slanglsp.server.protocol.DocumentUris
 import slanglsp.settings.project.ProjectSettings
 import slanglsp.settings.project.SourceAnalysisSettings
 
@@ -179,7 +180,7 @@ internal class NativeVerification internal constructor(
             definition = { offset -> definitions()?.get(revision, offset, workspace.vfs) },
             remember = { offset, targets ->
                 definitions()?.let { replies ->
-                    val local = targets.isNotEmpty() && targets.all { it.uri == revision.uri } && selfContained()
+                    val local = definitionsStayInDocument(revision.uri, targets) && selfContained()
                     replies.remember(revision, offset, targets, if (local) null else workspace.vfs)
                 }
             },
@@ -193,6 +194,15 @@ internal class NativeVerification internal constructor(
         return synchronized(lifecycle) {
             result.takeIf { requestCache === cache && revision.settings == projectSettings.sourceAnalysisSettings() }
         }
+    }
+
+    private fun definitionsStayInDocument(uri: String, targets: List<Location>): Boolean {
+        if (targets.isEmpty()) return false
+        if (targets.all { it.uri == uri }) return true
+
+        // Slangd can percent-encode a Windows drive separator that the request URI leaves literal.
+        val normalized = DocumentUris.normalizeUri(uri) ?: return false
+        return targets.all { it.uri == uri || DocumentUris.normalizeUri(it.uri) == normalized }
     }
 
     private suspend fun documentSymbols(

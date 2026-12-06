@@ -104,7 +104,9 @@ internal class ForwardDeclarationMarkersTest {
 
     @Test
     @Timeout(60)
-    fun refreshesTargetsAfterAnEditToAnExternalModulePart(@TempDir outsideRoot: Path) {
+    fun refreshesTargetsAfterAnEditToAnExternalModulePart(@TempDir temporary: Path) {
+        // Use the same path for the external editor buffer and slangd's include result.
+        val outsideRoot = temporary.toRealPath()
         val fixture = NativeServerSupport.isolatedFixture("ForwardDeclarationsExternalPart")
         val source = "module api;\n__include \"part.slang\";\nfloat pair(float value);\n"
         withSlangd(fixture) {

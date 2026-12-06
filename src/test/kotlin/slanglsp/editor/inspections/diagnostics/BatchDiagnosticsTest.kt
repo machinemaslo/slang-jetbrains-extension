@@ -446,7 +446,9 @@ internal class BatchDiagnosticsTest {
 
     @Test
     @EnabledOnOs(OS.LINUX, OS.MAC)
-    fun moduleCommandsKeepTheMemberDirectoryWhenItCanShadowAConfiguredInclude(@TempDir external: Path) {
+    fun moduleCommandsKeepTheMemberDirectoryWhenItCanShadowAConfiguredInclude(@TempDir temporary: Path) {
+        // Cache reuse requires unaliased include paths; macOS can place JUnit's temp dir under /var.
+        val external = temporary.toRealPath()
         val primary = source(
             "materials.slang",
             """
@@ -500,7 +502,8 @@ internal class BatchDiagnosticsTest {
 
     @Test
     @EnabledOnOs(OS.LINUX, OS.MAC)
-    fun largeSearchPathSharesTheCompileAndRechecksNewShadows(@TempDir external: Path) {
+    fun largeSearchPathSharesTheCompileAndRechecksNewShadows(@TempDir temporary: Path) {
+        val external = temporary.toRealPath()
         val memberPaths = List(8) { "part$it/source.slang" }
         val includes = memberPaths.joinToString("\n") { "__include \"$it\";" }
         val header = "audit-options.slangh"
@@ -551,7 +554,8 @@ internal class BatchDiagnosticsTest {
 
     @Test
     @EnabledOnOs(OS.LINUX, OS.MAC)
-    fun commitCompilerRetriesRevalidateSourceSettingsExecutableAndUnrefreshedDependencies(@TempDir external: Path) {
+    fun commitCompilerRetriesRevalidateSourceSettingsExecutableAndUnrefreshedDependencies(@TempDir temporary: Path) {
+        val external = temporary.toRealPath()
         val original = "import support;\nint f() { return helper() + OPTION; }\n"
         val file = source("root.slang", original)
         val (wrapper, invocations) = countingCompiler(file)

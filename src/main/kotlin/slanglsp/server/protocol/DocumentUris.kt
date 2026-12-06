@@ -10,11 +10,9 @@ import slanglsp.server.BuiltinFiles.BuiltinFile
 /** Shared URI identity for editor requests and results from slangd. */
 internal object DocumentUris {
     fun findLocalFile(value: String): VirtualFile? {
+        val uri = normalizeUri(value) ?: return null
         return try {
-            val uri = normalizeUri(URI(value))
             if (uri.scheme == "file") LocalFileSystem.getInstance().findFileByNioFile(uri.toPath()) else null
-        } catch (_: URISyntaxException) {
-            null
         } catch (_: IllegalArgumentException) {
             null
         }
@@ -26,6 +24,14 @@ internal object DocumentUris {
         }
 
         return normalizeUri(file.toNioPath().toUri())
+    }
+
+    fun normalizeUri(value: String): URI? = try {
+        normalizeUri(URI(value))
+    } catch (_: URISyntaxException) {
+        null
+    } catch (_: IllegalArgumentException) {
+        null
     }
 
     fun normalizeUri(uri: URI): URI {

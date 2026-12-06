@@ -56,6 +56,7 @@ import slanglsp.analysis.DocumentSymbolRequests
 import slanglsp.editor.NativeServerSupport
 import slanglsp.replaceAllText
 import slanglsp.server.ServerSettings
+import slanglsp.server.protocol.DocumentUris
 import slanglsp.settings.project.ProjectSettings
 
 internal class NativeVerificationTest {
@@ -434,7 +435,7 @@ internal class NativeVerificationTest {
                 reuseSuccessfulReplies = true,
             ).use { batch ->
                 val location = checkNotNull(AnalysisDeadline.await(batch.replies.single())).single()
-                assertEquals(dependency.virtualFile.toNioPath().toUri().toASCIIString(), location.uri)
+                assertEquals(DocumentUris.fileUri(dependency.virtualFile), DocumentUris.normalizeUri(location.uri))
                 location.range.start.line
             }
 
