@@ -1,6 +1,6 @@
 package slanglsp.discovery.managed
 
-import com.intellij.ide.BrowserUtil
+import com.intellij.notification.BrowseNotificationAction
 import com.intellij.notification.Notification
 import com.intellij.notification.NotificationAction
 import com.intellij.notification.NotificationType
@@ -12,10 +12,6 @@ internal fun createUpdateNotification(
     available: SlangVersion,
     install: (Project?) -> Unit,
 ): Notification {
-    val releaseNotes = NotificationAction.createSimple(message("server.managed.update.release.notes")) {
-        BrowserUtil.browse(available.releaseNotesUrl)
-    }
-
     return Notification(
         "Slang Updates",
         message("server.managed.update.title"),
@@ -25,5 +21,5 @@ internal fun createUpdateNotification(
         .addAction(NotificationAction.create(message("server.managed.update.action")) { event, _ ->
             install(event.project)
         })
-        .addAction(releaseNotes)
+        .addAction(BrowseNotificationAction(message("server.managed.update.release.notes"), available.releaseNotesUrl))
 }

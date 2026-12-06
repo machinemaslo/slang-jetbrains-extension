@@ -1,12 +1,11 @@
 package slanglsp
 
-import com.intellij.ide.BrowserUtil
 import com.intellij.ide.plugins.DynamicPluginListener
 import com.intellij.ide.plugins.IdeaPluginDescriptor
 import com.intellij.ide.plugins.InstalledPluginsState
 import com.intellij.ide.util.PropertiesComponent
+import com.intellij.notification.BrowseNotificationAction
 import com.intellij.notification.Notification
-import com.intellij.notification.NotificationAction
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.project.Project
@@ -41,8 +40,6 @@ internal class WelcomeNotificationListener : DynamicPluginListener {
 
 internal fun showWelcomeNotification(project: Project? = null) {
     Notification("Slang LSP", message("welcome.title"), "", NotificationType.INFORMATION)
-        .addAction(NotificationAction.createSimple(message("welcome.documentation")) {
-            BrowserUtil.browse(INTRODUCTION_GUIDE)
-        })
+        .addAction(BrowseNotificationAction(message("welcome.documentation"), INTRODUCTION_GUIDE))
         .notify(project)
 }
