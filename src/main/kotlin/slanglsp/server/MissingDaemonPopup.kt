@@ -7,47 +7,32 @@ import com.intellij.openapi.fileChooser.FileChooserDescriptor
 import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
 import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.DoNotAskOption
 import com.intellij.openapi.ui.Messages
-import com.intellij.openapi.ui.popup.IconButton
-import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.vfs.VirtualFile
-import com.intellij.ui.InplaceButton
-import com.intellij.ui.JBColor
-import com.intellij.ui.ListFocusTraversalPolicy
 import com.intellij.ui.NewUiValue
-import com.intellij.ui.PopupBorder
-import com.intellij.ui.WindowRoundedCornersManager
 import com.intellij.ui.components.ActionLink
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBList
 import com.intellij.ui.dsl.listCellRenderer.textListCellRenderer
-import com.intellij.util.ui.GridBag
-import com.intellij.util.ui.JBDimension
-import com.intellij.util.ui.JBFont
 import com.intellij.util.ui.JBUI
-import com.intellij.util.ui.UIUtil
 import java.awt.BorderLayout
-import java.awt.Component
-import java.awt.Container
-import java.awt.Graphics
-import java.awt.GridBagConstraints
-import java.awt.GridBagLayout
-import java.awt.LayoutManager
 import java.awt.event.KeyEvent
 import java.nio.file.Path
 import javax.swing.Action
 import javax.swing.JComponent
 import javax.swing.JPanel
-import javax.swing.JRootPane
 import javax.swing.KeyStroke
 import javax.swing.ListSelectionModel
+import javax.swing.SwingConstants
+import slanglsp.AlertPopup
+import slanglsp.SLANG_DISCOVERY_GUIDE
 import slanglsp.SlangBundle.message
 import slanglsp.discovery.ExecutableLocator
 import slanglsp.discovery.importVcpkgSlang
 import slanglsp.discovery.managed.SlangPlatform
 import slanglsp.discovery.managed.managedSlang
+import slanglsp.documentationLink
 import slanglsp.settings.project.SettingsConfigurable
 
 private enum class MissingDaemonChoice(val labelKey: String, val descriptionKey: String) {
@@ -110,8 +95,7 @@ private class MissingDaemonChoiceDialog(
     project: Project,
     choices: List<MissingDaemonChoice>,
     selected: MissingDaemonChoice,
-) : DialogWrapper(project, null, false, IdeModalityType.IDE, false, false) {
-    private val alertBackground = JBColor.namedColor("AlertDialog.background", JBColor.PanelBackground)
+) : AlertPopup(project) {
     private val list = JBList(choices).apply {
         selectionMode = ListSelectionModel.SINGLE_SELECTION
         cellRenderer = textListCellRenderer { message(it.labelKey) }
@@ -119,25 +103,11 @@ private class MissingDaemonChoiceDialog(
         background = alertBackground
     }
     private val settingsLink = ActionLink(message("server.missing.open.settings")).apply {
+        horizontalAlignment = SwingConstants.LEADING
         isFocusable = true
         addActionListener { close(NEXT_USER_EXIT_CODE) }
     }
-    private val closeButton = if (SystemInfo.isMac) {
-        null
-    } else {
-        val closeText = UIUtil.removeMnemonic(CommonBundle.getCloseButtonText())
-        object : InplaceButton(IconButton(closeText, AllIcons.Windows.CloseActive, null, null), {
-            doCancelAction()
-        }) {
-            override fun paintHover(graphics: Graphics) {
-                paintHover(graphics, false)
-            }
-        }.apply {
-            preferredSize = JBDimension(22, 22)
-            accessibleContext.accessibleName = closeText
-        }
-    }
-
+    private val discoveryLink = documentationLink(message("documentation.slang.discovery"), SLANG_DISCOVERY_GUIDE)
     val selectedChoice: MissingDaemonChoice?
         get() = list.selectedValue
 
@@ -147,63 +117,26 @@ private class MissingDaemonChoiceDialog(
     init {
         title = message("server.missing.title")
         setOKButtonText(CommonBundle.getApplyButtonText())
-        isResizable = false
-        init()
-
-        val applyButton = checkNotNull(getButton(okAction))
-        applyButton.isFocusable = true
+        val applyButton = initPopup { listOf(list, it, settingsLink, discoveryLink) }
         list.addListSelectionListener { isOKActionEnabled = !list.isSelectionEmpty }
         list.registerKeyboardAction(
             { applyButton.doClick(0) },
             KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0, true),
             JComponent.WHEN_FOCUSED,
         )
-        rootPane?.let { pane ->
-            setUndecorated(true)
-            pane.windowDecorationStyle = JRootPane.NONE
-            pane.border = PopupBorder.Factory.create(true, true)
-            closeButton?.let { pane.contentPane.add(it, 0) }
-            pane.defaultButton = applyButton
-            window?.focusTraversalPolicy = ListFocusTraversalPolicy(listOfNotNull(list, applyButton, settingsLink, closeButton))
-            WindowRoundedCornersManager.configure(this)
-            UIUtil.uiTraverser(pane).traverse().consumeEach {
-                if (JBColor.PanelBackground == it.background) {
-                    it.background = alertBackground
-                }
-            }
-        }
     }
 
     override fun getPreferredFocusedComponent(): JComponent = list
 
     override fun createActions(): Array<Action> = arrayOf(okAction)
 
-    override fun createSouthAdditionalPanel(): JPanel = JPanel(BorderLayout()).apply {
+    override fun createSouthAdditionalPanel(): JPanel = JPanel(BorderLayout(0, JBUI.scale(4))).apply {
         isOpaque = false
-        add(settingsLink, BorderLayout.CENTER)
-    }
-
-    override fun createContentPaneBorder() = JBUI.Borders.empty(20)
-
-    override fun createRootLayout(): LayoutManager = object : BorderLayout() {
-        override fun addLayoutComponent(component: Component, constraints: Any?) {
-            if (component !== closeButton) {
-                super.addLayoutComponent(component, constraints)
-            }
-        }
-
-        override fun layoutContainer(target: Container) {
-            super.layoutContainer(target)
-            val button = closeButton ?: return
-            val cornerOffset = JBUI.scale(24)
-            val size = button.preferredSize
-            button.setBounds(target.width - cornerOffset, cornerOffset - size.height, size.width, size.height)
-        }
+        add(settingsLink, BorderLayout.NORTH)
+        add(discoveryLink, BorderLayout.SOUTH)
     }
 
     override fun createCenterPanel(): JComponent {
-        @Suppress("DialogTitleCapitalization") // This label displays the dialog title.
-        val header = JBLabel(title).apply { font = JBFont.h4() }
         val prompt = JBLabel(message("server.missing.message")).apply { labelFor = list }
         val selectionInset = if (NewUiValue.isEnabled()) {
             JBUI.CurrentTheme.Popup.Selection.LEFT_RIGHT_INSET.get()
@@ -211,23 +144,9 @@ private class MissingDaemonChoiceDialog(
             0
         }
 
-        val textColumn = GridBag()
-            .setColumn(1)
-            .setDefaultFill(GridBagConstraints.HORIZONTAL)
-            .setDefaultWeightX(1.0)
-        return JPanel(GridBagLayout()).apply {
-            add(
-                JBLabel(AllIcons.General.QuestionDialog),
-                GridBag().nextLine().next().anchor(GridBagConstraints.FIRST_LINE_START).insetRight(12),
-            )
-            add(header, textColumn.setLine(0).reset())
-            add(prompt, textColumn.setLine(1).reset().insetTop(8))
-            // Align the selection background with the prompt and retain the row's text padding.
-            add(list, textColumn.setLine(2).reset().apply {
-                insets = JBUI.insetsTop(8).apply { left = -selectionInset }
-            })
-            add(createSouthPanel(), textColumn.setLine(3).reset().insetTop(8))
-        }
+        // Align the selection background with the prompt and retain the row's text padding.
+        val selectionInsets = JBUI.insetsTop(8).apply { left = -selectionInset }
+        return alertPanel(AllIcons.General.QuestionDialog, prompt, list, selectionInsets)
     }
 }
 

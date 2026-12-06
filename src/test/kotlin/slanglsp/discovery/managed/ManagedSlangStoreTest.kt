@@ -58,30 +58,31 @@ internal class ManagedSlangStoreTest {
         )
         val first = store()
         val second = store()
-        val notices = mutableListOf<Pair<SlangVersion, SlangVersion>>()
-        val notify: (SlangVersion, SlangVersion) -> Unit = { installed, latest -> notices.add(installed to latest) }
         val executable = first.installIfAbsent()
         assertEquals(directory.resolve("2026.9/bin/slangd$suffix"), executable)
         assertTrue(Files.isExecutable(executable))
         assertEquals(executable, second.installIfAbsent())
         assertEquals(1, downloads)
-        assertNull(second.availableUpdate())
+        assertNull(second.readUpdateState()?.availableFor())
 
         now += 3.hours.inWholeMilliseconds
-        assertEquals(1.hours, second.checkForUpdates(notify = notify))
+        assertEquals(1.hours, second.checkForUpdates().nextCheck)
         assertEquals(listOf<String?>(null), requests)
 
         now += 1.hours.inWholeMilliseconds
-        assertEquals(4.hours, first.checkForUpdates(notify = notify))
-        assertEquals(4.hours, second.checkForUpdates(notify = notify))
-        assertEquals(listOf(installedVersion to newerVersion), notices)
+        val refreshed = first.checkForUpdates()
+        assertEquals(4.hours, refreshed.nextCheck)
+        assertEquals(refreshed, second.checkForUpdates())
         assertEquals(listOf(null, "initial"), requests)
-        assertEquals(newerVersion, second.availableUpdate())
+        assertEquals(newerVersion, refreshed.state?.availableFor())
+        val pending = ManagedSlangStore.Update(installedVersion, newerVersion)
+        assertEquals(pending, refreshed.state?.pendingDownload())
+        assertEquals(refreshed.state, store().readUpdateState())
 
         now += 4.hours.inWholeMilliseconds
-        second.checkForUpdates(notify = notify)
+        val unchanged = second.checkForUpdates()
         assertEquals(listOf(null, "initial", "newer"), requests)
-        assertEquals(listOf(installedVersion to newerVersion), notices)
+        assertEquals(pending, unchanged.state?.pendingDownload())
         second.checkForUpdates(force = true)
         assertEquals(listOf(null, "initial", "newer", "newer"), requests)
         assertEquals(executable, second.installIfAbsent())
@@ -96,8 +97,10 @@ internal class ManagedSlangStoreTest {
         assertEquals(listOf(newerVersion), requestedTags)
         assertEquals(2, downloads)
         assertTrue(Files.isExecutable(executable))
-        assertNull(first.availableUpdate())
-        assertEquals(newerVersion, first.availableUpdate(installedVersion))
+        val installed = checkNotNull(first.readUpdateState())
+        assertNull(installed.availableFor())
+        assertNull(installed.pendingDownload())
+        assertEquals(newerVersion, installed.availableFor(installedVersion))
     }
 
     @Test
