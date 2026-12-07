@@ -15,6 +15,7 @@ import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import slanglsp.SlangBundle
 import slanglsp.TestDependencies
 import slanglsp.editor.NativeServerSupport
 import slanglsp.highlighting.SyntaxColors
@@ -200,6 +201,8 @@ internal class SourceDocumentationTest {
         runInEdtAndWait { fixture.setUp() }
         try {
             val code = """
+                import lighting;
+
                 /* An ordinary block comment without documentation tags. */
                 struct PlaygroundMaterial { float roughness; };
 
@@ -215,6 +218,7 @@ internal class SourceDocumentationTest {
                 float use(PlaygroundMaterial material) { return getRoughness(material, 0.5); }
                 func twice(value: float) -> float { return value * 2.0; }
                 float useTwice() { return twice(1.0); }
+                float3 illuminate(float3 color) { return shadeSurface(color, 0.75); }
 
                 [shader("fragment")]
                 float4
@@ -223,6 +227,12 @@ internal class SourceDocumentationTest {
             lateinit var file: PsiFile
             runInEdtAndWait {
                 NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                    fixture.addFileToProject("lighting.slang", """
+                        public float3 shadeSurface(float3 color, float intensity)
+                        {
+                            return color * intensity;
+                        }
+                    """.trimIndent())
                     file = fixture.addFileToProject("shaders/materials.slang", code)
                     fixture.tempDirPath
                 }
@@ -260,11 +270,24 @@ internal class SourceDocumentationTest {
             }
             assertTrue(plainText(checkNotNull(modern)).contains("func twice(value: float) -> float"), modern)
 
+            val imported = checkNotNull(NativeServerSupport.awaitResult {
+                NativeHoverDocumentation.html(file, code.indexOf("shadeSurface"))
+            })
+            assertEquals(
+                "public float3 shadeSurface(float3 color, float intensity)",
+                plainText(definitionLines(imported).drop(1).single()),
+            )
+
             val entryPoint = checkNotNull(NativeServerSupport.awaitResult {
                 NativeHoverDocumentation.html(file, code.indexOf("fragmentMain"))
             })
-            val header = definitionLines(entryPoint).drop(1).joinToString(" ") { plainText(it) }
+            val lines = definitionLines(entryPoint)
+            val header = lines.drop(1).takeWhile { it.isNotEmpty() }.joinToString(" ") { plainText(it) }
             assertEquals("""[shader("fragment")] float4 fragmentMain(float2 uv : TEXCOORD0) : SV_Target""", header)
+            assertTrue(
+                lines.any { plainText(it) == SlangBundle.message("documentation.shader.stage", "\"fragment\"") },
+                entryPoint,
+            )
         } finally {
             try {
                 NativeServerSupport.stop(fixture.project)

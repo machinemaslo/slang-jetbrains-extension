@@ -24,6 +24,9 @@ internal class ShaderEntryPointsTest {
 
             [shader("fragment")]
             float4 overlay() : SV_Target { return 0; }
+
+            [[NumThreads(8), Shader("compute")]]
+            void grouped() {}
             """.trimIndent()
 
         val expected = listOf(
@@ -32,6 +35,7 @@ internal class ShaderEntryPointsTest {
             "draw" to "vertex",
             "light" to "fragment",
             "overlay" to "fragment",
+            "grouped" to "compute",
         ).map { (name, stage) -> ShaderEntryPoint(name, source.indexOf("$name("), listOf(stage)) }
         assertEquals(expected, SourceDeclarations(source).entryPoints())
     }
@@ -47,6 +51,7 @@ internal class ShaderEntryPointsTest {
             [shader("mesh")] struct NotAFunction {};
             [shader("not_a_stage")] void unknown() {}
             [shader("closesthit", 1)] void invalidAttribute() {}
+            [[shader("compute"), NumThreads(8)] void incompleteAttribute() {}
             #define SHADER \
                 [shader("compute")] void macroBody() {}
             [numthreads(1, 1, 1)] void main() {}

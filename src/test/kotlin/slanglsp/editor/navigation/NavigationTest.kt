@@ -37,7 +37,7 @@ import org.junit.jupiter.api.Timeout
 import slanglsp.TestDependencies
 import slanglsp.editor.NativeServerSupport
 import slanglsp.editor.documentation.BuiltinHoverDocumentation
-import slanglsp.editor.documentation.HoverDocumentationProvider
+import slanglsp.editor.documentation.NativeHoverDocumentation
 import slanglsp.editor.navigation.UsageSearch.process
 import slanglsp.server.BuiltinFiles
 import slanglsp.server.BuiltinFiles.BuiltinFile
@@ -145,11 +145,11 @@ internal class NavigationTest {
                 PlatformTestUtil.waitWithEventsDispatching("slangd starts", { runningSlangClient(fixture.project) != null }, 15)
                 editor = checkNotNull(editors.selectedTextEditor)
             }
-            val firstHover = NativeServerSupport.awaitResult {
-                runReadActionBlocking {
-                    HoverDocumentationProvider().generateDoc(files[0]!!.findElementAt(code.indexOf("sharedValue")), null)
-                }
-            }
+            val source = checkNotNull(files[0])
+            fun hoverAt(symbol: String): String? =
+                NativeServerSupport.awaitResult { NativeHoverDocumentation.html(source, code.indexOf(symbol)) }
+
+            val firstHover = hoverAt("sharedValue")
             Assertions.assertNotNull(firstHover, "Documentation must be available before any navigation request")
             Assertions.assertTrue(firstHover!!.contains("sharedValue"), firstHover)
             val scope = GlobalSearchScope.projectScope(fixture.project)
@@ -194,7 +194,6 @@ internal class NavigationTest {
             val localDeclaration = code.indexOf("sharedValue = 2")
             val localUsage = code.indexOf("return sharedValue") + "return ".length
             val globalUsage = code.lastIndexOf("sharedValue")
-            val source = checkNotNull(files[0])
             val doc = runReadActionBlocking { checkNotNull(PsiDocumentManager.getInstance(fixture.project).getDocument(source)) }
             val offsets = List(19) { if (it % 2 == 0) localUsage else globalUsage }
 
@@ -299,17 +298,11 @@ internal class NavigationTest {
                 })
 
             // Quick Documentation still uses LSP after declaration navigation is deferred.
-            val bufferDocs = runReadActionBlocking {
-                HoverDocumentationProvider()
-                    .generateDoc(files[0]!!.findElementAt(code.indexOf("StructuredBuffer")), null)
-            }
+            val bufferDocs = hoverAt("StructuredBuffer")
             Assertions.assertNotNull(bufferDocs)
             Assertions.assertTrue(bufferDocs!!.contains("read-only structured buffer"), bufferDocs)
             Assertions.assertTrue(bufferDocs.contains("The element type of the buffer"), bufferDocs)
-            val writableBufferDocs = runReadActionBlocking {
-                HoverDocumentationProvider()
-                    .generateDoc(files[0]!!.findElementAt(code.indexOf("RWStructuredBuffer")), null)
-            }
+            val writableBufferDocs = hoverAt("RWStructuredBuffer")
             Assertions.assertNotNull(writableBufferDocs)
             Assertions.assertTrue(writableBufferDocs!!.contains("mutable structured buffer"), writableBufferDocs)
             fun hasSection(heading: String): Boolean =
@@ -322,9 +315,7 @@ internal class NavigationTest {
             Assertions.assertTrue(hasSection("See also"), writableBufferDocs)
             Assertions.assertFalse(writableBufferDocs.contains("@category"), writableBufferDocs)
             Assertions.assertFalse(writableBufferDocs.substringBefore("<div class=\"bottom\">").contains("font-family:"), writableBufferDocs)
-            val sineDocs = runReadActionBlocking {
-                HoverDocumentationProvider().generateDoc(files[0]!!.findElementAt(code.indexOf("sin(")), null)
-            }
+            val sineDocs = hoverAt("sin(")
             Assertions.assertNotNull(sineDocs)
             Assertions.assertTrue(sineDocs!!.contains("The angle in radians"), sineDocs)
 

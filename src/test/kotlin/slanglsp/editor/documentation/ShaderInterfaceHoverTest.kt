@@ -8,15 +8,18 @@ import com.intellij.openapi.util.text.StringUtil
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiFile
 import com.intellij.testFramework.runInEdtAndWait
+import com.intellij.ui.ColorUtil
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotSame
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import slanglsp.SlangBundle
 import slanglsp.TestDependencies
 import slanglsp.editor.NativeServerSupport
+import slanglsp.highlighting.SyntaxColors
 
 internal class ShaderInterfaceHoverTest {
     @Test
@@ -32,13 +35,57 @@ internal class ShaderInterfaceHoverTest {
             ParameterBlock<Material> material : register(space4);
             #define BINDING_SLOT(a, b) ((a) + (b))
             [[vk::binding(BINDING_SLOT(1, 2), MATERIAL_SET)]] Texture2D materialTexture;
+            [vk_binding(3)] Texture2D vulkanAlias;
+            [gl_binding(4, 2)] Texture2D glAlias;
+            [gl::binding(5, 3)] Texture2D glQualified;
+            layout(set /* descriptor set */ = MATERIAL_SET, binding = BINDING_SLOT(3, 4))
+            RWStructuredBuffer<uint> layoutBuffer;
+            [vk::push_constant] ConstantBuffer<Material> pushData;
+            layout(push_constant) ConstantBuffer<Material> layoutPushData;
+            [SpecializationConstant] const int automaticValue = 2;
+            [SpecializationConstant] [vk::constant_id(6)] const int explicitValue = 2;
+            layout(constant_id = 7) const int layoutValue = 2;
+            cbuffer Packed { float2 packedColor : packoffset(c1.z); }
+            Sampler2D combinedSampler : register(t4) : register(s3);
             [shader("compute")]
             [numthreads(8, 8, 1)]
             void main(uint3 id : SV_DispatchThreadID) {
                 uint2 value = lighting_tags[id.x];
             }
-            [shader("pixel")] float4 pixelMain() : SV_Target { return 1; }
-            void helper() {}
+            [shader("compute")]
+            [NumThreads(BINDING_SLOT(2, 2), 1, 1)]
+            void parameterMain(
+                [[vk::binding(2, 4)]] StructuredBuffer<uint, Std430DataLayout> firstBuffer,
+                StructuredBuffer<uint> plainMiddle,
+                [[vk::binding(7, 5)]] RWStructuredBuffer<uint> finalBuffer
+            ) {}
+            [[shader("compute"), numthreads(2, 1, 1)]]
+            func namedMain(namedId : uint3 : SV_GroupThreadID,
+                [[vk::binding(6, 9)]] namedBuffer : RWStructuredBuffer<uint>) -> void {}
+            var namedGlobal : RWStructuredBuffer<uint> : register(u6);
+            [shader("pixel")] float4 pixelMain([[vk::location(1)]] float2 uv : TEXCOORD0) : SV_Target1 { return 1; }
+            [[Shader("compute"), WaveSize(32), NumThreads(8)]] void kernel() {}
+            [earlydepthstencil] float conservativeDepth(nointerpolation float4 tint : COLOR2) : SV_DepthGreaterEqual { return tint.x; }
+            [format("rgba8")] [[vk::binding(1, 0)]] RWTexture2D<float4> storageImage;
+            layout(rgba32f, set = 2, binding = 3) RWTexture2D<float4> formattedImage;
+            [[vk::location(0), vk::index(1)]] out float4 secondOutput;
+            [vk_input_attachment_index(2)] SubpassInput<float4> inputAttachment;
+            struct Record { [[vk::offset(16)]] row_major float4x4 transformation; };
+            layout(std430) ConstantBuffer<Record> explicitLayout;
+            [vk_shader_record] ConstantBuffer<Record> shaderRecord;
+            [raypayload] struct Payload { float payloadColor : read(caller, anyhit) : write(caller); };
+            struct StageIO { float clip : sv_ClipDistance3; float2 tex : CUSTOM_UV; };
+            struct Derived : Base {};
+            void helper(int plainOnly) {}
+            func plainNamed(plainParameter : PlainType) -> void {}
+            int numthreads(int x, int y, int z) { return x * y * z; }
+            void nonSemantic() {
+                int SV_Position = 0;
+                int value = false ? 1 : SV_Position;
+                values[numthreads(1, 1, 1)] = value;
+                value = false ? 1 : local::COLOR2;
+                value = false ? 1 : read(caller);
+            }
         """.trimIndent()
 
         val fixture = NativeServerSupport.isolatedFixture("ShaderInterfaceHover")
@@ -77,10 +124,86 @@ internal class ShaderInterfaceHoverTest {
                     "materialTexture" to listOf(
                         SlangBundle.message("documentation.shader.binding.vulkan", "MATERIAL_SET", "BINDING_SLOT(1, 2)"),
                     ),
+                    "vulkanAlias" to listOf(SlangBundle.message("documentation.shader.binding.vulkan", "0", "3")),
+                    "glAlias" to listOf(SlangBundle.message("documentation.shader.binding.descriptor", "2", "4")),
+                    "glQualified" to listOf(SlangBundle.message("documentation.shader.binding.descriptor", "3", "5")),
+                    "layoutBuffer" to listOf(
+                        resourceBinding,
+                        SlangBundle.message("documentation.shader.binding.descriptor", "MATERIAL_SET", "BINDING_SLOT(3, 4)"),
+                    ),
+                    "pushData" to listOf(SlangBundle.message("documentation.shader.push.constant")),
+                    "layoutPushData" to listOf(SlangBundle.message("documentation.shader.push.constant")),
+                    "automaticValue" to listOf(SlangBundle.message("documentation.shader.constant.automatic")),
+                    "explicitValue" to listOf("const int explicitValue = 2", SlangBundle.message("documentation.shader.constant.id", "6")),
+                    "layoutValue" to listOf(SlangBundle.message("documentation.shader.constant.id", "7")),
+                    "packedColor" to listOf(SlangBundle.message("documentation.shader.packoffset", "c1.z")),
+                    "combinedSampler" to listOf(
+                        SlangBundle.message("documentation.shader.binding.directx", "t4", "0"),
+                        SlangBundle.message("documentation.shader.binding.directx", "s3", "0"),
+                    ),
                     "main" to listOf(
                         entryPoint, """[shader("compute")]""", "[numthreads(8, 8, 1)]", "void main(uint3 id : SV_DispatchThreadID)",
+                        SlangBundle.message("documentation.shader.threads", "8", "8", "1"),
                     ),
-                    "pixelMain" to listOf(entryPoint, """[shader("pixel")] float4 pixelMain() : SV_Target"""),
+                    "firstBuffer" to listOf(SlangBundle.message("documentation.shader.binding.vulkan", "4", "2")),
+                    "finalBuffer" to listOf(SlangBundle.message("documentation.shader.binding.vulkan", "5", "7")),
+                    "namedMain" to listOf(entryPoint, SlangBundle.message("documentation.shader.threads", "2", "1", "1")),
+                    "numthreads(2, 1, 1)" to listOf(SlangBundle.message("documentation.shader.threads", "2", "1", "1")),
+                    "namedBuffer" to listOf(SlangBundle.message("documentation.shader.binding.vulkan", "9", "6")),
+                    "namedGlobal" to listOf(SlangBundle.message("documentation.shader.binding.directx", "u6", "0")),
+                    "pixelMain" to listOf(entryPoint, """[[vk::location(1)]] float2 uv : TEXCOORD0) : SV_Target1"""),
+                    "uv : " to listOf(SlangBundle.message("documentation.shader.location", "1")),
+                    "SV_DispatchThreadID" to listOf(SlangBundle.message("documentation.shader.semantic.dispatch.thread")),
+                    "SV_GroupThreadID" to listOf(SlangBundle.message("documentation.shader.semantic.group.thread")),
+                    "TEXCOORD0" to listOf(SlangBundle.message("documentation.shader.semantic.texcoord")),
+                    "SV_Target1" to listOf(SlangBundle.message("documentation.shader.semantic.target")),
+                    "NumThreads" to listOf(SlangBundle.message("documentation.shader.threads", "BINDING_SLOT(2, 2)", "1", "1")),
+                    "kernel" to listOf(
+                        entryPoint,
+                        SlangBundle.message("documentation.shader.stage", "\"compute\""),
+                        SlangBundle.message("documentation.shader.threads", "8", "1", "1"),
+                        SlangBundle.message("documentation.shader.wave.size", "32"),
+                    ),
+                    "WaveSize" to listOf(SlangBundle.message("documentation.shader.wave.size", "32")),
+                    "conservativeDepth" to listOf(
+                        SlangBundle.message("documentation.shader.early.depth"),
+                        SlangBundle.message("documentation.shader.semantic.depth.ge"),
+                    ),
+                    "tint :" to listOf(
+                        SlangBundle.message("documentation.shader.interpolation.flat"),
+                        SlangBundle.message("documentation.shader.semantic.user"),
+                    ),
+                    "nointerpolation" to listOf(SlangBundle.message("documentation.shader.interpolation.flat")),
+                    "COLOR2)" to listOf(SlangBundle.message("documentation.shader.semantic.user")),
+                    "storageImage" to listOf(
+                        SlangBundle.message("documentation.shader.image.format", "\"rgba8\""),
+                        SlangBundle.message("documentation.shader.binding.vulkan", "0", "1"),
+                    ),
+                    "layout(rgba32f" to listOf(
+                        SlangBundle.message("documentation.shader.image.format", "rgba32f"),
+                    ),
+                    "formattedImage" to listOf(SlangBundle.message("documentation.shader.binding.descriptor", "2", "3")),
+                    "explicitLayout" to listOf(SlangBundle.message("documentation.shader.memory.layout", "std430")),
+                    "secondOutput" to listOf(
+                        SlangBundle.message("documentation.shader.location", "0"),
+                        SlangBundle.message("documentation.shader.output.index", "1"),
+                    ),
+                    "index(1)" to listOf(SlangBundle.message("documentation.shader.output.index", "1")),
+                    "inputAttachment" to listOf(SlangBundle.message("documentation.shader.input.attachment", "2")),
+                    "transformation" to listOf(
+                        SlangBundle.message("documentation.shader.matrix.row"),
+                        SlangBundle.message("documentation.shader.member.offset", "16"),
+                    ),
+                    "shaderRecord" to listOf(SlangBundle.message("documentation.shader.record")),
+                    "Payload {" to listOf(SlangBundle.message("documentation.shader.ray.payload")),
+                    "payloadColor" to listOf(
+                        SlangBundle.message("documentation.shader.payload.read", "caller, anyhit"),
+                        SlangBundle.message("documentation.shader.payload.write", "caller"),
+                    ),
+                    "write(caller)" to listOf(SlangBundle.message("documentation.shader.payload.write", "caller")),
+                    "packoffset(c1" to listOf(SlangBundle.message("documentation.shader.packoffset", "c1.z")),
+                    "sv_ClipDistance3" to listOf(SlangBundle.message("documentation.shader.semantic.clip.distance")),
+                    "CUSTOM_UV" to listOf(SlangBundle.message("documentation.shader.semantic.user")),
                 )
                 for ((symbol, description) in declarations) {
                     val offset = source.indexOf(symbol) + 1
@@ -95,12 +218,43 @@ internal class ShaderInterfaceHoverTest {
                             SlangBundle.message("documentation.shader.binding.directx", "b0", "2"),
                         )
                     }
+                    if (symbol == "main" || symbol == "namedMain" || symbol == "lighting_tags") {
+                        val attributeNames = if (symbol == "lighting_tags") listOf("binding") else listOf("shader", "numthreads")
+                        val color = checkNotNull(EditorColorsManager.getInstance().globalScheme
+                            .getAttributes(SyntaxColors.TYPE_NAME).foregroundColor)
+                        val style = ColorUtil.toHtmlColor(color)
+                        for (attribute in attributeNames) {
+                            assertTrue(Regex("""<span style="color:$style;[^"]*">$attribute</span>""").containsMatchIn(html), html)
+                        }
+                    }
                     val text = StringUtil.unescapeXmlEntities(
                         html.replace(Regex("<[^>]*>"), "").replace("&#32;", " ").replace("&nbsp;", " "),
                     )
                     for (line in description) {
                         assertTrue(text.contains(line), text)
                     }
+                    val parsed = checkNotNull(shaderInterfaceDeclaration(leaf))
+                    assertSame(parsed, shaderInterfaceDeclaration(leaf))
+                    assertSame(parsed.html(file.project), parsed.html(file.project))
+                }
+
+                val finalParameter = checkNotNull(file.findElementAt(source.indexOf("finalBuffer")))
+                assertEquals("[[vk::binding(7, 5)]] RWStructuredBuffer<uint> finalBuffer",
+                    shaderInterfaceDeclaration(finalParameter)?.definition?.signature)
+                val specialization = checkNotNull(file.findElementAt(source.indexOf("explicitValue")))
+                assertEquals(
+                    listOf(SlangBundle.message("documentation.shader.constant.id", "6")),
+                    shaderInterfaceDeclaration(specialization)?.definition?.details,
+                )
+                val ordinary = listOf(
+                    source.indexOf("plainMiddle"), source.indexOf("plainOnly"),
+                    source.lastIndexOf("SV_Position"), source.lastIndexOf("numthreads"),
+                    source.indexOf("PlainType"), source.indexOf("Base"),
+                    source.lastIndexOf("COLOR2"), source.lastIndexOf("read"),
+                )
+                for (offset in ordinary) {
+                    val leaf = checkNotNull(file.findElementAt(offset))
+                    assertNull(shaderInterfaceDeclaration(leaf), leaf.text)
                 }
 
                 val offsets = listOf(
@@ -124,8 +278,8 @@ internal class ShaderInterfaceHoverTest {
             module resources;
 
             /** Output buffer shared by both targets. */
-            [[vk::binding(3, 1)]]
-            public RWStructuredBuffer<uint> outputValues : register(u0, space2);
+            [[vk::binding(3, 1), format("r32ui")]]
+            public RWTexture1D<uint> outputValues : register(u0, space2);
         """.trimIndent()
         val source = """
             import resources;
@@ -134,9 +288,11 @@ internal class ShaderInterfaceHoverTest {
 
             [shader("compute")]
             [numthreads(1, 1, 1)]
-            void copyValues(uint3 id : SV_DispatchThreadID)
+            func copyValues(id : uint3 : SV_DispatchThreadID,
+                [[vk::binding(7, 2)]] parameterOutput : RWStructuredBuffer<uint>) -> void
             {
                 outputValues[id.x] = inputValues[id.x];
+                parameterOutput[id.x] = outputValues[id.x];
             }
 
             uint echo(uint outputValues)
@@ -160,25 +316,30 @@ internal class ShaderInterfaceHoverTest {
             }
             NativeServerSupport.awaitLiveSymbols(file)
 
+            fun warmPageAt(offset: Int): NativeHoverDocumentation.Page = checkNotNull(NativeServerSupport.awaitResult {
+                // Startup indexing or a pending PSI commit can invalidate the first page legitimately.
+                val page = NativeHoverDocumentation.page(file, offset) ?: return@awaitResult null
+                page.takeIf { it === NativeHoverDocumentation.page(file, offset + 1) }
+            }) { "Expected a cached hover page at $offset" }
+
             val use = source.indexOf("outputValues[id.x]")
-            val outputPage = checkNotNull(NativeHoverDocumentation.page(file, use))
+            val outputPage = warmPageAt(use)
             assertBindingDetails(
                 outputPage.html,
                 SlangBundle.message("documentation.shader.binding.vulkan", "1", "3"),
                 SlangBundle.message("documentation.shader.binding.directx", "u0", "2"),
             )
             assertTrue(outputPage.html.contains("Output buffer shared by both targets."), outputPage.html)
-            assertSame(outputPage, NativeHoverDocumentation.page(file, use + 2))
+            assertTrue(outputPage.html.contains("r32ui"), outputPage.html)
 
             runInEdtAndWait {
                 // Edits can notify listeners without replacing the active scheme.
                 ApplicationManager.getApplication().messageBus.syncPublisher(EditorColorsManager.TOPIC)
                     .globalSchemeChange(EditorColorsManager.getInstance().globalScheme)
             }
-            val refreshed = checkNotNull(NativeHoverDocumentation.page(file, use))
+            val refreshed = warmPageAt(use)
             assertNotSame(outputPage, refreshed)
             assertEquals(outputPage.html, refreshed.html)
-            assertSame(refreshed, NativeHoverDocumentation.page(file, use))
 
             runInEdtAndWait {
                 val documents = PsiDocumentManager.getInstance(fixture.project)
@@ -194,6 +355,10 @@ internal class ShaderInterfaceHoverTest {
 
             val input = checkNotNull(NativeHoverDocumentation.html(file, source.indexOf("inputValues[id.x]")))
             assertBindingDetails(input, SlangBundle.message("documentation.shader.binding.directx", "t1", "3"))
+
+            val parameterOffset = source.indexOf("parameterOutput[id.x]")
+            val parameter = warmPageAt(parameterOffset)
+            assertBindingDetails(parameter.html, SlangBundle.message("documentation.shader.binding.vulkan", "2", "7"))
 
             val shadow = checkNotNull(NativeHoverDocumentation.html(file, source.lastIndexOf("outputValues")))
             assertFalse(shadow.contains(SlangBundle.message("documentation.shader.resource.binding")), shadow)
