@@ -14,6 +14,8 @@ import slanglsp.SlangBundle.message
 private const val PLUGIN_ID = "slanglsp_r"
 private const val WELCOME_SHOWN = "slanglsp.welcome.shown"
 
+// Inherit the JVM defaults directly so Kotlin does not generate a bridge to checkUnloadPlugin.
+@JvmDefaultWithoutCompatibility
 internal class WelcomeNotificationListener : DynamicPluginListener {
     override fun pluginLoaded(pluginDescriptor: IdeaPluginDescriptor) {
         val id = pluginDescriptor.pluginId
