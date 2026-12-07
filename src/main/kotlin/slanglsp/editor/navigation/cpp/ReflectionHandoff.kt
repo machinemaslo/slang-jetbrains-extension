@@ -3,6 +3,7 @@ package slanglsp.editor.navigation.cpp
 import com.intellij.openapi.components.service
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
+import com.intellij.openapi.fileEditor.TextEditor
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.progress.Task
 import com.intellij.openapi.project.DumbService
@@ -57,8 +58,15 @@ internal fun withCurrentReflection(
 
 internal fun ReflectionLocation.navigateToRange(project: Project) {
     val descriptor = OpenFileDescriptor(project, file, offset)
-    val editor = FileEditorManager.getInstance(project).openTextEditor(descriptor, true) ?: return
-    if (editor.document.modificationStamp == stamp) {
-        editor.selectionModel.setSelection(offset, endOffset)
+    if (!file.isValid || !descriptor.navigateInEditor(project, true)) {
+        return
+    }
+
+    val editors = FileEditorManager.getInstance(project)
+    val editor = (editors.getSelectedEditor(file) as? TextEditor)?.editor ?: return
+    editors.runWhenLoaded(editor) {
+        if (!editor.isDisposed && editor.document.modificationStamp == stamp) {
+            editor.selectionModel.setSelection(offset, endOffset)
+        }
     }
 }
