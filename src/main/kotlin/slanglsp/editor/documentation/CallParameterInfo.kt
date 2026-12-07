@@ -8,19 +8,12 @@ import com.intellij.lang.parameterInfo.ParameterInfoHandler
 import com.intellij.lang.parameterInfo.ParameterInfoUIContext
 import com.intellij.lang.parameterInfo.UpdateParameterInfoContext
 import com.intellij.markdown.utils.doc.DocMarkdownToHtmlConverter
-import com.intellij.openapi.Disposable
-import com.intellij.openapi.application.ApplicationManager
-import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.Document
-import com.intellij.openapi.editor.colors.EditorColorsListener
-import com.intellij.openapi.editor.colors.EditorColorsManager
-import com.intellij.openapi.editor.colors.EditorColorsScheme
 import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.openapi.editor.richcopy.HtmlSyntaxInfoUtil
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.util.SimpleModificationTracker
 import com.intellij.openapi.util.TextRange
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.openapi.vfs.VirtualFile
@@ -57,7 +50,7 @@ internal class CallParameterInfo : ParameterInfoHandler<PsiElement, CallParamete
 
     data class Style(
         val fullSignatures: Boolean,
-        val colors: ParameterInfoColors.Revision,
+        val colors: DocumentationColors.Revision,
         val fieldStyle: TextAttributes? = null,
     )
 
@@ -261,7 +254,7 @@ internal class CallParameterInfo : ParameterInfoHandler<PsiElement, CallParamete
         val ordered = listOf(help.signatures[activeIndex]) + help.signatures.filterIndexed { index, _ -> index != activeIndex }
         val style = Style(
             CodeInsightSettings.getInstance().SHOW_FULL_SIGNATURES_IN_PARAMETER_INFO,
-            service<ParameterInfoColors>().revision(),
+            service<DocumentationColors>().revision(),
         )
         val oldSignatures = previous?.signatures?.associateBy(Signature::label).orEmpty()
         val inputs = linkedMapOf<String, SignatureInput>()
@@ -349,7 +342,7 @@ private fun initializerPresentation(
     // slangd classifies ordinary struct fields as variables, regardless of how their names are spelled.
     val style = CallParameterInfo.Style(
         false,
-        service<ParameterInfoColors>().revision(),
+        service<DocumentationColors>().revision(),
         context.editor.colorsScheme.getAttributes(SyntaxColors.VARIABLE)?.clone(),
     )
     if (previous?.fields == initializer.fields && previous.style == style) {
@@ -372,25 +365,6 @@ private fun initializerPresentation(
     val signature = CallParameterInfo.Signature(label.toString(), parameters, initializer.index)
         .withSyntaxColors(context.project, style.fieldStyle)
     return CallParameterInfo.Presentation(listOf(signature), style, fields = initializer.fields)
-}
-
-@Service
-internal class ParameterInfoColors : Disposable {
-    private val changes = SimpleModificationTracker()
-
-    init {
-        ApplicationManager.getApplication().messageBus.connect(this).subscribe(
-            EditorColorsManager.TOPIC,
-            EditorColorsListener { changes.incModificationCount() },
-        )
-    }
-
-    // The change event also covers edits to the active scheme. A switch may publish its event later on the EDT.
-    fun revision(): Revision = Revision(EditorColorsManager.getInstance().globalScheme, changes.modificationCount)
-
-    override fun dispose() = Unit
-
-    data class Revision(val scheme: EditorColorsScheme, val changes: Long)
 }
 
 private fun CallParameterInfo.Signature.withCallStyle(project: Project, style: CallParameterInfo.Style): CallParameterInfo.Signature =
