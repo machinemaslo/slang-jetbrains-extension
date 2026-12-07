@@ -52,17 +52,8 @@ internal data class SourceDeclarationSignature(val text: String, val nameRange: 
 }
 
 internal fun variableDeclarationRange(name: PsiElement): TextRange? {
-    val before = name.adjacentCodeToken(forward = false) ?: return null
-    if (before.node.elementType !in variableTypeTokens && before.text !in variableTypeEndings) {
-        return null
-    }
-    val start = declarationStart(before) ?: return null
-    var end = name
-    var next = name.adjacentCodeToken() ?: return null
-    while (next.textMatches("[")) {
-        end = next.matchingCodeDelimiter("[", "]", limit = 512) ?: return null
-        next = end.adjacentCodeToken() ?: return null
-    }
+    var end = variableDeclaratorEnd(name) ?: return null
+    var next = end.adjacentCodeToken() ?: return null
     if (next.textMatches(":")) {
         val type = next.adjacentCodeToken()?.takeIf {
             isSlangIdentifier(it) || it.node.elementType === SlangLexer.BUILTIN_TYPE
@@ -73,7 +64,23 @@ internal fun variableDeclarationRange(name: PsiElement): TextRange? {
     if (next.text !in variableEndings) {
         return null
     }
+    val before = name.adjacentCodeToken(forward = false) ?: return null
+    val start = declarationStart(before) ?: return null
     return TextRange(start.textOffset, end.textRange.endOffset)
+}
+
+internal fun variableDeclaratorEnd(name: PsiElement): PsiElement? {
+    val before = name.adjacentCodeToken(forward = false) ?: return null
+    if (before.node.elementType !in variableTypeTokens && before.text !in variableTypeEndings) {
+        return null
+    }
+    var end = name
+    var next = end.adjacentCodeToken()
+    while (next?.textMatches("[") == true) {
+        end = next.matchingCodeDelimiter("[", "]", limit = 512) ?: return null
+        next = end.adjacentCodeToken()
+    }
+    return end
 }
 
 private val variableTypeTokens = setOf(SlangLexer.BUILTIN_TYPE, SlangLexer.TYPE, SlangLexer.VARIABLE)

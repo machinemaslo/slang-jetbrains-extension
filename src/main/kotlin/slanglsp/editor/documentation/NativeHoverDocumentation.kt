@@ -30,6 +30,13 @@ internal object NativeHoverDocumentation {
 
     data class Page(val html: String, val externalUrl: String? = null)
 
+    private data class HoverSite(
+        val document: Document,
+        val stamp: Long,
+        val pageKey: BindingHoverPages.Key?,
+        val cachedPage: Page?,
+    )
+
     fun html(file: PsiFile, offset: Int): String? = page(file, offset)?.html
 
     fun page(file: PsiFile, offset: Int): Page? {
@@ -39,10 +46,24 @@ internal object NativeHoverDocumentation {
         }
 
         val virtualFile = file.virtualFile ?: return null
-        val document = runReadActionBlocking {
-            if (file.isValid) PsiDocumentManager.getInstance(project).getDocument(file) else null
+        val client = runningSlangClient(project)
+        val pages = client?.let { project.service<BindingHoverPages>() }
+        val (document, stamp, pageKey, cachedPage) = runReadActionBlocking {
+            if (!file.isValid) return@runReadActionBlocking null
+
+            val documents = PsiDocumentManager.getInstance(project)
+            val document = documents.getDocument(file) ?: return@runReadActionBlocking null
+            val pageKey = if (client != null && pages != null && documents.isCommitted(document)) {
+                file.findElementAt(offset)?.takeIf(::isSlangIdentifier)?.let {
+                    pages.key(virtualFile, document, client, it.textOffset)
+                }
+            } else {
+                null
+            }
+            HoverSite(document, document.modificationStamp, pageKey, pageKey?.let { pages?.get(it) })
         } ?: return null
-        val stamp = document.modificationStamp
+        if (cachedPage != null) return cachedPage
+
         val sizeExpression = runReadActionBlocking { if (file.isValid) VerifiedConstant.sizeExpressionAt(file, offset) else null }
         val hoverOffset = sizeExpression?.bindingOffset ?: offset
         val requests = project.service<NativeNavigationRequests>()
@@ -72,7 +93,7 @@ internal object NativeHoverDocumentation {
         }
         val globalSignature = parts.bindingSignature("global")
         val localSignature = parts.bindingSignature("local")
-        val roots = runningSlangClient(project)?.descriptor?.roots.orEmpty()
+        val roots = (client ?: runningSlangClient(project))?.descriptor?.roots.orEmpty()
         val target = if (name != null && (parts.signature.isNotEmpty() || local == null && description.isBlank())) {
             val locations = await(requests.definitions(virtualFile, document, hoverOffset, verify = false)).orEmpty().distinct()
             val definitions = locations.mapNotNull { NavigationTargets.toPsiElement(it, project) }
@@ -125,7 +146,12 @@ internal object NativeHoverDocumentation {
             val source = local ?: sourceTarget?.let {
                 SourceDocumentation.forDeclaration(it.containingFile, it.textOffset)
             }
-            val member = if (memberName != null) {
+            val resourceBinding = if (sourceTarget != null && name != null) {
+                bindingAtResolvedDeclaration(sourceTarget, name)
+            } else {
+                null
+            }
+            val member = if (resourceBinding == null && memberName != null) {
                 sourceTarget?.let {
                     SourceStructMember.at(it.containingFile, it.textOffset, parts.isFunction, parts.signature)
                 } ?: SourceStructMember.at(file, offset, parts.isFunction, parts.signature)?.takeIf {
@@ -135,7 +161,7 @@ internal object NativeHoverDocumentation {
             } else {
                 null
             }
-            val variable = globalSignature?.let { binding ->
+            val variable = globalSignature?.takeIf { resourceBinding == null }?.let { binding ->
                 sourceTarget?.let {
                     SourceGlobalVariable.at(it.containingFile, it.textOffset, binding.signature, binding.isValue)
                 }
@@ -148,7 +174,7 @@ internal object NativeHoverDocumentation {
             } else {
                 localVariable?.definition
             }
-            val presentation = member?.presentation() ?: variable ?: localPresentation ?: if (parts.isFunction) {
+            val presentation = resourceBinding?.definition ?: member?.presentation() ?: variable ?: localPresentation ?: if (parts.isFunction) {
                 val signature = sourceTarget?.let { SourceFunctionSignature.at(it.containingFile, it.textOffset) }
                     ?: local?.let { SourceFunctionSignature.at(file, hoverOffset) }
                     ?: parts.signature
@@ -166,9 +192,9 @@ internal object NativeHoverDocumentation {
                 return@runReadActionBlocking Page(HoverDefinition(sizeExpression.text, constantSize = size).render(project).toString())
             }
 
-            buildString {
+            val page = buildString {
                 if (presentation.signature.isNotEmpty()) {
-                    append(presentation.render(project))
+                    append(resourceBinding?.html(project) ?: presentation.render(project))
                 }
                 if (source != null) {
                     append(source.render(project))
@@ -185,7 +211,27 @@ internal object NativeHoverDocumentation {
                     append(DocumentationMarkup.BOTTOM_ELEMENT.child(HtmlChunk.tag("code").addText(fileName)))
                 }
             }.takeIf { it.isNotBlank() }?.let { Page(it, externalUrl) }
+            if (page != null && resourceBinding != null && markup != null && pages != null && pageKey != null &&
+                runningSlangClient(project) === client &&
+                pageKey == pages.key(virtualFile, document, pageKey.source.client, pageKey.offset)
+            ) {
+                pages.put(pageKey, page)
+            }
+            page
         }
+    }
+
+    private fun bindingAtResolvedDeclaration(target: PsiElement, name: String): ShaderInterfaceDeclaration? {
+        val file = target.containingFile
+        val offset = target.textOffset
+        val document = PsiDocumentManager.getInstance(file.project).getDocument(file) ?: return null
+        if (offset !in 0..document.textLength) {
+            return null
+        }
+
+        // slangd can report a column within the type rather than on the declared name.
+        val leaf = declarationOnLine(file, document, document.getLineNumber(offset), offset, name) ?: return null
+        return shaderInterfaceDeclaration(leaf)?.takeIf { it.isBinding }
     }
 
     private fun declarationOnLine(file: PsiFile, document: Document, line: Int, hoverOffset: Int, name: String): PsiElement? {

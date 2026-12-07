@@ -36,7 +36,13 @@ class HoverDocumentationProvider : AbstractDocumentationProvider() {
             return null
         }
 
-        if (file.project.isDisposed || isDumb(file.project)) {
+        if (file.project.isDisposed) {
+            return null
+        }
+
+        val leaf = file.findElementAt(source.textOffset) ?: return null
+        shaderInterfaceDeclaration(leaf)?.let { return it.html(file.project) }
+        if (isDumb(file.project)) {
             return null
         }
 
