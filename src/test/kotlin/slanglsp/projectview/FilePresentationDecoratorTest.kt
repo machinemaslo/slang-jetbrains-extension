@@ -18,7 +18,6 @@ import com.intellij.psi.PsiFile
 import com.intellij.testFramework.fixtures.IdeaTestFixtureFactory
 import com.intellij.testFramework.runInEdtAndWait
 import com.intellij.ui.SimpleTextAttributes
-import com.intellij.ui.icons.IconWithOverlay
 import com.intellij.ui.icons.RowIcon
 import com.intellij.util.IconUtil
 import com.intellij.util.ui.JBUI
@@ -79,12 +78,12 @@ internal class FilePresentationDecoratorTest {
                 labels(),
             )
             assertEquals(SlangBundle.message("project.view.shader.entry.points"), node.presentation.tooltip)
-            assertBadgedSourceIcon(file, NodeIcons.entryPoint)
+            assertBadgedSourceIcon(file, NodeIcons.entryPointFile)
 
             edit("""module lighting; [shader("vertex")] float4 main() : SV_Position { return 0; }""")
             assertEquals(" [vertex]" to SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES, labels().last())
             assertEquals(SlangBundle.message("project.view.primary.module"), node.presentation.tooltip)
-            assertBadgedSourceIcon(file, NodeIcons.entryPoint)
+            assertBadgedSourceIcon(file, NodeIcons.entryPointFile)
 
             edit(
                 """
@@ -95,7 +94,7 @@ internal class FilePresentationDecoratorTest {
             )
             assertEquals(" [vertex, fragment]" to SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES, labels().last())
             assertEquals(SlangBundle.message("project.view.module.implementation"), node.presentation.tooltip)
-            assertBadgedSourceIcon(file, NodeIcons.entryPoint)
+            assertBadgedSourceIcon(file, NodeIcons.entryPointFile)
 
             edit("void main() {}")
             assertTrue(labels().isEmpty(), "Unannotated files should retain their normal presentation")
@@ -134,13 +133,17 @@ internal class FilePresentationDecoratorTest {
             }
 
             val badgedFiles = listOf(
-                Triple("main.slang", """[shader("compute")] void main() {} void helper() {}""", NodeIcons.entryPoint),
-                Triple("material.slang", "module material; public struct Material<T> : ISurface<T> {};", NodeIcons.struct),
-                Triple("surface.slang", "implementing surfaces; public interface ISurface {}", AllIcons.Nodes.Interface),
-                Triple("mode.slang", "enum class TonemapMode : uint { Linear, Filmic }", AllIcons.Nodes.Enum),
-                Triple("renderer.slang", "public class Renderer {}", AllIcons.Nodes.Class),
-                Triple("payloadA.slang", "module payloadA; public struct Payload {}; void helper() {}", NodeIcons.struct),
-                Triple("payloadB.slang", "module payloadB; public struct Payload {}; internal void helper() {}", NodeIcons.struct),
+                Triple("main.slang", """[shader("compute")] void main() {} void helper() {}""", NodeIcons.entryPointFile),
+                Triple("material.slang", "module material; public struct Material<T> : ISurface<T> {};", NodeIcons.structFile),
+                Triple("surface.slang", "implementing surfaces; public interface ISurface {}", NodeIcons.interfaceFile),
+                Triple("mode.slang", "enum class TonemapMode : uint { Linear, Filmic }", NodeIcons.enumFile),
+                Triple("renderer.slang", "public class Renderer {}", NodeIcons.classFile),
+                Triple("payloadA.slang", "module payloadA; public struct Payload {}; void helper() {}", NodeIcons.structFile),
+                Triple(
+                    "payloadB.slang",
+                    "module payloadB; public struct Payload {}; internal void helper() {}",
+                    NodeIcons.structFile,
+                ),
                 Triple(
                     "payload.slang",
                     """
@@ -150,7 +153,7 @@ internal class FilePresentationDecoratorTest {
                     internal struct Details {};
                     typedef float Sample;
                     """.trimIndent(),
-                    NodeIcons.struct,
+                    NodeIcons.structFile,
                 ),
                 Triple(
                     "data.slang",
@@ -161,7 +164,7 @@ internal class FilePresentationDecoratorTest {
                     internal struct Data {};
                     #endif
                     """.trimIndent(),
-                    NodeIcons.struct,
+                    NodeIcons.structFile,
                 ),
             )
             for ((name, text, expected) in badgedFiles) {
@@ -187,11 +190,10 @@ internal class FilePresentationDecoratorTest {
     }
 
     private fun assertBadgedSourceIcon(file: PsiFile, expected: Icon) = runReadActionBlocking {
-        val icon = fileIcon(file) as IconWithOverlay
-        assertSame(expected, icon.mainIcon, file.name)
+        val icon = fileIcon(file)
+        assertSame(expected, icon, file.name)
         assertEquals(JBUI.scale(16), icon.iconWidth, file.name)
         assertEquals(JBUI.scale(16), icon.iconHeight, file.name)
-        assertSame(NodeIcons.sourceBadge, icon.overlayIcon, file.name)
         assertSame(icon, projectNodeIcon(file), file.name)
     }
 
@@ -204,7 +206,7 @@ internal class FilePresentationDecoratorTest {
     }
 
     @Test
-    fun projectNodePaintsTheBadgeWithoutCuttingIntoTheStructGlyph() {
+    fun projectNodePaintsBothBadgeColorsOverTheCenteredGlyphInEachTheme() {
         val factory = IdeaTestFixtureFactory.getFixtureFactory()
         val fixture = factory.createCodeInsightFixture(factory.createLightFixtureBuilder("SlangIconPainting").fixture)
         runInEdtAndWait { fixture.setUp() }
@@ -215,30 +217,30 @@ internal class FilePresentationDecoratorTest {
             val icon = runReadActionBlocking { projectNodeIcon(file) }
 
             runInEdtAndWait {
-                for (dark in listOf(false, true)) {
-                    val base = if (dark) IconLoader.getDarkIcon(NodeIcons.struct, true) else NodeIcons.struct
-                    val badged = if (dark) IconLoader.getDarkIcon(icon, true) else icon
+                val badgeColors = listOf(0xFFE58B5B.toInt(), 0xFF42B9C4.toInt())
+                val variants = listOf(
+                    icon to NodeIcons.struct,
+                    IconLoader.getDarkIcon(icon, true) to IconLoader.getDarkIcon(NodeIcons.struct, true),
+                )
+                for ((variant, base) in variants) {
+                    val image = render(variant)
                     val baseImage = render(base)
-                    val badgedImage = render(badged)
-                    for (y in JBUI.scale(9) until JBUI.scale(11)) {
-                        for (x in JBUI.scale(9) until JBUI.scale(10)) {
-                            assertEquals(
-                                baseImage.getRGB(x, y),
-                                badgedImage.getRGB(x, y),
-                                "Struct glyph at ($x, $y), dark=$dark, icon=$badged",
-                            )
+                    for (y in 0 until image.height) {
+                        val width = if (y < JBUI.scale(8)) image.width else JBUI.scale(7)
+                        for (x in 0 until width) {
+                            assertEquals(baseImage.getRGB(x, y), image.getRGB(x, y), "Original glyph at ($x, $y)")
                         }
                     }
 
-                    val badgeOnly = render(NodeIcons.sourceBadge)
-                    val badgePixels = JBUI.scale(10) until JBUI.scale(16)
-                    val badgePainted = badgePixels.any { x ->
-                        badgePixels.any { y ->
-                            val color = badgeOnly.getRGB(x, y)
-                            color ushr 24 >= 128 && color == badgedImage.getRGB(x, y)
+                    val badgePixels = JBUI.scale(8) until JBUI.scale(16)
+                    val colors = buildSet {
+                        for (y in badgePixels) {
+                            for (x in badgePixels) {
+                                add(image.getRGB(x, y))
+                            }
                         }
                     }
-                    assertTrue(badgePainted, "The Project icon must paint the badge, dark=$dark, icon=$badged")
+                    assertTrue(colors.containsAll(badgeColors), "Both badge colors must be visible in $variant")
                 }
             }
         } finally {

@@ -14,8 +14,11 @@ import javax.swing.SwingConstants
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import slanglsp.SlangBundle.message
+import slanglsp.discovery.managed.SlangVersion
+import slanglsp.discovery.managed.createUpdateNotification
 import slanglsp.editor.navigation.cpp.ReflectionHeaderSetup
 import slanglsp.server.showMissingDaemonPopup
+import slanglsp.showWelcomeNotification
 
 internal class UiPreviewStartup : ProjectActivity, DumbAware {
     override suspend fun execute(project: Project) {
@@ -45,5 +48,19 @@ private class UiPreviewPanel(project: Project) : JPanel(VerticalLayout(8, SwingC
         val reflectionButton = JButton(message("playground.preview.missing.reflection.header"))
         reflectionButton.addActionListener { ReflectionHeaderSetup.offerInstall(project) }
         add(reflectionButton)
+
+        val welcomeButton = JButton(message("playground.preview.welcome"))
+        welcomeButton.addActionListener { showWelcomeNotification(project) }
+        add(welcomeButton)
+
+        val updateButton = JButton(message("playground.preview.update"))
+        updateButton.addActionListener {
+            val installed = checkNotNull(SlangVersion.parse("2026.1"))
+            val available = checkNotNull(SlangVersion.parse("2026.2"))
+            createUpdateNotification(installed, available) {
+                // Previewing the notification does not install a release.
+            }.notify(project)
+        }
+        add(updateButton)
     }
 }

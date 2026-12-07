@@ -20,6 +20,7 @@ internal data class HoverDefinition(
     val structOwner: String? = null,
     val constantValue: String? = null,
     val constantSize: String? = null,
+    val details: List<String> = emptyList(),
 ) {
     data class Name(val range: TextRange, val color: TextAttributesKey)
 
@@ -42,6 +43,10 @@ internal data class HoverDefinition(
         if (constantSize != null) {
             val size = SlangBundle.message("documentation.constant.size", highlighted(project, constantSize))
             add(HtmlChunk.raw("&nbsp;&nbsp;$size"))
+        }
+        if (details.isNotEmpty()) {
+            add(HtmlChunk.empty())
+            details.forEach { add(HtmlChunk.text(it)) }
         }
     }
 

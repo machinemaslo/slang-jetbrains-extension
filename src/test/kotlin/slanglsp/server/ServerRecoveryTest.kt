@@ -364,7 +364,8 @@ internal class ServerRecoveryTest {
             .single { it.action?.getValue(DialogWrapper.DEFAULT_ACTION) == true }
 
     private fun settingsLink(popup: DialogWrapper): ActionLink =
-        UIUtil.findComponentsOfType(selectionList(popup).parent as JComponent, ActionLink::class.java).single()
+        UIUtil.findComponentsOfType(selectionList(popup).parent as JComponent, ActionLink::class.java)
+            .single { it.text == message("server.missing.open.settings") }
 
     private fun pressKey(component: JComponent, key: KeyStroke) {
         val binding = component.inputMap.get(key)

@@ -14,10 +14,17 @@ import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.util.NlsContexts
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.ui.components.JBLabel
 import com.intellij.util.concurrency.AppExecutorUtil
+import com.intellij.util.ui.JBUI
+import java.awt.BorderLayout
 import java.io.IOException
 import javax.swing.Icon
+import javax.swing.JPanel
+import slanglsp.AlertPopup
+import slanglsp.CPP_REFLECTION_GUIDE
 import slanglsp.SlangBundle
+import slanglsp.documentationLink
 import slanglsp.reflection.ReflectionHeaderRegistry
 
 internal object ReflectionHeaderSetup {
@@ -104,10 +111,8 @@ internal object ReflectionHeaderSetup {
     }
 
     private fun offerHeader(project: Project, root: VirtualFile, registry: ReflectionHeaderRegistry) {
-        val name = ReflectionHeaderRegistry.HEADER_NAME
         val add = SlangBundle.message("cpp.usages.header.add")
-        val content = SlangBundle.message("cpp.usages.header.setup", name)
-        if (!confirm(project, content, add) || project.isDisposed) {
+        if (!AddHeaderPopup(project, add).showAndGet() || project.isDisposed) {
             return
         }
 
@@ -140,5 +145,28 @@ internal object ReflectionHeaderSetup {
             notify(project, SlangBundle.message("cpp.usages.header.failed", ReflectionHeaderRegistry.HEADER_NAME))
             null
         }
+    }
+}
+
+private class AddHeaderPopup(project: Project, @NlsContexts.Button add: String) : AlertPopup(project) {
+    private val guideLink = documentationLink(SlangBundle.message("documentation.cpp.reflection"), CPP_REFLECTION_GUIDE)
+
+    init {
+        title = SlangBundle.message("cpp.usages.header.required.title")
+        setOKButtonText(add)
+        initPopup()
+    }
+
+    override fun createCenterPanel() = alertPanel(
+        Messages.getInformationIcon(),
+        JBLabel(SlangBundle.message("cpp.usages.header.setup")),
+    )
+
+    override fun createContentPaneBorder() = JBUI.Borders.empty(24)
+
+    override fun createSouthAdditionalPanel(): JPanel = JPanel(BorderLayout()).apply {
+        isOpaque = false
+        border = JBUI.Borders.emptyRight(20)
+        add(guideLink, BorderLayout.WEST)
     }
 }

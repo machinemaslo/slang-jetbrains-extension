@@ -34,24 +34,39 @@ internal class ManagedSlangStore(
     private val metadata = directory.resolve("release-check.properties")
     private val compilerName = if (executableName.endsWith(".exe")) "slangc.exe" else "slangc"
     data class Installation(val version: SlangVersion, val executable: Path)
+    data class Update(val installed: SlangVersion, val available: SlangVersion)
+
+    data class UpdateState(val installed: SlangVersion, val latest: SlangVersion?) {
+        fun availableFor(runningVersion: SlangVersion = installed): SlangVersion? =
+            maxOf(installed, latest ?: installed).takeIf { it > runningVersion }
+
+        fun pendingDownload(): Update? = availableFor()?.let { Update(installed, it) }
+    }
+
+    data class UpdateCheck(val state: UpdateState?, val nextCheck: Duration)
 
     fun installed(): Path? = installation()?.executable
 
-    fun availableUpdate(runningVersion: SlangVersion? = null): SlangVersion? {
-        val installed = installation() ?: return null
-        val latest = SlangVersion.parse(readMetadata().getProperty("available"))
-        return maxOf(installed.version, latest ?: installed.version).takeIf { it > (runningVersion ?: installed.version) }
-    }
+    fun readUpdateState(): UpdateState? = installation()?.let { updateState(it, readMetadata()) }
+
+    private fun updateState(installation: Installation, metadata: Properties): UpdateState =
+        UpdateState(installation.version, SlangVersion.parse(metadata.getProperty("available")))
 
     private fun installation(): Installation? {
         if (!Files.isDirectory(directory)) {
             return null
         }
         return Files.newDirectoryStream(directory).use { entries ->
-            entries.mapNotNull { entry ->
-                val version = SlangVersion.parse(entry.fileName.toString()) ?: return@mapNotNull null
-                distributionExecutable(entry)?.let { Installation(version, it) }
-            }.maxByOrNull(Installation::version)
+            var newest: Installation? = null
+            for (entry in entries) {
+                val version = SlangVersion.parse(entry.fileName.toString()) ?: continue
+                if (newest != null && version <= newest.version) {
+                    continue
+                }
+                val executable = distributionExecutable(entry) ?: continue
+                newest = Installation(version, executable)
+            }
+            newest
         }
     }
 
@@ -117,28 +132,28 @@ internal class ManagedSlangStore(
         }
     }
 
-    /** Returns the time to the next check, including when another IDE just performed it. */
+    /** Returns the observed update state and time to the next check, even during the shared cooldown. */
     @Synchronized
-    fun checkForUpdates(force: Boolean = false, notify: ((SlangVersion, SlangVersion) -> Unit)? = null): Duration {
-        val installed = installation() ?: return checkInterval
+    fun checkForUpdates(force: Boolean = false): UpdateCheck {
+        if (!Files.isDirectory(directory)) {
+            return UpdateCheck(null, checkInterval)
+        }
         return withFileLock {
+            val installed = installation() ?: return@withFileLock UpdateCheck(null, checkInterval)
             val state = readMetadata()
             val now = clock()
             val previous = state.getProperty("checkedAt")?.toLongOrNull()
             val remaining = previous?.takeIf { it <= now }?.let { (it - now).milliseconds + checkInterval }
             if (!force && remaining != null && remaining.isPositive()) {
-                return@withFileLock remaining
+                return@withFileLock UpdateCheck(updateState(installed, state), remaining)
             }
 
             state.setProperty("checkedAt", now.toString())
             writeMetadata(state)
             state.record(latest(state.getProperty("etag")))
-            val update = SlangVersion.parse(state.getProperty("available"))
-                ?.takeIf { notify != null && it > installed.version && state.getProperty("notified") != it.text }
-            update?.let { state.setProperty("notified", it.text) }
             writeMetadata(state)
-            update?.let { notify?.invoke(installed.version, it) }
-            (checkInterval - (clock() - now).milliseconds).coerceIn(1.seconds, checkInterval)
+            val nextCheck = (checkInterval - (clock() - now).milliseconds).coerceIn(1.seconds, checkInterval)
+            UpdateCheck(updateState(installed, state), nextCheck)
         }
     }
 

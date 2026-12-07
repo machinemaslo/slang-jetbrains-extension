@@ -197,6 +197,7 @@
                 nameKey="inlay.initializer.fields" descriptionKey="inlay.initializer.fields.description"/>
         <postStartupActivity implementation="slanglsp.editor.inlay.PushToHintStartup"/>
         <postStartupActivity implementation="slanglsp.editor.inspections.unused.UnusedInspectionMigration"/>
+        <postStartupActivity implementation="slanglsp.discovery.managed.ManagedSlangUpdateStartup"/>
         <postStartupActivity implementation="slanglsp.playground.UiPreviewStartup"/>
         <completion.contributor language="Slang" id="SlangDocumentationCompletion" order="first"
                                 implementationClass="slanglsp.editor.documentation.DocumentationCompletionContributor"/>
@@ -255,6 +256,8 @@
     </extensions>
 
     <applicationListeners>
+        <listener class="slanglsp.WelcomeNotificationListener"
+                  topic="com.intellij.ide.plugins.DynamicPluginListener" activeInHeadlessMode="false" activeInTestMode="false"/>
         <listener class="slanglsp.playground.PlaygroundShutdownListener"
                   topic="com.intellij.ide.AppLifecycleListener" activeInHeadlessMode="false" activeInTestMode="false"/>
         <listener class="slanglsp.editor.navigation.cpp.CppUsagePopupListener"

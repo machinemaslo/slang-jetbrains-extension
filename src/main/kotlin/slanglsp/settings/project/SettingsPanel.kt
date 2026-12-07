@@ -31,6 +31,8 @@ import javax.swing.JButton
 import javax.swing.JLabel
 import javax.swing.ListSelectionModel
 import javax.swing.SwingUtilities
+import slanglsp.CPP_REFLECTION_GUIDE
+import slanglsp.SLANG_DISCOVERY_GUIDE
 import slanglsp.SlangBundle.message
 import slanglsp.discovery.ExecutableLocator.Executable
 import slanglsp.discovery.ExecutableLocator.Source
@@ -39,6 +41,9 @@ import slanglsp.discovery.managed.SlangVersion
 import slanglsp.discovery.managed.managedSlang
 import slanglsp.discovery.managed.managedSlangUpdateChanged
 import slanglsp.discovery.managed.managedVersion
+import slanglsp.documentationLink
+import slanglsp.editor.navigation.cpp.ReflectionHeaderSetup
+import slanglsp.reflection.supportsCppReflection
 import slanglsp.server.ServerConnection
 import slanglsp.server.nativeclient.activeSlangServer
 import slanglsp.server.nativeclient.restartSlangClient
@@ -105,6 +110,22 @@ internal class SettingsPanel(private val project: Project) {
                 .resizableColumn()
                 .align(AlignX.FILL)
         }.visible(false)
+
+        row {
+            cell(documentationLink(message("documentation.slang.discovery"), SLANG_DISCOVERY_GUIDE))
+        }
+
+        if (supportsCppReflection() && project.basePath != null) {
+            group(message("cpp.usages.header.title")) {
+                row {
+                    button(message("action.Slang.ManageReflectionHelper.text")) {
+                        ReflectionHeaderSetup.open(project)
+                    }.gap(RightGap.SMALL)
+                    cell(documentationLink(message("documentation.cpp.reflection"), CPP_REFLECTION_GUIDE))
+                }
+            }
+        }
+
         onIsModified {
             sources.items != edited.serverSourceOrder || defaultDirectoryField.text.trim() != originalDefaultDirectory
         }

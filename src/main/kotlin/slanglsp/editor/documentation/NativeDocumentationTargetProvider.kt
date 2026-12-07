@@ -16,19 +16,27 @@ internal class NativeDocumentationTargetProvider : DocumentationTargetProvider {
             return emptyList()
         }
 
-        val leaf = psiFile.findElementAt(offset) ?: return emptyList()
-        if (leaf.text.isBlank() || psiFile.virtualFile?.isInLocalFileSystem != true) {
-            return emptyList()
-        }
-
-        return listOf(Target(psiFile, offset, leaf.text))
+        return listOfNotNull(targetAt(psiFile, offset))
     }
 
-    private class Target(private val file: PsiFile, private val offset: Int, private val label: String) :
-        DocumentationTarget {
+    private fun targetAt(file: PsiFile, offset: Int): Target? {
+        val leaf = file.findElementAt(offset) ?: return null
+        if (leaf.text.isBlank() || file.virtualFile?.isInLocalFileSystem != true) {
+            return null
+        }
+
+        return Target(file, offset, leaf.text, shaderInterfaceDeclaration(leaf))
+    }
+
+    private inner class Target(
+        private val file: PsiFile,
+        private val offset: Int,
+        private val label: String,
+        private val declaration: ShaderInterfaceDeclaration?,
+    ) : DocumentationTarget {
         override fun createPointer(): Pointer<out DocumentationTarget> {
             return Pointer.fileRangePointer(file, TextRange(offset, offset)) { restored, range ->
-                Target(restored, range.startOffset, label)
+                targetAt(restored, range.startOffset)
             }
         }
 
@@ -37,6 +45,10 @@ internal class NativeDocumentationTargetProvider : DocumentationTargetProvider {
         }
 
         override fun computeDocumentation(): DocumentationResult {
+            if (declaration != null) {
+                return DocumentationResult.documentation(declaration.html(file.project))
+            }
+
             return DocumentationResult.asyncDocumentation(Supplier {
                 NativeHoverDocumentation.page(file, offset)?.let { page ->
                     DocumentationResult.documentation(page.html).externalUrl(page.externalUrl)

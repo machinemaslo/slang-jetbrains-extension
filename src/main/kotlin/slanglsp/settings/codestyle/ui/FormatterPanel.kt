@@ -28,7 +28,9 @@ import javax.swing.JCheckBox
 import javax.swing.JComponent
 import javax.swing.JPanel
 import javax.swing.JRadioButton
+import slanglsp.FORMATTING_GUIDE
 import slanglsp.SlangBundle.message
+import slanglsp.documentationLink
 import slanglsp.formatting.clang.BundledClangFormat
 import slanglsp.formatting.clang.ClangFormatStyle
 import slanglsp.settings.codestyle.SlangCodeStyleSettings
@@ -97,6 +99,7 @@ constructor(
             26,
             10)
         row(selectionOptions, 26, 10)
+        row(documentationLink(message("documentation.formatting"), FORMATTING_GUIDE), 0, 10)
 
         row(TitledSeparator(message("settings.formatter.export")), 0, 16)
         val export = JButton(message("settings.formatter.export.button"))
