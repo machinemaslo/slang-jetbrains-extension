@@ -28,9 +28,12 @@ internal class SourceDocumentationTest {
             val global = "static MaterialConstants materiall"
             checkVariable("materiall", "global variable", global)
             checkVariable("materiall", "global variable", global, last = true)
-            checkVariable("foldedGlobal", "global variable", "static const int foldedGlobal", value = "20", size = 4)
-            checkVariable("globalSize", "global variable", "static const uint globalSize", value = "8", size = 4)
-            checkVariable("measuredTotal", "global variable", "static const uint64_t measuredTotal", value = "24", size = 8)
+            checkVariable("foldedGlobal", "global variable", "static const int foldedGlobal = (2 + 3) * 4", value = "20", size = 4)
+            checkVariable("globalSize", "global variable", "static const uint globalSize = sizeof(MaterialConstants)", value = "8", size = 4)
+            checkVariable(
+                "measuredTotal", "global variable", "static const uint64_t measuredTotal = uint64_t(sizeof(MaterialConstants)) * 3",
+                value = "24", size = 8,
+            )
             assertFalse(hover("argument").contains("global variable"))
             assertFalse(hover("localMaterial", last = true).contains("global variable"))
         }
@@ -43,14 +46,18 @@ internal class SourceDocumentationTest {
             val value = "MaterialConstants{roughness=0.25, metallic=0.75}"
             checkVariable("material =", "local variable", declaration, value = value)
             checkVariable("material.", "local variable", declaration, last = true, value = value)
-            checkVariable("localMaterial", "local variable", "MaterialConstants localMaterial", last = true)
-            checkVariable("folded", "local variable", "const int folded", last = true, value = "3", size = 4)
-            checkVariable("runtime", "local variable", "const float runtime", last = true)
-            checkVariable("localSize", "local variable", "const uint localSize", value = "8", size = 4)
+            checkVariable("localMaterial", "local variable", "MaterialConstants localMaterial = {0.5, 1.0}", last = true)
+            checkVariable("folded", "local variable", "const int folded = 1 + 2", last = true, value = "3", size = 4)
+            checkVariable("runtime", "local variable", "const float runtime = argument + second", last = true)
+            checkVariable("localSize", "local variable", "const uint localSize = sizeof(MaterialConstants)", value = "8", size = 4)
             val expression = plainText(hover("sizeof", last = true))
             assertTrue(expression.contains("sizeof(MaterialConstants)"), expression)
             assertTrue(expression.contains("size (bytes): 8"), expression)
-            checkVariable("halfSize", "local variable", "const uint halfSize", value = "4", size = 4)
+            checkVariable("halfSize", "local variable", "const uint halfSize = sizeof(MaterialConstants) / 2", value = "4", size = 4)
+            val wrapped = definitionLines(hover("longValue")).drop(1).map { plainText(it).trim() }
+            assertTrue(wrapped.size > 2, wrapped.toString())
+            assertEquals("var longValue : float = ${"argument + ".repeat(24)}second", wrapped.joinToString(" "))
+            checkVariable("omittedValue", "local variable", "var omittedValue : float")
             assertFalse(hover("argument").contains("<pre>local variable<br>"))
         }
     }
@@ -77,6 +84,8 @@ internal class SourceDocumentationTest {
                     const float runtime = argument + second;
                     const uint halfSize = sizeof(MaterialConstants) / 2;
                     const uint localSize = sizeof(MaterialConstants);
+                    var longValue = ${"argument + ".repeat(24)}second;
+                    var omittedValue = ${"argument + ".repeat(110)}second;
                     return runtime + folded + materiall.metallic + localMaterial.roughness + material.roughness;
                 }
             """.trimIndent()
@@ -173,13 +182,13 @@ internal class SourceDocumentationTest {
             assertTrue(fieldHover.contains("Surface roughness."))
             assertTrue(fieldHover.contains("<div class=\"bottom\"><code>members.slang</code></div>"), fieldHover)
             checkMember(code.lastIndexOf("roughness"), "public field", "float roughness")
-            val metallic = checkMember(code.indexOf("metallic"), "public field", "static float metallic")
+            val metallic = checkMember(code.indexOf("metallic"), "public field", "static float metallic = 0.5")
             assertTrue(Regex("""<span style="[^"]+">static(?:&#32;| )</span>""").containsMatchIn(metallic), metallic)
-            checkMember(code.lastIndexOf("metallic"), "public field", "static float metallic")
+            checkMember(code.lastIndexOf("metallic"), "public field", "static float metallic = 0.5")
             checkMember(code.indexOf("someFunction"), "public method", "static float someFunction()")
             checkMember(code.lastIndexOf("someFunction"), "public method", "static float someFunction()")
             checkMember(code.indexOf("hidden *"), "private field", "float hidden")
-            checkMember(code.lastIndexOf("hiddenScale"), "private field", "static const float hiddenScale")
+            checkMember(code.lastIndexOf("hiddenScale"), "private field", "static const float hiddenScale = 2.0")
             checkMember(code.indexOf("readHidden"), "public method", "func readHidden() -> float")
         } finally {
             try {
@@ -323,9 +332,13 @@ internal class SourceDocumentationTest {
                 {
                     let current : Count = 2;
                     var original : LegacySize = 3;
+                    let inferred = float(2.0);
+                    var changing = max(inferred, inputValue);
                     Box<float> box = Box<float>(inputValue);
                     var annotated : Box<float> = box;
-                    return inputValue + second + current + original + annotated.first + float(Quality.high) + DOUBLE(inputValue);
+                    var empty : float3 = {};
+                    return inputValue + second + current + original + changing + annotated.first +
+                        empty.x + float(Quality.high) + DOUBLE(inputValue);
                 }
             """.trimIndent()
             lateinit var file: PsiFile
@@ -364,12 +377,16 @@ internal class SourceDocumentationTest {
             checkDeclaration("inputValue :", "in float inputValue : TEXCOORD0")
             checkDeclaration("inputValue +", "in float inputValue : TEXCOORD0")
             checkDeclaration("second +", "float second = 1.0")
-            val globalValue = checkDeclaration("fixedValue", "let fixedValue : uint32_t")
+            val globalValue = checkDeclaration("fixedValue", "let fixedValue : uint32_t = 42u")
             assertTrue(plainText(globalValue).contains("value: 42u"), globalValue)
-            val localValue = checkDeclaration("current +", "let current : Count")
+            val localValue = checkDeclaration("current +", "let current : Count = 2")
             assertTrue(plainText(localValue).contains("value: 2"), localValue)
-            checkDeclaration("original +", "var original : LegacySize")
-            checkDeclaration("annotated.first", "var annotated : Box<float>")
+            checkDeclaration("original +", "var original : LegacySize = 3")
+            checkDeclaration("inferred", "let inferred : float = float(2.0)")
+            checkDeclaration("inferred", "let inferred : float = float(2.0)", last = true)
+            checkDeclaration("changing +", "var changing : float = max(inferred, inputValue)")
+            checkDeclaration("annotated.first", "var annotated : Box<float> = box")
+            checkDeclaration("empty.x", "var empty : float3 = {}")
             checkDeclaration("DOUBLE", "#define DOUBLE(x) ((x) * 2)", last = true)
         } finally {
             try {

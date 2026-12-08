@@ -1,17 +1,12 @@
 package slanglsp.editor.inspections.unused
 
 import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer
-import com.intellij.codeInsight.intention.IntentionAction
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.command.WriteCommandAction
-import com.intellij.openapi.components.service
-import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.progress.ProgressManager
-import com.intellij.openapi.project.DumbService.Companion.isDumb
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.TextRange
 import com.intellij.psi.PsiDocumentManager
-import com.intellij.psi.PsiFile
 import java.util.regex.Matcher
 import java.util.regex.Pattern
 import slanglsp.SlangBundle
@@ -27,7 +22,7 @@ internal object UnusedRemoval {
         input: UnusedSymbolsAnnotator.Source,
         candidate: UnusedSymbolsAnnotator.Candidate,
         range: TextRange,
-    ): IntentionAction {
+    ): UnusedSymbolFix {
         return RemoveUnusedFix(input, candidate, range)
     }
 
@@ -230,37 +225,13 @@ private val DECLARATOR_PREFIXES = setOf("*", "&", "(")
 private val DECLARATOR_SUFFIXES = setOf(";", "=", ",", "[")
 
 private class RemoveUnusedFix(
-    private val input: UnusedSymbolsAnnotator.Source,
-    private val candidate: UnusedSymbolsAnnotator.Candidate,
+    input: UnusedSymbolsAnnotator.Source,
+    candidate: UnusedSymbolsAnnotator.Candidate,
     private val range: TextRange,
-) : IntentionAction {
-    override fun getText(): String {
-        return candidate.removalText()
-    }
-
-    override fun getFamilyName(): String {
-        return SlangBundle.message("unused.remove")
-    }
-
-    private fun current(): Boolean {
-        return input.isCurrent() && input.file.isWritable && input.document.isWritable
-    }
-
-    override fun isAvailable(project: Project, editor: Editor?, file: PsiFile?): Boolean {
-        return file === input.file && current() && !isDumb(project)
-    }
-
-    override fun startInWriteAction(): Boolean {
-        return false
-    }
-
-    override fun invoke(project: Project, editor: Editor?, file: PsiFile?) {
-        PsiDocumentManager.getInstance(project).commitAllDocuments()
-        if (!current()) {
-            return
-        }
-        project.service<EditorAnalysisTasks>().launch(
-            text,
+) : UnusedSymbolFix(input, candidate) {
+    override suspend fun run(tasks: EditorAnalysisTasks, project: Project, batch: Boolean): Boolean {
+        var applied = false
+        tasks.runStep(
             compute = {
                 val element = runReadActionBlocking {
                     if (current()) {
@@ -269,7 +240,7 @@ private class RemoveUnusedFix(
                         null
                     }
                 }
-                element != null && UsageSearch.isUnused(element)
+                element != null && UsageSearch.isUnused(element, timing = null, batch = batch)
             }) { unused ->
                 if (unused) {
                     WriteCommandAction.runWriteCommandAction(
@@ -280,6 +251,7 @@ private class RemoveUnusedFix(
                             if (current()) {
                                 input.document.deleteString(range.startOffset, range.endOffset)
                                 PsiDocumentManager.getInstance(project).commitAllDocuments()
+                                applied = true
                             }
                         })
                 }
@@ -287,5 +259,6 @@ private class RemoveUnusedFix(
                     DaemonCodeAnalyzer.getInstance(project).settingsChanged()
                 }
             }
+        return applied
     }
 }

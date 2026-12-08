@@ -10,7 +10,6 @@ import slanglsp.SlangBundle
 import slanglsp.editor.navigation.isSlangIdentifier
 import slanglsp.highlighting.SyntaxColors
 import slanglsp.language.adjacentCodeToken
-import slanglsp.language.matchingCodeDelimiter
 
 internal object SourceLocalVariable {
     data class Local(val definition: HoverDefinition, val aggregate: Aggregate?)
@@ -50,14 +49,10 @@ internal object SourceLocalVariable {
 
     fun at(file: PsiFile, offset: Int, serverSignature: String, isValue: Boolean): Local? {
         val name = file.findElementAt(offset)?.takeIf(::isSlangIdentifier) ?: return null
-        var range = variableDeclarationRange(name) ?: return null
-        val isConst = VerifiedConstant.isConst(name, range)
-        val initializer = if (isConst) braceInitializer(file, range.endOffset) else null
-        val aggregate = initializer?.let { aggregate(file, name, it) }
-        if (initializer != null) {
-            range = TextRange(range.startOffset, initializer.endOffset)
-        }
-        val signature = SourceDeclarationSignature.at(name, range, serverSignature)
+        val range = variableDeclarationRange(name) ?: return null
+        val initializer = initializerAt(name, range)
+        val aggregate = initializer?.range?.let { aggregate(file, name, it) }
+        val signature = SourceDeclarationSignature.forVariable(name, range, serverSignature, initializer)
         val definition = HoverDefinition(
             signature.text,
             SlangBundle.message(if (isValue) "documentation.local.value" else "documentation.local.variable"),
@@ -66,24 +61,15 @@ internal object SourceLocalVariable {
         return Local(VerifiedConstant.enrich(definition, name, range, serverSignature), aggregate)
     }
 
-    private fun braceInitializer(file: PsiFile, declarationEnd: Int): TextRange? {
-        val last = file.findElementAt(declarationEnd - 1) ?: return null
-        val equals = last.adjacentCodeToken()?.takeIf { it.textMatches("=") } ?: return null
-        val opening = equals.adjacentCodeToken()?.takeIf { it.textMatches("{") } ?: return null
-        val closing = opening.matchingCodeDelimiter("{", "}", limit = 512) ?: return null
-        if (closing.adjacentCodeToken()?.textMatches(";") != true) {
-            return null
-        }
-        return TextRange(opening.textOffset, closing.textRange.endOffset)
-    }
-
     /** Only positional float literals in plain structs; do not infer constructor or conversion results. */
     private fun aggregate(file: PsiFile, name: PsiElement, braces: TextRange): Aggregate? {
+        val source = file.viewProvider.contents
+        if (source[braces.startOffset] != '{' || source[braces.endOffset - 1] != '}') return null
         val type = name.adjacentCodeToken(forward = false)?.takeIf(::isSlangIdentifier) ?: return null
         if (type.adjacentCodeToken(forward = false)?.textMatches("const") != true) {
             return null
         }
-        val values = file.viewProvider.contents.subSequence(braces.startOffset + 1, braces.endOffset - 1)
+        val values = source.subSequence(braces.startOffset + 1, braces.endOffset - 1)
             .split(',').map { it.trim() }
         if (values.any { !floatLiteral.matches(it) }) {
             return null

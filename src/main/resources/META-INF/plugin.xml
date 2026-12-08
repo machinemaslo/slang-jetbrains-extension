@@ -130,6 +130,8 @@
                          groupBundle="messages.SlangBundle" groupKey="inspection.group.slang"
                          enabledByDefault="true" level="WARNING"
                          implementationClass="slanglsp.editor.inspections.unused.UnusedSymbolsInspection"/>
+        <lang.inspectionSuppressor language="Slang"
+                                   implementationClass="slanglsp.editor.inspections.SlangInspectionSuppressor"/>
 
         <lang.parserDefinition language="Slang" implementationClass="slanglsp.language.SlangParserDefinition"/>
         <lang.foldingBuilder language="Slang" implementationClass="slanglsp.editor.folding.SourceFoldingBuilder"/>

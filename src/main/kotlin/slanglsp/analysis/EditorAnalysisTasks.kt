@@ -32,33 +32,46 @@ internal class EditorAnalysisTasks(
         compute: () -> T,
         onSuccess: (T) -> Unit,
     ): Job {
-        if (!serial) {
-            return scope.launch {
-                analyzeAndApply(title, onFailure, compute, onSuccess)
-            }
-        }
-
-        // Enter the queue in submission order and hold the lock through the EDT callback.
-        return scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            serialQueue.withLock {
-                analyzeAndApply(title, onFailure, compute, onSuccess)
-            }
-        }
-    }
-
-    private suspend fun <T> analyzeAndApply(
-        @ProgressTitle
-        title: String,
-        onFailure: ((Exception) -> Unit)?,
-        compute: () -> T,
-        onSuccess: (T) -> Unit,
-    ) {
-        val result =
-            try {
+        val operation: suspend () -> Unit = {
+            analyzeAndApply(onFailure, {
                 withBackgroundProgress(project, title) {
                     // Analysis can block on LSP futures. Keep it off the EDT and interrupt it on cancellation.
                     runInterruptible(Dispatchers.IO, compute)
                 }
+            }, onSuccess)
+        }
+        if (!serial) {
+            return scope.launch { operation() }
+        }
+
+        return launchSerial(operation)
+    }
+
+    fun launchBatch(@ProgressTitle title: String, execute: suspend () -> Unit): Job = launchSerial {
+        withBackgroundProgress(project, title) {
+            execute()
+        }
+    }
+
+    suspend fun <T> runStep(compute: () -> T, onFailure: ((Exception) -> Unit)? = null, onSuccess: (T) -> Unit) {
+        analyzeAndApply(onFailure, { runInterruptible(Dispatchers.IO, compute) }, onSuccess)
+    }
+
+    // Enter the queue in submission order and hold the lock through the EDT callbacks.
+    private fun launchSerial(execute: suspend () -> Unit): Job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+        serialQueue.withLock {
+            execute()
+        }
+    }
+
+    private suspend fun <T> analyzeAndApply(
+        onFailure: ((Exception) -> Unit)?,
+        compute: suspend () -> T,
+        onSuccess: (T) -> Unit,
+    ) {
+        val result =
+            try {
+                compute()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {

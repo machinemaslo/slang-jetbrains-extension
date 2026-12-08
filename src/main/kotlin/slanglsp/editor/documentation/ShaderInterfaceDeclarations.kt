@@ -159,12 +159,12 @@ private fun shaderVariableDeclaration(
     val file = name.containingFile
     val source = file.viewProvider.contents
     val details = describeAttributes(attributes, file, source)
-    val suffixEnd = shaderVariableSuffix(declaratorEnd, suffix, anchor.text in blockIntroducers, source, details) ?: return null
-    val end = if (details.isSpecialization) specializationDefaultEnd(suffixEnd) else suffixEnd
+    val end = shaderVariableSuffix(declaratorEnd, suffix, anchor.text in blockIntroducers, source, details) ?: return null
     val lines = details.finish()
     if (lines.isEmpty() && !details.hasBinding) return null
+    val signature = source.subSequence(start.textOffset, end.textRange.endOffset).toString()
     return HoverDefinition(
-        source.subSequence(start.textOffset, end.textRange.endOffset).toString(),
+        VariableInitializer.after(end)?.appendTo(signature, source) ?: signature,
         SlangBundle.message(if (details.hasBinding) "documentation.shader.resource.binding" else "documentation.shader.interface"),
         details = lines,
     )
@@ -259,25 +259,6 @@ private fun suffixDetail(kind: String, source: CharSequence, open: PsiElement, c
         }
         else -> null
     }
-}
-
-/** Retain the declared default of a specialization constant without evaluating it. */
-private fun specializationDefaultEnd(declaration: PsiElement): PsiElement {
-    val equals = declaration.adjacentCodeToken()?.takeIf { it.textMatches("=") } ?: return declaration
-    val origin = equals.textOffset
-    var end = equals
-    repeat(SHADER_SCAN_LIMIT) {
-        val next = end.adjacentCodeToken() ?: return declaration
-        if (next.textOffset - origin > SHADER_SOURCE_LIMIT || next.node.elementType === SlangLexer.DIRECTIVE) return declaration
-        end = when (next.text) {
-            ";" -> return end.takeUnless { it === equals } ?: declaration
-            "(" -> next.shaderDelimiter("(", ")") ?: return declaration
-            "[" -> next.shaderDelimiter("[", "]") ?: return declaration
-            ",", "{", "}", ")", "]" -> return declaration
-            else -> next
-        }
-    }
-    return declaration
 }
 
 private fun shaderArrayEnd(origin: Int, first: PsiElement): PsiElement? {

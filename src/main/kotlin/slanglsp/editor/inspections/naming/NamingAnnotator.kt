@@ -1,8 +1,11 @@
 package slanglsp.editor.inspections.naming
 
 import com.intellij.application.options.CodeStyle
+import com.intellij.codeHighlighting.HighlightDisplayLevel
 import com.intellij.codeInsight.daemon.HighlightDisplayKey
-import com.intellij.codeInsight.intention.IntentionAction
+import com.intellij.codeInspection.BatchQuickFix
+import com.intellij.codeInspection.CommonProblemDescriptor
+import com.intellij.codeInspection.IntentionAndQuickFixAction
 import com.intellij.lang.annotation.AnnotationHolder
 import com.intellij.lang.annotation.ExternalAnnotator
 import com.intellij.lang.annotation.HighlightSeverity
@@ -28,7 +31,9 @@ import slanglsp.analysis.AnalysisTiming
 import slanglsp.analysis.DocumentSymbolRequests
 import slanglsp.editor.inspections.DeclarationFacts
 import slanglsp.editor.inspections.DeclarationPrefixes
+import slanglsp.editor.inspections.InspectionSuppressions
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator
+import slanglsp.editor.inspections.unused.UnusedSymbolsInspection
 import slanglsp.editor.rename.RenamePlan
 import slanglsp.editor.rename.VerifiedRenameHandler
 import slanglsp.language.DeclarationParameters
@@ -78,6 +83,9 @@ class NamingAnnotator : ExternalAnnotator<NamingAnnotator.Input, NamingAnnotator
             return null
         }
         val document = PsiDocumentManager.getInstance(file.project).getDocument(file) ?: return null
+        if (InspectionSuppressions.forDocument(document).suppressesFile(InconsistentNamingInspection.ID)) {
+            return null
+        }
         val settings = CodeStyle.getSettings(file).getCustomSettings(SlangCodeStyleSettings::class.java)
         return Input(
             UnusedSymbolsAnnotator.Input(file, document, document.text, batchOnly),
@@ -167,30 +175,39 @@ class NamingAnnotator : ExternalAnnotator<NamingAnnotator.Input, NamingAnnotator
             return
         }
         val key = HighlightDisplayKey.find(InconsistentNamingInspection.ID) ?: return
-        val severity =
-            InspectionProfileManager.getInstance(file.project).currentProfile.getErrorLevel(key, file).severity
+        val profile = InspectionProfileManager.getInstance(file.project).currentProfile
+        val level = profile.getErrorLevel(key, file)
+        val document = result.input.source.document
+        val suppressions = InspectionSuppressions.forDocument(document)
+        val unusedKey = HighlightDisplayKey.find(UnusedSymbolsInspection.ID)
         val unusedOffsets = result.unusedOffsets.takeIf {
-            it.isNotEmpty() && result.input.source.source.isCurrent()
+            it.isNotEmpty() && result.input.source.source.isCurrent() && unusedKey != null &&
+                profile.isToolEnabled(unusedKey, file) && profile.getErrorLevel(unusedKey, file) != HighlightDisplayLevel.DO_NOT_SHOW
         }.orEmpty()
         for ((candidate, ruleName, suggestion) in result.violations) {
-            val element = file.findElementAt(candidate.range.startOffset)
+            val offset = candidate.range.startOffset
+            if (suppressions.suppresses(document, offset, InconsistentNamingInspection.ID)) continue
+            val element = file.findElementAt(offset)
             if (element == null || element.text != candidate.name) {
                 continue
             }
             // Informational styling must not compete with the unused warning for hover selection.
             // Its fix remains available through Alt+Enter over the entire identifier.
-            val annotation =
-                if (candidate.range.startOffset in unusedOffsets)
+            val annotation = when {
+                !result.input.batchOnly && level == HighlightDisplayLevel.DO_NOT_SHOW ->
+                    holder.newSilentAnnotation(HighlightSeverity.INFORMATION)
+                offset in unusedOffsets && !suppressions.suppresses(document, offset, UnusedSymbolsInspection.ID) ->
                     holder
                         .newSilentAnnotation(HighlightSeverity.INFORMATION)
                         .textAttributes(CodeInsightColors.WARNINGS_ATTRIBUTES)
-                else
-                    holder.newAnnotation(
-                        severity, SlangBundle.message("naming.warning", candidate.name, ruleName, suggestion))
+                else -> holder.newAnnotation(
+                    level.severity, SlangBundle.message("naming.warning", candidate.name, ruleName, suggestion))
+            }
             annotation
-                .range(TextRange.from(candidate.range.startOffset, min(2, candidate.name.length)))
+                .range(TextRange.from(offset, min(2, candidate.name.length)))
                 .newFix(NamingRenameFix(element, suggestion))
                 .range(candidate.range)
+                .key(key)
                 .registerFix()
                 .create()
         }
@@ -298,11 +315,11 @@ class NamingAnnotator : ExternalAnnotator<NamingAnnotator.Input, NamingAnnotator
 }
 
 /** Uses the same verified, undoable rename plan as Refactor | Rename. */
-private class NamingRenameFix(element: PsiElement, private val newName: String) : IntentionAction {
+private class NamingRenameFix(element: PsiElement, private val newName: String) : IntentionAndQuickFixAction(), BatchQuickFix {
     private val pointer = SmartPointerManager.createPointer(element)
     private val oldName: String = element.text
 
-    override fun getText(): String {
+    override fun getName(): String {
         return SlangBundle.message("naming.rename", newName)
     }
 
@@ -319,10 +336,27 @@ private class NamingRenameFix(element: PsiElement, private val newName: String) 
         return false
     }
 
-    override fun invoke(project: Project, editor: Editor?, file: PsiFile?) {
+    override fun applyFix(project: Project, file: PsiFile?, editor: Editor?) {
         PsiDocumentManager.getInstance(project).commitAllDocuments()
-        VerifiedRenameHandler.RenameUi.queueRename(project, newName, previewRequested = false) {
-            pointer.element?.takeIf { it.text == oldName }
+        val request = request()
+        VerifiedRenameHandler.RenameUi.queueRename(project, request.replacement, previewRequested = false, request.resolve)
+    }
+
+    override fun applyFix(
+        project: Project,
+        descriptors: Array<out CommonProblemDescriptor>,
+        psiElementsToIgnore: MutableList<PsiElement>,
+        refreshViews: Runnable?,
+    ) {
+        PsiDocumentManager.getInstance(project).commitAllDocuments()
+        val fixes = descriptors.mapNotNull { descriptor ->
+            descriptor.fixes?.firstNotNullOfOrNull { it as? NamingRenameFix }
         }
+        val requests = fixes.distinct().map { it.request() }
+        VerifiedRenameHandler.RenameUi.queueBatch(project, requests, refreshViews.takeIf { fixes.size == descriptors.size })
+    }
+
+    private fun request() = VerifiedRenameHandler.RenameUi.Request(newName) {
+        pointer.element?.takeIf { it.text == oldName }
     }
 }

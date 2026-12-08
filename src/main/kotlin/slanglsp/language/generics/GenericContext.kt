@@ -443,6 +443,8 @@ internal class GenericContext {
 
     fun tokenAt(offset: Int): Int = tokens.tokenAt(offset)
 
+    fun tokenStart(index: Int): Int = tokens.start(index)
+
     fun isOpening(index: Int): Boolean {
         if (index < 1 || word(index) != "<" || tokens.type(index) !== SlangLexer.OPERATOR ||
             directives.contains(tokens.start(index))) {

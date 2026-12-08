@@ -1,11 +1,14 @@
 package slanglsp.editor.inspections.unused
 
+import com.intellij.codeHighlighting.HighlightDisplayLevel
 import com.intellij.codeInsight.daemon.HighlightDisplayKey
+import com.intellij.codeInsight.intention.EmptyIntentionAction
 import com.intellij.codeInspection.ProblemHighlightType
 import com.intellij.lang.annotation.AnnotationHolder
 import com.intellij.lang.annotation.ExternalAnnotator
 import com.intellij.lang.annotation.HighlightSeverity
 import com.intellij.openapi.Disposable
+import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.Logger
@@ -33,6 +36,7 @@ import slanglsp.analysis.ProjectSlangChanges
 import slanglsp.analysis.SharedAnalysis
 import slanglsp.editor.inspections.DeclarationFacts
 import slanglsp.editor.inspections.DeclarationPrefixes
+import slanglsp.editor.inspections.InspectionSuppressions
 import slanglsp.editor.navigation.ProjectUsageCandidates
 import slanglsp.editor.navigation.UsageCandidates
 import slanglsp.editor.navigation.UsageSearch
@@ -161,31 +165,40 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
     internal fun editorAnalysisEnabled(file: PsiFile): Boolean {
         val project = file.project
         val virtualFile = file.virtualFile ?: return false
-        return !Analysis.disabled(file) &&
-            !ProjectSettings.getInstance(project).getState().useSlangdUnusedDiagnosticsOnly &&
-            !isDumb(project) && ProjectFileIndex.getInstance(project).isInContent(virtualFile)
+        if (Analysis.disabled(file) || ProjectSettings.getInstance(project).getState().useSlangdUnusedDiagnosticsOnly ||
+            isDumb(project) || !ProjectFileIndex.getInstance(project).isInContent(virtualFile)) {
+            return false
+        }
+        val document = PsiDocumentManager.getInstance(project).getDocument(file) ?: return false
+        return !InspectionSuppressions.forDocument(document).suppressesFile(UnusedSymbolsInspection.ID)
     }
 
     override fun doAnnotate(input: Input): Result? {
         AnalysisTiming.start(if (input.batchOnly) "batch unused symbols" else "editor unused symbols", input.file.name)
             .use { timing ->
-                try {
-                    return AnalysisDeadline.open().use { annotate(input, timing) }
-                } catch (_: StaleInput) {
-                    // Dropping one obsolete result should not cancel other files in the inspection queue.
-                    return null
-                } catch (canceled: ProcessCanceledException) {
-                    throw canceled
-                } catch (failure: RuntimeException) {
-                    // An unavailable server or failed request cannot prove that a declaration is unused.
-                    Logger.getInstance(javaClass).debug("Unused symbol analysis unavailable", failure)
-                    return if (input.batchOnly) {
+                return analyzeSafely(onFailure = { failure ->
+                    if (input.batchOnly) {
                         Result(input.source, emptyList(), SlangBundle.message("analysis.batch.failed", "Unused symbols", failure.message))
                     } else {
                         null
                     }
-                }
+                }) { annotate(input, timing) }
             }
+    }
+
+    private fun <T> analyzeSafely(onFailure: (RuntimeException) -> T? = { null }, analyze: () -> T?): T? {
+        return try {
+            AnalysisDeadline.open().use { analyze() }
+        } catch (_: StaleInput) {
+            // Dropping one obsolete result should not cancel other files in the inspection queue.
+            null
+        } catch (canceled: ProcessCanceledException) {
+            throw canceled
+        } catch (failure: RuntimeException) {
+            // An unavailable server or failed request cannot prove that a declaration is unused.
+            Logger.getInstance(javaClass).debug("Unused symbol analysis unavailable", failure)
+            onFailure(failure)
+        }
     }
 
     private fun annotate(input: Input, timing: AnalysisTiming?): Result? {
@@ -196,21 +209,8 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
     }
 
     private fun analyze(input: Input, timing: AnalysisTiming?): Result? {
-        val symbols = DocumentSymbolRequests.await(input.file, input.document, input.stamp, input.batchOnly)
-        if (symbols == null) {
-            check(!input.batchOnly) { SlangBundle.message("analysis.server.unavailable") }
-            return null
-        }
-        input.checkCurrent()
-        val tokens = lazy(LazyThreadSafetyMode.NONE) {
-            service<GenericDocuments>().cachedTokens(input.document, input.stamp) ?: GenericTokens.lex(input.text)
-        }
-        val candidates = buildList {
-            for (symbol in DeclarationFacts.get(input, symbols)) {
-                Analysis.collect(input.text, tokens, symbol, this, externallyUsed = false, member = false)
-            }
-        }
-
+        val tokens = tokensFor(input)
+        val candidates = declarationCandidates(input, tokens) ?: return null
         val declarations = candidates.filter { it.kind != "parameter" }
         val names = declarations.mapTo(hashSetOf(), Candidate::name)
         val occurrences = if (names.isEmpty()) emptyMap() else UsageCandidates.index(input.text, names, tokens.value)
@@ -237,6 +237,44 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
         return Result(input.source, unused, null, removalRanges, parameterRemovalOwners)
     }
 
+    internal fun refreshFix(input: Input, expected: Candidate, offset: Int): UnusedSymbolFix? = analyzeSafely {
+        val tokens = tokensFor(input)
+        val candidate = declarationCandidates(input, tokens, offset)?.firstOrNull {
+            it.range.startOffset == offset && it.name == expected.name && it.kind == expected.kind
+        } ?: return@analyzeSafely null
+        val eligible = runReadActionBlocking {
+            input.checkCurrent()
+            !InspectionSuppressions.forDocument(input.document).suppresses(input.document, offset, UnusedSymbolsInspection.ID)
+        }
+        if (!eligible) return@analyzeSafely null
+
+        // The fix verifies its own usages before writing. There is no need to recheck unrelated declarations.
+        if (candidate.kind == "parameter") {
+            val owners = UnusedParameterRemoval.eligibleOwners(input.text, listOf(candidate), input::prefixes)
+            UnusedParameterRemoval.quickFix(input.source, candidate, owners)
+        } else {
+            UnusedRemoval.range(input.text, tokens.value, candidate)?.let { UnusedRemoval.quickFix(input.source, candidate, it) }
+        }
+    }
+
+    private fun tokensFor(input: Input): Lazy<GenericTokens> = lazy(LazyThreadSafetyMode.NONE) {
+        service<GenericDocuments>().cachedTokens(input.document, input.stamp) ?: GenericTokens.lex(input.text)
+    }
+
+    private fun declarationCandidates(input: Input, tokens: Lazy<GenericTokens>, offset: Int? = null): List<Candidate>? {
+        val symbols = DocumentSymbolRequests.await(input.file, input.document, input.stamp, input.batchOnly)
+        if (symbols == null) {
+            check(!input.batchOnly) { SlangBundle.message("analysis.server.unavailable") }
+            return null
+        }
+        input.checkCurrent()
+        return buildList {
+            for (symbol in DeclarationFacts.get(input, symbols)) {
+                Analysis.collect(input.text, tokens, symbol, this, externallyUsed = false, member = false, offset = offset)
+            }
+        }
+    }
+
     override fun apply(file: PsiFile, result: Result?, holder: AnnotationHolder) {
         if (result == null ||
             Analysis.disabled(file) ||
@@ -253,20 +291,28 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
             return
         }
 
+        val key = HighlightDisplayKey.find(UnusedSymbolsInspection.ID) ?: return
+        val level = InspectionProfileManager.getInstance(file.project).currentProfile.getErrorLevel(key, file)
+        val batch = holder.isBatchMode
+        val suppressions = InspectionSuppressions.forDocument(source.document)
+        val inspectionAction = EmptyIntentionAction(SlangBundle.message("inspection.unused.name"))
         for (candidate in result.unused) {
-            // This warning owns the hover; naming only contributes informational styling and a menu action.
-            var annotation =
-                holder
-                    .newAnnotation(HighlightSeverity.WEAK_WARNING, candidate.message())
-                    .range(candidate.range)
+            if (suppressions.suppresses(source.document, candidate.range.startOffset, UnusedSymbolsInspection.ID)) continue
+            // This warning owns the hover when both inspections report the same name.
+            val annotation = if (!batch && level == HighlightDisplayLevel.DO_NOT_SHOW) {
+                holder.newSilentAnnotation(HighlightSeverity.INFORMATION)
+            } else {
+                holder.newAnnotation(HighlightSeverity.WEAK_WARNING, candidate.message())
                     .highlightType(ProblemHighlightType.LIKE_UNUSED_SYMBOL)
+            }.range(candidate.range)
             val fix = if (candidate.kind == "parameter") {
                 UnusedParameterRemoval.quickFix(source, candidate, result.parameterRemovalOwners)
             } else {
                 result.removalRanges[candidate]?.let { UnusedRemoval.quickFix(source, candidate, it) }
             }
-            if (fix != null) {
-                annotation = annotation.newFix(fix).range(candidate.range).registerFix()
+            val action = fix ?: inspectionAction.takeUnless { batch }
+            if (action != null) {
+                annotation.newFix(action).range(candidate.range).key(key).registerFix()
             }
             annotation.create()
         }
@@ -294,7 +340,8 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
             symbol: DeclarationFacts.Symbol,
             result: MutableList<Candidate>,
             externallyUsed: Boolean,
-            member: Boolean
+            member: Boolean,
+            offset: Int?,
         ) {
             ProgressManager.checkCanceled()
             val external = externallyUsed || symbol.kind == SymbolKind.Interface || symbol.external
@@ -311,19 +358,21 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
                     else -> null
                 }
 
-            if (!external && kind != null) {
+            if (!external && kind != null && (offset == null || offset == symbol.range.startOffset)) {
                 result.add(Candidate(symbol.name, kind, symbol.range))
             }
 
-            symbol.function?.collectUnusedCandidates(
-                text, result, includeParameters = !external,
-                parameterOwner = symbol.range.startOffset.takeIf { kind == "function" },
-                shared = tokens,
-            )
+            if (offset == null || offset in symbol.range.endOffset..symbol.bodyEnd) {
+                symbol.function?.collectUnusedCandidates(
+                    text, result, includeParameters = !external,
+                    parameterOwner = symbol.range.startOffset.takeIf { kind == "function" },
+                    shared = tokens,
+                )
+            }
 
             val type = symbol.kind == SymbolKind.Struct || symbol.kind == SymbolKind.Class
             for (child in symbol.children) {
-                collect(text, tokens, child, result, external || symbol.implementsInterface, type)
+                collect(text, tokens, child, result, external || symbol.implementsInterface, type, offset)
             }
         }
 

@@ -7,6 +7,7 @@ import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.IndexNotReadyException
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Key
+import com.intellij.psi.PsiFile
 import com.intellij.psi.search.GlobalSearchScope
 import com.intellij.util.indexing.FileBasedIndex
 import java.lang.ref.WeakReference
@@ -25,6 +26,9 @@ internal object GenericResolver {
         val snapshot = service<GenericDocuments>().snapshot(editor.document)
         return withIndex(editor.project, snapshot.source.context, snapshot)
     }
+
+    fun committed(file: PsiFile): GenericContext =
+        withIndex(file.project, service<GenericDocuments>().committed(file))
 
     @JvmStatic
     fun parsed(document: Document): GenericContext = service<GenericDocuments>().parsed(document)

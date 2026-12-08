@@ -548,7 +548,7 @@ internal object UsageSearch {
     private fun identifierName(file: PsiFile, offset: Int): @NlsSafe String? =
         file.findElementAt(offset)?.takeIf(::isSlangIdentifier)?.text
 
-    private const val DEFINITION_WINDOW = 8
+    internal const val DEFINITION_WINDOW = 8
 
     @JvmRecord
     private data class Source(

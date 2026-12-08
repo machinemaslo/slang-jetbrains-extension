@@ -171,7 +171,6 @@ internal class ShaderDetails {
     var hasBinding = false
     var specialization = false
     private var hasConstantId = false
-    val isSpecialization: Boolean get() = specialization || hasConstantId
 
     fun descriptorBinding(binding: String, set: String, vulkan: Boolean) {
         val key = if (vulkan) "documentation.shader.binding.vulkan" else "documentation.shader.binding.descriptor"

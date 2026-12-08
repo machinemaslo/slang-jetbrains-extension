@@ -1,5 +1,7 @@
 package slanglsp.editor.inspections.unused
 
+import com.intellij.codeInspection.BatchQuickFix
+import com.intellij.codeInspection.InspectionManager
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.command.undo.UndoManager
 import com.intellij.openapi.command.WriteCommandAction
@@ -38,6 +40,46 @@ import slanglsp.editor.navigation.UsageSearch
 import slanglsp.settings.project.ProjectSettings
 
 internal class UnusedSymbolsTest {
+    @Test
+    @Timeout(60)
+    fun removesBothSelectedDeclarationsAfterTheFirstEditShiftsTheSecond() {
+        val fixture = NativeServerSupport.isolatedFixture("UnusedRemovalBatch")
+        val inspection = UnusedSymbolsInspection()
+        lateinit var file: PsiFile
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            runInEdtAndWait {
+                fixture.enableInspections(inspection)
+                NativeServerSupport.configure(fixture, TestDependencies.slangd())
+                file = fixture.addFileToProject("remove.slang", "float firstUnused;\nfloat secondUnused;\n")
+                fixture.configureFromExistingVirtualFile(file.virtualFile)
+                FileEditorManager.getInstance(fixture.project).openFile(file.virtualFile, true)
+            }
+            NativeServerSupport.awaitLiveSymbols(file)
+            val project = fixture.project
+            val manager = InspectionManager.getInstance(project)
+            val reports = inspection.checkFile(file, manager.createNewGlobalContext(), manager)
+            val problems = runReadActionBlocking {
+                reports.filter { it.fixes?.any { fix -> fix is BatchQuickFix } == true }.sortedBy { it.psiElement.textOffset }
+            }
+            Assertions.assertEquals(2, problems.size)
+
+            runInEdtAndWait {
+                val fix = problems.first().fixes!!.filterIsInstance<BatchQuickFix>().single()
+                var refreshed = false
+                fix.applyFix(project, problems.toTypedArray(), mutableListOf()) { refreshed = true }
+                PlatformTestUtil.waitWithEventsDispatching("Both unused declarations removed", { refreshed }, 30)
+                Assertions.assertTrue(fixture.editor.document.text.isBlank())
+            }
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
     @Test
     @Timeout(60)
     fun verifiesManyNamesInAnUnopenedFileAndInvalidatesCachedResultsOnBufferEdits() {

@@ -27,7 +27,12 @@ internal object SourceStructMember {
         val name = file.findElementAt(offset)?.takeIf(::isSlangIdentifier) ?: return null
         val owner = enclosingStruct(name) ?: return null
         val range = (if (method) SourceFunctionSignature.rangeAt(name) else variableDeclarationRange(name)) ?: return null
-        return Member(SourceDeclarationSignature.at(name, range, serverSignature), owner, method)
+        val signature = if (method) {
+            SourceDeclarationSignature.at(name, range, serverSignature)
+        } else {
+            SourceDeclarationSignature.forVariable(name, range, serverSignature)
+        }
+        return Member(signature, owner, method)
     }
 
     fun enclosingStruct(name: PsiElement, limit: Int = Int.MAX_VALUE): String? {

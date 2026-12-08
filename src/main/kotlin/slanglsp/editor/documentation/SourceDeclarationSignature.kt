@@ -9,6 +9,29 @@ import slanglsp.language.matchingCodeDelimiter
 
 internal data class SourceDeclarationSignature(val text: String, val nameRange: TextRange, val visibility: Int) {
     companion object {
+        fun forVariable(
+            name: PsiElement,
+            range: TextRange,
+            serverSignature: String,
+            initializer: VariableInitializer? = initializerAt(name, range),
+        ): SourceDeclarationSignature {
+            val declaration = at(name, range, serverSignature)
+            val before = name.adjacentCodeToken(forward = false)
+            val inferredType = if (range.endOffset == name.textRange.endOffset && before?.text in inferredBindingKeywords) {
+                inferredType(serverSignature, name.text)
+            } else {
+                null
+            }
+            val typed = declaration.text + inferredType?.let { " : $it" }.orEmpty()
+            return declaration.copy(text = initializer?.appendTo(typed, name.containingFile.viewProvider.contents) ?: typed)
+        }
+
+        private fun inferredType(serverSignature: String, name: String): String? {
+            val header = serverSignature.removePrefix("(field) ").substringBefore(" = ").trimEnd()
+            val declarator = hoverDeclarator.find(header)?.takeIf { it.groupValues[1] == name } ?: return null
+            return header.substring(0, declarator.range.first).replaceFirst(hoverModifiers, "").takeIf(String::isNotBlank)
+        }
+
         fun at(name: PsiElement, range: TextRange, serverSignature: String): SourceDeclarationSignature {
             val file = name.containingFile
             val source = file.viewProvider.contents
@@ -48,8 +71,14 @@ internal data class SourceDeclarationSignature(val text: String, val nameRange: 
         // Order corresponds to the localized MessageFormat choices; 0 means unspecified.
         private val accessKinds = listOf("public", "private", "protected", "internal")
         private val whitespace = Regex("""\s+""")
+        private val inferredBindingKeywords = setOf("let", "var")
+        private val hoverDeclarator = Regex("""\s+(?:[\p{L}\p{N}_]+(?:<.*>)?\.)*([\p{L}_][\p{L}\p{N}_]*)$""")
+        private val hoverModifiers = Regex("""^(?:(?:public|private|protected|internal|static|const|uniform|volatile|groupshared|precise)\s+)+""")
     }
 }
+
+internal fun initializerAt(name: PsiElement, declaration: TextRange): VariableInitializer? =
+    name.containingFile.findElementAt(declaration.endOffset - 1)?.let(VariableInitializer::after)
 
 internal fun variableDeclarationRange(name: PsiElement): TextRange? {
     var end = variableDeclaratorEnd(name) ?: return null

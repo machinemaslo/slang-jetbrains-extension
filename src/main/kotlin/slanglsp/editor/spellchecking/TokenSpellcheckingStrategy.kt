@@ -34,7 +34,12 @@ class TokenSpellcheckingStrategy : SpellcheckingStrategy() {
             return StringTokens.tokenizer
         }
         if (type === SlangLexer.COMMENT || type === SlangLexer.BLOCK_COMMENT) {
-            return if (SuppressionUtil.isSuppressionComment(element)) EMPTY_TOKENIZER else TEXT_TOKENIZER
+            return if (SuppressionUtil.isSuppressionComment(element) ||
+                type === SlangLexer.COMMENT && SuppressionUtil.SUPPRESS_IN_FILE_LINE_COMMENT_PATTERN.matcher(element.text).matches()) {
+                EMPTY_TOKENIZER
+            } else {
+                TEXT_TOKENIZER
+            }
         }
         return EMPTY_TOKENIZER
     }
