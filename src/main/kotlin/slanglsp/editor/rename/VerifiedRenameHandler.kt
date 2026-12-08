@@ -43,6 +43,7 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import slanglsp.SlangBundle
 import slanglsp.analysis.EditorAnalysisTasks
+import slanglsp.editor.inspections.BatchFixSummary
 import slanglsp.editor.navigation.isSlangIdentifier
 import slanglsp.language.SlangLanguage
 import slanglsp.server.BuiltinFiles.BuiltinFile
@@ -89,7 +90,12 @@ class VerifiedRenameHandler : RenameHandler, TitledHandler {
     }
 
     internal object RenameUi {
-        data class Request(val replacement: String, val onApplied: Runnable? = null, val resolve: () -> PsiElement?)
+        data class Request(
+            val replacement: String,
+            val onApplied: Runnable? = null,
+            val symbol: BatchFixSummary.Symbol = BatchFixSummary.Symbol(replacement),
+            val resolve: () -> PsiElement?,
+        )
 
         fun queueRename(project: Project, replacement: String?, previewRequested: Boolean, resolve: () -> PsiElement?) {
             project.service<EditorAnalysisTasks>().launch(
@@ -118,6 +124,7 @@ class VerifiedRenameHandler : RenameHandler, TitledHandler {
             }
             project.service<EditorAnalysisTasks>().launchBatch(title) {
                 val changed = linkedSetOf<Document>()
+                val unresolved = mutableListOf<BatchFixSummary.Unresolved>()
                 var applied = 0
                 try {
                     val batch = runInterruptible(Dispatchers.IO) { IndependentRenameBatch.collect(project, requests) }
@@ -133,37 +140,39 @@ class VerifiedRenameHandler : RenameHandler, TitledHandler {
                     }
                     if (applied == 0) {
                         reportProgress(requests.size) { reporter ->
-                            for (request in requests) {
-                                reporter.itemStep(SlangBundle.message("naming.rename", request.replacement)) {
+                            for ((replacement, onRequestApplied, symbol, resolve) in requests) {
+                                reporter.itemStep(SlangBundle.message("naming.rename", replacement)) {
                                     try {
                                         val plan = runInterruptible(Dispatchers.IO) {
-                                            collectPlan(request.replacement, request.resolve)
+                                            collectPlan(replacement, resolve)
                                         }
-                                        if (finishBatchRename(project, plan) {
-                                                changed.addAll(plan.applyAndCollectDocuments())
-                                                request.onApplied?.run()
-                                            }) {
+                                        val renamed = finishBatchRename(project, plan) {
+                                            changed.addAll(plan.applyAndCollectDocuments())
+                                            onRequestApplied?.run()
+                                        }
+                                        if (renamed) {
                                             applied++
+                                        } else {
+                                            unresolved.add(BatchFixSummary.Unresolved(
+                                                symbol, SlangBundle.message("batch.fix.preview.dismissed"),
+                                            ))
                                         }
                                     } catch (cancelled: CancellationException) {
                                         throw cancelled
                                     } catch (failure: Exception) {
-                                        withContext(Dispatchers.EDT) {
-                                            if (!project.isDisposed) {
-                                                showError(
-                                                    project,
-                                                    failure.message ?: SlangBundle.message("rename.slangd.could.not.verify.the.rename"),
-                                                )
-                                            }
-                                        }
+                                        unresolved.add(BatchFixSummary.Unresolved(
+                                            symbol,
+                                            failure.message ?: SlangBundle.message("rename.slangd.could.not.verify.the.rename"),
+                                        ))
                                     }
                                 }
                             }
                         }
                     }
-                    if (applied == requests.size && onApplied != null) {
-                        withContext(Dispatchers.EDT) {
-                            if (!project.isDisposed) onApplied.run()
+                    withContext(Dispatchers.EDT) {
+                        if (!project.isDisposed) {
+                            if (applied == requests.size) onApplied?.run()
+                            BatchFixSummary.show(project, applied, unresolved)
                         }
                     }
                 } finally {

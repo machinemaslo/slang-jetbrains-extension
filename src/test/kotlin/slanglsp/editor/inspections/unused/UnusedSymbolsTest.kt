@@ -4,6 +4,9 @@ import com.intellij.analysis.AnalysisScope
 import com.intellij.codeInspection.BatchQuickFix
 import com.intellij.codeInspection.InspectionManager
 import com.intellij.codeInspection.ex.GlobalInspectionContextEx
+import com.intellij.openapi.actionSystem.CustomizedDataContext
+import com.intellij.openapi.actionSystem.DataContext
+import com.intellij.openapi.actionSystem.UiDataProvider
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.command.undo.UndoManager
 import com.intellij.openapi.command.WriteCommandAction
@@ -23,11 +26,20 @@ import com.intellij.psi.PsiFile
 import com.intellij.psi.util.PsiModificationTracker
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.runInEdtAndWait
+import com.intellij.ui.SimpleColoredComponent
 import com.intellij.ui.UiInterceptors
+import com.intellij.usages.UsageGroup
+import com.intellij.usages.UsageView
+import com.intellij.usages.UsageViewManager
+import com.intellij.util.ui.UIUtil
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.TimeUnit
+import javax.swing.JLabel
+import javax.swing.JTree
+import javax.swing.tree.DefaultMutableTreeNode
+import javax.swing.tree.TreePath
 import org.junit.jupiter.api.Assertions
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
@@ -93,7 +105,7 @@ internal class UnusedSymbolsTest {
             runInEdtAndWait {
                 fixture.enableInspections(inspection)
                 NativeServerSupport.configure(fixture, TestDependencies.slangd())
-                file = fixture.addFileToProject("remove.slang", "float firstUnused;\nfloat secondUnused;\n")
+                file = fixture.addFileToProject("remove.slang", "float firstUnused;\nfloat secondUnused;\nfloat thirdUnused;\n")
                 fixture.configureFromExistingVirtualFile(file.virtualFile)
                 FileEditorManager.getInstance(fixture.project).openFile(file.virtualFile, true)
             }
@@ -102,23 +114,24 @@ internal class UnusedSymbolsTest {
             val manager = InspectionManager.getInstance(project)
             val context = manager.createNewGlobalContext() as GlobalInspectionContextEx
             runReadActionBlocking {
-                context.setCurrentScope(AnalysisScope(file))
+                context.currentScope = AnalysisScope(file)
                 context.initializeTools(mutableListOf(), mutableListOf(), mutableListOf())
             }
             val problems = inspection.checkFile(file, context, manager).sortedBy { it.descriptionTemplate }
-            Assertions.assertEquals(2, problems.size)
-            val (removed, retained) = problems
+            Assertions.assertEquals(3, problems.size)
+            val removed = problems.first()
+            val retained = problems.drop(1)
             val presentation = runReadActionBlocking {
                 val wrapper = context.tools.getValue(inspection.shortName).getEnabledTool(file)!!
                 context.getPresentation(wrapper).also {
-                    it.addProblemElement(checkNotNull(context.refManager.getReference(file)), removed, retained)
+                    it.addProblemElement(checkNotNull(context.refManager.getReference(file)), *problems.toTypedArray())
                 }
             }
 
             runInEdtAndWait {
                 val document = fixture.editor.document
                 WriteCommandAction.runWriteCommandAction(project) {
-                    document.insertString(document.textLength, "float readSecond() { return secondUnused; }\n")
+                    document.insertString(document.textLength, "float readRemaining() { return secondUnused + thirdUnused; }\n")
                 }
                 PsiDocumentManager.getInstance(project).commitDocument(document)
 
@@ -131,7 +144,57 @@ internal class UnusedSymbolsTest {
                 )
                 Assertions.assertFalse(document.text.contains("firstUnused"))
                 Assertions.assertTrue(document.text.contains("float secondUnused;"))
-                Assertions.assertFalse(presentation.isProblemResolved(retained))
+                Assertions.assertTrue(document.text.contains("float thirdUnused;"))
+                Assertions.assertTrue(retained.none(presentation::isProblemResolved))
+
+                val views = UsageViewManager.getInstance(project)
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Unapplied removal opens the native summary", { views.selectedUsageView != null }, 30,
+                )
+                val summary = checkNotNull(views.selectedUsageView)
+                Assertions.assertEquals("Unresolved Slang Symbols", summary.presentation.tabText)
+                Assertions.assertEquals(2, summary.usagesCount)
+                Assertions.assertEquals(
+                    setOf(document.text.indexOf("secondUnused"), document.text.indexOf("thirdUnused")),
+                    summary.usages.map { it.navigationOffset }.toSet(),
+                )
+                Assertions.assertTrue(summary.usages.all { it.canNavigate() && it.canNavigateToSource() })
+                val tree = checkNotNull(UIUtil.findComponentOfType(summary.component, JTree::class.java))
+                val model = tree.model
+                val root = model.root
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "The native tree has one file group",
+                    { model.getChildCount(root) == 1 && model.getChildCount(model.getChild(root, 0)) == 2 },
+                    30,
+                )
+                val group = model.getChild(root, 0) as DefaultMutableTreeNode
+                Assertions.assertEquals("remove.slang", (group.userObject as UsageGroup).presentableGroupText)
+                val reason = "The fix could not be verified and applied."
+                tree.expandPath(TreePath(group.path))
+                val labels = List(group.childCount) { index ->
+                    val node = group.getChildAt(index) as DefaultMutableTreeNode
+                    val rowIndex = tree.getRowForPath(TreePath(node.path))
+                    val rendered = tree.cellRenderer.getTreeCellRendererComponent(
+                        tree, node, false, false, true, rowIndex, false,
+                    ) as SimpleColoredComponent
+                    rendered.getCharSequence(false).toString()
+                }
+                Assertions.assertTrue(labels.any { "secondUnused" in it }, labels.toString())
+                Assertions.assertTrue(labels.any { "thirdUnused" in it }, labels.toString())
+                Assertions.assertTrue(labels.none { reason in it }, labels.toString())
+                Assertions.assertTrue(UIUtil.findComponentsOfType(summary.component, JLabel::class.java).any {
+                    it.text == "Fixed: 1. Left unchanged: 2. $reason"
+                })
+
+                val row = group.getChildAt(0) as DefaultMutableTreeNode
+                tree.selectionPath = TreePath(row.path)
+                val panel = summary.component as UiDataProvider
+                val previewData = CustomizedDataContext.withSnapshot(DataContext.EMPTY_CONTEXT) { sink ->
+                    sink.uiDataSnapshot(panel)
+                }
+                val previewInfo = UsageView.USAGE_INFO_LIST_KEY.getData(previewData)?.singleOrNull()
+                Assertions.assertEquals(file.virtualFile, previewInfo?.virtualFile, "The native preview needs the source UsageInfo")
+                summary.close()
             }
         } finally {
             try {

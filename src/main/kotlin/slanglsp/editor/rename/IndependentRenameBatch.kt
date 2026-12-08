@@ -211,7 +211,7 @@ internal class IndependentRenameBatch private constructor(
                 // The live document and PSI stay on the original revision.
                 DocumentImpl(text)
             } else {
-                plan.edits.associateTo(offsets) { it to it.offset }
+                plan.edits.associateWithTo(offsets, Edit::offset)
                 source.document
             }
             val stamp = document.modificationStamp

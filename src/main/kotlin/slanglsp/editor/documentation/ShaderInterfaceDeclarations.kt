@@ -301,7 +301,7 @@ private fun followingNamedType(colon: PsiElement): Boolean =
         it.node.elementType === SlangLexer.BUILTIN_TYPE || it.node.elementType.isSlangIdentifierToken()
     } == true
 
-/** Skip only a type's own balanced suffixes and qualifications, so a parameter never reads its neighbour's attributes. */
+/** Skip only a type's own balanced suffixes and qualifications, so a parameter never reads its neighbor's attributes. */
 internal fun declarationTypeStart(before: PsiElement): PsiElement? {
     var token = before
     val floor = before.textOffset - SHADER_SOURCE_LIMIT

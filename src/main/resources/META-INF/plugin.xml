@@ -179,6 +179,7 @@
         <findUsagesHandlerFactory implementation="slanglsp.editor.navigation.IndexedFindUsagesHandlerFactory"
                                   order="first"/>
         <customUsageSearcher implementation="slanglsp.editor.navigation.IndexedUsageSearcher"/>
+        <usageGroupingRuleProvider implementation="slanglsp.editor.inspections.BatchFixSummaryGrouping"/>
         <renameHandler implementation="slanglsp.editor.rename.VerifiedRenameHandler"/>
         <refactoring.elementListenerProvider implementation="slanglsp.editor.rename.CppReflectionRenameListener"/>
 
