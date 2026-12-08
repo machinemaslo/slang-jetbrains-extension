@@ -24,6 +24,8 @@ import slanglsp.SlangBundle
 import slanglsp.analysis.AnalysisDeadline
 import slanglsp.analysis.ProjectSourceRevision
 import slanglsp.analysis.projectSourceRevision
+import slanglsp.editor.navigation.CompilerBindingProbe
+import slanglsp.editor.navigation.CompilerBindingProbe.Site
 import slanglsp.editor.navigation.DefinitionLocations
 import slanglsp.editor.navigation.IndexedSourceFiles
 import slanglsp.editor.navigation.ProjectUsageCandidates
@@ -255,8 +257,8 @@ private constructor(
             val semantics = SemanticRevision(project)
             val edits = AnalysisDeadline.open().use {
                 val declarations = RenameDeclarations(name)
-                val declaration = resolveDeclaration(element, search)
-                collectEdits(search.candidates, declaration, declarations)
+                val declaration = resolveDeclaration(element, search, name)
+                collectEdits(search.candidates, declaration, declarations, name, newName!!)
             }
             val snapshot = Snapshot(search.files, search.candidates.map(SearchSource::source), search.others)
             val plan = RenamePlan(project, name, newName!!, snapshot, semantics, edits)
@@ -297,15 +299,17 @@ private constructor(
         private fun resolveDeclaration(
             element: PsiElement,
             snapshot: Snapshot<SearchSource>,
+            name: String,
         ): Declaration {
-            val (origin, originOffset) = runReadActionBlocking {
+            val (originCandidate, originOffset) = runReadActionBlocking {
                 val file = element.containingFile
-                val source = snapshot.candidates.firstOrNull { it.source.file === file }?.source
+                val candidate = snapshot.candidates.firstOrNull { it.source.file === file }
                     ?: throw invalidRename("rename.only.symbols.declared.in.this.project.s.slang.files.can.be.renamed")
-                source.check()
-                source to element.textOffset
+                candidate.source.check()
+                candidate to element.textOffset
             }
 
+            val origin = originCandidate.source
             val verifiedOrigin = UsageSearch.verifiedDefinitions(origin.file, origin.document, origin.stamp, originOffset)
                 ?.takeIf { it.locations.isNotEmpty() }
             runReadActionBlocking { origin.check() }
@@ -313,6 +317,25 @@ private constructor(
 
             if (targets.size > 1) {
                 throw invalidRename("rename.the.symbol.has.multiple.definitions.and.cannot.be.renamed.safely")
+            }
+
+            if (targets.isEmpty()) {
+                val binding = CompilerBindingProbe.resolveUse(
+                    origin.file.project, Site(origin.file.virtualFile, originOffset), originCandidate.text, name,
+                )
+                if (binding != null) {
+                    val candidate = snapshot.candidates.firstOrNull { it.source.file.virtualFile == binding.file }
+                        ?: throw invalidRename("rename.slangd.did.not.identify.a.matching.declaration")
+                    return runReadActionBlocking {
+                        origin.check()
+                        candidate.source.check()
+                        if (candidate.offsets.binarySearch(binding.offset) < 0) {
+                            throw invalidRename("rename.slangd.did.not.identify.a.matching.declaration")
+                        }
+                        val symbol = SymbolLocation.at(candidate.source.uri, candidate.source.document, binding.offset)
+                        Declaration(candidate, symbol, binding.offset, null)
+                    }
+                }
             }
 
             val symbol = targets.singleOrNull() ?: runReadActionBlocking {
@@ -353,11 +376,14 @@ private constructor(
             candidates: List<SearchSource>,
             declaration: Declaration,
             declarations: RenameDeclarations,
+            name: String,
+            replacement: String,
         ): MutableList<Edit> {
             val origin = declaration.candidate
             val edits: MutableList<Edit> = ArrayList()
             edits.add(Edit(origin.source, declaration.offset))
             val definitions = DefinitionLocations(deduplicateWireLocations = true)
+            val unresolved = linkedSetOf<Site>()
 
             for (candidate in candidates) {
                 val source = candidate.source
@@ -398,7 +424,7 @@ private constructor(
                             source.file, source.document, source.stamp, candidate.text, offset, source::check,
                         )
                     ) {
-                        throw invalidRename("rename.slangd.could.not.verify.the.rename")
+                        unresolved.add(Site(source.file.virtualFile, offset))
                     }
 
                     if (declaration.symbol in targets) {
@@ -412,6 +438,10 @@ private constructor(
                 }
             }
 
+            if (unresolved.isNotEmpty() && !verifyWithCompiler(candidates, declaration, edits, unresolved, name, replacement)) {
+                throw invalidRename("rename.slangd.could.not.verify.the.rename")
+            }
+
             // A verified reference already proves the declaration. Ask for symbols only if it still needs proof.
             val source = origin.source
             if (declaration.verifiedOrigin == null && edits.size == 1 &&
@@ -421,6 +451,48 @@ private constructor(
             }
 
             return edits
+        }
+
+        private fun verifyWithCompiler(
+            candidates: List<SearchSource>,
+            declaration: Declaration,
+            edits: MutableList<Edit>,
+            unresolved: Set<Site>,
+            name: String,
+            replacement: String,
+        ): Boolean {
+            val project = declaration.candidate.source.file.project
+            val probe = CompilerBindingProbe.capture(project) ?: return false
+            val target = Site(declaration.candidate.source.file.virtualFile, declaration.offset)
+            val marks = probe.declarationStarts(candidates.flatMap { candidate ->
+                candidate.offsets.map { Site(candidate.source.file.virtualFile, it) }
+            })
+            val targetMark = marks[target] ?: return false
+            val byFile = candidates.associateBy { it.source.file.virtualFile }
+            val checked = byFile.filterValues { it.offsets.isNotEmpty() }.keys
+            val original = probe.bindings(name, marks, checked) ?: return false
+            val boundToTarget = original.filterValues { target in it }.keys
+            for (site in unresolved) {
+                val bound = original[site]?.singleOrNull()
+                when {
+                    bound == target -> edits.add(Edit(byFile.getValue(site.file).source, site.offset))
+                    site in marks || bound in marks -> Unit
+                    else -> return false
+                }
+            }
+            val updated = edits.mapTo(hashSetOf()) { Site(it.source.file.virtualFile, it.offset) }
+            // The marker must account for every edited use. Unexpected uses can include macro expansions.
+            if (boundToTarget != updated - target || boundToTarget.any { original[it] != setOf(target) }) return false
+
+            val replacements = updated.groupBy({ it.file }, { it.offset }).mapValues { (_, offsets) -> offsets.sorted() }
+            val delta = replacement.length - name.length
+            val expected = boundToTarget.mapTo(hashSetOf()) { site ->
+                site.copy(offset = site.offset + replacements.getValue(site.file).count { it < site.offset } * delta)
+            }
+            val proposed = probe.bindings(
+                name, mapOf(target to targetMark), checked + probe.filesWithName(replacement), replacements, replacement,
+            ) ?: return false
+            return proposed.keys == expected
         }
 
         private fun invalidRename(

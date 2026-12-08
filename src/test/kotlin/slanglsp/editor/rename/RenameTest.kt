@@ -17,6 +17,7 @@ import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiFile
+import com.intellij.psi.search.GlobalSearchScope
 import com.intellij.refactoring.rename.RenameHandlerRegistry
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.runInEdtAndWait
@@ -31,6 +32,7 @@ import org.junit.jupiter.api.Timeout
 import slanglsp.TestDependencies
 import slanglsp.editor.NativeServerSupport
 import slanglsp.editor.navigation.IndexedSourceFiles
+import slanglsp.editor.navigation.UsageSearch
 import slanglsp.editor.rename.RenamePlan.Companion.collect
 import slanglsp.editor.rename.RenamePlan.Companion.validName
 import slanglsp.replaceAllText
@@ -93,6 +95,152 @@ internal class RenameTest {
 
         val matches = Regex("\\bsample\\b").findAll(text).map { index.contains(it.range.first) }.toList()
         Assertions.assertEquals(listOf(true, true, true, false, true, false, false), matches)
+    }
+
+    @Test
+    @Timeout(60)
+    fun findsAndRenamesConstructorUsagesWithoutChangingAnOverloadOrShadowedParameter() {
+        val fixture = NativeServerSupport.isolatedFixture("CompilerConstructorBindings")
+        val functions = "public int convert_value(int n) { return n; }\npublic float convert_value(float n) { return n; }\n"
+        val source = """
+            import converters;
+            struct Record {
+                int sample_count;
+                float other;
+                __init(int sample_count) {
+                    this.sample_count = convert_value(sample_count);
+                    other = convert_value(float(sample_count));
+                }
+            }
+        """.trimIndent()
+        lateinit var converters: PsiFile
+        lateinit var consumer: PsiFile
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                    converters = fixture.addFileToProject("converters.slang", functions)
+                    consumer = fixture.addFileToProject("consumer.slang", source)
+                    fixture.tempDirPath
+                }
+                fixture.configureFromExistingVirtualFile(consumer.virtualFile)
+            }
+            NativeServerSupport.awaitLiveSymbols(consumer)
+            val processorOffsets = mutableListOf<Int>()
+            val declaration = runReadActionBlocking { converters.findElementAt(functions.indexOf("convert_value")) }
+            Assertions.assertTrue(UsageSearch.process(declaration, GlobalSearchScope.projectScope(fixture.project)) {
+                processorOffsets.add(it!!.navigationOffset)
+                true
+            })
+            Assertions.assertEquals(listOf(source.indexOf("convert_value")), processorOffsets)
+
+            val function = checkNotNull(collect(converters, functions.indexOf("convert_value"), "convertValue"))
+            Assertions.assertEquals(2, function.usages().size)
+            val atCall = checkNotNull(collect(consumer, source.indexOf("convert_value"), "convertValue"))
+            Assertions.assertEquals(2, atCall.usages().size)
+            runInEdtAndWait {
+                function.apply()
+                Assertions.assertTrue(consumer.text.contains("convertValue(sample_count)"))
+                Assertions.assertTrue(consumer.text.contains("convert_value(float(sample_count))"))
+            }
+            val field = checkNotNull(collect(consumer, source.indexOf("sample_count"), "sampleCount"))
+            Assertions.assertEquals(2, field.usages().size)
+            runInEdtAndWait {
+                field.apply()
+                Assertions.assertTrue(consumer.text.contains("this.sampleCount = convertValue(sample_count);"))
+                Assertions.assertTrue(consumer.text.contains("__init(int sample_count)"))
+            }
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    fun rejectsCompilerFallbackRenameThatWouldRebindAConstructorCall() {
+        val fixture = NativeServerSupport.isolatedFixture("ConstructorRenameRebinding")
+        val source = """
+            int convert_value(int n) { return n; }
+            struct Record {
+                int result;
+                int convertValue(int n) { return n + 1; }
+                __init(int n) { result = convert_value(n); }
+            }
+        """.trimIndent()
+        lateinit var file: PsiFile
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd())
+                file = fixture.addFileToProject("record.slang", source)
+                fixture.configureFromExistingVirtualFile(file.virtualFile)
+            }
+            NativeServerSupport.awaitLiveSymbols(file)
+            Assertions.assertThrows(IllegalArgumentException::class.java) {
+                collect(file, source.indexOf("convert_value"), "convertValue")
+            }
+            Assertions.assertEquals(source, runReadActionBlocking { file.text })
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    fun findsAndRenamesAReferenceFromInsideAnIfLetBlock() {
+        val fixture = NativeServerSupport.isolatedFixture("IfLetBindings")
+        val source = """
+            interface IRecord { int identity(); }
+            struct Record : IRecord {
+                int identity() { return 1; }
+                int read_value(int n) { return n; }
+            }
+            int read(IRecord value, int index) {
+                if (let record = value as Record) {
+                    return record.read_value(index);
+                }
+                return 0;
+            }
+        """.trimIndent()
+        lateinit var file: PsiFile
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd())
+                file = fixture.addFileToProject("record.slang", source)
+                fixture.configureFromExistingVirtualFile(file.virtualFile)
+            }
+            NativeServerSupport.awaitLiveSymbols(file)
+            val callOffset = source.lastIndexOf("read_value")
+            val call = runReadActionBlocking { checkNotNull(file.findElementAt(callOffset)) }
+            val offsets = mutableListOf<Int>()
+            Assertions.assertTrue(UsageSearch.process(call, GlobalSearchScope.projectScope(fixture.project)) {
+                offsets.add(it!!.navigationOffset)
+                true
+            })
+            Assertions.assertEquals(listOf(callOffset), offsets)
+
+            val plan = checkNotNull(collect(file, callOffset, "readValue"))
+            Assertions.assertEquals(listOf(source.indexOf("read_value"), callOffset), plan.usages().map { it.navigationOffset })
+            runInEdtAndWait {
+                plan.apply()
+                Assertions.assertEquals(source.replace("read_value", "readValue"), file.text)
+            }
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
     }
 
     @Test

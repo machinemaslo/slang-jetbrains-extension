@@ -89,7 +89,7 @@ class VerifiedRenameHandler : RenameHandler, TitledHandler {
     }
 
     internal object RenameUi {
-        data class Request(val replacement: String, val resolve: () -> PsiElement?)
+        data class Request(val replacement: String, val onApplied: Runnable? = null, val resolve: () -> PsiElement?)
 
         fun queueRename(project: Project, replacement: String?, previewRequested: Boolean, resolve: () -> PsiElement?) {
             project.service<EditorAnalysisTasks>().launch(
@@ -127,6 +127,7 @@ class VerifiedRenameHandler : RenameHandler, TitledHandler {
                             if (documents != null) {
                                 changed.addAll(documents)
                                 applied = requests.size
+                                requests.forEach { it.onApplied?.run() }
                             }
                         }
                     }
@@ -138,7 +139,10 @@ class VerifiedRenameHandler : RenameHandler, TitledHandler {
                                         val plan = runInterruptible(Dispatchers.IO) {
                                             collectPlan(request.replacement, request.resolve)
                                         }
-                                        if (finishBatchRename(project, plan) { changed.addAll(plan.applyAndCollectDocuments()) }) {
+                                        if (finishBatchRename(project, plan) {
+                                                changed.addAll(plan.applyAndCollectDocuments())
+                                                request.onApplied?.run()
+                                            }) {
                                             applied++
                                         }
                                     } catch (cancelled: CancellationException) {

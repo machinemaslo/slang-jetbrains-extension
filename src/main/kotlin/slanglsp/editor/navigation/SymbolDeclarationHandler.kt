@@ -1,11 +1,16 @@
 package slanglsp.editor.navigation
 
 import com.intellij.codeInsight.navigation.actions.GotoDeclarationHandler
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.project.IndexNotReadyException
+import com.intellij.openapi.util.TextRange
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiElement
+import com.intellij.psi.PsiManager
 import com.intellij.psi.tree.IElementType
 import java.time.Duration
 import java.util.concurrent.CompletionException
@@ -67,6 +72,10 @@ class SymbolDeclarationHandler : GotoDeclarationHandler {
             return PsiElement.EMPTY_ARRAY
         }
 
+        if (targets.isEmpty()) {
+            compilerDefinition(source)?.let { return arrayOf(it) }
+        }
+
         return runReadActionBlocking {
             when {
                 !source.isValid -> PsiElement.EMPTY_ARRAY
@@ -77,6 +86,50 @@ class SymbolDeclarationHandler : GotoDeclarationHandler {
             }
         }
     }
+
+    private fun compilerDefinition(source: PsiElement): PsiElement? {
+        val application = ApplicationManager.getApplication()
+        if (application.isDispatchThread || application.isReadAccessAllowed) return null
+
+        val project = source.project
+        val origin = runReadActionBlocking {
+            if (!source.isValid || !isSlangIdentifier(source)) return@runReadActionBlocking null
+
+            val file = source.containingFile.virtualFile?.takeIf { it.isInLocalFileSystem }
+                ?: return@runReadActionBlocking null
+            val document = FileDocumentManager.getInstance().getDocument(file) ?: return@runReadActionBlocking null
+            CompilerOrigin(
+                CompilerBindingProbe.Site(file, source.textOffset), document.immutableCharSequence, source.text,
+                CompilerBindingProbe.Snapshot(project),
+            )
+        } ?: return null
+
+        val binding = try {
+            AnalysisDeadline.open(Duration.ofSeconds(2)).use {
+                CompilerBindingProbe.resolveUse(project, origin.site, origin.text, origin.name)
+            }
+        } catch (_: IndexNotReadyException) {
+            return null
+        } ?: return null
+
+        return runReadActionBlocking {
+            if (!origin.snapshot.isCurrent(project)) return@runReadActionBlocking null
+
+            val file = PsiManager.getInstance(project).findFile(binding.file) ?: return@runReadActionBlocking null
+            val range = TextRange.from(binding.offset, origin.name.length)
+            object : NavigationPsiElement(file, range) {
+                // Deferred navigation consumes the computed target later, on the EDT.
+                override fun isValid(): Boolean = super.isValid() && runReadActionBlocking { origin.snapshot.isCurrent(project) }
+            }
+        }
+    }
+
+    private data class CompilerOrigin(
+        val site: CompilerBindingProbe.Site,
+        val text: CharSequence,
+        val name: String,
+        val snapshot: CompilerBindingProbe.Snapshot,
+    )
 
     fun definitions(source: PsiElement, offset: Int): Array<PsiElement> {
         val (file, document) = runReadActionBlocking {

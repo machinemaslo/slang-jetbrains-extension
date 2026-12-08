@@ -1,7 +1,9 @@
 package slanglsp.editor.inspections.unused
 
+import com.intellij.analysis.AnalysisScope
 import com.intellij.codeInspection.BatchQuickFix
 import com.intellij.codeInspection.InspectionManager
+import com.intellij.codeInspection.ex.GlobalInspectionContextEx
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.command.undo.UndoManager
 import com.intellij.openapi.command.WriteCommandAction
@@ -70,6 +72,66 @@ internal class UnusedSymbolsTest {
                 fix.applyFix(project, problems.toTypedArray(), mutableListOf()) { refreshed = true }
                 PlatformTestUtil.waitWithEventsDispatching("Both unused declarations removed", { refreshed }, 30)
                 Assertions.assertTrue(fixture.editor.document.text.isBlank())
+            }
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    fun resolvesOnlyAppliedRowsWhenAnotherRemovalIsNoLongerSafe() {
+        val fixture = NativeServerSupport.isolatedFixture("PartialUnusedRemoval")
+        val inspection = UnusedSymbolsInspection()
+        lateinit var file: PsiFile
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            runInEdtAndWait {
+                fixture.enableInspections(inspection)
+                NativeServerSupport.configure(fixture, TestDependencies.slangd())
+                file = fixture.addFileToProject("remove.slang", "float firstUnused;\nfloat secondUnused;\n")
+                fixture.configureFromExistingVirtualFile(file.virtualFile)
+                FileEditorManager.getInstance(fixture.project).openFile(file.virtualFile, true)
+            }
+            NativeServerSupport.awaitLiveSymbols(file)
+            val project = fixture.project
+            val manager = InspectionManager.getInstance(project)
+            val context = manager.createNewGlobalContext() as GlobalInspectionContextEx
+            runReadActionBlocking {
+                context.setCurrentScope(AnalysisScope(file))
+                context.initializeTools(mutableListOf(), mutableListOf(), mutableListOf())
+            }
+            val problems = inspection.checkFile(file, context, manager).sortedBy { it.descriptionTemplate }
+            Assertions.assertEquals(2, problems.size)
+            val (removed, retained) = problems
+            val presentation = runReadActionBlocking {
+                val wrapper = context.tools.getValue(inspection.shortName).getEnabledTool(file)!!
+                context.getPresentation(wrapper).also {
+                    it.addProblemElement(checkNotNull(context.refManager.getReference(file)), removed, retained)
+                }
+            }
+
+            runInEdtAndWait {
+                val document = fixture.editor.document
+                WriteCommandAction.runWriteCommandAction(project) {
+                    document.insertString(document.textLength, "float readSecond() { return secondUnused; }\n")
+                }
+                PsiDocumentManager.getInstance(project).commitDocument(document)
+
+                val fix = removed.fixes!!.filterIsInstance<BatchQuickFix>().single()
+                fix.applyFix(project, problems.toTypedArray(), mutableListOf()) {
+                    error("The refresh callback would resolve the unapplied row")
+                }
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Applied removal marked as resolved", { presentation.isProblemResolved(removed) }, 30,
+                )
+                Assertions.assertFalse(document.text.contains("firstUnused"))
+                Assertions.assertTrue(document.text.contains("float secondUnused;"))
+                Assertions.assertFalse(presentation.isProblemResolved(retained))
             }
         } finally {
             try {

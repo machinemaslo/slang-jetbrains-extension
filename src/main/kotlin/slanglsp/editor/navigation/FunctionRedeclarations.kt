@@ -26,6 +26,7 @@ internal object FunctionRedeclarations {
         val genericNames: List<String>,
         val parameterOffsets: List<Int?>,
         val declarationRange: TextRange?,
+        val parameterStarts: Map<Int, Int>,
     )
 
     /** The server has already identified the active declaration and its owner. Read just its header. */
@@ -95,7 +96,11 @@ internal object FunctionRedeclarations {
 
     fun tokenize(text: CharSequence): List<CodeToken> = directiveAwareTokens(text).toList()
 
-    class Scanner(private val tokens: List<CodeToken>, indexHeaders: Boolean = true) {
+    class Scanner(
+        private val tokens: List<CodeToken>,
+        indexHeaders: Boolean = true,
+        private val captureParameterStarts: Boolean = false,
+    ) {
         private val delimiters = DelimiterPairs(tokens.size, { tokens[it].type })
         private val headers by lazy { if (indexHeaders) Headers() else null }
         private val angleEnds by lazy {
@@ -126,6 +131,64 @@ internal object FunctionRedeclarations {
             val indexed = headers
             val site = if (indexed == null) scanHeader(name) else indexed.at(name)
             return site?.takeIf { it.offset == offset }
+        }
+
+        fun bindingDeclarationStarts(offsets: Set<Int>): Map<Int, Int> = buildMap {
+            for (offset in offsets) {
+                ProgressManager.checkCanceled()
+                val site = at(offset)
+                val name = tokens.binarySearchBy(offset, selector = CodeToken::start)
+                val start = site?.declarationRange?.startOffset
+                    ?: variableStart(name)
+                    ?: continue
+                put(offset, start)
+            }
+            if (size == offsets.size) return@buildMap
+
+            for (index in tokens.indices) {
+                ProgressManager.checkCanceled()
+                if (word(index + 1) != "(" && word(index + 1) != "<") continue
+
+                val site = at(tokens[index].start) ?: continue
+                for ((offset, start) in site.parameterStarts) {
+                    if (offset in offsets) put(offset, start)
+                }
+            }
+        }
+
+        private fun variableStart(name: Int): Int? {
+            if (name < 1 || word(name + 1) !in variableSuffixes) return null
+
+            var start = name
+            while (true) {
+                ProgressManager.checkCanceled()
+                val previous = previousHeaderToken(start)
+                if (previous == start) break
+                start = previous
+            }
+            var type = afterAttributes(start, name)
+            while (word(type) in declarationModifiers) {
+                type = afterAttributes(type + 1, name)
+            }
+            val recognized = if (word(type) in inferredVariables) {
+                type + 1 == name
+            } else {
+                typeEnd(type, name) == name
+            }
+            if (!recognized) return null
+
+            // A declaration attribute could also mark siblings in a comma-separated declaration.
+            var end = name + 1
+            while (end < tokens.size) {
+                ProgressManager.checkCanceled()
+                when (word(end)) {
+                    ";" -> return tokens[start].start
+                    ",", "#", "}" -> return null
+                    "(", "[", "{" -> end = closingToken(end) ?: return null
+                }
+                end++
+            }
+            return null
         }
 
         private fun scanHeader(name: Int): Site? {
@@ -284,7 +347,14 @@ internal object FunctionRedeclarations {
             )
             val last = (if (hasBody) closingToken(end) else end)?.let(tokens::getOrNull)
             val range = last?.let { TextRange(tokens[start].start, it.end) }
-            return Site(signature, name.offset, hasBody, genericNames, parameterSites.map(Parameter::offset), range)
+            val parameterStarts = if (captureParameterStarts) {
+                parameterSites.mapIndexedNotNull { index, parameter ->
+                    parameter.offset?.let { it to tokens[parameterItems[index].first].start }
+                }.toMap()
+            } else {
+                emptyMap()
+            }
+            return Site(signature, name.offset, hasBody, genericNames, parameterSites.map(Parameter::offset), range, parameterStarts)
         }
 
         private data class Name(val text: String, val offset: Int, val next: Int)
@@ -481,6 +551,8 @@ internal object FunctionRedeclarations {
         }
 
     private val headerBoundaries = setOf("#", ";", "{", "}")
+    private val variableSuffixes = setOf(";", "=", "[", ":")
+    private val inferredVariables = setOf("let", "var")
     private val explicitReceiverModifiers = setOf("static", "mutating", "nonmutating", "constref", "ref", "__prefix", "__postfix")
     private val receiverModifiers = explicitReceiverModifiers + "const"
     private val declarationModifiers = explicitReceiverModifiers + setOf(

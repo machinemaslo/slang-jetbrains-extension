@@ -21,13 +21,18 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import slanglsp.SlangBundle
 import slanglsp.analysis.EditorAnalysisTasks
+import slanglsp.editor.inspections.BatchInspectionResults
 
 /** Allows inspection results to submit all verified removals to one cancellable task. */
 internal abstract class UnusedSymbolFix(
     protected val input: UnusedSymbolsAnnotator.Source,
     protected val candidate: UnusedSymbolsAnnotator.Candidate,
 ) : IntentionAndQuickFixAction(), BatchQuickFix {
-    private data class Request(val fix: UnusedSymbolFix, val pointer: SmartPsiElementPointer<PsiElement>)
+    private data class Request(
+        val descriptor: CommonProblemDescriptor,
+        val fix: UnusedSymbolFix,
+        val pointer: SmartPsiElementPointer<PsiElement>,
+    )
 
     final override fun getName(): String = candidate.removalText()
 
@@ -61,7 +66,7 @@ internal abstract class UnusedSymbolFix(
             val element = (descriptor as? ProblemDescriptor)?.psiElement ?: return@mapNotNull null
             val fix = descriptor.fixes?.firstNotNullOfOrNull { it as? UnusedSymbolFix } ?: return@mapNotNull null
             if (!element.textMatches(fix.candidate.name)) return@mapNotNull null
-            Request(fix, SmartPointerManager.createPointer(element))
+            Request(descriptor, fix, SmartPointerManager.createPointer(element))
         }
         if (requests.isEmpty()) return
 
@@ -72,7 +77,9 @@ internal abstract class UnusedSymbolFix(
                 for (request in requests) {
                     reporter.itemStep(request.fix.text) {
                         val fix = runInterruptible(Dispatchers.IO) { currentFix(request) }
-                        if (fix?.run(tasks, project, batch = true) == true) applied++
+                        if (fix?.run(tasks, project, batch = true) { BatchInspectionResults.resolve(request.descriptor) } == true) {
+                            applied++
+                        }
                     }
                 }
             }
@@ -84,7 +91,12 @@ internal abstract class UnusedSymbolFix(
         }
     }
 
-    protected abstract suspend fun run(tasks: EditorAnalysisTasks, project: Project, batch: Boolean): Boolean
+    protected abstract suspend fun run(
+        tasks: EditorAnalysisTasks,
+        project: Project,
+        batch: Boolean,
+        onApplied: () -> Unit = {},
+    ): Boolean
 
     private fun currentFix(request: Request): UnusedSymbolFix? {
         val fix = request.fix

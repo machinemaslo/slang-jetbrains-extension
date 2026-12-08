@@ -3,6 +3,7 @@ package slanglsp.compiler
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.application.runWriteAction
 import com.intellij.openapi.roots.ModuleRootModificationUtil
+import com.intellij.openapi.roots.ProjectFileIndex
 import com.intellij.openapi.util.io.FileUtil
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.search.FilenameIndex
@@ -11,12 +12,42 @@ import com.intellij.testFramework.IndexingTestUtil
 import com.intellij.testFramework.runInEdtAndWait
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import slanglsp.editor.NativeServerSupport
 import slanglsp.settings.project.ProjectSettings
 
 internal class WorkspaceSearchPathsTest {
+    @Test
+    fun boundsSearchPathsByContentWhenTheFileHasNoModuleRoot() {
+        val fixture = NativeServerSupport.isolatedFixture("CompilerWorkspaceContentRoots")
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            val project = fixture.project
+            lateinit var source: VirtualFile
+            lateinit var shaderRoot: VirtualFile
+            runInEdtAndWait {
+                source = fixture.addFileToProject("src/shader/page/common/bounds.slang", "module bounds;").virtualFile
+                shaderRoot = source.parent.parent.parent
+                ModuleRootModificationUtil.addContentRoot(fixture.module, shaderRoot)
+            }
+            runReadActionBlocking {
+                val index = ProjectFileIndex.getInstance(project)
+                assertTrue(index.isInContent(source))
+                assertFalse(index.isInContent(shaderRoot.parent))
+                assertEquals(shaderRoot, compilerContentRoot(source, { null }, index::isInContent))
+                assertNull(compilerContentRoot(shaderRoot.parent, { null }, index::isInContent))
+
+                val enclosingModule: (VirtualFile) -> VirtualFile? = { file -> shaderRoot.takeIf { file == it } }
+                assertEquals(source.parent.parent, compilerContentRoot(source, enclosingModule, index::isInContent))
+            }
+        } finally {
+            runInEdtAndWait { fixture.tearDown() }
+        }
+    }
+
     @Test
     fun keepsTheOrderedDirectoriesAcrossUnrelatedFileChanges() {
         val fixture = NativeServerSupport.isolatedFixture("CompilerWorkspacePaths")

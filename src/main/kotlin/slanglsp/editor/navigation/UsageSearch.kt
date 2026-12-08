@@ -24,11 +24,13 @@ import slanglsp.analysis.AnalysisDeadline
 import slanglsp.analysis.AnalysisTiming
 import slanglsp.analysis.ProjectSourceRevision
 import slanglsp.analysis.projectSourceRevision
+import slanglsp.editor.navigation.CompilerBindingProbe.Site
 import slanglsp.language.SlangLanguage
 import slanglsp.server.BuiltinFiles.BuiltinFile
 import slanglsp.server.ServerSettings
 import slanglsp.server.nativeclient.NativeNavigationRequests
 import slanglsp.server.nativeclient.runningSlangClient
+import slanglsp.server.protocol.DocumentUris.findLocalFile
 import slanglsp.server.protocol.DocumentUris.fileUri
 
 /** Indexed candidates verified with bounded requests. Callers may hold an outer read lock. */
@@ -76,7 +78,18 @@ internal object UsageSearch {
         // slangd returns null for some declaration-site definition requests (including globals).
         // In that case use the source location; candidates still require semantic confirmation.
         if (declarations.isEmpty()) {
-            declarations.add(runReadActionBlocking { SymbolLocation.at(fileUri(virtualFile), source.document, source.offset) })
+            val binding = CompilerBindingProbe.resolveUse(
+                project, Site(virtualFile, source.offset), source.document.immutableCharSequence, source.name,
+            )
+            declarations.add(runReadActionBlocking {
+                source.checkUnchanged()
+                val document = binding?.let { FileDocumentManager.getInstance().getDocument(it.file) }
+                if (binding != null && document != null) {
+                    SymbolLocation.at(fileUri(binding.file), document, binding.offset)
+                } else {
+                    SymbolLocation.at(fileUri(virtualFile), source.document, source.offset)
+                }
+            })
         }
 
         source.checkUnchanged()
@@ -333,6 +346,7 @@ internal object UsageSearch {
         val files = IndexedSourceFiles.withWord(project, scope, source.name)
         val declarationsByFile = declarations.groupBy(SymbolLocation::uri)
         val definitions = DefinitionLocations(deduplicateWireLocations = true)
+        val unresolved = linkedMapOf<Site, Source>()
         var visited = 0
 
         for (file in files) {
@@ -367,14 +381,8 @@ internal object UsageSearch {
                     return@runReadActionBlocking null
                 }
 
-                val declarationOffsets = declarationsByFile[fileUri(file)]?.mapNotNullTo(hashSetOf()) { declaration ->
-                    val line = declaration.line
-                    if (line !in 0..<document.lineCount) return@mapNotNullTo null
-
-                    val start = document.getLineStartOffset(line)
-                    val width = document.getLineEndOffset(line) - start
-                    declaration.character.takeIf { it in 0..width }?.let { start + it }
-                }.orEmpty()
+                val declarationOffsets = declarationsByFile[fileUri(file)]
+                    ?.mapNotNullTo(hashSetOf()) { declarationOffset(document, it) }.orEmpty()
                 val inScope = offsets.filter { offset ->
                     ProgressManager.checkCanceled()
                     if (offset in declarationOffsets) return@filter false
@@ -398,6 +406,7 @@ internal object UsageSearch {
                         source.checkUnchanged()
                         candidate.checkUnchanged()
                     }) { offset, targets ->
+                        if (targets.isEmpty()) unresolved[Site(file, offset)] = candidate
                         if (targets.none { SymbolLocation.from(it) in declarations }) {
                             return@processDefinitions true
                         }
@@ -412,7 +421,41 @@ internal object UsageSearch {
             }
         }
 
+        if (unresolved.isNotEmpty()) {
+            val declarationSites = runReadActionBlocking {
+                declarations.mapNotNull { declaration ->
+                    val file = findLocalFile(declaration.uri.toString()) ?: return@mapNotNull null
+                    val document = FileDocumentManager.getInstance().getDocument(file) ?: return@mapNotNull null
+                    declarationOffset(document, declaration)?.let { Site(file, it) }
+                }
+            }
+            if (declarationSites.isEmpty()) return true
+
+            val probe = CompilerBindingProbe.capture(project) ?: return true
+            val marks = probe.declarationStarts(declarationSites)
+            val replies = probe.bindings(source.name, marks, unresolved.keys.mapTo(linkedSetOf(), Site::file)) ?: return true
+            for ((site, candidate) in unresolved) {
+                ProgressManager.checkCanceled()
+                if (replies[site]?.singleOrNull() !in marks.keys) continue
+
+                val usage = runReadActionBlocking {
+                    source.checkUnchanged()
+                    candidate.checkUnchanged()
+                    UsageInfo(candidate.file, site.offset, site.offset + source.name.length)
+                }
+                if (!consumer.process(usage)) return false
+            }
+        }
         return true
+    }
+
+    private fun declarationOffset(document: Document, declaration: SymbolLocation): Int? {
+        val line = declaration.line
+        if (line !in 0..<document.lineCount) return null
+
+        val start = document.getLineStartOffset(line)
+        val width = document.getLineEndOffset(line) - start
+        return declaration.character.takeIf { it in 0..width }?.let { start + it }
     }
 
     private fun references(source: Source): List<Location>? {

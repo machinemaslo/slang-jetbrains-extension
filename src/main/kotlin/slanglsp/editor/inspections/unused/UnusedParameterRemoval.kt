@@ -362,7 +362,7 @@ private class RemoveParameterFix(
                 sources.values.all { it.isCurrent() }
     }
 
-    override suspend fun run(tasks: EditorAnalysisTasks, project: Project, batch: Boolean): Boolean {
+    override suspend fun run(tasks: EditorAnalysisTasks, project: Project, batch: Boolean, onApplied: () -> Unit): Boolean {
         val job = currentCoroutineContext().job
         var applied = false
         tasks.runStep(
@@ -405,17 +405,22 @@ private class RemoveParameterFix(
                 UnusedParameterRemoval.Plan.Unsupported ->
                     showConflict(project, SlangBundle.message("unused.parameter.unverified"))
                 is UnusedParameterRemoval.Plan.SideEffects -> showSideEffectConflicts(project, sources, plan.arguments) {
-                    if (job.isActive) applied = apply(project, change, plan.edits)
+                    if (job.isActive) applied = apply(project, change, plan.edits, onApplied)
                 }
                 is UnusedParameterRemoval.Plan.Edits -> {
-                    applied = apply(project, change, plan)
+                    applied = apply(project, change, plan, onApplied)
                 }
             }
         }
         return applied
     }
 
-    private fun apply(project: Project, change: Change, edits: UnusedParameterRemoval.Plan.Edits<VirtualFile>): Boolean {
+    private fun apply(
+        project: Project,
+        change: Change,
+        edits: UnusedParameterRemoval.Plan.Edits<VirtualFile>,
+        onApplied: () -> Unit,
+    ): Boolean {
         fun canApply(): Boolean =
             current() && change.isCurrent(project) && edits.ranges.keys.all { change.sources.getValue(it).isWritable() }
 
@@ -439,6 +444,7 @@ private class RemoveParameterFix(
                 applied = true
             }
         })
+        if (applied) onApplied()
         return applied
     }
 

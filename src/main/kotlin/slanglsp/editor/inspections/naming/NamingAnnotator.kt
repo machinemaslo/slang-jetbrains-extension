@@ -29,6 +29,7 @@ import slanglsp.SlangBundle
 import slanglsp.analysis.AnalysisDeadline
 import slanglsp.analysis.AnalysisTiming
 import slanglsp.analysis.DocumentSymbolRequests
+import slanglsp.editor.inspections.BatchInspectionResults
 import slanglsp.editor.inspections.DeclarationFacts
 import slanglsp.editor.inspections.DeclarationPrefixes
 import slanglsp.editor.inspections.InspectionSuppressions
@@ -350,13 +351,16 @@ private class NamingRenameFix(element: PsiElement, private val newName: String) 
     ) {
         PsiDocumentManager.getInstance(project).commitAllDocuments()
         val fixes = descriptors.mapNotNull { descriptor ->
-            descriptor.fixes?.firstNotNullOfOrNull { it as? NamingRenameFix }
+            val fix = descriptor.fixes?.firstNotNullOfOrNull { it as? NamingRenameFix } ?: return@mapNotNull null
+            fix to descriptor
         }
-        val requests = fixes.distinct().map { it.request() }
+        val requests = fixes.groupBy({ it.first }, { it.second }).map { (fix, problems) ->
+            fix.request { problems.forEach(BatchInspectionResults::resolve) }
+        }
         VerifiedRenameHandler.RenameUi.queueBatch(project, requests, refreshViews.takeIf { fixes.size == descriptors.size })
     }
 
-    private fun request() = VerifiedRenameHandler.RenameUi.Request(newName) {
+    private fun request(onApplied: Runnable? = null) = VerifiedRenameHandler.RenameUi.Request(newName, onApplied) {
         pointer.element?.takeIf { it.text == oldName }
     }
 }

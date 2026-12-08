@@ -10,6 +10,7 @@ import com.intellij.openapi.actionSystem.ex.ActionUtil
 import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.event.CaretEvent
 import com.intellij.openapi.editor.event.CaretListener
 import com.intellij.openapi.fileEditor.FileDocumentManager
@@ -29,11 +30,16 @@ import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.usageView.UsageInfo
 import com.intellij.util.Processor
 import java.net.URI
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import org.junit.jupiter.api.Assertions
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
+import org.junit.jupiter.api.condition.EnabledOnOs
+import org.junit.jupiter.api.condition.OS
+import org.junit.jupiter.api.io.TempDir
 import slanglsp.TestDependencies
 import slanglsp.editor.NativeServerSupport
 import slanglsp.editor.documentation.BuiltinHoverDocumentation
@@ -42,6 +48,7 @@ import slanglsp.editor.navigation.UsageSearch.process
 import slanglsp.server.BuiltinFiles
 import slanglsp.server.BuiltinFiles.BuiltinFile
 import slanglsp.server.nativeclient.runningSlangClient
+import slanglsp.settings.project.ProjectSettings
 
 internal class NavigationTest {
     @Test
@@ -89,6 +96,146 @@ internal class NavigationTest {
                     )
                 }
             }
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX, OS.MAC)
+    @Timeout(60)
+    fun reusesBindingsForOtherCallsAndRechecksExternalIncludePrecedence(@TempDir temp: Path) {
+        val fixture = NativeServerSupport.isolatedFixture("CompilerBindingCache")
+        val preferred = Files.createDirectory(temp.resolve("preferred"))
+        val defaults = Files.createDirectory(temp.resolve("defaults"))
+        val header = Files.writeString(defaults.resolve("argument.h"), "#define ARGUMENT 1\n")
+        val source = """
+            #include <argument.h>
+            int convert_value(int n) { return n; }
+            float convert_value(float n) { return n; }
+            float first() { return convert_value(ARGUMENT); }
+            float second() { return convert_value(ARGUMENT); }
+        """.trimIndent()
+        lateinit var file: PsiFile
+        runInEdtAndWait { fixture.setUp() }
+
+        try {
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                    file = fixture.addFileToProject("consumer.slang", source)
+                    fixture.tempDirPath
+                }
+                val settings = ProjectSettings.getInstance(fixture.project)
+                val includes = mutableListOf<String?>(preferred.toString(), defaults.toString())
+                settings.loadState(settings.state.copy(additionalIncludePaths = includes))
+            }
+
+            val name = "convert_value"
+            val virtualFile = file.virtualFile
+            val document = runReadActionBlocking { checkNotNull(PsiDocumentManager.getInstance(fixture.project).getDocument(file)) }
+            val text = document.immutableCharSequence
+            val first = source.indexOf("convert_value(ARGUMENT)")
+            val second = source.lastIndexOf("convert_value(ARGUMENT)")
+            val integer = CompilerBindingProbe.Site(virtualFile, source.indexOf(name))
+            val floating = CompilerBindingProbe.Site(virtualFile, source.indexOf("float convert_value") + "float ".length)
+            val cache = fixture.project.service<CompilerBindingCache>()
+            val key = CompilerBindingCache.Key(virtualFile, name)
+            fun resolve(offset: Int) =
+                CompilerBindingProbe.resolveUse(fixture.project, CompilerBindingProbe.Site(virtualFile, offset), text, name)
+
+            Assertions.assertEquals(integer, resolve(first))
+            Assertions.assertEquals(integer, cache.find(key, second, text), "One compile confirms both call sites")
+
+            Files.writeString(header, "#define ARGUMENT 2.5\n")
+            Assertions.assertNull(cache.find(key, second, text))
+            Assertions.assertEquals(floating, resolve(second))
+            Assertions.assertEquals(floating, cache.find(key, first, text))
+
+            Files.writeString(preferred.resolve("argument.h"), "#define ARGUMENT 3\n")
+            Assertions.assertNull(cache.find(key, first, text))
+            Assertions.assertEquals(integer, resolve(first))
+            Assertions.assertEquals(integer, cache.find(key, second, text))
+
+            runInEdtAndWait {
+                WriteCommandAction.runWriteCommandAction(fixture.project) {
+                    document.insertString(document.textLength, "\n// Unsaved change")
+                }
+            }
+            Assertions.assertNull(cache.find(key, first, text), "Live edits must invalidate the cache before PSI commits")
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
+    @Test
+    @Timeout(90)
+    fun goesToCompilerConfirmedDeclarationsFromConstructorAndIfLetBodies() {
+        val fixture = NativeServerSupport.isolatedFixture("CompilerDeclarationNavigation")
+        val functions = "public int convert_value(int n) { return n; }\npublic float convert_value(float n) { return n; }\n"
+        val constructor = """
+            import converters;
+            struct Result {
+                int count;
+                __init(int n) { count = convert_value(n); }
+            }
+        """.trimIndent()
+        val conditional = """
+            interface IRecord { int identity(); }
+            struct Record : IRecord {
+                int identity() { return 1; }
+                int read_value(int n) { return n; }
+            }
+            int read(IRecord value, int index) {
+                if (let record = value as Record) {
+                    return record.read_value(index);
+                }
+                return 0;
+            }
+        """.trimIndent()
+        lateinit var converters: PsiFile
+        lateinit var consumer: PsiFile
+        lateinit var record: PsiFile
+        runInEdtAndWait { fixture.setUp() }
+
+        try {
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                    converters = fixture.addFileToProject("converters.slang", functions)
+                    consumer = fixture.addFileToProject("consumer.slang", constructor)
+                    record = fixture.addFileToProject("record.slang", conditional)
+                    fixture.tempDirPath
+                }
+            }
+
+            val editors = FileEditorManager.getInstance(fixture.project)
+            fun assertNavigation(from: PsiFile, callOffset: Int, to: PsiFile, declarationOffset: Int) {
+                runInEdtAndWait { editors.openFile(from.virtualFile, true) }
+                NativeServerSupport.awaitLiveSymbols(from)
+                runInEdtAndWait {
+                    val editor = checkNotNull(editors.selectedTextEditor)
+                    editor.caretModel.moveToOffset(callOffset)
+                    invokeGotoDeclaration(editor, from)
+                    PlatformTestUtil.waitWithEventsDispatching(
+                        "Go to Declaration reaches the compiler-confirmed identifier",
+                        {
+                            editors.selectedFiles.firstOrNull() == to.virtualFile &&
+                                editors.selectedTextEditor?.caretModel?.offset == declarationOffset
+                        },
+                        10,
+                    )
+                }
+            }
+
+            assertNavigation(consumer, constructor.indexOf("convert_value") + 3, converters, functions.indexOf("convert_value"))
+            assertNavigation(record, conditional.lastIndexOf("read_value") + 3, record, conditional.indexOf("read_value"))
         } finally {
             try {
                 NativeServerSupport.stop(fixture.project)

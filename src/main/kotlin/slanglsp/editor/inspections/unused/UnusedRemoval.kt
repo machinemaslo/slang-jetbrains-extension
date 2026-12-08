@@ -229,7 +229,7 @@ private class RemoveUnusedFix(
     candidate: UnusedSymbolsAnnotator.Candidate,
     private val range: TextRange,
 ) : UnusedSymbolFix(input, candidate) {
-    override suspend fun run(tasks: EditorAnalysisTasks, project: Project, batch: Boolean): Boolean {
+    override suspend fun run(tasks: EditorAnalysisTasks, project: Project, batch: Boolean, onApplied: () -> Unit): Boolean {
         var applied = false
         tasks.runStep(
             compute = {
@@ -254,6 +254,7 @@ private class RemoveUnusedFix(
                                 applied = true
                             }
                         })
+                    if (applied) onApplied()
                 }
                 if (input.file.isValid) {
                     DaemonCodeAnalyzer.getInstance(project).settingsChanged()

@@ -81,7 +81,9 @@ internal class WorkspaceSearchPaths(private val project: Project) : Disposable {
 
                     val directory = file.parent
                     if (add(directory.path)) {
-                        index.getContentRootForFile(file)?.let { contentRoots[directory] = it }
+                        compilerContentRoot(file, index::getContentRootForFile, index::isInContent)?.let {
+                            contentRoots[directory] = it
+                        }
                     }
                 }
             }
@@ -115,6 +117,25 @@ internal class WorkspaceSearchPaths(private val project: Project) : Disposable {
             }
             else -> true
         }
+    }
+}
+
+internal inline fun compilerContentRoot(
+    file: VirtualFile,
+    moduleRoot: (VirtualFile) -> VirtualFile?,
+    isInContent: (VirtualFile) -> Boolean,
+): VirtualFile? {
+    moduleRoot(file)?.let { return it }
+    if (!isInContent(file)) return null
+
+    // CLion can index files without assigning them a module. Stay inside that content
+    // and don't cross into an enclosing module or through an excluded directory.
+    var directory = file.parent ?: return null
+    if (!isInContent(directory) || moduleRoot(directory) != null) return null
+    while (true) {
+        val parent = directory.parent ?: return directory
+        if (!isInContent(parent) || moduleRoot(parent) != null) return directory
+        directory = parent
     }
 }
 
