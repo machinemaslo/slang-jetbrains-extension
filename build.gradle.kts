@@ -13,8 +13,8 @@ plugins {
     id("org.jetbrains.intellij.platform") version "2.20.1"
 }
 
-val minimumIdeaVersion = "2026.2.5"
-val minimumIdeaBuild = "262.12573.28"
+val minimumIdeaVersion = "2026.2"
+val minimumIdeaBuild = "262.8665.258"
 val toolboxInventory = ToolboxInstallations.inventory(providers, layout)
 
 idea {

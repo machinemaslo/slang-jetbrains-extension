@@ -61,6 +61,7 @@ import slanglsp.editor.completion.completionDocumentationHtml
 import slanglsp.editor.documentation.CallParameterInfo
 import slanglsp.editor.documentation.NativeHoverDocumentation
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator
+import slanglsp.editor.inspections.unused.UnusedSymbolsInspection
 import slanglsp.editor.navigation.SymbolDeclarationHandler
 import slanglsp.editor.navigation.UsageSearch
 import slanglsp.editor.rename.RenamePlan
@@ -145,6 +146,7 @@ internal class SlangNativeLspTest {
         try {
             runInEdtAndWait {
                 fixture.setUp()
+                fixture.enableInspections(UnusedSymbolsInspection())
                 TrustedProjects.setProjectTrusted(fixture.project, true)
                 ModuleRootModificationUtil.addContentRoot(fixture.module, fixture.tempDirPath)
 
