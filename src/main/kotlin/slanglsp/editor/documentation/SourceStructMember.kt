@@ -35,6 +35,20 @@ internal object SourceStructMember {
         return Member(signature, owner, method)
     }
 
+    fun constructor(name: PsiElement, serverSignature: String): HoverDefinition? {
+        if (!name.textMatches("__init")) return null
+
+        val owner = enclosingStruct(name) ?: return null
+        val range = SourceFunctionSignature.rangeAt(name) ?: return null
+        val signature = SourceDeclarationSignature.at(name, range, serverSignature)
+        return HoverDefinition(
+            signature.text,
+            SlangBundle.message("documentation.constructor", signature.visibility),
+            HoverDefinition.Name(signature.nameRange, SyntaxColors.METHOD),
+            structOwner = owner,
+        )
+    }
+
     fun enclosingStruct(name: PsiElement, limit: Int = Int.MAX_VALUE): String? {
         var token = name.adjacentCodeToken(forward = false)
         repeat(limit) {

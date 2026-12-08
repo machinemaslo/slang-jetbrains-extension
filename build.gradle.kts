@@ -2,7 +2,7 @@ import java.util.Properties
 import org.jetbrains.intellij.platform.gradle.tasks.PrepareSandboxTask
 import org.jetbrains.intellij.platform.gradle.tasks.VerifyPluginTask
 
-version = "0.1.0"
+version = "0.1.1"
 
 group = "slang"
 

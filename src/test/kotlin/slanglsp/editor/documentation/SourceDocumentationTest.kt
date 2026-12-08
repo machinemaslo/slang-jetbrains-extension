@@ -337,6 +337,7 @@ internal class SourceDocumentationTest {
                     Box<float> box = Box<float>(inputValue);
                     var annotated : Box<float> = box;
                     var empty : float3 = {};
+                    let decoded = Voxel::PrimaryHit(uint4(1));
                     return inputValue + second + current + original + changing + annotated.first +
                         empty.x + float(Quality.high) + DOUBLE(inputValue);
                 }
@@ -344,7 +345,17 @@ internal class SourceDocumentationTest {
             lateinit var file: PsiFile
             runInEdtAndWait {
                 NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
-                    fixture.addFileToProject("library.slang", "module library;\npublic typedef uint32_t LegacySize;\n")
+                    fixture.addFileToProject("library.slang", """
+                        module library;
+                        public typedef uint32_t LegacySize;
+                        namespace Voxel {
+                            public struct PrimaryHit {
+                                uint4 words;
+                                public __init(uint4 encoded) { words = encoded; }
+                                public __init(uint encoded) { words = uint4(encoded); }
+                            }
+                        }
+                    """.trimIndent())
                     file = fixture.addFileToProject("shaders/previews.slang", source)
                     fixture.tempDirPath
                 }
@@ -372,8 +383,13 @@ internal class SourceDocumentationTest {
             assertTrue(overload.contains("Integer choice."), overload)
             assertTrue(overload.contains("+1 overload"), overload)
             assertTrue(overload.contains("<div class=\"bottom\"><code>previews.slang</code></div>"), overload)
-            checkDeclaration("__init", "__init(T item)")
-            checkDeclaration("Box<float>(inputValue)", "__init(T item)")
+            for (probe in listOf("__init", "Box<float>(inputValue)")) {
+                val constructor = checkDeclaration(probe, "__init(T item)")
+                assertTrue(definitionLines(constructor).map(::plainText).any { it.trim() == "in struct Box" }, constructor)
+            }
+            val constructor = checkDeclaration("PrimaryHit(uint4", "__init(uint4 encoded)")
+            assertTrue(definitionLines(constructor).map(::plainText).contains("public constructor"), constructor)
+            assertTrue(definitionLines(constructor).map(::plainText).any { it.trim() == "in struct PrimaryHit" }, constructor)
             checkDeclaration("inputValue :", "in float inputValue : TEXCOORD0")
             checkDeclaration("inputValue +", "in float inputValue : TEXCOORD0")
             checkDeclaration("second +", "float second = 1.0")

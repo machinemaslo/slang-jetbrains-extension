@@ -165,8 +165,12 @@ internal class BatchDiagnosticsTest {
     fun inspectCodeUsesRegisteredPairedInspection() {
         val file = source("unknown.slang", "int f(){return unknown;}\n")
         val manager = InspectionManager.getInstance(fixture!!.project)
-        val problems = BatchDiagnosticsInspection().checkFile(file, manager.createNewGlobalContext(), manager)
-        Assertions.assertTrue(problems.any { it.descriptionTemplate.contains("unknown") })
+        val inspection = BatchDiagnosticsInspection()
+        val problems = inspection.checkFile(file, manager.createNewGlobalContext(), manager)
+        val problem = problems.first { it.descriptionTemplate.contains("unknown") }
+        runReadActionBlocking {
+            Assertions.assertTrue(inspection.getBatchSuppressActions(problem.psiElement).isEmpty())
+        }
     }
 
     @Test
@@ -180,6 +184,27 @@ internal class BatchDiagnosticsTest {
         }
         val file = source("nested/main.slang", "import common;\nint f(){return helper();}\n")
         Assertions.assertTrue(analyze(file).isEmpty())
+    }
+
+    @Test
+    fun dottedImportsResolveFromAnAncestorWithoutShaderFiles() {
+        source("src/shader/shared/scene.slang", "module scene;\npublic struct PageGpu { public int count; }\n")
+        source(
+            "src/shader/page/common/ray_bounds.slang",
+            "module ray_bounds;\nimport shared.scene;\npublic int count(PageGpu page) { return page.count; }\n",
+        )
+        val text = "module bounds;\nimport shared.scene;\nimport page.common.ray_bounds;\nint bounds(PageGpu page) { return count(page); }\n"
+        val file = source("src/shader/page/common/bounds.slang", text)
+        val errors = analyze(file)
+        Assertions.assertTrue(errors.isEmpty(), errors.toString())
+
+        val manager = InspectionManager.getInstance(file.project)
+        val inspection = BatchDiagnosticsInspection()
+        val problems = inspection.checkFile(file, manager.createNewGlobalContext(), manager)
+        Assertions.assertTrue(problems.isEmpty(), problems.joinToString { it.descriptionTemplate })
+
+        edit(file, text.replace("import shared.scene;", "import shared.absent;"))
+        Assertions.assertTrue(analyze(file).any { it.description.contains("cannot open file 'shared/absent.slang'") })
     }
 
     @Test

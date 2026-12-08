@@ -10,6 +10,10 @@
         <![CDATA[
         <p><b>0.1.0</b></p>
         <ul>
+            <li>Bug fixes and richer hover</li>
+        </ul>
+        <p><b>0.1.0</b></p>
+        <ul>
             <li>Slang ↔ C++ navigation, C++ usage search, and reflection regeneration after rename in CLion/CMake and Rider on Windows/MSBuild</li>
             <li>Go to Implementation, Type Hierarchy, and navigation between forward declarations and definitions across <code>implementing</code> files</li>
             <li>Auto-import completion, overload-aware parameter info, struct initializer field hints, Push-to-Hint</li>

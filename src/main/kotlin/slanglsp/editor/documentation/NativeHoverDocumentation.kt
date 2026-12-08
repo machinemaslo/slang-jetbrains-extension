@@ -82,6 +82,7 @@ internal object NativeHoverDocumentation {
         val name = runReadActionBlocking {
             if (file.isValid) file.findElementAt(hoverOffset)?.takeIf(::isSlangIdentifier)?.text else null
         }
+        val declarationSpelling = if (parts.isConstructor && name != "init") "__init" else name
         val memberName = name?.takeIf { parts.hasMemberName(it) }
         val externalUrl = if (name != null && local == null && sizeExpression == null && markdown && parts.signature.isNotEmpty()) {
             ReferencePages.forBuiltin(name, parts.signature)?.takeIf {
@@ -94,7 +95,7 @@ internal object NativeHoverDocumentation {
         val globalSignature = parts.bindingSignature("global")
         val localSignature = parts.bindingSignature("local")
         val roots = (client ?: runningSlangClient(project))?.descriptor?.roots.orEmpty()
-        val target = if (name != null && (parts.signature.isNotEmpty() || local == null && description.isBlank())) {
+        val target = if (declarationSpelling != null && (parts.signature.isNotEmpty() || local == null && description.isBlank())) {
             val locations = await(requests.definitions(virtualFile, document, hoverOffset, verify = false)).orEmpty().distinct()
             val definitions = locations.mapNotNull { NavigationTargets.toPsiElement(it, project) }
             definitions.singleOrNull() ?: runReadActionBlocking {
@@ -118,10 +119,14 @@ internal object NativeHoverDocumentation {
             if (!file.isValid || document.modificationStamp != stamp) {
                 return@runReadActionBlocking null
             }
+            file.findElementAt(hoverOffset)?.takeIf { it.textMatches("__init") }?.let { return@runReadActionBlocking it }
             if (target != null && target.isValid) {
-                name?.let { declarationName(target, it) } ?: target
+                val targetLeaf = target.containingFile.findElementAt(target.textOffset)
+                targetLeaf?.takeIf { it.textMatches("__init") }
+                    ?: declarationSpelling?.let { declarationName(target, it) }
+                    ?: target
             } else {
-                name?.let {
+                declarationSpelling?.let {
                     parts.definitionLine(virtualFile, roots)?.let { line ->
                         declarationOnLine(file, document, line, hoverOffset, it)
                     }
@@ -175,19 +180,21 @@ internal object NativeHoverDocumentation {
             } else {
                 localVariable?.definition
             }
-            val presentation = shaderInterface?.definition ?: member?.presentation() ?: variable ?: localPresentation ?: if (parts.isFunction) {
-                val signature = sourceTarget?.let { SourceFunctionSignature.at(it.containingFile, it.textOffset) }
-                    ?: local?.let { SourceFunctionSignature.at(file, hoverOffset) }
-                    ?: parts.signature
-                HoverDefinition(signature, SlangBundle.message("documentation.function"))
-            } else {
-                val sourceSignature = sourceTarget?.let {
-                    SourceSymbolSignature.at(it.containingFile, it.textOffset, parts.signature)
-                } ?: file.findElementAt(hoverOffset)?.takeIf { it.textMatches("__init") }?.let {
-                    SourceFunctionSignature.at(file, hoverOffset)
+            val constructor = sourceTarget?.let { SourceStructMember.constructor(it, parts.signature) }
+            val presentation = shaderInterface?.definition ?: constructor ?: member?.presentation() ?: variable ?: localPresentation
+                ?: if (parts.isFunction) {
+                    val signature = sourceTarget?.let { SourceFunctionSignature.at(it.containingFile, it.textOffset) }
+                        ?: local?.let { SourceFunctionSignature.at(file, hoverOffset) }
+                        ?: parts.signature
+                    HoverDefinition(signature, SlangBundle.message("documentation.function"))
+                } else {
+                    val sourceSignature = sourceTarget?.let {
+                        SourceSymbolSignature.at(it.containingFile, it.textOffset, parts.signature)
+                    } ?: file.findElementAt(hoverOffset)?.takeIf { it.textMatches("__init") }?.let {
+                        SourceFunctionSignature.at(file, hoverOffset)
+                    }
+                    HoverDefinition(sourceSignature ?: parts.signature)
                 }
-                HoverDefinition(sourceSignature ?: parts.signature)
-            }
             if (sizeExpression != null) {
                 val size = presentation.constantValue?.takeIf { it.all(Char::isDigit) } ?: return@runReadActionBlocking null
                 return@runReadActionBlocking Page(HoverDefinition(sizeExpression.text, constantSize = size).render(project).toString())
@@ -247,7 +254,7 @@ internal object NativeHoverDocumentation {
         var token = file.findElementAt(start)
         var match: PsiElement? = null
         while (token != null && token.textOffset < end) {
-            if (token.textMatches(name) && isSlangIdentifier(token)) {
+            if (token.textMatches(name) && (name == "__init" || isSlangIdentifier(token))) {
                 if (match != null) {
                     return null
                 }
@@ -271,6 +278,7 @@ internal object NativeHoverDocumentation {
         private val fence = SIGNATURE.find(markdown)
         val signature = fence?.groupValues?.get(1).orEmpty()
         val isFunction = signature.lineSequence().firstOrNull()?.let(FUNCTION::containsMatchIn) == true
+        val isConstructor = CONSTRUCTOR.containsMatchIn(signature)
         private val bodyStart = bodyStart()
         private val bodyEnd = bodyEnd()
         private val rest = markdown.substring(bodyStart, bodyEnd)
@@ -354,4 +362,6 @@ internal object NativeHoverDocumentation {
 
     private val SIGNATURE = Regex("""(?s)\A```[^\n]*\n(.*?)\n```""")
     private val FUNCTION = Regex("""\bfunc\s+""")
+    // At a call site slangd can spell the constructor as QualifiedType.init(...).
+    private val CONSTRUCTOR = Regex("""^(?:(?:public|private|protected|internal)\s+)*(?:__init|[^\n(]+\.init)\s*[<(]""")
 }

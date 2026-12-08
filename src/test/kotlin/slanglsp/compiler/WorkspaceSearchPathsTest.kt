@@ -3,6 +3,7 @@ package slanglsp.compiler
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.application.runWriteAction
 import com.intellij.openapi.roots.ModuleRootModificationUtil
+import com.intellij.openapi.util.io.FileUtil
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.search.FilenameIndex
 import com.intellij.psi.search.GlobalSearchScope
@@ -32,15 +33,16 @@ internal class WorkspaceSearchPathsTest {
             }
             val settings = ProjectSettings.State(enableSearchingSubDirectoriesOfWorkspace = true)
             fun paths() = Compiler.workspaceSearchPaths(project, settings.sourceAnalysisSettings())
-            fun legacyPaths() = runReadActionBlocking {
+            fun expectedPaths() = runReadActionBlocking {
                 val scope = GlobalSearchScope.projectScope(project)
-                listOf("slang", "slangh").flatMap { FilenameIndex.getAllFilesByExt(project, it, scope) }
+                val leafDirectories = listOf("slang", "slangh").flatMap { FilenameIndex.getAllFilesByExt(project, it, scope) }
                     .filter { it.isInLocalFileSystem }.map { it.parent.path }.distinct()
+                val root = FileUtil.toSystemIndependentName(fixture.tempDirPath)
+                leafDirectories + listOfNotNull(root.takeUnless { it == project.basePath })
             }
             IndexingTestUtil.waitUntilIndexesAreReady(project)
             val initial = paths()
-            assertEquals(3, initial.size)
-            assertEquals(legacyPaths(), initial)
+            assertEquals(expectedPaths(), initial)
 
             runInEdtAndWait {
                 futureSource = fixture.addFileToProject("assets/membership.txt", "int extra;").virtualFile
@@ -51,13 +53,13 @@ internal class WorkspaceSearchPathsTest {
             runInEdtAndWait { runWriteAction { futureSource.rename(this, "membership.SLANG") } }
             IndexingTestUtil.waitUntilIndexesAreReady(project)
             val assets = futureSource.parent.path
-            assertEquals(legacyPaths(), paths())
+            assertEquals(expectedPaths(), paths())
             assertEquals(initial.toSet() + assets, paths().toSet())
 
             runInEdtAndWait { runWriteAction { futureSource.delete(this) } }
             IndexingTestUtil.waitUntilIndexesAreReady(project)
             assertFalse(assets in paths())
-            assertEquals(legacyPaths(), paths())
+            assertEquals(expectedPaths(), paths())
         } finally {
             runInEdtAndWait { fixture.tearDown() }
         }
