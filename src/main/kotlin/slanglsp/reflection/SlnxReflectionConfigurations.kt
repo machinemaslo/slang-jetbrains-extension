@@ -108,10 +108,10 @@ internal object SlnxReflectionConfigurations {
                     val canonical = canonicalPlatform(platform)
                     val defaultConfiguration = defaultRules.configurations.lastOrNull { it.matches(configuration, canonical) }?.value
                     val defaultPlatform = defaultRules.platforms.lastOrNull { it.matches(configuration, canonical) }?.value
-                    for (project in nativeProjects) {
+                    for ((path, _, rules) in nativeProjects) {
                         indicator.checkCanceled()
-                        val buildType = mappedDimension(project.rules.configurations, configuration, canonical, defaultConfiguration)
-                        val projectPlatform = mappedDimension(project.rules.platforms, configuration, canonical, defaultPlatform)
+                        val buildType = mappedDimension(rules.configurations, configuration, canonical, defaultConfiguration)
+                        val projectPlatform = mappedDimension(rules.platforms, configuration, canonical, defaultPlatform)
                         val resolvedBuildType = if (buildType == null || buildType == "*") configuration else buildType
                         val resolvedPlatform = when (projectPlatform) {
                             null -> when {
@@ -123,7 +123,7 @@ internal object SlnxReflectionConfigurations {
                             else -> projectPlatform
                         }
                         if (resolvedBuildType == "?" || resolvedPlatform == "?") continue
-                        val identity = ReflectionBuildIdentity("msbuild", project.path, resolvedBuildType, resolvedPlatform)
+                        val identity = ReflectionBuildIdentity("msbuild", path, resolvedBuildType, resolvedPlatform)
                         variants.getOrPut(identity, ::mutableListOf).add(label)
                         requireMetadata(variants.size <= maxVariants)
                     }
@@ -167,20 +167,24 @@ internal object SlnxReflectionConfigurations {
                 XMLStreamConstants.START_ELEMENT -> {
                     requireMetadata(++count <= MAX_ELEMENTS && stack.size < MAX_DEPTH)
                     val tag = xml.localName.takeIf { xml.namespaceURI.isNullOrEmpty() }.orEmpty()
-                    val element = when (stack.lastOrNull()) {
+                    val element = when (val parent = stack.lastOrNull()) {
                         null -> {
                             requireMetadata(!seenRoot && tag == "Solution")
                             seenRoot = true
                             Element.SOLUTION
                         }
-                        Element.SOLUTION, Element.FOLDER -> when {
-                            tag == "Folder" -> Element.FOLDER
-                            tag == "Configurations" && stack.last() == Element.SOLUTION -> {
-                                requireMetadata(!solution.hasConfigurations)
-                                solution.hasConfigurations = true
-                                Element.CONFIGURATIONS
+                        Element.SOLUTION, Element.FOLDER -> when (tag) {
+                            "Folder" -> Element.FOLDER
+                            "Configurations" -> {
+                                if (parent == Element.SOLUTION) {
+                                    requireMetadata(!solution.hasConfigurations)
+                                    solution.hasConfigurations = true
+                                    Element.CONFIGURATIONS
+                                } else {
+                                    Element.IGNORED
+                                }
                             }
-                            tag == "Project" -> {
+                            "Project" -> {
                                 val path = xml.attribute("Path").orEmpty().replace('\\', '/')
                                 if (path.endsWith(".vcxproj", ignoreCase = true)) {
                                     requireMetadata(isReflectionPath(path) && path.none { it in ":<>\"|?*" })
@@ -209,7 +213,7 @@ internal object SlnxReflectionConfigurations {
                             else -> Element.IGNORED
                         }
                         Element.PROJECT, Element.DEFAULT_TYPE -> {
-                            val target = if (stack.last() == Element.PROJECT) solution.projects.last().rules else solution.defaultRules
+                            val target = if (parent == Element.PROJECT) solution.projects.last().rules else solution.defaultRules
                             if (target.read(tag, xml)) requireMetadata(++rules <= MAX_RULES)
                             Element.IGNORED
                         }

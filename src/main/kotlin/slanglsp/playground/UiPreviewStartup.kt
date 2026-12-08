@@ -1,10 +1,14 @@
 package slanglsp.playground
 
 import com.intellij.openapi.application.EDT
+import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.fileEditor.impl.JComponentEditorProviderUtils
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.startup.ProjectActivity
+import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.psi.PsiManager
+import com.intellij.psi.SmartPointerManager
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.panels.VerticalLayout
 import com.intellij.util.ui.JBUI
@@ -16,6 +20,7 @@ import kotlinx.coroutines.withContext
 import slanglsp.SlangBundle.message
 import slanglsp.discovery.managed.SlangVersion
 import slanglsp.discovery.managed.createUpdateNotification
+import slanglsp.editor.inspections.BatchFixSummary
 import slanglsp.editor.navigation.cpp.ReflectionHeaderSetup
 import slanglsp.server.showMissingDaemonPopup
 import slanglsp.showWelcomeNotification
@@ -62,5 +67,22 @@ private class UiPreviewPanel(project: Project) : JPanel(VerticalLayout(8, SwingC
             }.notify(project)
         }
         add(updateButton)
+
+        val batchSummaryButton = JButton(message("playground.preview.batch.fix.summary"))
+        batchSummaryButton.addActionListener {
+            val entries = runReadActionBlocking {
+                val file = project.basePath?.let(LocalFileSystem.getInstance()::findFileByPath)?.findChild("main.slang")
+                    ?.let(PsiManager.getInstance(project)::findFile)
+                val source = file?.text.orEmpty()
+                listOf("previewColor", "sampleCount").map { name ->
+                    val offset = source.indexOf(name)
+                    val element = if (offset >= 0) file?.findElementAt(offset) else null
+                    val pointer = element?.let(SmartPointerManager::createPointer)
+                    BatchFixSummary.Unresolved(BatchFixSummary.Symbol(name, pointer))
+                }
+            }
+            BatchFixSummary.show(project, applied = 3, unresolved = entries)
+        }
+        add(batchSummaryButton)
     }
 }

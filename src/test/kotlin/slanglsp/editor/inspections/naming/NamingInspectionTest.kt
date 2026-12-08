@@ -5,6 +5,7 @@ import com.intellij.codeInspection.BatchQuickFix
 import com.intellij.codeInspection.InspectionManager
 import com.intellij.lang.annotation.HighlightSeverity
 import com.intellij.openapi.command.undo.UndoManager
+import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.progress.EmptyProgressIndicator
 import com.intellij.openapi.progress.ProgressManager
@@ -40,6 +41,59 @@ import slanglsp.settings.codestyle.SlangCodeStyleSettings
 import slanglsp.settings.project.ProjectSettings
 
 internal class NamingInspectionTest {
+    @Test
+    @Timeout(60)
+    fun showsOneNativeSummaryForStaleNamingFixes() {
+        val fixture = NativeServerSupport.isolatedFixture("PartialBatchNaming")
+        val source = "float goodName() { return 1; }\nfloat staleName() { return 2; }\n"
+        lateinit var file: PsiFile
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            runInEdtAndWait {
+                fixture.enableInspections(InconsistentNamingInspection())
+                NativeServerSupport.configure(fixture, TestDependencies.slangd())
+                file = fixture.addFileToProject("naming.slang", source)
+                CodeStyle.getSettings(file).getCustomSettings(SlangCodeStyleSettings::class.java).setNamingRules(defaults(false))
+            }
+            val project = fixture.project
+            val manager = InspectionManager.getInstance(project)
+            val problems = InconsistentNamingInspection().checkFile(file, manager.createNewGlobalContext(), manager)
+                .sortedBy { it.descriptionTemplate }
+            Assertions.assertEquals(2, problems.size)
+
+            runInEdtAndWait {
+                TestDialogManager.setTestDialog({ error("Unexpected error dialog: $it") }, fixture.testRootDisposable)
+                val documents = PsiDocumentManager.getInstance(project)
+                val document = checkNotNull(documents.getDocument(file))
+                val offset = source.indexOf("staleName")
+                WriteCommandAction.runWriteCommandAction(project) {
+                    document.replaceString(offset, offset + "staleName".length, "changedName")
+                    documents.commitDocument(document)
+                }
+
+                val fix = problems.first().fixes!!.filterIsInstance<BatchQuickFix>().single()
+                fix.applyFix(project, problems.toTypedArray(), mutableListOf()) {
+                    error("Only the applied descriptor may be resolved")
+                }
+                val views = UsageViewManager.getInstance(project)
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Unapplied naming fix opens the native summary", { views.selectedUsageView != null }, 30,
+                )
+                val summary = checkNotNull(views.selectedUsageView)
+                Assertions.assertEquals("Unresolved Slang Symbols", summary.presentation.tabText)
+                Assertions.assertTrue(summary.usages.single().presentation.plainText.contains("staleName"))
+                Assertions.assertEquals(source.replace("goodName", "good_name").replace("staleName", "changedName"), document.text)
+                summary.close()
+            }
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
     @Test
     fun liveNamingWaitsForTheDeclarationRatherThanARecoveredSymbol() {
         val fixture = NativeServerSupport.isolatedFixture("TypingNaming")
@@ -168,7 +222,9 @@ internal class NamingInspectionTest {
                 )
 
                 // Use the same cumulative fix entry point as the inspection results tree.
-                val batch = problems.first().fixes!!.single() as BatchQuickFix
+                val quickFix = problems.first().fixes!!.single()
+                Assertions.assertEquals("Rename Selected", quickFix.familyName)
+                val batch = quickFix as BatchQuickFix
                 var refreshed = false
                 batch.applyFix(project, problems.toTypedArray(), mutableListOf()) { refreshed = true }
                 PlatformTestUtil.waitWithEventsDispatching(

@@ -1,3 +1,4 @@
+@Suppress("unused") // The root build.gradle.kts uses these playground presets.
 enum class PlaygroundIde(
     val displayName: String,
     val suffix: String,

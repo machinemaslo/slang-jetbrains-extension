@@ -29,6 +29,7 @@ import slanglsp.SlangBundle
 import slanglsp.analysis.AnalysisDeadline
 import slanglsp.analysis.AnalysisTiming
 import slanglsp.analysis.DocumentSymbolRequests
+import slanglsp.editor.inspections.BatchFixSummary
 import slanglsp.editor.inspections.BatchInspectionResults
 import slanglsp.editor.inspections.DeclarationFacts
 import slanglsp.editor.inspections.DeclarationPrefixes
@@ -325,7 +326,7 @@ private class NamingRenameFix(element: PsiElement, private val newName: String) 
     }
 
     override fun getFamilyName(): String {
-        return SlangBundle.message("naming.inspection")
+        return SlangBundle.message("naming.rename.selected")
     }
 
     override fun isAvailable(project: Project, editor: Editor?, file: PsiFile?): Boolean {
@@ -360,7 +361,8 @@ private class NamingRenameFix(element: PsiElement, private val newName: String) 
         VerifiedRenameHandler.RenameUi.queueBatch(project, requests, refreshViews.takeIf { fixes.size == descriptors.size })
     }
 
-    private fun request(onApplied: Runnable? = null) = VerifiedRenameHandler.RenameUi.Request(newName, onApplied) {
-        pointer.element?.takeIf { it.text == oldName }
-    }
+    private fun request(onApplied: Runnable? = null) =
+        VerifiedRenameHandler.RenameUi.Request(newName, onApplied, BatchFixSummary.Symbol(oldName, pointer)) {
+            pointer.element?.takeIf { it.text == oldName }
+        }
 }
