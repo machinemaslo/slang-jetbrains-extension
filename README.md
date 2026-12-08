@@ -8,7 +8,7 @@ https://github.com/user-attachments/assets/f1ee4a74-58b1-4589-bf29-3fdd20842cc7
 
 ## Setup
 
-Requires IntelliJ IDEA 2026.2.5 or a compatible JetBrains IDE.
+Requires IntelliJ IDEA 2026.2 or a compatible JetBrains IDE.
 
 Open **Settings → Tools → Slang** to configure the language server:
 

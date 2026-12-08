@@ -3,14 +3,18 @@ package slanglsp.editor.rename
 import com.intellij.ide.TitledHandler
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.DataContext
+import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.components.service
+import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.project.DumbService.Companion.isDumb
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.ui.ValidationInfo
+import com.intellij.openapi.util.Disposer
+import com.intellij.platform.util.progress.reportProgress
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
@@ -29,6 +33,14 @@ import javax.swing.JComponent
 import javax.swing.JLabel
 import javax.swing.JPanel
 import javax.swing.event.DocumentEvent
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.withContext
 import slanglsp.SlangBundle
 import slanglsp.analysis.EditorAnalysisTasks
 import slanglsp.editor.navigation.isSlangIdentifier
@@ -77,6 +89,8 @@ class VerifiedRenameHandler : RenameHandler, TitledHandler {
     }
 
     internal object RenameUi {
+        data class Request(val replacement: String, val resolve: () -> PsiElement?)
+
         fun queueRename(project: Project, replacement: String?, previewRequested: Boolean, resolve: () -> PsiElement?) {
             project.service<EditorAnalysisTasks>().launch(
                 SlangBundle.message("rename.verifying.slang.rename"),
@@ -85,19 +99,118 @@ class VerifiedRenameHandler : RenameHandler, TitledHandler {
                         project, failure.message ?: SlangBundle.message("rename.slangd.could.not.verify.the.rename"))
                 },
                 serial = true,
-                compute = {
-                    val source =
-                        checkNotNull(runReadActionBlocking(resolve)) {
-                            SlangBundle.message("rename.the.symbol.changed.run.rename.again")
-                        }
-                    RenamePlan.collect(source, replacement)
-                }) { plan ->
+                compute = { collectPlan(replacement, resolve) }) { plan ->
                     try {
                         finishRename(project, plan, previewRequested)
                     } catch (failure: IllegalStateException) {
                         showError(project, failure.message)
                     }
                 }
+        }
+
+        fun queueBatch(project: Project, requests: List<Request>, onApplied: Runnable?) {
+            if (requests.isEmpty()) return
+
+            val title = if (requests.size == 1) {
+                SlangBundle.message("rename.verifying.slang.rename")
+            } else {
+                SlangBundle.message("rename.verifying.slang.renames")
+            }
+            project.service<EditorAnalysisTasks>().launchBatch(title) {
+                val changed = linkedSetOf<Document>()
+                var applied = 0
+                try {
+                    val batch = runInterruptible(Dispatchers.IO) { IndependentRenameBatch.collect(project, requests) }
+                    if (batch != null) {
+                        withContext(Dispatchers.EDT) {
+                            val documents = batch.apply()
+                            if (documents != null) {
+                                changed.addAll(documents)
+                                applied = requests.size
+                            }
+                        }
+                    }
+                    if (applied == 0) {
+                        reportProgress(requests.size) { reporter ->
+                            for (request in requests) {
+                                reporter.itemStep(SlangBundle.message("naming.rename", request.replacement)) {
+                                    try {
+                                        val plan = runInterruptible(Dispatchers.IO) {
+                                            collectPlan(request.replacement, request.resolve)
+                                        }
+                                        if (finishBatchRename(project, plan) { changed.addAll(plan.applyAndCollectDocuments()) }) {
+                                            applied++
+                                        }
+                                    } catch (cancelled: CancellationException) {
+                                        throw cancelled
+                                    } catch (failure: Exception) {
+                                        withContext(Dispatchers.EDT) {
+                                            if (!project.isDisposed) {
+                                                showError(
+                                                    project,
+                                                    failure.message ?: SlangBundle.message("rename.slangd.could.not.verify.the.rename"),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (applied == requests.size && onApplied != null) {
+                        withContext(Dispatchers.EDT) {
+                            if (!project.isDisposed) onApplied.run()
+                        }
+                    }
+                } finally {
+                    if (changed.isNotEmpty()) {
+                        // Already applied renames still need regeneration even when the remaining batch is canceled.
+                        withContext(Dispatchers.EDT + NonCancellable) {
+                            if (!project.isDisposed) project.service<ReflectionRenameRegeneration>().renamed(changed)
+                        }
+                    }
+                }
+            }
+        }
+
+        private fun collectPlan(replacement: String?, resolve: () -> PsiElement?): RenamePlan {
+            val source = checkNotNull(runReadActionBlocking(resolve)) {
+                SlangBundle.message("rename.the.symbol.changed.run.rename.again")
+            }
+            return RenamePlan.collect(source, replacement)
+        }
+
+        private suspend fun finishBatchRename(project: Project, plan: RenamePlan, apply: () -> Unit): Boolean {
+            val job = currentCoroutineContext().job
+            val completed = CompletableDeferred<Boolean>()
+            var preview: UsageView? = null
+            try {
+                val applied = withContext(Dispatchers.EDT) {
+                    if (project.isDisposed) return@withContext false
+                    if (!plan.requiresPreview()) {
+                        apply()
+                        return@withContext true
+                    }
+
+                    // Finish each rename before verifying the next against the new document revisions.
+                    val view = showPreview(project, plan, canApply = { job.isActive }) {
+                        apply()
+                        completed.complete(true)
+                    }
+                    preview = view
+                    Disposer.register(view) { completed.complete(false) }
+                    false
+                }
+                return if (preview == null) applied else completed.await()
+            } finally {
+                if (!completed.isCompleted) {
+                    preview?.let { view ->
+                        withContext(Dispatchers.EDT + NonCancellable) {
+                            if (!project.isDisposed && !completed.isCompleted) view.close()
+                        }
+                    }
+                }
+            }
         }
 
         fun target(file: PsiFile?, editor: Editor?): PsiElement? {
@@ -127,7 +240,12 @@ class VerifiedRenameHandler : RenameHandler, TitledHandler {
             }
         }
 
-        private fun showPreview(project: Project, plan: RenamePlan) {
+        private fun showPreview(
+            project: Project,
+            plan: RenamePlan,
+            canApply: () -> Boolean = { true },
+            apply: () -> Unit = plan::apply,
+        ): UsageView {
             val presentation = UsageViewPresentation()
             presentation.tabText = SlangBundle.message("rename.tab", plan.oldName)
             presentation.tabName = SlangBundle.message("rename.command", plan.oldName, plan.newName)
@@ -140,6 +258,7 @@ class VerifiedRenameHandler : RenameHandler, TitledHandler {
                         "rename.project.slang.files.only.inactive.code.and.name.conflicts.cannot.be.checked.by.this.fallback")))
             view.addPerformOperationAction(
                 Runnable {
+                    if (!canApply()) return@Runnable
                     if (view.excludedUsages.isNotEmpty()) {
                         showError(
                             project,
@@ -147,7 +266,7 @@ class VerifiedRenameHandler : RenameHandler, TitledHandler {
                         return@Runnable
                     }
                     try {
-                        plan.apply()
+                        apply()
                         view.close()
                     } catch (failure: IllegalStateException) {
                         showError(project, failure.message)
@@ -157,6 +276,7 @@ class VerifiedRenameHandler : RenameHandler, TitledHandler {
                 SlangBundle.message("rename.files.changed.run.rename.again"),
                 SlangBundle.message("rename.action"),
                 false)
+            return view
         }
 
         fun showError(project: Project, message: String?) {

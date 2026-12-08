@@ -122,12 +122,14 @@ internal class UsageSearchTest {
             runInEdtAndWait {
                 WriteCommandAction.runWriteCommandAction(project) { outsideBuffer.insertString(0, "// edited elsewhere\n") }
             }
-            assertEquals(before, runReadActionBlocking { service.revision() })
+            // Committing PSI for an external Slang file can advance the IDE's language-wide counter.
+            assertEquals(before.sources.documents, runReadActionBlocking { service.revision().sources.documents })
+            assertEquals(focused, service.occurrences.index(candidateFile, document, document.modificationStamp, cachedText, bb))
             runInEdtAndWait {
                 val settings = ProjectSettings.getInstance(project)
                 settings.loadState(settings.state.copy(predefinedMacros = mutableListOf("USED_IN_SNAPSHOT=1")))
             }
-            assertNotEquals(before, runReadActionBlocking { service.revision() })
+            assertNotEquals(before.settings, runReadActionBlocking { service.revision().settings })
 
             var lastVisited = -1
             val tracked = object : CharSequence {
@@ -155,7 +157,7 @@ internal class UsageSearchTest {
                 assertFalse(documents.isCommitted(document))
                 assertTrue(FileDocumentManager.getInstance().isDocumentUnsaved(document))
             }
-            assertNotEquals(beforeEdit, runReadActionBlocking { service.revision() })
+            assertNotEquals(beforeEdit.sources.documents, runReadActionBlocking { service.revision().sources.documents })
             assertEquals(listOf(candidateFile), candidates(added))
             assertEquals(
                 listOf(candidateFile, onDisk.virtualFile),

@@ -23,7 +23,7 @@ internal class SourceDeclarations(
     private val source = withoutInactiveBranches(text, directives)
 
     fun entryPoints(): List<ShaderEntryPoint> {
-        if (SHADER_ATTRIBUTE !in source) {
+        if (SHADER_ATTRIBUTE !in source && SHADER_ATTRIBUTE_ALIAS !in source) {
             return emptyList()
         }
         val cursor = Cursor(source)
@@ -207,23 +207,53 @@ internal class SourceDeclarations(
             val stages = mutableListOf<String>()
 
             while (take(SlangLexer.LBRACKET)) {
-                if (type != null && text == SHADER_ATTRIBUTE) {
-                    advance()
-                    if (take(SlangLexer.LPAREN) && type === SlangLexer.STRING) {
-                        val stage = stageName(lexer.tokenText)
-                        advance()
-                        if (take(SlangLexer.RPAREN) && take(SlangLexer.RBRACKET)) {
-                            if (stage != null) {
-                                stages.add(stage)
-                            }
-                            continue
-                        }
-                    }
+                if (take(SlangLexer.LBRACKET)) {
+                    readAttributeList(stages)
+                    continue
                 }
-                skipAttribute()
+                val stage = readShaderStage()
+                if (take(SlangLexer.RBRACKET)) {
+                    stage?.let(stages::add)
+                } else {
+                    skipAttribute()
+                }
             }
 
             return stages.distinct()
+        }
+
+        private fun readShaderStage(): String? {
+            if (text != SHADER_ATTRIBUTE && text != SHADER_ATTRIBUTE_ALIAS) return null
+            advance()
+            if (!take(SlangLexer.LPAREN) || type !== SlangLexer.STRING) return null
+            val stage = stageName(lexer.tokenText)
+            advance()
+            return if (take(SlangLexer.RPAREN)) stage else null
+        }
+
+        private fun readAttributeList(stages: MutableList<String>) {
+            val initialSize = stages.size
+            do {
+                val stage = readShaderStage()
+                if (type === SlangLexer.COMMA || type === SlangLexer.RBRACKET) stage?.let(stages::add)
+                if (!seekAttributeSeparator()) break
+            } while (take(SlangLexer.COMMA))
+
+            if ((!take(SlangLexer.RBRACKET) || !take(SlangLexer.RBRACKET)) && stages.size > initialSize) {
+                stages.subList(initialSize, stages.size).clear()
+            }
+        }
+
+        private fun seekAttributeSeparator(): Boolean {
+            while (type != null) {
+                when (type) {
+                    SlangLexer.COMMA, SlangLexer.RBRACKET -> return true
+                    SlangLexer.LPAREN -> if (!skipGroup(SlangLexer.LPAREN, SlangLexer.RPAREN)) return false
+                    SlangLexer.SEMICOLON, SlangLexer.LBRACE, SlangLexer.RBRACE, SlangLexer.DIRECTIVE -> return false
+                    else -> advance()
+                }
+            }
+            return false
         }
 
         private fun skipAttribute() {
@@ -413,3 +443,4 @@ internal class SourceDeclarations(
 }
 
 private const val SHADER_ATTRIBUTE = "shader"
+private const val SHADER_ATTRIBUTE_ALIAS = "Shader"

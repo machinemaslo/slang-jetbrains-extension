@@ -11,6 +11,7 @@ import com.intellij.openapi.progress.EmptyProgressIndicator
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.platform.ide.progress.withBackgroundProgress
+import com.intellij.platform.util.progress.reportProgressScope
 import com.intellij.util.EnvironmentUtil
 import com.intellij.util.concurrency.AppExecutorUtil
 import java.io.File
@@ -25,9 +26,7 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
@@ -133,42 +132,50 @@ internal class ReflectionRenameRegeneration(private val project: Project, scope:
             return@withContext
         }
         val realWorkspace = workspace.toRealPath()
-        for ((task, affectedInputs, isCurrent, verifyEvaluation) in requests) {
-            currentCoroutineContext().ensureActive()
-            try {
-                val changedInputs = affectedInputs.map(changes::getValue)
-                if (changedInputs.any { !it.path.toRealPath().startsWith(realWorkspace) }) {
-                    continue
-                }
-                if (!isCurrent()) {
-                    continue
-                }
-                task.verifyBuild(realWorkspace)
-                val executable = tool(task)
-                val ready = withContext(Dispatchers.EDT) { saveChangedInputs(workspace, task, changedInputs) }
-                if (!ready || project.isDisposed || !ProjectTrust.isTrusted(project) || !isCurrent()) {
-                    continue
-                }
-                withBackgroundProgress(project, SlangBundle.message("cpp.reflection.rename.progress", task.target)) {
-                    if (verifyEvaluation != null) {
-                        val evaluation = runInterruptible(Dispatchers.IO) {
-                            execute(executable, workspace, task.evaluationArguments(), timeoutMinutes = 1)
-                        }
-                        verifyEvaluation(evaluation)
-                        if (project.isDisposed || !ProjectTrust.isTrusted(project) || !withContext(Dispatchers.IO) { isCurrent() } ||
-                            !withContext(Dispatchers.EDT) { saveChangedInputs(workspace, task, changedInputs) }) {
-                            return@withBackgroundProgress
+        withBackgroundProgress(project, SlangBundle.message("cpp.reflection.rename.progress")) {
+            reportProgressScope(requests.size) { reporter ->
+                for (request in requests) {
+                    reporter.itemStep(request.task.target) {
+                        try {
+                            regenerateTarget(workspace, realWorkspace, request, changes)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            log.info("Reflection generation failed for ${request.task.target}", failure)
+                            report(SlangBundle.message("cpp.reflection.rename.failed", request.task.target))
                         }
                     }
-                    runInterruptible(Dispatchers.IO) { execute(executable, workspace, task.arguments()) }
                 }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                log.info("Reflection generation failed for ${task.target}", failure)
-                report(SlangBundle.message("cpp.reflection.rename.failed", task.target))
             }
         }
+    }
+
+    private suspend fun regenerateTarget(
+        workspace: Path,
+        realWorkspace: Path,
+        request: Request,
+        changes: Map<Path, Change>,
+    ) = withContext<Unit>(Dispatchers.IO) {
+        val (task, affectedInputs, isCurrent, verifyEvaluation) = request
+        val changedInputs = affectedInputs.map(changes::getValue)
+        if (changedInputs.any { !it.path.toRealPath().startsWith(realWorkspace) } || !isCurrent()) return@withContext
+
+        task.verifyBuild(realWorkspace)
+        val executable = tool(task)
+        val ready = withContext(Dispatchers.EDT) { saveChangedInputs(workspace, task, changedInputs) }
+        if (!ready || project.isDisposed || !ProjectTrust.isTrusted(project) || !isCurrent()) return@withContext
+
+        if (verifyEvaluation != null) {
+            val evaluation = runInterruptible {
+                execute(executable, workspace, task.evaluationArguments(), timeoutMinutes = 1)
+            }
+            verifyEvaluation(evaluation)
+            if (project.isDisposed || !ProjectTrust.isTrusted(project) || !isCurrent() ||
+                !withContext(Dispatchers.EDT) { saveChangedInputs(workspace, task, changedInputs) }) {
+                return@withContext
+            }
+        }
+        runInterruptible { execute(executable, workspace, task.arguments()) }
     }
 
     private fun affectedProducers(workspace: Path, changed: Set<Path>): List<Request> {

@@ -1,13 +1,9 @@
 package slanglsp.editor.inspections.unused
 
-import com.intellij.codeInsight.intention.IntentionAction
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.command.CommandProcessor
 import com.intellij.openapi.command.WriteCommandAction
-import com.intellij.openapi.components.service
-import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.progress.ProgressManager
-import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.util.NlsContexts
@@ -16,9 +12,10 @@ import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.VirtualFileManager
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiElement
-import com.intellij.psi.PsiFile
 import com.intellij.util.containers.MultiMap
 import java.util.regex.Pattern
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import slanglsp.SlangBundle
 import slanglsp.analysis.AnalysisDeadline
 import slanglsp.analysis.EditorAnalysisTasks
@@ -72,7 +69,7 @@ internal object UnusedParameterRemoval {
         input: UnusedSymbolsAnnotator.Source,
         candidate: UnusedSymbolsAnnotator.Candidate,
         eligibleOwners: Set<Int>,
-    ): IntentionAction? {
+    ): UnusedSymbolFix? {
         val owner = candidate.parameterOwner?.takeIf { it in eligibleOwners } ?: return null
         return RemoveParameterFix(input, candidate, owner)
     }
@@ -349,10 +346,10 @@ private val CodeToken.braceChange: Int get() = when (type) {
 }
 
 private class RemoveParameterFix(
-    private val input: UnusedSymbolsAnnotator.Source,
-    private val candidate: UnusedSymbolsAnnotator.Candidate,
+    input: UnusedSymbolsAnnotator.Source,
+    candidate: UnusedSymbolsAnnotator.Candidate,
     private val owner: Int,
-) : IntentionAction {
+) : UnusedSymbolFix(input, candidate) {
     private data class Change(
         val sources: Map<VirtualFile, ModuleSourceSnapshots.Source>,
         val plan: UnusedParameterRemoval.Plan<VirtualFile>,
@@ -365,22 +362,10 @@ private class RemoveParameterFix(
                 sources.values.all { it.isCurrent() }
     }
 
-    override fun getText(): String = candidate.removalText()
-
-    override fun getFamilyName(): String = SlangBundle.message("unused.remove")
-
-    override fun startInWriteAction(): Boolean = false
-
-    override fun isAvailable(project: Project, editor: Editor?, file: PsiFile?): Boolean =
-        file === input.file && current() && !DumbService.isDumb(project)
-
-    override fun invoke(project: Project, editor: Editor?, file: PsiFile?) {
-        PsiDocumentManager.getInstance(project).commitAllDocuments()
-        if (!isAvailable(project, editor, file)) {
-            return
-        }
-        project.service<EditorAnalysisTasks>().launch(
-            text,
+    override suspend fun run(tasks: EditorAnalysisTasks, project: Project, batch: Boolean): Boolean {
+        val job = currentCoroutineContext().job
+        var applied = false
+        tasks.runStep(
             onFailure = {
                 if (current()) {
                     showConflict(project, SlangBundle.message("unused.parameter.unverified"))
@@ -414,27 +399,31 @@ private class RemoveParameterFix(
         ) { change ->
             val (sources, plan) = change
             if (!current() || !change.isCurrent(project)) {
-                return@launch
+                return@runStep
             }
             when (plan) {
                 UnusedParameterRemoval.Plan.Unsupported ->
                     showConflict(project, SlangBundle.message("unused.parameter.unverified"))
                 is UnusedParameterRemoval.Plan.SideEffects -> showSideEffectConflicts(project, sources, plan.arguments) {
-                    apply(project, change, plan.edits)
+                    if (job.isActive) applied = apply(project, change, plan.edits)
                 }
-                is UnusedParameterRemoval.Plan.Edits -> apply(project, change, plan)
+                is UnusedParameterRemoval.Plan.Edits -> {
+                    applied = apply(project, change, plan)
+                }
             }
         }
+        return applied
     }
 
-    private fun apply(project: Project, change: Change, edits: UnusedParameterRemoval.Plan.Edits<VirtualFile>) {
+    private fun apply(project: Project, change: Change, edits: UnusedParameterRemoval.Plan.Edits<VirtualFile>): Boolean {
         fun canApply(): Boolean =
             current() && change.isCurrent(project) && edits.ranges.keys.all { change.sources.getValue(it).isWritable() }
 
         if (!canApply()) {
             showConflict(project, SlangBundle.message("unused.parameter.unverified"))
-            return
+            return false
         }
+        var applied = false
         WriteCommandAction.runWriteCommandAction(project, SlangBundle.message("unused.parameter.change.signature"), null, {
             if (canApply()) {
                 if (edits.ranges.size > 1) {
@@ -447,12 +436,11 @@ private class RemoveParameterFix(
                     }
                 }
                 PsiDocumentManager.getInstance(project).commitAllDocuments()
+                applied = true
             }
         })
+        return applied
     }
-
-    private fun current(): Boolean =
-        input.isCurrent() && input.file.isWritable && input.document.isWritable
 
     private fun showConflict(project: Project, @NlsContexts.DialogMessage message: String) {
         Messages.showWarningDialog(project, message, SlangBundle.message("unused.parameter.change.signature"))

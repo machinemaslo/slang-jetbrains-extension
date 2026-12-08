@@ -7,6 +7,7 @@ import com.intellij.openapi.fileTypes.FileTypeEvent
 import com.intellij.openapi.fileTypes.FileTypeListener
 import com.intellij.openapi.fileTypes.FileTypeManager
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.roots.ProjectFileIndex
 import com.intellij.openapi.roots.ProjectRootModificationTracker
 import com.intellij.openapi.util.SimpleModificationTracker
 import com.intellij.openapi.vfs.AsyncFileListener
@@ -65,6 +66,8 @@ internal class WorkspaceSearchPaths(private val project: Project) : Disposable {
         }, GlobalSearchScope.allScope(project), null)
 
         val scope = GlobalSearchScope.projectScope(project)
+        val index = ProjectFileIndex.getInstance(project)
+        val contentRoots = linkedMapOf<VirtualFile, VirtualFile>()
         return buildSet {
             // Match FilenameIndex.getAllFilesByExt's per-extension file order.
             for (names in listOf(sources, headers)) {
@@ -74,7 +77,21 @@ internal class WorkspaceSearchPaths(private val project: Project) : Disposable {
                     true
                 }
                 for (file in files) {
-                    if (file.isInLocalFileSystem) add(file.parent.path)
+                    if (!file.isInLocalFileSystem) continue
+
+                    val directory = file.parent
+                    if (add(directory.path)) {
+                        index.getContentRootForFile(file)?.let { contentRoots[directory] = it }
+                    }
+                }
+            }
+            // A dotted import can start above every shader file (e.g. shader/shared/scene.slang).
+            // Keep the existing directory order ahead of these inferred roots.
+            for ((directory, root) in contentRoots) {
+                var parent = directory
+                while (parent != root) {
+                    parent = parent.parent ?: break
+                    if (parent.path != project.basePath) add(parent.path)
                 }
             }
         }.toList()

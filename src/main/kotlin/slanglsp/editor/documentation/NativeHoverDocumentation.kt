@@ -33,7 +33,7 @@ internal object NativeHoverDocumentation {
     private data class HoverSite(
         val document: Document,
         val stamp: Long,
-        val pageKey: BindingHoverPages.Key?,
+        val pageKey: ShaderInterfaceHoverPages.Key?,
         val cachedPage: Page?,
     )
 
@@ -47,7 +47,7 @@ internal object NativeHoverDocumentation {
 
         val virtualFile = file.virtualFile ?: return null
         val client = runningSlangClient(project)
-        val pages = client?.let { project.service<BindingHoverPages>() }
+        val pages = client?.let { project.service<ShaderInterfaceHoverPages>() }
         val (document, stamp, pageKey, cachedPage) = runReadActionBlocking {
             if (!file.isValid) return@runReadActionBlocking null
 
@@ -82,6 +82,7 @@ internal object NativeHoverDocumentation {
         val name = runReadActionBlocking {
             if (file.isValid) file.findElementAt(hoverOffset)?.takeIf(::isSlangIdentifier)?.text else null
         }
+        val declarationSpelling = if (parts.isConstructor && name != "init") "__init" else name
         val memberName = name?.takeIf { parts.hasMemberName(it) }
         val externalUrl = if (name != null && local == null && sizeExpression == null && markdown && parts.signature.isNotEmpty()) {
             ReferencePages.forBuiltin(name, parts.signature)?.takeIf {
@@ -94,7 +95,7 @@ internal object NativeHoverDocumentation {
         val globalSignature = parts.bindingSignature("global")
         val localSignature = parts.bindingSignature("local")
         val roots = (client ?: runningSlangClient(project))?.descriptor?.roots.orEmpty()
-        val target = if (name != null && (parts.signature.isNotEmpty() || local == null && description.isBlank())) {
+        val target = if (declarationSpelling != null && (parts.signature.isNotEmpty() || local == null && description.isBlank())) {
             val locations = await(requests.definitions(virtualFile, document, hoverOffset, verify = false)).orEmpty().distinct()
             val definitions = locations.mapNotNull { NavigationTargets.toPsiElement(it, project) }
             definitions.singleOrNull() ?: runReadActionBlocking {
@@ -118,9 +119,17 @@ internal object NativeHoverDocumentation {
             if (!file.isValid || document.modificationStamp != stamp) {
                 return@runReadActionBlocking null
             }
-            target?.takeIf { it.isValid } ?: name?.let {
-                parts.definitionLine(virtualFile, roots)?.let { line ->
-                    declarationOnLine(file, document, line, hoverOffset, it)
+            file.findElementAt(hoverOffset)?.takeIf { it.textMatches("__init") }?.let { return@runReadActionBlocking it }
+            if (target != null && target.isValid) {
+                val targetLeaf = target.containingFile.findElementAt(target.textOffset)
+                targetLeaf?.takeIf { it.textMatches("__init") }
+                    ?: declarationSpelling?.let { declarationName(target, it) }
+                    ?: target
+            } else {
+                declarationSpelling?.let {
+                    parts.definitionLine(virtualFile, roots)?.let { line ->
+                        declarationOnLine(file, document, line, hoverOffset, it)
+                    }
                 }
             }
         }
@@ -146,12 +155,9 @@ internal object NativeHoverDocumentation {
             val source = local ?: sourceTarget?.let {
                 SourceDocumentation.forDeclaration(it.containingFile, it.textOffset)
             }
-            val resourceBinding = if (sourceTarget != null && name != null) {
-                bindingAtResolvedDeclaration(sourceTarget, name)
-            } else {
-                null
-            }
-            val member = if (resourceBinding == null && memberName != null) {
+            val shaderInterface = sourceTarget?.takeIf { name != null && it.textMatches(name) }
+                ?.let(::shaderInterfaceDeclaration)?.takeIf { it.enrichesUsage }
+            val member = if (shaderInterface == null && memberName != null) {
                 sourceTarget?.let {
                     SourceStructMember.at(it.containingFile, it.textOffset, parts.isFunction, parts.signature)
                 } ?: SourceStructMember.at(file, offset, parts.isFunction, parts.signature)?.takeIf {
@@ -161,7 +167,7 @@ internal object NativeHoverDocumentation {
             } else {
                 null
             }
-            val variable = globalSignature?.takeIf { resourceBinding == null }?.let { binding ->
+            val variable = globalSignature?.takeIf { shaderInterface == null }?.let { binding ->
                 sourceTarget?.let {
                     SourceGlobalVariable.at(it.containingFile, it.textOffset, binding.signature, binding.isValue)
                 }
@@ -174,19 +180,21 @@ internal object NativeHoverDocumentation {
             } else {
                 localVariable?.definition
             }
-            val presentation = resourceBinding?.definition ?: member?.presentation() ?: variable ?: localPresentation ?: if (parts.isFunction) {
-                val signature = sourceTarget?.let { SourceFunctionSignature.at(it.containingFile, it.textOffset) }
-                    ?: local?.let { SourceFunctionSignature.at(file, hoverOffset) }
-                    ?: parts.signature
-                HoverDefinition(signature, SlangBundle.message("documentation.function"))
-            } else {
-                val sourceSignature = sourceTarget?.let {
-                    SourceSymbolSignature.at(it.containingFile, it.textOffset, parts.signature)
-                } ?: file.findElementAt(hoverOffset)?.takeIf { it.textMatches("__init") }?.let {
-                    SourceFunctionSignature.at(file, hoverOffset)
+            val constructor = sourceTarget?.let { SourceStructMember.constructor(it, parts.signature) }
+            val presentation = shaderInterface?.definition ?: constructor ?: member?.presentation() ?: variable ?: localPresentation
+                ?: if (parts.isFunction) {
+                    val signature = sourceTarget?.let { SourceFunctionSignature.at(it.containingFile, it.textOffset) }
+                        ?: local?.let { SourceFunctionSignature.at(file, hoverOffset) }
+                        ?: parts.signature
+                    HoverDefinition(signature, SlangBundle.message("documentation.function"))
+                } else {
+                    val sourceSignature = sourceTarget?.let {
+                        SourceSymbolSignature.at(it.containingFile, it.textOffset, parts.signature)
+                    } ?: file.findElementAt(hoverOffset)?.takeIf { it.textMatches("__init") }?.let {
+                        SourceFunctionSignature.at(file, hoverOffset)
+                    }
+                    HoverDefinition(sourceSignature ?: parts.signature)
                 }
-                HoverDefinition(sourceSignature ?: parts.signature)
-            }
             if (sizeExpression != null) {
                 val size = presentation.constantValue?.takeIf { it.all(Char::isDigit) } ?: return@runReadActionBlocking null
                 return@runReadActionBlocking Page(HoverDefinition(sizeExpression.text, constantSize = size).render(project).toString())
@@ -194,7 +202,7 @@ internal object NativeHoverDocumentation {
 
             val page = buildString {
                 if (presentation.signature.isNotEmpty()) {
-                    append(resourceBinding?.html(project) ?: presentation.render(project))
+                    append(shaderInterface?.html(project) ?: presentation.render(project))
                 }
                 if (source != null) {
                     append(source.render(project))
@@ -211,7 +219,7 @@ internal object NativeHoverDocumentation {
                     append(DocumentationMarkup.BOTTOM_ELEMENT.child(HtmlChunk.tag("code").addText(fileName)))
                 }
             }.takeIf { it.isNotBlank() }?.let { Page(it, externalUrl) }
-            if (page != null && resourceBinding != null && markup != null && pages != null && pageKey != null &&
+            if (page != null && shaderInterface != null && markup != null && pages != null && pageKey != null &&
                 runningSlangClient(project) === client &&
                 pageKey == pages.key(virtualFile, document, pageKey.source.client, pageKey.offset)
             ) {
@@ -221,7 +229,7 @@ internal object NativeHoverDocumentation {
         }
     }
 
-    private fun bindingAtResolvedDeclaration(target: PsiElement, name: String): ShaderInterfaceDeclaration? {
+    private fun declarationName(target: PsiElement, name: String): PsiElement? {
         val file = target.containingFile
         val offset = target.textOffset
         val document = PsiDocumentManager.getInstance(file.project).getDocument(file) ?: return null
@@ -229,9 +237,8 @@ internal object NativeHoverDocumentation {
             return null
         }
 
-        // slangd can report a column within the type rather than on the declared name.
-        val leaf = declarationOnLine(file, document, document.getLineNumber(offset), offset, name) ?: return null
-        return shaderInterfaceDeclaration(leaf)?.takeIf { it.isBinding }
+        // slangd can report the declaration prefix rather than the identifier, including across imports.
+        return declarationOnLine(file, document, document.getLineNumber(offset), offset, name)
     }
 
     private fun declarationOnLine(file: PsiFile, document: Document, line: Int, hoverOffset: Int, name: String): PsiElement? {
@@ -247,7 +254,7 @@ internal object NativeHoverDocumentation {
         var token = file.findElementAt(start)
         var match: PsiElement? = null
         while (token != null && token.textOffset < end) {
-            if (token.textMatches(name) && isSlangIdentifier(token)) {
+            if (token.textMatches(name) && (name == "__init" || isSlangIdentifier(token))) {
                 if (match != null) {
                     return null
                 }
@@ -271,6 +278,7 @@ internal object NativeHoverDocumentation {
         private val fence = SIGNATURE.find(markdown)
         val signature = fence?.groupValues?.get(1).orEmpty()
         val isFunction = signature.lineSequence().firstOrNull()?.let(FUNCTION::containsMatchIn) == true
+        val isConstructor = CONSTRUCTOR.containsMatchIn(signature)
         private val bodyStart = bodyStart()
         private val bodyEnd = bodyEnd()
         private val rest = markdown.substring(bodyStart, bodyEnd)
@@ -354,4 +362,6 @@ internal object NativeHoverDocumentation {
 
     private val SIGNATURE = Regex("""(?s)\A```[^\n]*\n(.*?)\n```""")
     private val FUNCTION = Regex("""\bfunc\s+""")
+    // At a call site slangd can spell the constructor as QualifiedType.init(...).
+    private val CONSTRUCTOR = Regex("""^(?:(?:public|private|protected|internal)\s+)*(?:__init|[^\n(]+\.init)\s*[<(]""")
 }

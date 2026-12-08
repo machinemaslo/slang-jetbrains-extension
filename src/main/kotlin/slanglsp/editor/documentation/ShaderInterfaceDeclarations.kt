@@ -3,32 +3,35 @@ package slanglsp.editor.documentation
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Key
-import com.intellij.openapi.util.TextRange
 import com.intellij.psi.PsiElement
+import com.intellij.psi.PsiFile
 import com.intellij.psi.util.CachedValue
 import com.intellij.psi.util.CachedValueProvider
 import com.intellij.psi.util.CachedValuesManager
 import slanglsp.SlangBundle
 import slanglsp.editor.navigation.isSlangIdentifier
+import slanglsp.language.SlangLanguage
+import slanglsp.language.SlangLexer
 import slanglsp.language.adjacentCodeToken
 import slanglsp.language.filePresentation
-import slanglsp.language.forEachCodeToken
-import slanglsp.language.matchingCodeDelimiter
+import slanglsp.language.isSlangIdentifierToken
 
 /** Present shader declarations as written, without an LSP request. */
 internal fun shaderInterfaceDeclaration(name: PsiElement): ShaderInterfaceDeclaration? {
-    if (!isSlangIdentifier(name)) {
+    if (!isSlangIdentifier(name) && !isShaderInterfaceKeyword(name)) {
         return null
     }
 
     return CachedValuesManager.getCachedValue(name, shaderDeclarationKey) {
-        val declaration = shaderEntryPointDeclaration(name)?.let { ShaderInterfaceDeclaration(it, isBinding = false) }
-            ?: resourceBindingDeclaration(name)?.let { ShaderInterfaceDeclaration(it, isBinding = true) }
-        CachedValueProvider.Result.create(declaration, name.containingFile)
+        CachedValueProvider.Result.create(shaderDocumentation(name), name.containingFile)
     }
 }
 
-internal class ShaderInterfaceDeclaration(val definition: HoverDefinition, val isBinding: Boolean) {
+private fun isShaderInterfaceKeyword(name: PsiElement): Boolean =
+    name.node.elementType === SlangLexer.KEYWORD && name.containingFile.language === SlangLanguage.INSTANCE &&
+        (name.textMatches("layout") || name.text in shaderInterfaceModifiers)
+
+internal class ShaderInterfaceDeclaration(val definition: HoverDefinition, val enrichesUsage: Boolean = false) {
     private var rendered: String? = null
     private var colorRevision: DocumentationColors.Revision? = null
 
@@ -38,122 +41,297 @@ internal class ShaderInterfaceDeclaration(val definition: HoverDefinition, val i
         if (revision == colorRevision) {
             rendered?.let { return it }
         }
-        val html = definition.render(project).toString()
+        val signature = highlightShaderSignature(project, definition.signature)
+        val html = definition.render(project, signature).toString()
         colorRevision = revision
         rendered = html
         return html
     }
 }
 
-private fun shaderEntryPointDeclaration(name: PsiElement): HoverDefinition? {
-    if (name.adjacentCodeToken()?.text !in functionSuffixes) {
-        return null
+private fun shaderDocumentation(name: PsiElement): ShaderInterfaceDeclaration? {
+    val next = name.adjacentCodeToken() ?: return null
+    val following = next.text
+    if (name.node.elementType === SlangLexer.KEYWORD) {
+        if (following == "(" && name.textMatches("layout")) {
+            return shaderAttributeDocumentation(name, next)?.let { ShaderInterfaceDeclaration(it) }
+        }
+        val key = shaderInterfaceModifiers[name.text]?.detailKey
+        val nextType = next.node.elementType
+        if (key != null && (nextType.isSlangIdentifierToken() || nextType === SlangLexer.BUILTIN_TYPE ||
+                following in shaderDeclarationModifiers)
+        ) {
+            val definition = HoverDefinition(
+                name.text,
+                SlangBundle.message("documentation.shader.interface"),
+                details = listOf(SlangBundle.message(key)),
+            )
+            return ShaderInterfaceDeclaration(definition)
+        }
     }
 
-    val file = name.containingFile
-    if (filePresentation(file).entryPoints.none { it.offset == name.textOffset }) {
-        return null
+    if (following !in functionSuffixes && following !in variableSuffixes && following != "]") return null
+    val before = name.adjacentCodeToken(forward = false) ?: return null
+    if (following in attributeContinuations && before.text in attributeContexts &&
+        ShaderQualifier.hasSpelling(name.text)
+    ) {
+        shaderAttributeDocumentation(name, next)?.let { return ShaderInterfaceDeclaration(it) }
     }
-
-    val signature = SourceFunctionSignature.at(file, name.textOffset) ?: name.text
-    return HoverDefinition(signature, SlangBundle.message("documentation.shader.entry.point"))
+    if (before.textMatches(":")) {
+        if (following in semanticTerminators && hasSemanticOwner(before)) {
+            val spelling = name.text
+            val definition = HoverDefinition(
+                spelling,
+                SlangBundle.message("documentation.shader.semantic"),
+                details = listOf(SlangBundle.message(shaderSemanticKey(spelling))),
+            )
+            return ShaderInterfaceDeclaration(definition)
+        }
+        if (following == "(" && name.text in interfaceSuffixes) {
+            shaderSuffixDocumentation(name, next, before)?.let { return ShaderInterfaceDeclaration(it) }
+        }
+    }
+    if (following !in functionSuffixes && following !in variableSuffixes) return null
+    return if (following in functionSuffixes) {
+        val type = declarationTypeStart(before) ?: return null
+        shaderFunctionDeclaration(name, type)?.let { ShaderInterfaceDeclaration(it, enrichesUsage = true) }
+    } else {
+        val named = following == ":" && canPrecedeNamedDeclarator(before) && followingNamedType(next)
+        val anchor = when {
+            !named -> declarationTypeStart(before) ?: return null
+            before.textMatches("let") || before.textMatches("var") -> before
+            else -> name
+        }
+        shaderVariableDeclaration(name, anchor, next, named)?.let { ShaderInterfaceDeclaration(it, enrichesUsage = true) }
+    }
 }
 
-private fun resourceBindingDeclaration(name: PsiElement): HoverDefinition? {
+private fun shaderFunctionDeclaration(name: PsiElement, type: PsiElement): HoverDefinition? {
+    var hasShader = false
+    var attributes: MutableList<ShaderAttribute>? = null
+    shaderDeclarationPrefix(type) {
+        if (it.kind == ShaderQualifier.SHADER) {
+            hasShader = true
+        }
+        if (it.kind.stageAttribute) {
+            val matches = attributes ?: ArrayList<ShaderAttribute>(2).also { matches -> attributes = matches }
+            matches.add(it)
+        }
+    } ?: return null
+    if (!hasShader && attributes == null) return null
+    val file = name.containingFile
+    if (hasShader && filePresentation(file).entryPoints.none { it.offset == name.textOffset }) return null
+    val source = file.viewProvider.contents
+    val details = describeAttributes(attributes, file, source)
+    if (!hasShader && details.lines.isEmpty()) return null
+    val range = SourceFunctionSignature.rangeAt(name) ?: return null
+    val returnSemantic = file.findElementAt(range.endOffset - 1)?.takeIf {
+        it.node.elementType.isSlangIdentifierToken() && hasSemanticOwner(it.adjacentCodeToken(forward = false))
+    }
+    if (returnSemantic != null) {
+        details.lines.add(semanticDetail(returnSemantic.text))
+    }
+    val title = if (hasShader) "documentation.shader.entry.point" else "documentation.shader.interface"
+    return HoverDefinition(range.subSequence(source).toString(), SlangBundle.message(title), details = details.finish())
+}
+
+private fun shaderVariableDeclaration(
+    name: PsiElement,
+    anchor: PsiElement,
+    following: PsiElement,
+    named: Boolean = false,
+): HoverDefinition? {
+    var attributes: MutableList<ShaderAttribute>? = null
+    val start = shaderDeclarationPrefix(anchor) {
+        if (!it.kind.stageAttribute) {
+            val matches = attributes ?: ArrayList<ShaderAttribute>(2).also { matches -> attributes = matches }
+            matches.add(it)
+        }
+    } ?: return null
+    val declaratorEnd = when {
+        named -> shaderTypeAnnotationEnd(following) ?: return null
+        following.textMatches("[") -> shaderArrayEnd(name.textOffset, following) ?: return null
+        else -> name
+    }
+    val suffix = if (declaratorEnd === name) following else declaratorEnd.adjacentCodeToken() ?: return null
+    if (attributes == null && !suffix.textMatches(":")) return null
+
     val file = name.containingFile
     val source = file.viewProvider.contents
-    val prefix = name.adjacentCodeToken(forward = false) ?: return null
-    var end = variableDeclaratorEnd(name) ?: return null
-    var register = registerArgumentsAfter(end)
-    val hasRegister = register != null
-    val directX = mutableListOf<String>()
-    while (register != null) {
-        val close = register.matchingCodeDelimiter("(", ")", limit = 512)
-        end = close ?: register
-        if (close == null) {
-            break
-        }
-        val args = bindingArguments(source, register.textRange.endOffset, close.textOffset)
-        describeRegister(args)?.let(directX::add)
-        register = registerArgumentsAfter(close)
-    }
-
-    val header = if (hasRegister || prefix.text in bufferKeywords && end.adjacentCodeToken()?.textMatches("{") == true) {
-        val start = declarationStart(prefix) ?: return null
-        TextRange(start.textOffset, end.textRange.endOffset)
-    } else {
-        variableDeclarationRange(name) ?: return null
-    }
-
-    val vulkan = vulkanBindingArguments(file.findElementAt(header.startOffset), name.textOffset)
-    if (!hasRegister && vulkan == null) {
-        return null
-    }
-
-    val details = buildList {
-        val close = vulkan?.matchingCodeDelimiter("(", ")", limit = 512)
-        if (vulkan != null && close != null) {
-            val args = bindingArguments(source, vulkan.textRange.endOffset, close.textOffset)
-            if (args.size in 1..2 && args.none(String::isBlank)) {
-                add(SlangBundle.message("documentation.shader.binding.vulkan", args.getOrElse(1) { "0" }, args[0]))
-            }
-        }
-        addAll(directX)
-    }
+    val details = describeAttributes(attributes, file, source)
+    val end = shaderVariableSuffix(declaratorEnd, suffix, anchor.text in blockIntroducers, source, details) ?: return null
+    val lines = details.finish()
+    if (lines.isEmpty() && !details.hasBinding) return null
+    val signature = source.subSequence(start.textOffset, end.textRange.endOffset).toString()
     return HoverDefinition(
-        header.subSequence(source).toString(),
-        SlangBundle.message("documentation.shader.resource.binding"),
-        details = details,
+        VariableInitializer.after(end)?.appendTo(signature, source) ?: signature,
+        SlangBundle.message(if (details.hasBinding) "documentation.shader.resource.binding" else "documentation.shader.interface"),
+        details = lines,
     )
 }
 
-private fun registerArgumentsAfter(declarator: PsiElement): PsiElement? {
-    val colon = declarator.adjacentCodeToken()?.takeIf { it.textMatches(":") } ?: return null
-    val register = colon.adjacentCodeToken()?.takeIf { it.textMatches("register") } ?: return null
-    return register.adjacentCodeToken()?.takeIf { it.textMatches("(") }
+private fun describeAttributes(attributes: MutableList<ShaderAttribute>?, file: PsiFile, source: CharSequence): ShaderDetails {
+    val details = ShaderDetails()
+    attributes?.takeIf { it.size > 1 }?.sortBy(ShaderAttribute::offset)
+    for (attribute in attributes.orEmpty()) attribute.describe(file, source, details)
+    return details
 }
 
-private fun vulkanBindingArguments(start: PsiElement?, nameOffset: Int): PsiElement? {
-    var token = start
-    while (token != null && token.textOffset < nameOffset) {
-        if (token.textMatches("[")) {
-            val namespace = token.adjacentCodeToken()?.let { if (it.textMatches("[")) it.adjacentCodeToken() else it }
-            val prefixTokens = generateSequence(namespace) { it.adjacentCodeToken() }
-                .take(vulkanBindingPrefix.size)
-                .toList()
-            if (prefixTokens.map { it.text } == vulkanBindingPrefix) {
-                return prefixTokens.last()
-            }
-            token = token.matchingCodeDelimiter("[", "]", limit = 512) ?: return null
+private fun shaderVariableSuffix(
+    declaration: PsiElement,
+    suffix: PsiElement,
+    block: Boolean,
+    source: CharSequence,
+    details: ShaderDetails,
+): PsiElement? {
+    val origin = declaration.textOffset
+    var end = declaration
+    var next = suffix
+    var hasSemantic = false
+    repeat(SHADER_SCAN_LIMIT) {
+        if (next.textOffset - origin > SHADER_SOURCE_LIMIT) return null
+        if (!next.textMatches(":")) {
+            return end.takeIf { next.text in variableTerminators || block && next.textMatches("{") }
         }
-        token = token.adjacentCodeToken()
+
+        val keyword = next.adjacentCodeToken() ?: return null
+        val kind = keyword.text
+        if (kind in interfaceSuffixes) {
+            val open = keyword.adjacentCodeToken()?.takeIf { it.textMatches("(") } ?: return null
+            val close = open.shaderDelimiter("(", ")")
+            if (close == null) {
+                if (kind != "register") return null
+                details.hasBinding = true
+                return open
+            }
+            end = close
+            if (kind == "register") details.hasBinding = true
+            suffixDetail(kind, source, open, close)?.let(details.lines::add)
+        } else {
+            if (block || hasSemantic || !keyword.node.elementType.isSlangIdentifierToken()) return null
+            hasSemantic = true
+            end = keyword
+            details.lines.add(semanticDetail(kind))
+        }
+        next = end.adjacentCodeToken() ?: return null
     }
     return null
 }
 
-private fun bindingArguments(source: CharSequence, start: Int, end: Int): List<String> {
-    var depth = 0
-    var first = start
-    var last = start
-    return buildList {
-        forEachCodeToken(source, start, end) { _, tokenStart, tokenEnd ->
-            when (source.subSequence(tokenStart, tokenEnd).toString()) {
-                "(", "[", "{" -> depth++
-                ")", "]", "}" -> depth--
-                "," -> if (depth == 0) {
-                    add(source.subSequence(first, last).toString())
-                    first = tokenEnd
-                    last = tokenEnd
-                    return@forEachCodeToken
-                }
-            }
-            if (first == last) {
-                first = tokenStart
-            }
-            last = tokenEnd
-        }
-        add(source.subSequence(first, last).toString())
+private fun shaderSuffixDocumentation(name: PsiElement, open: PsiElement, separator: PsiElement): HoverDefinition? {
+    val colon = firstSuffixSeparator(separator) ?: return null
+    val previous = colon.adjacentCodeToken(forward = false) ?: return null
+    if (!hasSemanticOwner(colon) && previous.adjacentCodeToken(forward = false)?.text !in blockIntroducers) return null
+    val close = open.shaderDelimiter("(", ")") ?: return null
+    val following = close.adjacentCodeToken()?.text ?: return null
+    if (following !in suffixTerminators) return null
+
+    val source = name.containingFile.viewProvider.contents
+    val detail = suffixDetail(name.text, source, open, close) ?: return null
+    return HoverDefinition(
+        source.subSequence(name.textOffset, close.textRange.endOffset).toString(),
+        SlangBundle.message("documentation.shader.interface"),
+        details = listOf(detail),
+    )
+}
+
+private fun firstSuffixSeparator(separator: PsiElement): PsiElement? {
+    var colon = separator
+    repeat(SHADER_SCAN_LIMIT) {
+        val previous = colon.adjacentCodeToken(forward = false) ?: return null
+        if (!previous.textMatches(")")) return colon
+        val start = previous.shaderDelimiter(")", "(", forward = false) ?: return null
+        val qualifier = start.adjacentCodeToken(forward = false)?.takeIf { it.text in interfaceSuffixes } ?: return null
+        colon = qualifier.adjacentCodeToken(forward = false)?.takeIf { it.textMatches(":") } ?: return null
+        if (separator.textOffset - colon.textOffset > SHADER_SOURCE_LIMIT) return null
     }
+    return null
+}
+
+private fun suffixDetail(kind: String, source: CharSequence, open: PsiElement, close: PsiElement): String? {
+    val args = shaderArgumentRanges(source, open.textRange.endOffset, close.textOffset).map { it.subSequence(source).toString() }
+    return when (kind) {
+        "register" -> describeRegister(args)
+        "packoffset" -> args.singleOrNull()?.let { SlangBundle.message("documentation.shader.packoffset", it) }
+        "read", "write" -> args.takeIf { it.isNotEmpty() }?.let {
+            val key = if (kind == "read") "documentation.shader.payload.read" else "documentation.shader.payload.write"
+            SlangBundle.message(key, it.joinToString())
+        }
+        else -> null
+    }
+}
+
+private fun shaderArrayEnd(origin: Int, first: PsiElement): PsiElement? {
+    var opening = first
+    repeat(SHADER_SCAN_LIMIT) {
+        if (opening.textOffset - origin > SHADER_SOURCE_LIMIT) return null
+        val end = opening.shaderDelimiter("[", "]") ?: return null
+        val next = end.adjacentCodeToken() ?: return null
+        if (!next.textMatches("[")) return end
+        opening = next
+    }
+    return null
+}
+
+/** Read the type after a named declarator, leaving its semantic or register suffix to the caller. */
+private fun shaderTypeAnnotationEnd(colon: PsiElement): PsiElement? {
+    val ceiling = colon.textOffset + SHADER_SOURCE_LIMIT
+    var token = colon.adjacentCodeToken() ?: return null
+    var end: PsiElement? = null
+    repeat(SHADER_SCAN_LIMIT) {
+        if (token.textOffset > ceiling || token.node.elementType === SlangLexer.DIRECTIVE) return null
+        end = when (token.text) {
+            "<" -> token.shaderDelimiter("<", ">") ?: return null
+            "[" -> token.shaderDelimiter("[", "]") ?: return null
+            ":" -> token.adjacentCodeToken()?.takeIf { it.textMatches(":") } ?: return end
+            in variableTerminators -> return end
+            "{", "}" -> return null
+            else -> token
+        }
+        token = end.adjacentCodeToken() ?: return null
+    }
+    return null
+}
+
+internal fun canPrecedeNamedDeclarator(before: PsiElement): Boolean =
+    before.text in namedDeclaratorBoundaries || before.text in shaderDeclarationModifiers
+
+private fun followingNamedType(colon: PsiElement): Boolean =
+    colon.adjacentCodeToken()?.let {
+        it.node.elementType === SlangLexer.BUILTIN_TYPE || it.node.elementType.isSlangIdentifierToken()
+    } == true
+
+/** Skip only a type's own balanced suffixes and qualifications, so a parameter never reads its neighbour's attributes. */
+internal fun declarationTypeStart(before: PsiElement): PsiElement? {
+    var token = before
+    val floor = before.textOffset - SHADER_SOURCE_LIMIT
+    repeat(SHADER_SCAN_LIMIT) {
+        if (token.textOffset < floor) return null
+        val unopened = when (token.text) {
+            ">" -> token.shaderDelimiter(">", "<", forward = false) ?: return null
+            "]" -> token.shaderDelimiter("]", "[", forward = false) ?: return null
+            "*", "&" -> token
+            else -> null
+        }
+        if (unopened != null) {
+            token = unopened.adjacentCodeToken(forward = false) ?: return null
+            return@repeat
+        }
+        if (!token.node.elementType.isSlangIdentifierToken() && token.node.elementType !== SlangLexer.BUILTIN_TYPE &&
+            token.text !in declarationIntroducers
+        ) return null
+
+        val separator = token.adjacentCodeToken(forward = false) ?: return token
+        token = when {
+            separator.textMatches(".") -> separator.adjacentCodeToken(forward = false) ?: return null
+            separator.textMatches(":") -> {
+                val first = separator.adjacentCodeToken(forward = false)?.takeIf { it.textMatches(":") } ?: return token
+                first.adjacentCodeToken(forward = false) ?: return null
+            }
+            else -> return token
+        }
+    }
+    return null
 }
 
 private fun describeRegister(args: List<String>): String? {
@@ -169,8 +347,16 @@ private fun describeRegister(args: List<String>): String? {
 }
 
 private val shaderDeclarationKey = Key.create<CachedValue<ShaderInterfaceDeclaration?>>("slang.shaderInterfaceDeclaration")
-private val vulkanBindingPrefix = listOf("vk", ":", ":", "binding", "(")
-private val bufferKeywords = setOf("cbuffer", "tbuffer")
+private val blockIntroducers = setOf("cbuffer", "tbuffer", "struct")
 private val functionSuffixes = setOf("(", "<")
+private val variableTerminators = setOf(";", "=", ",", ")")
+private val semanticTerminators = variableTerminators + "{"
+private val suffixTerminators = semanticTerminators + ":"
+private val interfaceSuffixes = setOf("register", "packoffset", "read", "write")
+private val variableSuffixes = variableTerminators + setOf("[", ":", "{")
+private val namedDeclaratorBoundaries = setOf("(", ",", "]", ")", "let", "var")
+private val declarationIntroducers = setOf("let", "var", "func", "void", "struct")
+private val attributeContinuations = setOf("(", "]", ",")
+private val attributeContexts = setOf("[", ",", ":")
 private val registerSpace = Regex("space[0-9]+")
 private val registerSlot = Regex("[A-Za-z][0-9]+")

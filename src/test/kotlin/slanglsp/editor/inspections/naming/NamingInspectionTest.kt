@@ -1,6 +1,7 @@
 package slanglsp.editor.inspections.naming
 
 import com.intellij.application.options.CodeStyle
+import com.intellij.codeInspection.BatchQuickFix
 import com.intellij.codeInspection.InspectionManager
 import com.intellij.lang.annotation.HighlightSeverity
 import com.intellij.openapi.command.undo.UndoManager
@@ -31,6 +32,7 @@ import slanglsp.editor.NativeServerSupport
 import slanglsp.editor.inspections.DeclarationFacts
 import slanglsp.editor.inspections.naming.NamingParameters.collect
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator
+import slanglsp.editor.inspections.unused.UnusedSymbolsInspection
 import slanglsp.language.DeclarationParameters
 import slanglsp.settings.codestyle.NamingRule
 import slanglsp.settings.codestyle.NamingRule.Companion.defaults
@@ -114,7 +116,7 @@ internal class NamingInspectionTest {
 
     @Test
     @Timeout(90)
-    fun appliesAllBatchNamingFixesToTheLatestDocuments() {
+    fun appliesIndependentBatchNamingFixesInOneUndoableEdit() {
         val fixture = NativeServerSupport.isolatedFixture("BatchNaming")
         runInEdtAndWait { fixture.setUp() }
 
@@ -165,17 +167,19 @@ internal class NamingInspectionTest {
                     otherSource.replace("otherFunction", "other_function"),
                 )
 
-                // The inspection action applies all descriptors from one analysis, with no editor.
-                for (problem in problems) {
-                    problem.fixes!!.single().applyFix(project, problem)
-                }
+                // Use the same cumulative fix entry point as the inspection results tree.
+                val batch = problems.first().fixes!!.single() as BatchQuickFix
+                var refreshed = false
+                batch.applyFix(project, problems.toTypedArray(), mutableListOf()) { refreshed = true }
                 PlatformTestUtil.waitWithEventsDispatching(
                     "All naming fixes applied",
-                    { errors.isNotEmpty() || documents.map { it.text } == expected },
+                    { errors.isNotEmpty() || refreshed },
                     30,
                 )
                 Assertions.assertTrue(errors.isEmpty(), errors.toString())
                 Assertions.assertEquals(expected, documents.map { it.text })
+                UndoManager.getInstance(project).undo(null)
+                Assertions.assertEquals(listOf(source, otherSource), documents.map { it.text })
             }
         } finally {
             try {
@@ -222,7 +226,7 @@ internal class NamingInspectionTest {
                 ProjectSettings.getInstance(fixture.project).loadState(state)
                 files[0] = fixture.addFileToProject("naming.slang", source)
                 NativeServerSupport.enable(fixture.project)
-                fixture.enableInspections(InconsistentNamingInspection())
+                fixture.enableInspections(InconsistentNamingInspection(), UnusedSymbolsInspection())
                 CodeStyle.getSettings(files[0]!!)
                     .getCustomSettings<SlangCodeStyleSettings?>(SlangCodeStyleSettings::class.java)
                     .setNamingRules(defaults(false))

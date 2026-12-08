@@ -27,7 +27,26 @@ internal object SourceStructMember {
         val name = file.findElementAt(offset)?.takeIf(::isSlangIdentifier) ?: return null
         val owner = enclosingStruct(name) ?: return null
         val range = (if (method) SourceFunctionSignature.rangeAt(name) else variableDeclarationRange(name)) ?: return null
-        return Member(SourceDeclarationSignature.at(name, range, serverSignature), owner, method)
+        val signature = if (method) {
+            SourceDeclarationSignature.at(name, range, serverSignature)
+        } else {
+            SourceDeclarationSignature.forVariable(name, range, serverSignature)
+        }
+        return Member(signature, owner, method)
+    }
+
+    fun constructor(name: PsiElement, serverSignature: String): HoverDefinition? {
+        if (!name.textMatches("__init")) return null
+
+        val owner = enclosingStruct(name) ?: return null
+        val range = SourceFunctionSignature.rangeAt(name) ?: return null
+        val signature = SourceDeclarationSignature.at(name, range, serverSignature)
+        return HoverDefinition(
+            signature.text,
+            SlangBundle.message("documentation.constructor", signature.visibility),
+            HoverDefinition.Name(signature.nameRange, SyntaxColors.METHOD),
+            structOwner = owner,
+        )
     }
 
     fun enclosingStruct(name: PsiElement, limit: Int = Int.MAX_VALUE): String? {

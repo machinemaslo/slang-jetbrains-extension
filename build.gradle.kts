@@ -2,7 +2,7 @@ import java.util.Properties
 import org.jetbrains.intellij.platform.gradle.tasks.PrepareSandboxTask
 import org.jetbrains.intellij.platform.gradle.tasks.VerifyPluginTask
 
-version = "0.1.0"
+version = "0.1.1"
 
 group = "slang"
 
@@ -13,8 +13,8 @@ plugins {
     id("org.jetbrains.intellij.platform") version "2.20.1"
 }
 
-val minimumIdeaVersion = "2026.2.5"
-val minimumIdeaBuild = "262.12573.28"
+val minimumIdeaVersion = "2026.2"
+val minimumIdeaBuild = "262.8665.258"
 val toolboxInventory = ToolboxInstallations.inventory(providers, layout)
 
 idea {

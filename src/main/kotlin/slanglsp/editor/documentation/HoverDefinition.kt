@@ -24,13 +24,13 @@ internal data class HoverDefinition(
 ) {
     data class Name(val range: TextRange, val color: TextAttributesKey)
 
-    fun render(project: Project): HtmlChunk = DocumentationMarkup.DEFINITION_ELEMENT.child(
-        DocumentationMarkup.PRE_ELEMENT.child(HtmlChunk.raw(lines(project).joinToString("<br>"))),
+    fun render(project: Project, highlightedSignature: HtmlChunk? = null): HtmlChunk = DocumentationMarkup.DEFINITION_ELEMENT.child(
+        DocumentationMarkup.PRE_ELEMENT.child(HtmlChunk.raw(lines(project, highlightedSignature).joinToString("<br>"))),
     )
 
-    private fun lines(project: Project): List<HtmlChunk> = buildList {
+    private fun lines(project: Project, highlightedSignature: HtmlChunk?): List<HtmlChunk> = buildList {
         title?.let { add(HtmlChunk.text(it)) }
-        add(renderSignature(project))
+        add(highlightedSignature ?: renderSignature(project))
         if (structOwner != null) {
             val keyword = styledText(SyntaxColors.KEYWORD, SlangBundle.message("documentation.struct"))
             val owner = SlangBundle.message("documentation.in.struct", keyword, StringUtil.escapeXmlEntities(structOwner))

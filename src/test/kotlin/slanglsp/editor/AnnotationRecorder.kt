@@ -32,6 +32,7 @@ internal class AnnotationRecorder : ArrayList<RecordedAnnotation>() {
         return proxy(AnnotationHolder::class.java) { _, method, params ->
             val args = params.orEmpty()
             when (method.name) {
+                "isBatchMode" -> false
                 "newAnnotation",
                 "newSilentAnnotation" -> {
                     val annotation = RecordedAnnotation(if (args.size > 1) args[1] as String? else null)
@@ -68,6 +69,8 @@ internal class AnnotationRecorder : ArrayList<RecordedAnnotation>() {
                                 fix.textRange = fixArgs[0] as TextRange
                                 fixObject
                             }
+
+                            "key" -> fixObject
 
                             "registerFix" -> {
                                 annotation.quickFixes.add(fix)

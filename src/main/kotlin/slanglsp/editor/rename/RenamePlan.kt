@@ -26,6 +26,7 @@ import slanglsp.analysis.ProjectSourceRevision
 import slanglsp.analysis.projectSourceRevision
 import slanglsp.editor.navigation.DefinitionLocations
 import slanglsp.editor.navigation.IndexedSourceFiles
+import slanglsp.editor.navigation.ProjectUsageCandidates
 import slanglsp.editor.navigation.SymbolLocation
 import slanglsp.editor.navigation.UsageCandidates
 import slanglsp.editor.navigation.UsageSearch
@@ -58,8 +59,16 @@ private constructor(
         }
     }
 
-    private class SearchSource(val source: Source, val text: CharSequence, name: String) {
-        val offsets by lazy(LazyThreadSafetyMode.NONE) { UsageCandidates.find(text, name) }
+    private class SearchSource(
+        val source: Source,
+        val text: CharSequence,
+        file: VirtualFile,
+        name: String,
+        occurrences: UsageCandidates.Observations,
+    ) {
+        val offsets by lazy(LazyThreadSafetyMode.NONE) {
+            occurrences.index(file, source.document, source.stamp, text, setOf(name))[name].orEmpty()
+        }
     }
 
     private class OtherSource(private val file: VirtualFile, documents: FileDocumentManager) {
@@ -102,10 +111,9 @@ private constructor(
 
     @JvmRecord
     private data class Declaration(
-        val source: Source,
+        val candidate: SearchSource,
         val symbol: SymbolLocation,
         val offset: Int,
-        val confirmed: Boolean,
         val verifiedOrigin: UsageSearch.VerifiedDefinitions?,
     )
 
@@ -202,6 +210,10 @@ private constructor(
     }
 
     fun apply() {
+        project.service<ReflectionRenameRegeneration>().renamed(applyAndCollectDocuments())
+    }
+
+    fun applyAndCollectDocuments(): List<Document> {
         WriteCommandAction.runWriteCommandAction(
             project,
             SlangBundle.message("rename.command", oldName, newName),
@@ -215,7 +227,7 @@ private constructor(
                 }
                 PsiDocumentManager.getInstance(project).commitAllDocuments()
             })
-        project.service<ReflectionRenameRegeneration>().renamed(edits.map { it.source.document }.distinct())
+        return edits.map { it.source.document }.distinct()
     }
 
     companion object {
@@ -243,7 +255,7 @@ private constructor(
             val semantics = SemanticRevision(project)
             val edits = AnalysisDeadline.open().use {
                 val declarations = RenameDeclarations(name)
-                val declaration = resolveDeclaration(element, search, declarations)
+                val declaration = resolveDeclaration(element, search)
                 collectEdits(search.candidates, declaration, declarations)
             }
             val snapshot = Snapshot(search.files, search.candidates.map(SearchSource::source), search.others)
@@ -260,6 +272,7 @@ private constructor(
                 val origin = element.containingFile?.virtualFile
                 val psiManager = PsiManager.getInstance(project)
                 val documents = FileDocumentManager.getInstance()
+                val occurrences = project.service<ProjectUsageCandidates>().occurrences
                 val sources = ArrayList<SearchSource>()
                 val others = ArrayList<OtherSource>()
                 for (file in files) {
@@ -275,7 +288,7 @@ private constructor(
                     }
 
                     val source = Source(psi, document, document.modificationStamp, DocumentUris.fileUri(file))
-                    sources.add(SearchSource(source, document.immutableCharSequence, name))
+                    sources.add(SearchSource(source, document.immutableCharSequence, file, name, occurrences))
                 }
                 Snapshot(files, sources, others)
             }
@@ -284,7 +297,6 @@ private constructor(
         private fun resolveDeclaration(
             element: PsiElement,
             snapshot: Snapshot<SearchSource>,
-            declarations: RenameDeclarations,
         ): Declaration {
             val (origin, originOffset) = runReadActionBlocking {
                 val file = element.containingFile
@@ -316,17 +328,13 @@ private constructor(
                 throw invalidRename("rename.built.in.and.external.declarations.cannot.be.renamed")
             }
 
-            val source = candidate.source
             val offset = declarationOffset(candidate, symbol)
 
             if (offset < 0) {
                 throw invalidRename("rename.slangd.did.not.identify.a.matching.declaration")
             }
 
-            val confirmed =
-                targets.isNotEmpty() ||
-                    declarations.contains(source.file, source.document, source.stamp, candidate.text, offset, source::check)
-            return Declaration(source, symbol, offset, confirmed, verifiedOrigin)
+            return Declaration(candidate, symbol, offset, verifiedOrigin)
         }
 
         private fun declarationOffset(candidate: SearchSource, symbol: SymbolLocation): Int {
@@ -346,9 +354,9 @@ private constructor(
             declaration: Declaration,
             declarations: RenameDeclarations,
         ): MutableList<Edit> {
+            val origin = declaration.candidate
             val edits: MutableList<Edit> = ArrayList()
-            edits.add(Edit(declaration.source, declaration.offset))
-            val confirmed = booleanArrayOf(declaration.confirmed)
+            edits.add(Edit(origin.source, declaration.offset))
             val definitions = DefinitionLocations(deduplicateWireLocations = true)
 
             for (candidate in candidates) {
@@ -359,7 +367,7 @@ private constructor(
                     indicator.text2 = source.file.name
                 }
 
-                val declarationOffset = declaration.offset.takeIf { source === declaration.source }
+                val declarationOffset = declaration.offset.takeIf { candidate === origin }
                 val verifiedOrigin = declaration.verifiedOrigin?.takeIf {
                     it.file === source.file && it.document === source.document && it.stamp == source.stamp &&
                         it.offset != declarationOffset && candidate.offsets.binarySearch(it.offset) >= 0 &&
@@ -399,13 +407,15 @@ private constructor(
                         }
 
                         edits.add(Edit(source, offset))
-                        confirmed[0] = true
                     }
                     true
                 }
             }
 
-            if (!confirmed[0]) {
+            // A verified reference already proves the declaration. Ask for symbols only if it still needs proof.
+            val source = origin.source
+            if (declaration.verifiedOrigin == null && edits.size == 1 &&
+                !declarations.contains(source.file, source.document, source.stamp, origin.text, declaration.offset, source::check)) {
                 throw invalidRename(
                     "rename.slangd.could.not.verify.this.declaration.rename.is.unavailable.for.this.symbol")
             }

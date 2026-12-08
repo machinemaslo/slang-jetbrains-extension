@@ -11,9 +11,9 @@ import slanglsp.analysis.WeightedCache
 import slanglsp.language.SlangLanguage
 import slanglsp.server.nativeclient.LiveSourceRevisions
 
-/** Repeated hovers over a resource use can reuse the resolved page while the live sources are unchanged. */
+/** Repeated hovers can reuse the resolved shader-interface page while the live sources are unchanged. */
 @Service(Service.Level.PROJECT)
-internal class BindingHoverPages(project: Project) {
+internal class ShaderInterfaceHoverPages(project: Project) {
     private val sources = project.service<LiveSourceRevisions>()
     private val slangPsi = PsiModificationTracker.getInstance(project).forLanguage(SlangLanguage.INSTANCE)
     private val colors = service<DocumentationColors>()

@@ -8,12 +8,46 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
 internal class EditorAnalysisTasksTest {
+    @Test
+    fun cancelingBatchInterruptsTheCurrentStepAndSkipsTheRest() {
+        val fixture = IdeaTestFixtureFactory.getFixtureFactory().createLightFixtureBuilder("EditorAnalysisBatch").fixture
+        runInEdtAndWait { fixture.setUp() }
+
+        try {
+            val started = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val finished = CountDownLatch(1)
+            val nextStep = AtomicBoolean(false)
+            val job = fixture.project.service<EditorAnalysisTasks>().launchBatch("Test editor analysis batch") {
+                runInterruptible(Dispatchers.IO) {
+                    started.countDown()
+                    release.await()
+                }
+                nextStep.set(true)
+            }
+            try {
+                job.invokeOnCompletion { finished.countDown() }
+                assertTrue(started.await(10, SECONDS), "Batch did not start")
+                job.cancel()
+                assertTrue(finished.await(10, SECONDS), "Cancellation did not interrupt the active step")
+                assertFalse(nextStep.get())
+            } finally {
+                job.cancel()
+                release.countDown()
+            }
+        } finally {
+            runInEdtAndWait { fixture.tearDown() }
+        }
+    }
+
     @Test
     fun cancellationInterruptsAnalysisAndSkipsTheEdtCallback() {
         val fixture =
