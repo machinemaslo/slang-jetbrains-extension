@@ -2,7 +2,7 @@ package slanglsp.language
 
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.progress.ProgressManager
-import com.intellij.openapi.util.Key
+import com.intellij.util.containers.CollectionFactory
 import it.unimi.dsi.fastutil.ints.IntArrayList
 
 /** UTF-16 offsets in the editor snapshot, including the complete logical directive line. */
@@ -23,7 +23,7 @@ internal object PreprocessorDirectives {
         val completeDirectives: List<Directive>? get() = directives.takeIf { complete }
     }
 
-    private val CACHE = Key.create<Slot>("slang.preprocessorDirectives")
+    private val cache = CollectionFactory.createConcurrentWeakMap<Document, Slot>()
     private val EMPTY = Scan(emptyList(), complete = true)
 
     private data class CachedScan(val stamp: Long, val scan: Scan)
@@ -33,9 +33,7 @@ internal object PreprocessorDirectives {
 
     /** The caller supplies the text captured for this revision, even if the editor has since changed. */
     fun scan(document: Document, stamp: Long, text: CharSequence): Scan {
-        val slot = document.getUserData(CACHE) ?: synchronized(CACHE) {
-            document.getUserData(CACHE) ?: Slot().also { document.putUserData(CACHE, it) }
-        }
+        val slot = cache.computeIfAbsent(document) { Slot() }
         return synchronized(slot) {
             slot.cached?.takeIf { it.stamp == stamp }?.scan ?: scan(text).also {
                 if (document.modificationStamp == stamp) {

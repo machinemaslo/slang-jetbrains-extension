@@ -41,6 +41,7 @@ import slanglsp.server.BuiltinFiles
 import slanglsp.server.BuiltinFiles.BuiltinFile
 import slanglsp.server.ServerConnection
 import slanglsp.server.ServerSettings
+import slanglsp.slangPluginUnloading
 
 internal class SlangLspProvider : LspIntegrationProvider {
     override fun fileOpened(
@@ -112,7 +113,7 @@ private class SlangLspDescriptor(project: Project) : ProjectWideLspClientDescrip
 
     override val lspServerListener = object : LspServerListener {
         override fun serverInitialized(params: InitializeResult) {
-            if (project.isDisposed) {
+            if (slangPluginUnloading || project.isDisposed) {
                 return
             }
 
@@ -126,6 +127,10 @@ private class SlangLspDescriptor(project: Project) : ProjectWideLspClientDescrip
         }
 
         override fun serverStopped(shutdownNormally: Boolean) {
+            if (slangPluginUnloading) {
+                return
+            }
+
             if (executable?.source == Source.BUNDLED) {
                 managedSlang()?.serverStopped(this@SlangLspDescriptor)
             }

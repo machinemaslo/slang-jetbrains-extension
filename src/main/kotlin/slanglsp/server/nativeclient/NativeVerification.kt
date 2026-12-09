@@ -12,6 +12,7 @@ import com.intellij.openapi.roots.ProjectRootModificationTracker
 import com.intellij.openapi.util.Key
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.VirtualFileManager
+import com.intellij.util.containers.CollectionFactory
 import java.lang.ref.Reference
 import java.lang.ref.WeakReference
 import java.nio.file.Path
@@ -655,10 +656,10 @@ internal class NativeVerification internal constructor(
         /** Called under read access. Retain the text-only proof across verification windows. */
         fun hasNoFileLookups(): Boolean {
             val current = document.get()?.takeIf { it.modificationStamp == version.stamp } ?: return false
-            current.getUserData(lookupProofKey)?.takeIf { it.stamp == version.stamp }?.let { return it.noFileLookups }
+            lookupProofs[current]?.takeIf { it.stamp == version.stamp }?.let { return it.noFileLookups }
 
             val noFileLookups = CompilerLookups.hasNoFileLookups(current.immutableCharSequence, MAX_LOOKUP_PROOF_CHARS)
-            current.putUserData(lookupProofKey, LookupProof(version.stamp, noFileLookups))
+            lookupProofs[current] = LookupProof(version.stamp, noFileLookups)
             return noFileLookups
         }
     }
@@ -673,7 +674,7 @@ private const val MAX_DEFINITION_REPLY_BYTES = 2L * 1024 * 1024
 private const val MAX_LOCATIONS_PER_REPLY = 32
 private const val MAX_TRACKED_TARGET_DIRECTORIES = 1024
 private val documentIdentityKey = Key.create<Any>("slang.verification.documentIdentity")
-private val lookupProofKey = Key.create<LookupProof>("slang.verification.lookupProof")
+private val lookupProofs = CollectionFactory.createConcurrentWeakMap<Document, LookupProof>()
 
 private class LookupProof(val stamp: Long, val noFileLookups: Boolean)
 

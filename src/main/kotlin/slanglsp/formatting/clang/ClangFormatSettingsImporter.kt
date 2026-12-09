@@ -1,10 +1,10 @@
 package slanglsp.formatting.clang
 
 import com.intellij.openapi.diagnostic.Logger
-import com.intellij.openapi.util.Key
 import com.intellij.openapi.vfs.VfsUtilCore
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.VirtualFileManager
+import com.intellij.util.containers.CollectionFactory
 import com.intellij.psi.PsiFile
 import com.intellij.psi.PsiFileFactory
 import com.intellij.psi.codeStyle.CodeStyleSettings
@@ -73,7 +73,7 @@ class ClangFormatSettingsImporter : CodeStyleSettingsModifier {
 
     internal object Options {
         val LOG = Logger.getInstance(ClangFormatSettingsImporter::class.java)
-        private val PARSED_CONFIG = Key.create<ParsedConfig>("slang.clangFormat.parsedConfig")
+        private val parsedConfigs = CollectionFactory.createConcurrentWeakMap<VirtualFile, ParsedConfig>()
         private val CONFIG_NAMES = listOf(".clang-format", "_clang-format")
         private val TAB_MODES = setOf("ForIndentation", "ForContinuationAndIndentation", "AlignWithSpaces", "Always")
         private const val MAX_CONFIG_BYTES = 1_000_000L
@@ -105,14 +105,14 @@ class ClangFormatSettingsImporter : CodeStyleSettingsModifier {
         fun readOptions(config: VirtualFile): Map<String, Any?> {
             val stamp = config.modificationStamp
 
-            config.getUserData(PARSED_CONFIG)?.takeIf { it.stamp == stamp }?.let {
+            parsedConfigs[config]?.takeIf { it.stamp == stamp }?.let {
                 return it.options
             }
 
             val options = supportedOptions(parse(VfsUtilCore.loadText(config)))
 
             if (config.modificationStamp == stamp) {
-                config.putUserData(PARSED_CONFIG, ParsedConfig(stamp, options))
+                parsedConfigs[config] = ParsedConfig(stamp, options)
             }
 
             return options

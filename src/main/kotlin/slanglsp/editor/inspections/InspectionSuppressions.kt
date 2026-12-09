@@ -3,8 +3,8 @@ package slanglsp.editor.inspections
 import com.intellij.codeInspection.SuppressionUtil
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.progress.ProgressManager
-import com.intellij.openapi.util.Key
 import com.intellij.openapi.util.text.Strings
+import com.intellij.util.containers.CollectionFactory
 import com.intellij.util.text.CharArrayUtil
 import slanglsp.language.SlangLexer
 import slanglsp.language.forEachCodeToken
@@ -31,12 +31,12 @@ internal class InspectionSuppressions private constructor(
     companion object {
         fun forDocument(document: Document): InspectionSuppressions {
             val stamp = document.modificationStamp
-            document.getUserData(suppressionsKey)?.let {
+            snapshots[document]?.let {
                 if (it.stamp == stamp) return it.suppressions
             }
             val suppressions = scan(document)
             if (document.modificationStamp == stamp) {
-                document.putUserData(suppressionsKey, Snapshot(stamp, suppressions))
+                snapshots[document] = Snapshot(stamp, suppressions)
             }
             return suppressions
         }
@@ -104,7 +104,7 @@ internal class InspectionSuppressions private constructor(
             (lineStart..<offset).all { text[it] == ' ' || text[it] == '\t' }
 
         private data class Snapshot(val stamp: Long, val suppressions: InspectionSuppressions)
-        private val suppressionsKey = Key.create<Snapshot>("slang.inspection.suppressions")
+        private val snapshots = CollectionFactory.createConcurrentWeakMap<Document, Snapshot>()
         private val emptySuppressions = InspectionSuppressions(emptyList(), emptyMap())
         // The platform patterns use regex \s. Newlines cannot be inside a standalone line comment.
         private const val MARKER_WHITESPACE = " \t\u000B\u000C"

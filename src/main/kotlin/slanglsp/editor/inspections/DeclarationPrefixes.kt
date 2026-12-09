@@ -2,7 +2,7 @@ package slanglsp.editor.inspections
 
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.progress.ProgressManager
-import com.intellij.openapi.util.Key
+import com.intellij.util.containers.CollectionFactory
 import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap
 import it.unimi.dsi.fastutil.ints.IntArrayList
@@ -103,14 +103,14 @@ internal class DeclarationPrefixes private constructor(private val text: String,
     }
 
     companion object {
-        private val snapshotKey = Key.create<Snapshot>("slang.declarationBoundaries")
+        private val snapshots = CollectionFactory.createConcurrentWeakMap<Document, Snapshot>()
 
         fun forSnapshot(document: Document, stamp: Long, text: String): DeclarationPrefixes {
-            val snapshot = synchronized(snapshotKey) {
-                val previous = document.getUserData(snapshotKey)
+            val snapshot = synchronized(snapshots) {
+                val previous = snapshots[document]
                 previous?.takeIf { it.stamp == stamp && it.text.get() == text } ?: Snapshot(stamp, text).also {
                     if (document.modificationStamp == stamp) {
-                        document.putUserData(snapshotKey, it)
+                        snapshots[document] = it
                     }
                 }
             }

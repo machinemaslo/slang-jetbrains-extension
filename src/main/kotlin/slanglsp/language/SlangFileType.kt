@@ -7,7 +7,8 @@ import javax.swing.Icon
 import slanglsp.SlangBundle
 
 object SlangFileType : LanguageFileType(SlangLanguage.INSTANCE) {
-    private val sourceIcon = IconLoader.getIcon("/icons/slang.svg", SlangFileType::class.java)
+    // The IDE caches file-type icons beyond the lifetime of the plugin.
+    private val sourceIcon = checkNotNull(IconLoader.findIcon(SlangFileType::class.java.getResource("/icons/slang.svg")))
 
     internal fun isHeader(file: VirtualFile?): Boolean =
         file?.extension.equals("slangh", ignoreCase = true)

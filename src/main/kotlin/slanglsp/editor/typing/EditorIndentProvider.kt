@@ -7,6 +7,7 @@ import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.event.DocumentEvent
 import com.intellij.openapi.editor.event.DocumentListener
+import com.intellij.openapi.editor.ex.EditorEx
 import com.intellij.openapi.editor.ex.util.EditorUtil
 import com.intellij.openapi.editor.highlighter.EditorHighlighter
 import com.intellij.openapi.editor.highlighter.HighlighterIterator
@@ -144,6 +145,13 @@ class EditorIndentProvider : LineIndentProvider, JoinedLinesSpacingCalculator {
                         document.addDocumentListener(checkpoints, checkpoints)
                         document.putUserData(key, checkpoints)
                         EditorUtil.disposeWithEditor(editor, checkpoints)
+                        if (editor is EditorEx) {
+                            editor.addPropertyChangeListener({ event ->
+                                if (event.propertyName == EditorEx.PROP_HIGHLIGHTER) {
+                                    Disposer.dispose(checkpoints)
+                                }
+                            }, checkpoints)
+                        }
                     }
                 }
             }
