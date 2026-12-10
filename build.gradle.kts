@@ -2,7 +2,7 @@ import java.util.Properties
 import org.jetbrains.intellij.platform.gradle.tasks.PrepareSandboxTask
 import org.jetbrains.intellij.platform.gradle.tasks.VerifyPluginTask
 
-version = "0.1.1"
+version = "0.1.2"
 
 group = "slang"
 
@@ -17,11 +17,7 @@ val minimumIdeaVersion = "2026.2"
 val minimumIdeaBuild = "262.8665.258"
 val toolboxInventory = ToolboxInstallations.inventory(providers, layout)
 
-idea {
-    module {
-        excludeDirs.add(file("vcpkg_installed"))
-    }
-}
+idea.module.excludeDirs.add(file("vcpkg_installed"))
 
 repositories {
     maven("https://cache-redirector.jetbrains.com/intellij-dependencies")
@@ -182,7 +178,7 @@ fun registerPluginPlayground(
         prepareSandboxTask {
             sandboxSuffix.set("_$taskName")
         }
-        task {
+        task.configure {
             group = null
             enabled = false
         }

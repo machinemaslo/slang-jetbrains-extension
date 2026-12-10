@@ -7,8 +7,8 @@ import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.event.DocumentEvent
 import com.intellij.openapi.editor.event.DocumentListener
 import com.intellij.openapi.progress.ProgressManager
-import com.intellij.openapi.util.Key
 import com.intellij.openapi.util.text.StringUtil
+import com.intellij.util.containers.CollectionFactory
 import it.unimi.dsi.fastutil.ints.IntArrayList
 import it.unimi.dsi.fastutil.ints.IntImmutableList
 import it.unimi.dsi.fastutil.ints.IntList
@@ -21,22 +21,22 @@ internal class ImportKeywords : Disposable {
 
     private class Snapshot(val stamp: Long, val offsets: Offsets, val pending: SourceEdit? = null)
 
-    private val cache = Key.create<Snapshot>("slang.completion.importKeywords")
+    private val cache = CollectionFactory.createConcurrentWeakMap<Document, Snapshot>()
 
     init {
         EditorFactory.getInstance().eventMulticaster.addDocumentListener(object : DocumentListener {
             override fun documentChanged(event: DocumentEvent) {
                 val document = event.document
-                val previous = document.getUserData(cache) ?: return
+                val previous = cache[document] ?: return
                 if (previous.stamp != event.oldTimeStamp || event.isWholeTextReplaced) {
-                    document.putUserData(cache, null)
+                    cache.remove(document)
                     return
                 }
 
                 // Typing only records the affected range; keyword hits stay untouched until queried.
                 val edit = SourceEdit(event)
                 val pending = previous.pending?.then(edit) ?: edit
-                document.putUserData(cache, Snapshot(document.modificationStamp, previous.offsets, pending))
+                cache[document] = Snapshot(document.modificationStamp, previous.offsets, pending)
             }
         }, this)
     }
@@ -45,7 +45,7 @@ internal class ImportKeywords : Disposable {
 
     fun offsets(document: Document, text: CharSequence): Offsets {
         val stamp = document.modificationStamp
-        val previous = document.getUserData(cache)?.takeIf { it.stamp == stamp }
+        val previous = cache[document]?.takeIf { it.stamp == stamp }
         val offsets = if (previous != null) {
             val edit = previous.pending ?: return previous.offsets
             Offsets(
@@ -57,7 +57,7 @@ internal class ImportKeywords : Disposable {
         }
 
         if (document.modificationStamp == stamp) {
-            document.putUserData(cache, Snapshot(stamp, offsets))
+            cache[document] = Snapshot(stamp, offsets)
         }
         return offsets
     }

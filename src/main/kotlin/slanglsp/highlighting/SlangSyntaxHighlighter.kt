@@ -36,7 +36,7 @@ internal object SlangSyntaxHighlighter : SyntaxHighlighter {
     }
 
     override fun getHighlightingLexer(): Lexer {
-        return SlangLexer()
+        return SlangLexer(highlightCallables = true)
     }
 
     override fun getTokenHighlights(tokenType: IElementType): Array<out TextAttributesKey> {

@@ -80,7 +80,7 @@ internal class NativeDocumentSymbols(
             withTimeoutOrNull(10.seconds) {
                 val client = awaitClient(file) ?: return@withTimeoutOrNull null
                 val params = DocumentSymbolParams(client.getDocumentIdentifier(file))
-                val symbols = client.sendRequest { it.textDocumentService.documentSymbol(params) }
+                val symbols = client.sendSourceAnalysis(params.textDocument) { it.textDocumentService.documentSymbol(params) }
                     ?: return@withTimeoutOrNull null
 
                 // Slang analyses require hierarchical symbols, not SymbolInformation entries.

@@ -174,7 +174,7 @@ internal class NativeNavigationRequests(private val project: Project, private va
         offset: Int,
         verify: Boolean = false,
     ): CompletableFuture<MarkupContent?> {
-        return request(file, document, offset, verify, send = { server, identifier, position ->
+        return request(file, document, offset, verify, coversDiagnostics = true, send = { server, identifier, position ->
             server.textDocumentService.hover(HoverParams(identifier, position))
         }) { response -> response?.contents?.right }
     }
@@ -243,6 +243,7 @@ internal class NativeNavigationRequests(private val project: Project, private va
         verify: Boolean = false,
         supported: (LspClient) -> Boolean = { true },
         snapshotResponseTimeout: Duration? = null,
+        coversDiagnostics: Boolean = false,
         send: (LanguageServer, TextDocumentIdentifier, Position) -> CompletableFuture<Wire>,
         convert: (Wire?) -> T?,
     ): CompletableFuture<T?> {
@@ -273,7 +274,12 @@ internal class NativeNavigationRequests(private val project: Project, private va
             }
 
             val identifier = client.getDocumentIdentifier(file)
-            convert(client.sendRequest { send(it, identifier, position) })
+            val response = if (coversDiagnostics) {
+                client.sendSourceAnalysis(identifier) { send(it, identifier, position) }
+            } else {
+                client.sendRequest { send(it, identifier, position) }
+            }
+            convert(response)
         }
     }
 

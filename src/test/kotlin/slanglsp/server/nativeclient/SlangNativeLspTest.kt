@@ -1,6 +1,9 @@
 package slanglsp.server.nativeclient
 
 import com.intellij.codeInsight.CodeInsightSettings
+import com.intellij.codeInsight.daemon.impl.DaemonCodeAnalyzerEx
+import com.intellij.codeInsight.daemon.impl.analysis.FileHighlightingSetting
+import com.intellij.codeInsight.daemon.impl.analysis.HighlightingSettingsPerFile
 import com.intellij.codeInsight.hint.ShowParameterInfoHandler
 import com.intellij.codeInsight.lookup.CharFilter
 import com.intellij.codeInsight.lookup.LookupElementPresentation
@@ -17,11 +20,15 @@ import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.components.service
+import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.impl.DocumentMarkupModel
+import com.intellij.openapi.editor.markup.HighlighterLayer
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.roots.ModuleRootModificationUtil
 import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.util.TextRange
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.platform.lsp.api.LspClientManager
 import com.intellij.platform.lsp.api.getClients
@@ -31,6 +38,7 @@ import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
 import com.intellij.psi.search.LocalSearchScope
+import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.runInEdtAndWait
 import com.intellij.ui.JBColor
 import com.intellij.usageView.UsageInfo
@@ -74,6 +82,213 @@ import slanglsp.settings.project.ProjectSettings
 
 @Isolated
 internal class SlangNativeLspTest {
+    @Test
+    fun keepsUnchangedWarningsWhenAnotherFileOpensAndClearsGenuineResults() {
+        val fixture = NativeServerSupport.isolatedFixture("SlangDiagnosticContinuity")
+        val source = """
+            #ifndef HIDE_WARNING
+            #warning "first shader warning"
+            #endif
+            float first() { return 1.0; }
+        """.trimIndent()
+        lateinit var file: PsiFile
+        lateinit var other: PsiFile
+        lateinit var document: Document
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd())
+                file = fixture.addFileToProject("first.slang", source)
+                other = fixture.addFileToProject("second.slang", "#warning \"second shader warning\"\nfloat second() { return 2.0; }")
+                FileEditorManager.getInstance(fixture.project).openFile(file.virtualFile, true)
+                fixture.configureFromExistingVirtualFile(file.virtualFile)
+                document = fixture.editor.document
+            }
+            NativeServerSupport.awaitLiveSymbols(file)
+
+            runInEdtAndWait {
+                fun hasWarning(document: Document, message: String): Boolean =
+                    !DaemonCodeAnalyzerEx.processHighlights(document, fixture.project, null, 0, document.textLength) {
+                        it.description?.contains(message) != true
+                    }
+
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "the first warning is shown",
+                    { fixture.doHighlighting().any { it.description?.contains("first shader warning") == true } },
+                    10,
+                )
+                val editor = FileEditorManager.getInstance(fixture.project)
+                editor.openFile(other.virtualFile, true)
+                val otherDocument = checkNotNull(PsiDocumentManager.getInstance(fixture.project).getDocument(other))
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "the server has published diagnostics for the newly opened file",
+                    { hasWarning(otherDocument, "second shader warning") },
+                    10,
+                )
+                assertTrue(hasWarning(document, "first shader warning"), "Opening another file must not erase the first warning")
+
+                val stamp = document.modificationStamp
+                val settings = ProjectSettings.getInstance(fixture.project)
+                settings.setState(settings.state.copy(predefinedMacros = mutableListOf("HIDE_WARNING=1")))
+                ServerSettings.notifySettingsChanged(fixture.project)
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "a fresh analysis clears the first warning even though the document is unchanged",
+                    { !hasWarning(document, "first shader warning") },
+                    10,
+                )
+                assertEquals(stamp, document.modificationStamp)
+            }
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
+    @Test
+    fun anchorsExperimentalExtensionDiagnosticOnItsKeyword() {
+        val fixture = NativeServerSupport.isolatedFixture("SlangExperimentalExtensionDiagnostic")
+        val source = """
+            float square(float x) { return x * x; }
+            __func_extension __apply(square)(float x) -> float { return x; }
+        """.trimIndent()
+        lateinit var file: PsiFile
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd())
+                file = fixture.addFileToProject("experimental.slang", source)
+                FileEditorManager.getInstance(fixture.project).openFile(file.virtualFile, true)
+                fixture.configureFromExistingVirtualFile(file.virtualFile)
+            }
+            NativeServerSupport.awaitLiveSymbols(file)
+
+            runInEdtAndWait {
+                var warningRange: TextRange? = null
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "slangd publishes the experimental extension warning",
+                    {
+                        warningRange = fixture.doHighlighting().singleOrNull {
+                            it.description?.contains("'-experimental-feature' is enabled") == true
+                        }?.let { TextRange(it.startOffset, it.endOffset) }
+                        warningRange != null
+                    },
+                    10,
+                )
+                val keyword = "__func_extension"
+                assertEquals(TextRange.from(source.indexOf(keyword), keyword.length), warningRange)
+            }
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
+    @Test
+    fun colorsFieldsAndKeepsPunctuationOutsideSemanticNames() {
+        val fixture = NativeServerSupport.isolatedFixture("SlangSemanticColors")
+        val source = """
+            struct Material { float roughness; };
+
+            [Differentiable]
+            float squaredLength(float2 position) { return dot(position, position); }
+
+            namespace Overrides { float bwd_diff(float x) { return x; } }
+
+            float shade(Material material)
+            {
+                let roughness = material.roughness;
+                var gradient = diffPair(float2(1.0, 0.0));
+                bwd_diff(squaredLength)(gradient, 1.0);
+                __bwd_diff(squaredLength)(gradient, 1.0);
+                return roughness + gradient.d.x + Overrides::bwd_diff(1.0);
+            }
+        """.trimIndent()
+        lateinit var file: PsiFile
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd())
+                file = fixture.addFileToProject("colors.slang", source)
+                FileEditorManager.getInstance(fixture.project).openFile(file.virtualFile, true)
+                fixture.configureFromExistingVirtualFile(file.virtualFile)
+            }
+            NativeServerSupport.awaitLiveSymbols(file)
+            val document = runReadActionBlocking { checkNotNull(PsiDocumentManager.getInstance(fixture.project).getDocument(file)) }
+
+            runInEdtAndWait {
+                fun semanticMarks() = DocumentMarkupModel.forDocument(document, fixture.project, false).allHighlighters
+                    .filter { it.layer == HighlighterLayer.ADDITIONAL_SYNTAX }
+
+                val field = "roughness"
+                val fieldStart = source.indexOf(field)
+                fun declaredField(offset: Int) = semanticMarks().firstOrNull {
+                    it.startOffset == offset && it.endOffset == offset + field.length && it.textAttributesKey == SyntaxColors.FIELD
+                }
+                PlatformTestUtil.waitWithEventsDispatching("semantic field colors are applied", { declaredField(fieldStart) != null }, 10)
+                val initial = declaredField(fieldStart)
+                val colors = semanticMarks().map { highlight ->
+                    TextRange(highlight.startOffset, highlight.endOffset) to highlight.textAttributesKey
+                }.toMap()
+                fun colorAt(offset: Int, name: String) = colors[TextRange.from(offset, name.length)]
+
+                assertEquals(SyntaxColors.FIELD, colorAt(source.indexOf(field), field))
+                assertEquals(SyntaxColors.FIELD, colorAt(source.indexOf(".$field") + 1, field))
+                assertEquals(SyntaxColors.VARIABLE, colorAt(source.indexOf("let $field") + "let ".length, field))
+
+                val name = "squaredLength"
+                assertEquals(SyntaxColors.FUNCTION, colorAt(source.indexOf(name), name))
+                assertEquals(SyntaxColors.TYPE_NAME, colorAt(source.indexOf("float2"), "float2"))
+                assertEquals(SyntaxColors.PARAMETER, colorAt(source.indexOf("position"), "position"))
+                for (keyword in listOf("bwd_diff", "__bwd_diff")) {
+                    val start = source.indexOf("$keyword(squaredLength)")
+                    assertFalse(colors.keys.any { start in it.startOffset until it.endOffset }, "$keyword must retain its syntax color")
+                }
+                assertEquals(SyntaxColors.FUNCTION, colorAt(source.lastIndexOf(name), name))
+                assertEquals(SyntaxColors.FUNCTION, colorAt(source.lastIndexOf("bwd_diff"), "bwd_diff"))
+                for (char in "[]()") {
+                    val offset = source.indexOf(char)
+                    assertFalse(colors.keys.any { offset in it.startOffset until it.endOffset }, "Semantic color at $offset")
+                }
+                repeat(12) {
+                    DaemonCodeAnalyzerEx.getInstanceEx(fixture.project).restart(file, "Repeated unchanged pass")
+                    fixture.doHighlighting()
+                }
+                assertSame(initial, declaredField(fieldStart))
+
+                val levels = HighlightingSettingsPerFile.getInstance(fixture.project)
+                levels.setHighlightingSettingForRoot(file, FileHighlightingSetting.SKIP_INSPECTION)
+                assertTrue(semanticMarks().isEmpty(), "The syntax-only setting must remove semantic colors")
+                levels.setHighlightingSettingForRoot(file, FileHighlightingSetting.FORCE_HIGHLIGHTING)
+                PlatformTestUtil.waitWithEventsDispatching("semantic colors are reenabled", { declaredField(fieldStart) != null }, 10)
+
+                val comment = "// edit\n"
+                repeat(12) {
+                    WriteCommandAction.runWriteCommandAction(fixture.project) {
+                        document.insertString(0, comment)
+                    }
+                }
+                assertTrue(semanticMarks().isEmpty(), "Old colors must not paint shifted source")
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "semantic field colors refresh after the edit burst",
+                    { declaredField(12 * comment.length + fieldStart) != null },
+                    10,
+                )
+            }
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
     @Test
     fun honorsTheIdeCommitCharacterSettingForServerMemberCompletions() {
         val fixture = NativeServerSupport.isolatedFixture("SlangCommitCharacters")
@@ -241,7 +456,7 @@ internal class SlangNativeLspTest {
                 val cpp = fixture.addFileToProject("other.cpp", "int main() { return 0; }")
                 assertFalse(client.descriptor.isSupportedFile(cpp.virtualFile))
             }
-            assertEquals(SyntaxColors.FIELD, semanticColor("property", emptyList()))
+            assertEquals(SyntaxColors.FIELD, semanticColor("property"))
             val params = SemanticTokensParams(client.getDocumentIdentifier(file.virtualFile))
             val tokens = checkNotNull(client.sendRequestSync { it.textDocumentService.semanticTokensFull(params) })
             assertTrue(tokens.data.isNotEmpty())

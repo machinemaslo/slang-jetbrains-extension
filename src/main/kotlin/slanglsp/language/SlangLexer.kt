@@ -1,12 +1,15 @@
 package slanglsp.language
 
 import com.intellij.lexer.LexerBase
+import com.intellij.openapi.util.TextRange
 import com.intellij.openapi.util.text.Strings
 import com.intellij.psi.TokenType
 import com.intellij.psi.tree.IElementType
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap
 
-class SlangLexer : LexerBase() {
+class SlangLexer(private val highlightCallables: Boolean) : LexerBase() {
+    constructor() : this(highlightCallables = false)
+
     private var buffer: CharSequence? = null
     private var endOffset = 0
     private var position = 0
@@ -15,12 +18,16 @@ class SlangLexer : LexerBase() {
     private var tokenType: IElementType? = null
     private var state = 0
     private var tokenState = 0
+    private val operands = if (highlightCallables) CallableOperandScanner() else null
+    private val attributes = operands?.let(::AttributeLookahead)
 
     override fun start(buffer: CharSequence, startOffset: Int, endOffset: Int, initialState: Int) {
         this.buffer = buffer
         this.endOffset = endOffset
         this.position = startOffset
         this.state = initialState
+        operands?.reset(buffer, startOffset)
+        attributes?.restart(buffer, startOffset, endOffset, initialState ushr ATTRIBUTE_SHIFT)
         advance()
     }
 
@@ -47,6 +54,7 @@ class SlangLexer : LexerBase() {
         }
 
         tokenState = state
+        state = state and LEXICAL_STATE_MASK
         tokenStart = position
         val c = buffer!![position]
         var nextState = 0
@@ -192,8 +200,35 @@ class SlangLexer : LexerBase() {
                 }
         }
 
-        state = nextState
+        state = if (highlightCallables) callableHighlighting(nextState) else nextState
+        if (attributes != null && (tokenState ushr ATTRIBUTE_SHIFT != 0 || tokenType === LBRACKET)) {
+            tokenType = attributes.color(buffer!!, tokenStart, endOffset, tokenType)
+            state = state or (attributes.distance(position) shl ATTRIBUTE_SHIFT)
+        }
         tokenEnd = position
+    }
+
+    private fun callableHighlighting(nextState: Int): Int {
+        val source = buffer!!
+        when (tokenType) {
+            KEYWORD -> if (isCallableKeyword(source, tokenStart, position)) {
+                return CALLABLE_OPEN
+            }
+            LPAREN -> if (state == CALLABLE_OPEN) {
+                val start = checkNotNull(operands).findStart(source, position, endOffset)
+                return if (start >= 0) CALLABLE_OPERAND + start - position else 0
+            }
+        }
+        if (state == CALLABLE_OPERAND && tokenType.isCallableName()) {
+            tokenType = FUNCTION
+        }
+        // The nonzero state keeps incremental highlighting anchored before the lookahead.
+        return when {
+            state > CALLABLE_OPERAND -> (state - (position - tokenStart)).takeIf { it >= CALLABLE_OPERAND } ?: 0
+            state == CALLABLE_OPEN -> if (tokenType.isSlangTrivia()) state else 0
+            state == CALLABLE_OPERAND -> 0
+            else -> nextState
+        }
     }
 
     private fun peek(distance: Int): Char {
@@ -249,6 +284,11 @@ class SlangLexer : LexerBase() {
 
     companion object {
         private const val MODULE_PATH = 1
+        private const val CALLABLE_OPEN = 2
+        private const val CALLABLE_OPERAND = 3
+        // The callable lookahead is bounded to 1024 characters; the remaining bits store the attribute anchor.
+        private const val ATTRIBUTE_SHIFT = 11
+        private const val LEXICAL_STATE_MASK = (1 shl ATTRIBUTE_SHIFT) - 1
         private fun isBuiltinType(text: CharSequence, start: Int, end: Int): Boolean {
             if (end - start !in 3..9) return false
             val base = when (text[start]) {
@@ -434,6 +474,9 @@ class SlangLexer : LexerBase() {
                 "__fwd_diff",
                 "__bwd_diff",
                 "__dispatch_kernel",
+                "__func_extension",
+                "__func_as_type",
+                "__apply",
                 "each",
                 "expand",
                 "optional",
@@ -446,7 +489,7 @@ class SlangLexer : LexerBase() {
                 "__packBranch",
                 "__getAddress",
                 "__floatAsInt",
-            ).groupBy(String::hashCode),
+            ).groupBy(String::hashCode).mapValues { (_, names) -> names.toTypedArray() },
         )
 
         private fun isDigit(c: Char): Boolean {
@@ -454,3 +497,89 @@ class SlangLexer : LexerBase() {
         }
     }
 }
+
+private val callableKeywords = arrayOf(
+    "fwd_diff", "bwd_diff", "__fwd_diff", "__bwd_diff", "__dispatch_kernel", "__func_as_type", "__apply",
+)
+
+private fun IElementType?.isCallableName(): Boolean =
+    this === SlangLexer.VARIABLE || this === SlangLexer.TYPE || this === SlangLexer.FUNCTION
+
+internal fun IElementType?.isSlangTrivia(): Boolean =
+    this === TokenType.WHITE_SPACE || this === SlangLexer.COMMENT || this === SlangLexer.BLOCK_COMMENT
+
+internal fun isCallableKeyword(source: CharSequence, start: Int, end: Int): Boolean =
+    matchesName(source, start, end, callableKeywords)
+
+/** Find the terminal name of a bare, qualified, or specialized callable operand. */
+internal fun callableOperand(source: CharSequence, start: Int, end: Int = source.length): TextRange? {
+    val scanner = CallableOperandScanner()
+    val found = scanner.findStart(source, start, end)
+    return if (found >= 0) TextRange(found, scanner.nameEnd) else null
+}
+
+/** The color pass only needs an offset; reuse the plain lexer for every speculative scan. */
+internal class CallableOperandScanner {
+    private val lexer = SlangLexer()
+    var nameEnd = 0
+        private set
+
+    fun findStart(source: CharSequence, start: Int, end: Int): Int {
+        // Keep speculative highlighting bounded while a call is incomplete.
+        lexer.start(source, start, start + minOf(end - start, MAX_LOOKAHEAD))
+        skipTrivia()
+        while (lexer.tokenType.isCallableName() ||
+            lexer.tokenType === SlangLexer.KEYWORD && isCallableKeyword(source, lexer.tokenStart, lexer.tokenEnd)
+        ) {
+            val nameStart = lexer.tokenStart
+            val endOfName = lexer.tokenEnd
+            lexer.advance()
+            skipTrivia()
+            if (at('<')) {
+                var depth = 1
+                lexer.advance()
+                while (depth > 0) {
+                    if (lexer.tokenType == null || at(';') || at('{') || at('}')) return -1
+                    if (at('<')) depth++
+                    if (at('>')) depth--
+                    lexer.advance()
+                }
+                skipTrivia()
+            }
+            if (at(')') || at(',') || at('(')) {
+                nameEnd = endOfName
+                return nameStart
+            }
+            if (at(':')) {
+                lexer.advance()
+                if (!at(':')) return -1
+            } else if (!at('.')) {
+                return -1
+            }
+            lexer.advance()
+            skipTrivia()
+        }
+        return -1
+    }
+
+    fun reset(source: CharSequence, offset: Int) {
+        // A reused highlighter must not retain its previous buffer through the speculative lexer.
+        lexer.start(source, offset, offset, 0)
+    }
+
+    private fun skipTrivia() {
+        while (lexer.tokenType.isSlangTrivia()) {
+            lexer.advance()
+        }
+    }
+
+    private fun at(char: Char): Boolean =
+        lexer.tokenType != null && lexer.tokenEnd - lexer.tokenStart == 1 && lexer.bufferSequence[lexer.tokenStart] == char
+
+    private companion object {
+        const val MAX_LOOKAHEAD = 1024
+    }
+}
+
+internal fun matchesName(source: CharSequence, start: Int, end: Int, names: Array<String>): Boolean =
+    names.any { it.length == end - start && Strings.startsWith(source, start, it) }

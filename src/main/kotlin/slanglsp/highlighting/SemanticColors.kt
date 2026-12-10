@@ -2,7 +2,7 @@ package slanglsp.highlighting
 
 import com.intellij.openapi.editor.colors.TextAttributesKey
 
-internal fun semanticColor(type: String, modifiers: List<String?>): TextAttributesKey? {
+internal fun semanticColor(type: String, readonly: Boolean = false): TextAttributesKey? {
     return when (type) {
         "type",
         "class",
@@ -12,7 +12,7 @@ internal fun semanticColor(type: String, modifiers: List<String?>): TextAttribut
         "typeParameter" -> SyntaxColors.TYPE_PARAMETER
         "namespace" -> SyntaxColors.NAMESPACE
         "parameter" -> SyntaxColors.PARAMETER
-        "variable" -> if ("readonly" in modifiers) SyntaxColors.CONSTANT else SyntaxColors.VARIABLE
+        "variable" -> if (readonly) SyntaxColors.CONSTANT else SyntaxColors.VARIABLE
         "property" -> SyntaxColors.FIELD
         "enumMember" -> SyntaxColors.CONSTANT
         "function" -> SyntaxColors.FUNCTION

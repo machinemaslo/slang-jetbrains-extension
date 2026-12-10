@@ -21,8 +21,11 @@ import slanglsp.SlangBundle
 import slanglsp.analysis.AnalysisDeadline
 import slanglsp.editor.navigation.NavigationTargets
 import slanglsp.editor.navigation.isSlangIdentifier
+import slanglsp.language.adjacentCodeToken
+import slanglsp.language.matchingCodeDelimiter
 import slanglsp.server.BuiltinFiles
 import slanglsp.server.nativeclient.NativeNavigationRequests
+import slanglsp.server.nativeclient.NativeSignatureRequests
 import slanglsp.server.nativeclient.runningSlangClient
 
 internal object NativeHoverDocumentation {
@@ -78,6 +81,7 @@ internal object NativeHoverDocumentation {
         val text = markup.documentationText()
         val markdown = markup?.kind == MarkupKind.MARKDOWN
         val parts = HoverParts(text)
+        derivativeCallHover(file, document, stamp, hoverOffset, parts)?.let { return it }
         val description = if (local == null) parts.description(project.takeIf { markdown }) else ""
         val name = runReadActionBlocking {
             if (file.isValid) file.findElementAt(hoverOffset)?.takeIf(::isSlangIdentifier)?.text else null
@@ -229,6 +233,75 @@ internal object NativeHoverDocumentation {
         }
     }
 
+    private fun derivativeCallHover(file: PsiFile, document: Document, stamp: Long, offset: Int, hover: HoverParts): Page? {
+        val (spelling, argumentOffset) = runReadActionBlocking {
+            if (!file.isValid || document.modificationStamp != stamp ||
+                !PsiDocumentManager.getInstance(file.project).isCommitted(document)
+            ) {
+                return@runReadActionBlocking null
+            }
+
+            val token = file.findElementAt(offset) ?: return@runReadActionBlocking null
+            val spelling = token.text
+            if (spelling !in derivativeOperators) return@runReadActionBlocking null
+            val previous = token.adjacentCodeToken(forward = false)
+            if (previous?.textMatches(".") == true || previous?.textMatches(":") == true &&
+                previous.adjacentCodeToken(forward = false)?.textMatches(":") == true
+            ) {
+                return@runReadActionBlocking null
+            }
+            val opening = token.adjacentCodeToken()?.takeIf { it.textMatches("(") } ?: return@runReadActionBlocking null
+            // In bwd_diff(function)(...), signature help describes the outer call.
+            spelling to opening.matchingCodeDelimiter("(", ")", limit = 512)?.adjacentCodeToken()
+                ?.takeIf { it.textMatches("(") }?.textRange?.endOffset
+        } ?: return null
+
+        val operator = spelling.removePrefix("__")
+        val virtualFile = file.virtualFile ?: return null
+        val project = file.project
+        val call = argumentOffset?.let {
+            project.service<NativeSignatureRequests>().inEditor(virtualFile, document, it, DERIVATIVE_SIGNATURE_TIMEOUT_MS)
+                ?.signatures?.singleOrNull()?.takeIf { signature -> signature.label.startsWith("func $operator(") }
+        }
+        val location = hover.sourceLocation
+        val builtin = location != null &&
+            (BuiltinFiles.moduleName(location) != null || BuiltinHoverDocumentation.builtinModuleAtLocation(location) != null)
+        if (call == null && hover.isFunction && hover.signature.substringBefore('(').substringAfterLast(' ') == spelling &&
+            !builtin && ")(" !in hover.signature
+        ) {
+            return null
+        }
+        return runReadActionBlocking {
+            if (!file.isValid || document.modificationStamp != stamp) return@runReadActionBlocking null
+
+            val parts = call?.let {
+                val label = "func $spelling" + it.label.removePrefix("func $operator")
+                HoverParts("```\n$label\n```\n\n${it.documentation.documentationText()}")
+            } ?: hover
+            val signature = parts.signature.takeUnless { it.isBlank() || it == "static func $operator() -> void" } ?: spelling
+            val definition = HoverDefinition(signature, SlangBundle.message("documentation.operator"))
+            val description = parts.description(enrichIn = null).ifBlank { hover.description(enrichIn = null) }
+            val forward = operator == "fwd_diff"
+            val content = if (description.isNotBlank()) {
+                SourceDocumentation.render(project, SourceDocumentation.parseHover(description), escapeHtml = false)
+            } else {
+                val summary = if (forward) {
+                    SlangBundle.message("documentation.autodiff.forward")
+                } else {
+                    SlangBundle.message("documentation.autodiff.backward")
+                }
+                DocumentationMarkup.CONTENT_ELEMENT.addText(summary)
+            }
+            val html = buildString {
+                append(definition.render(project))
+                append(content)
+                parts.fileName?.let { append(DocumentationMarkup.BOTTOM_ELEMENT.child(HtmlChunk.tag("code").addText(it))) }
+            }
+            val mode = if (forward) "forward" else "backward"
+            Page(html, "https://docs.shader-slang.org/en/latest/auto-diff-tutorial-1.html#$mode-mode-differentiation")
+        }
+    }
+
     private fun declarationName(target: PsiElement, name: String): PsiElement? {
         val file = target.containingFile
         val offset = target.textOffset
@@ -360,6 +433,8 @@ internal object NativeHoverDocumentation {
 
     private data class Binding(val signature: String, val isValue: Boolean)
 
+    private const val DERIVATIVE_SIGNATURE_TIMEOUT_MS = 300
+    private val derivativeOperators = setOf("fwd_diff", "bwd_diff", "__fwd_diff", "__bwd_diff")
     private val SIGNATURE = Regex("""(?s)\A```[^\n]*\n(.*?)\n```""")
     private val FUNCTION = Regex("""\bfunc\s+""")
     // At a call site slangd can spell the constructor as QualifiedType.init(...).

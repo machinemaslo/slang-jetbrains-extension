@@ -8,6 +8,7 @@ import java.lang.ref.WeakReference
 import org.eclipse.lsp4j.DocumentSymbol
 import org.eclipse.lsp4j.SymbolKind
 import slanglsp.analysis.DocumentSymbolReply
+import slanglsp.analysis.sourceNameEnd
 import slanglsp.editor.inspections.unused.UnusedDeclarations
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator.Input
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator.StaleInput
@@ -112,11 +113,8 @@ internal object DeclarationFacts {
         val text = input.text
         val start = input.document.protocolOffset(position)
         val name = symbol.name
-        // Some slangd versions extend the selection past the identifier.
-        if (start < 0 || !text.startsWith(name, start)) {
-            return null
-        }
-        val end = start + name.length
+        val end = symbol.sourceNameEnd(text, start)
+        if (end < 0) return null
         val prefix = prefixes.at(start)
         val bodyEnd = input.document.protocolOffset(endPosition).coerceAtMost(text.length)
         val body = if (kind == SymbolKind.Struct || kind == SymbolKind.Class) text.indexOf('{', end) else -1

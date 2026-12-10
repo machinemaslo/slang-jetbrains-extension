@@ -6,12 +6,12 @@ import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.event.DocumentEvent
 import com.intellij.openapi.editor.event.DocumentListener
-import com.intellij.openapi.util.Key
 import com.intellij.openapi.util.UserDataHolderBase
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiFile
 import com.intellij.psi.util.CachedValueProvider
 import com.intellij.psi.util.CachedValuesManager
+import com.intellij.util.containers.CollectionFactory
 import java.lang.ref.SoftReference
 import slanglsp.analysis.AnalysisTiming
 import slanglsp.language.SourceEdit
@@ -19,12 +19,12 @@ import slanglsp.language.SourceEdit
 /** Shares the lexical context between the live document and PSI at the same revision. */
 @Service
 internal class GenericDocuments : Disposable {
-    private val parsedDocument = Key.create<Slot>("slang.generics.parsed")
+    private val parsedDocuments = CollectionFactory.createConcurrentWeakMap<Document, Slot>()
 
     init {
         EditorFactory.getInstance().eventMulticaster.addDocumentListener(object : DocumentListener {
             override fun documentChanged(event: DocumentEvent) {
-                event.document.getUserData(parsedDocument)?.changed(event)
+                parsedDocuments[event.document]?.changed(event)
             }
         }, this)
     }
@@ -34,13 +34,10 @@ internal class GenericDocuments : Disposable {
     fun parsed(document: Document): GenericContext = snapshot(document).source.context
 
     fun cachedTokens(document: Document, stamp: Long): GenericTokens? =
-        document.getUserData(parsedDocument)?.state?.parsed?.takeIf { it.stamp == stamp }?.source?.tokens
+        parsedDocuments[document]?.state?.parsed?.takeIf { it.stamp == stamp }?.source?.tokens
 
     fun snapshot(document: Document): Snapshot {
-        val slot = document.getUserData(parsedDocument) ?: synchronized(parsedDocument) {
-            document.getUserData(parsedDocument) ?: Slot().also { document.putUserData(parsedDocument, it) }
-        }
-        return slot.snapshot(document)
+        return parsedDocuments.computeIfAbsent(document) { Slot() }.snapshot(document)
     }
 
     fun committed(file: PsiFile): GenericContext {
@@ -49,7 +46,7 @@ internal class GenericDocuments : Disposable {
         if (document != null) {
             val stamp = documents.getLastCommittedStamp(document)
             if (file.viewProvider.modificationStamp == stamp) {
-                document.getUserData(parsedDocument)?.state?.parsed?.takeIf { it.stamp == stamp }?.let {
+                parsedDocuments[document]?.state?.parsed?.takeIf { it.stamp == stamp }?.let {
                     return it.source.context
                 }
                 if (documents.isCommitted(document)) return parsed(document)
@@ -61,7 +58,7 @@ internal class GenericDocuments : Disposable {
     }
 
     fun speculative(document: Document, text: CharSequence, edit: SourceEdit): GenericContext {
-        val previous = document.getUserData(parsedDocument)?.state?.parsed
+        val previous = parsedDocuments[document]?.state?.parsed
         if (previous?.stamp == document.modificationStamp) return previous.source.edited(text, edit).context
         return GenericContext(text)
     }

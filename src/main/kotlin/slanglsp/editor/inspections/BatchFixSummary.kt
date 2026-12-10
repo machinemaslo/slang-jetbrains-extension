@@ -5,6 +5,7 @@ import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.PsiElement
 import com.intellij.psi.SmartPsiElementPointer
 import com.intellij.ui.components.JBLabel
@@ -73,7 +74,7 @@ internal object BatchFixSummary {
     ) : UsageInfoAdapter by adapter, UiDataProvider by adapter, UsagePresentation {
         constructor(info: UsageInfo, name: String, @Nls detail: String?) : this(SummaryAdapter(info), name, detail)
 
-        val file = adapter.file
+        val file: VirtualFile? = adapter.file
         private val chunks = adapter.sourceText().takeIf { text -> text.any { it.text.isNotBlank() } }
             ?: arrayOf(TextChunk(TextAttributes(), name))
         private val row = if (detail == null) chunks else {

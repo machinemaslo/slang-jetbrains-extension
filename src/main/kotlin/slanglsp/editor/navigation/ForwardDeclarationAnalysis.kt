@@ -42,6 +42,7 @@ import org.eclipse.lsp4j.Position
 import org.eclipse.lsp4j.SymbolKind
 import slanglsp.analysis.LocalSourceChanges
 import slanglsp.analysis.WeightedCache
+import slanglsp.analysis.sourceNameEnd
 import slanglsp.language.ModuleDirectives
 import slanglsp.language.SlangFileType
 import slanglsp.language.SlangLanguage
@@ -490,7 +491,7 @@ internal class ForwardDeclarationAnalysis(private val project: Project, private 
     private fun declaredSymbols(source: Snapshot, symbols: List<DocumentSymbol>): List<DeclaredSymbol> = buildList {
         fun walk(children: List<DocumentSymbol>, owners: List<String>) {
             for (symbol in children) {
-                val position = symbol.selectionRange.start
+                val position = symbol.selectionRange?.start ?: continue
                 if (position.line !in 0..<source.document.lineCount || position.character < 0) {
                     continue
                 }
@@ -498,7 +499,7 @@ internal class ForwardDeclarationAnalysis(private val project: Project, private 
                 val end = source.document.getLineEndOffset(position.line)
                 val offset = start + position.character
                 if (symbol.kind in FUNCTION_KINDS) {
-                    if (offset < end && source.text.startsWith(symbol.name, offset)) {
+                    if (offset in start..<end && symbol.sourceNameEnd(source.text, offset) >= 0) {
                         add(DeclaredSymbol(symbol.name, offset, owners))
                     }
                 } else if (symbol.children.isNotEmpty()) {
