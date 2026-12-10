@@ -9,6 +9,7 @@ import slanglsp.editor.navigation.isSlangIdentifier
 import slanglsp.language.CallSite
 import slanglsp.language.InitializerSite
 import slanglsp.language.SlangLexer
+import slanglsp.language.SimpleStructFields
 import slanglsp.language.adjacentCodeToken
 import slanglsp.language.argumentSiteAt
 import slanglsp.language.matchingCodeDelimiter
@@ -168,75 +169,13 @@ internal object BraceInitializers {
     }
 
     private fun fields(opening: PsiElement): List<Field>? {
-        val fields = mutableListOf<Field>()
-        var token = opening.adjacentCodeToken() ?: return null
-        while (!token.textMatches("}")) {
-            var isStatic = false
-            while (token.text in fieldModifiers) {
-                isStatic = isStatic || token.textMatches("static")
-                token = token.adjacentCodeToken() ?: return null
-            }
-            val first = token
-            val second = first.adjacentCodeToken()?.takeIf(::isSlangIdentifier) ?: return null
-            var next = second.adjacentCodeToken() ?: return null
-            if (next.textMatches("(")) {
-                // Ordinary methods are not constructor slots. Custom constructors aren't inferred.
-                if (!isType(first) && !first.textMatches("void") && !first.textMatches("func")) {
-                    return null
-                }
-                next = next.matchingCodeDelimiter("(", ")")?.adjacentCodeToken() ?: return null
-                token = when (next.text) {
-                    "{" -> next.matchingCodeDelimiter("{", "}")?.adjacentCodeToken() ?: return null
-                    ";" -> next.adjacentCodeToken() ?: return null
-                    else -> return null
-                }
-                continue
-            }
-            val field = if (first.text in bindings && next.textMatches(":")) {
-                val type = next.adjacentCodeToken()?.takeIf(::isType) ?: return null
-                next = type.adjacentCodeToken() ?: return null
-                Field(type.text, second.text)
-            } else {
-                if (!isType(first)) {
-                    return null
-                }
-                Field(first.text, second.text)
-            }
-            if (next.textMatches("=")) {
-                next = fieldInitializerEnd(next) ?: return null
-            }
-            if (!next.textMatches(";")) {
-                return null
-            }
-            if (!isStatic) {
-                fields.add(field)
-            }
-            token = next.adjacentCodeToken() ?: return null
-        }
-        return fields.takeIf { it.isNotEmpty() && it.map(Field::name).toSet().size == it.size }
+        val text = opening.containingFile.node.chars
+        val lexer = SlangLexer().apply { start(text, opening.textOffset, text.length, 0) }
+        val members = SimpleStructFields(lexer).read() ?: return null
+        return members.filterNot { it.isStatic }.map {
+            Field(it.type.subSequence(text).toString(), it.name.subSequence(text).toString())
+        }.takeIf { it.isNotEmpty() && it.map(Field::name).toSet().size == it.size }
     }
-
-    private fun fieldInitializerEnd(equals: PsiElement): PsiElement? {
-        var token = equals.adjacentCodeToken()
-        while (token != null) {
-            val text = token.text
-            if (text == ";") {
-                return token
-            }
-            if (text in openings || text in setOf(",", "<", ">")) {
-                return null
-            }
-            val close = closings[text]
-            if (close != null) {
-                token = token.matchingCodeDelimiter(text, close) ?: return null
-            }
-            token = token.adjacentCodeToken()
-        }
-        return null
-    }
-
-    private fun isType(token: PsiElement): Boolean =
-        isSlangIdentifier(token) || token.node.elementType === SlangLexer.BUILTIN_TYPE
 
     private val openings = mapOf("}" to "{", ")" to "(", "]" to "[")
     private val closings = openings.entries.associate { (close, open) -> open to close }
@@ -245,5 +184,4 @@ internal object BraceInitializers {
     private val namedTypes = setOf("struct", "class", "enum", "interface", "typealias", "associatedtype")
     private val listTerminators = setOf(null, ";", "}")
     private val qualifiedTypePrefix = setOf(".", ":", ">", "::")
-    private val fieldModifiers = setOf("const", "static", "public", "private", "protected", "internal")
 }

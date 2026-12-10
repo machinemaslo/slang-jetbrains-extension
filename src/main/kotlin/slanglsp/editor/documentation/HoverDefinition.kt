@@ -11,6 +11,7 @@ import com.intellij.openapi.util.text.StringUtil
 import slanglsp.SlangBundle
 import slanglsp.highlighting.SyntaxColors
 import slanglsp.language.SlangLanguage
+import slanglsp.language.callableOperand
 
 /** Shared presentation for native hover definitions; symbol adapters supply the source details. */
 internal data class HoverDefinition(
@@ -51,12 +52,16 @@ internal data class HoverDefinition(
     }
 
     private fun renderSignature(project: Project): HtmlChunk {
-        if (name == null) {
+        // slangd prints kernel dispatch as `func (kernel)()`, with no operator before the operand.
+        val callable = name ?: signature.takeIf { it.startsWith("func (") }?.let {
+            callableOperand(it, "func (".length)?.let { range -> Name(range, SyntaxColors.FUNCTION) }
+        }
+        if (callable == null) {
             return HtmlChunk.raw(highlighted(project, signature))
         }
 
-        val range = name.range
-        val label = styledText(name.color, range.substring(signature))
+        val range = callable.range
+        val label = styledText(callable.color, range.substring(signature))
         val suffix = signature.substring(range.endOffset)
         val leadingSpace = suffix.takeWhile { it == ' ' || it == '\t' }
         return HtmlChunk.raw(buildString {

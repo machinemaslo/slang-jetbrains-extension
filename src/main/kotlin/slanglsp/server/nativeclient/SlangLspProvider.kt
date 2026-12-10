@@ -1,15 +1,17 @@
 package slanglsp.server.nativeclient
 
 import com.intellij.application.options.CodeStyle
+import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer
 import com.intellij.execution.ExecutionException
 import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.openapi.components.service
-import com.intellij.openapi.editor.colors.TextAttributesKey
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.platform.lsp.api.LspClientManager
+import com.intellij.platform.lsp.api.Lsp4jClient
 import com.intellij.platform.lsp.api.LspIntegrationProvider
 import com.intellij.platform.lsp.api.LspServerListener
+import com.intellij.platform.lsp.api.LspServerNotificationsHandler
 import com.intellij.platform.lsp.api.ProjectWideLspClientDescriptor
 import com.intellij.platform.lsp.api.customization.LspCustomization
 import com.intellij.platform.lsp.api.customization.LspFormattingDisabled
@@ -33,10 +35,9 @@ import slanglsp.discovery.ExecutableLocator
 import slanglsp.discovery.ExecutableLocator.Source
 import slanglsp.discovery.managed.managedSlang
 import slanglsp.editor.completion.CompletionPresentation
-import slanglsp.highlighting.semanticColor
+import slanglsp.highlighting.SemanticHighlighting
 import slanglsp.language.NodeIcons
 import slanglsp.language.SlangFileType
-import slanglsp.language.SlangLanguage
 import slanglsp.server.BuiltinFiles
 import slanglsp.server.BuiltinFiles.BuiltinFile
 import slanglsp.server.ServerConnection
@@ -111,6 +112,9 @@ private class SlangLspDescriptor(project: Project) : ProjectWideLspClientDescrip
         return if (section.isNullOrEmpty()) settings else settings[section]
     }
 
+    override fun createLsp4jClient(handler: LspServerNotificationsHandler): Lsp4jClient =
+        super.createLsp4jClient(project.service<DiagnosticNotifications>().wrap(this, handler))
+
     override val lspServerListener = object : LspServerListener {
         override fun serverInitialized(params: InitializeResult) {
             if (slangPluginUnloading || project.isDisposed) {
@@ -123,6 +127,8 @@ private class SlangLspDescriptor(project: Project) : ProjectWideLspClientDescrip
             }
             ServerSettings.invalidateAnalysis(project)
             notifyNativeSettingsChanged(project)
+            project.service<SemanticHighlighting>()
+            DaemonCodeAnalyzer.getInstance(project).restart("Slang language server started")
             project.messageBus.syncPublisher(serverStatusChanged).run()
         }
 
@@ -135,11 +141,13 @@ private class SlangLspDescriptor(project: Project) : ProjectWideLspClientDescrip
                 managedSlang()?.serverStopped(this@SlangLspDescriptor)
             }
             if (!project.isDisposed) {
+                project.getServiceIfCreated(DiagnosticNotifications::class.java)?.stopped(this@SlangLspDescriptor)
                 ServerSettings.invalidateAnalysis(project)
                 // The stop callback can arrive after plugin services are disposed, while the project is still open.
                 project.getServiceIfCreated(BuiltinFiles::class.java)?.clear()
                 project.getServiceIfCreated(NativeDocumentSymbols::class.java)?.clear()
                 project.getServiceIfCreated(NativeSignatureRequests::class.java)?.clear()
+                DaemonCodeAnalyzer.getInstance(project).restart("Slang language server stopped")
                 project.messageBus.syncPublisher(serverStatusChanged).run()
             }
         }
@@ -147,6 +155,7 @@ private class SlangLspDescriptor(project: Project) : ProjectWideLspClientDescrip
 
     override val lspCustomization = object : LspCustomization() {
         override val completionCustomizer = CompletionPresentation()
+        override val diagnosticsCustomizer = DiagnosticPresentation
         override val inlayHintCustomizer = SlangInlayHints(project)
         override val signatureHelpCustomizer = LspSignatureHelpDisabled
         override val symbolKindCustomizer = object : LspSymbolKindCustomizer() {
@@ -155,13 +164,8 @@ private class SlangLspDescriptor(project: Project) : ProjectWideLspClientDescrip
         }
 
         override val semanticTokensCustomizer = object : LspSemanticTokensSupport() {
-            override fun shouldAskServerForSemanticTokens(psiFile: PsiFile): Boolean {
-                return psiFile.language === SlangLanguage.INSTANCE
-            }
-
-            override fun getTextAttributesKey(tokenType: String, modifiers: List<String>): TextAttributesKey? {
-                return semanticColor(tokenType, modifiers)
-            }
+            // Keep the advertised capability; the editor worker requests and corrects the ranges.
+            override fun shouldAskServerForSemanticTokens(psiFile: PsiFile): Boolean = false
         }
 
         override val formattingCustomizer = LspFormattingDisabled

@@ -23,6 +23,80 @@ import slanglsp.server.nativeclient.runningSlangClient
 
 internal class SourceDocumentationTest {
     @Test
+    fun showsDerivativeSignaturesDescriptionsAndFunctionColors() {
+        val fixture = NativeServerSupport.isolatedFixture("SlangDerivativeDocumentation")
+        val source = """
+            [Differentiable]
+            float squaredLength(float2 position) { return dot(position, position); }
+
+            [ForwardDerivativeOf(squaredLength)]
+            DifferentialPair<float> forwardSquaredLength(DifferentialPair<float2> position)
+            {
+                return diffPair(squaredLength(position.p), 2.0 * dot(position.p, position.d));
+            }
+
+            void kernel() {}
+
+            float2 gradient(float2 position)
+            {
+                let forward = fwd_diff(squaredLength)(diffPair(position, float2(1.0, 0.0)));
+                var backward = diffPair(position);
+                bwd_diff(squaredLength)(backward, 1.0);
+                __bwd_diff(squaredLength)(backward, 1.0);
+                __dispatch_kernel(kernel, uint3(1), uint3(1));
+                return float2(forward.d, backward.d.y);
+            }
+        """.trimIndent()
+        lateinit var file: PsiFile
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd())
+                file = fixture.addFileToProject("autodiff.slang", source)
+                FileEditorManager.getInstance(fixture.project).openFile(file.virtualFile, true)
+            }
+            NativeServerSupport.awaitLiveSymbols(file)
+
+            fun definition(operator: String, mode: String): String {
+                val page = checkNotNull(NativeHoverDocumentation.page(file, source.indexOf(operator) + 2))
+                val html = page.html
+                assertTrue(html.contains("<div class=\"bottom\"><code>autodiff.slang</code></div>"), html)
+                // The snippet renderer merges the adjacent keyword spans.
+                assertTrue(html.contains(styledSpan(SyntaxColors.KEYWORD, "func&#32;$operator")), html)
+                assertEquals(SlangBundle.message("documentation.operator"), plainText(definitionLines(html).first()))
+                assertTrue(html.contains(styledSpan(SyntaxColors.FUNCTION, "squaredLength")), html)
+                assertTrue(plainText(html).contains("Invokes the $mode-mode derivative of a differentiable function."), html)
+                assertEquals(
+                    "https://docs.shader-slang.org/en/latest/auto-diff-tutorial-1.html#$mode-mode-differentiation",
+                    page.externalUrl,
+                )
+                return definitionLines(html).joinToString(" ", transform = ::plainText).also {
+                    assertTrue(it.contains("$operator(squaredLength)"), it)
+                }
+            }
+
+            val forward = definition("fwd_diff", "forward")
+            assertTrue(forward.endsWith("-> DifferentialPair<float>"), forward)
+            val backward = definition("bwd_diff", "backward")
+            assertTrue(backward.contains("inout DifferentialPair"), backward)
+            assertTrue(backward.contains("resultGradient: float"), backward)
+            definition("__bwd_diff", "backward")
+
+            val custom = checkNotNull(NativeHoverDocumentation.html(file, source.indexOf("forwardSquaredLength") + 2))
+            assertTrue(custom.contains(styledSpan(SyntaxColors.FUNCTION, "squaredLength")), custom)
+
+            val dispatch = checkNotNull(NativeHoverDocumentation.html(file, source.indexOf("__dispatch_kernel") + 2))
+            assertTrue(dispatch.contains(styledSpan(SyntaxColors.FUNCTION, "kernel")), dispatch)
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
+    @Test
     fun showsSourceDeclarationForGlobalVariablesOnlyAtFileScope() {
         withVariableHovers {
             val global = "static MaterialConstants materiall"
@@ -367,7 +441,7 @@ internal class SourceDocumentationTest {
                 val offset = if (last) source.lastIndexOf(probe) else source.indexOf(probe)
                 check(offset >= 0)
                 val html = checkNotNull(NativeHoverDocumentation.html(file, offset)) { probe }
-                assertTrue(definitionLines(html).map(::plainText).contains(expected), "$probe: $html")
+                assertTrue(definitionLines(html).any { plainText(it) == expected }, "$probe: $html")
                 return html
             }
 
@@ -385,11 +459,11 @@ internal class SourceDocumentationTest {
             assertTrue(overload.contains("<div class=\"bottom\"><code>previews.slang</code></div>"), overload)
             for (probe in listOf("__init", "Box<float>(inputValue)")) {
                 val constructor = checkDeclaration(probe, "__init(T item)")
-                assertTrue(definitionLines(constructor).map(::plainText).any { it.trim() == "in struct Box" }, constructor)
+                assertTrue(definitionLines(constructor).any { plainText(it).trim() == "in struct Box" }, constructor)
             }
             val constructor = checkDeclaration("PrimaryHit(uint4", "__init(uint4 encoded)")
-            assertTrue(definitionLines(constructor).map(::plainText).contains("public constructor"), constructor)
-            assertTrue(definitionLines(constructor).map(::plainText).any { it.trim() == "in struct PrimaryHit" }, constructor)
+            assertTrue(definitionLines(constructor).any { plainText(it) == "public constructor" }, constructor)
+            assertTrue(definitionLines(constructor).any { plainText(it).trim() == "in struct PrimaryHit" }, constructor)
             checkDeclaration("inputValue :", "in float inputValue : TEXCOORD0")
             checkDeclaration("inputValue +", "in float inputValue : TEXCOORD0")
             checkDeclaration("second +", "float second = 1.0")

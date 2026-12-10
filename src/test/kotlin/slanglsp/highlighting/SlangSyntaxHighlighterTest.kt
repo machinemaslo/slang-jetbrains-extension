@@ -27,6 +27,99 @@ internal class SlangSyntaxHighlighterTest {
     }
 
     @Test
+    fun colorsKnownCallableOperandsBeforeSemanticHighlighting() {
+        val source = """
+            fwd_diff(squaredLength)(input);
+            bwd_diff(Math::Functions<float>.square)(input, resultGradient);
+            __fwd_diff(fwd_diff(/* nested */ power<float>))(input);
+            __bwd_diff(square)(input, resultGradient);
+            __func_extension __apply(calculate)(input);
+            __func_as_type(square);
+            __dispatch_kernel(kernel, dispatchSize, groupSize);
+            [ForwardDerivativeOf(square)]
+            [BackwardDerivative(Math::backward)]
+            [PrimalSubstituteOf(square)]
+            twice(square, x);
+            __helper(x);
+        """.trimIndent()
+        val lexer = SlangSyntaxHighlighter.highlightingLexer
+        lexer.start(source)
+        val functions = mutableListOf<String>()
+        val keywords = mutableListOf<String>()
+        while (true) {
+            val token = lexer.tokenType ?: break
+            val spelling = source.substring(lexer.tokenStart, lexer.tokenEnd)
+            when (SlangSyntaxHighlighter.getTokenHighlights(token).singleOrNull()) {
+                SyntaxColors.FUNCTION -> functions.add(spelling)
+                SyntaxColors.KEYWORD -> keywords.add(spelling)
+            }
+            lexer.advance()
+        }
+        assertEquals(
+            listOf(
+                "squaredLength", "square", "power", "square", "calculate", "square",
+                "kernel", "square", "backward", "square", "twice", "__helper",
+            ),
+            functions,
+        )
+        assertEquals(
+            listOf(
+                "fwd_diff", "bwd_diff", "__fwd_diff", "fwd_diff", "__bwd_diff",
+                "__func_extension", "__apply", "__func_as_type", "__dispatch_kernel",
+            ),
+            keywords,
+        )
+    }
+
+    @Test
+    fun colorsAttributesBeforeSemanticHighlightingWithoutColoringSubscriptsAsAttributes() {
+        val source = """
+            [[vk::binding(0, 0)]] RWStructuredBuffer<uint> output;
+            [shader("compute")]
+            [numthreads(64, 1, 1), WaveSize(32)]
+            void writeSample()
+            {
+                output[shader(0)] = output
+                    [numthreads(1)];
+            }
+        """.trimIndent()
+        val lexer = SlangSyntaxHighlighter.highlightingLexer
+        lexer.start(source)
+        val names = mutableListOf<String>()
+        val calls = mutableListOf<String>()
+        while (true) {
+            val token = lexer.tokenType ?: break
+            val spelling = source.substring(lexer.tokenStart, lexer.tokenEnd)
+            when (SlangSyntaxHighlighter.getTokenHighlights(token).singleOrNull()) {
+                SyntaxColors.TYPE_NAME -> names.add(spelling)
+                SyntaxColors.FUNCTION -> calls.add(spelling)
+            }
+            lexer.advance()
+        }
+        assertEquals(listOf("binding", "RWStructuredBuffer", "uint", "shader", "numthreads", "WaveSize"), names)
+        assertEquals(listOf("writeSample", "shader", "numthreads"), calls)
+    }
+
+    @Test
+    fun restoresAttributeAndCallableColorsAtLexerRestartPoints() {
+        val source = """
+            [[vk::binding(0, 0)]]
+            [ForwardDerivativeOf(Math::square<float>), WaveSize(32)]
+            float evaluate(float x) { return fwd_diff(square)(x); }
+            [PrimalSubstituteOf(replacement)]
+        """.trimIndent()
+        val lexer = SlangSyntaxHighlighter.highlightingLexer
+        val restarted = SlangSyntaxHighlighter.highlightingLexer
+        lexer.start(source)
+        while (lexer.tokenType != null) {
+            restarted.start(source, lexer.tokenStart, source.length, lexer.state)
+            assertEquals(lexer.tokenType, restarted.tokenType, "Restart at ${lexer.tokenStart}")
+            assertEquals(lexer.tokenEnd, restarted.tokenEnd)
+            lexer.advance()
+        }
+    }
+
+    @Test
     fun reusesHighlightArraysForTokensWithTheSameColor() {
         val type = SlangSyntaxHighlighter.getTokenHighlights(SlangLexer.TYPE)
         val brace = SlangSyntaxHighlighter.getTokenHighlights(SlangLexer.LBRACE)

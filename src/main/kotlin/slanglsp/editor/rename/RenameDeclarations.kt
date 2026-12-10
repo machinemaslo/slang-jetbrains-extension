@@ -10,6 +10,7 @@ import org.eclipse.lsp4j.SymbolKind
 import slanglsp.analysis.AnalysisDeadline
 import slanglsp.analysis.DocumentSymbolRequests
 import slanglsp.analysis.OffsetRangeIndex
+import slanglsp.analysis.sourceNameEnd
 import slanglsp.editor.inspections.unused.UnusedDeclarations
 import slanglsp.language.DeclarationParameters
 import slanglsp.server.protocol.protocolOffset
@@ -71,16 +72,14 @@ internal class RenameDeclarations(private val name: String) {
                 val range = symbol.range ?: continue
                 val start = document.protocolOffset(selection)
                 val symbolName = symbol.name ?: continue
-                if (start < 0 || !text.regionMatches(start, symbolName, 0, symbolName.length)) {
-                    // Children of a mismatched symbol are also unverified.
-                    continue
-                }
+                // Children of a mismatched symbol are also unverified.
+                val end = symbol.sourceNameEnd(text, start)
+                if (end < 0) continue
                 if (symbolName == name) {
                     declarations.add(start)
                 }
                 when (symbol.kind) {
                     SymbolKind.Function, SymbolKind.Method, SymbolKind.Struct, SymbolKind.Class, SymbolKind.Interface -> {
-                        val end = start + symbolName.length
                         val bodyEnd = range.end?.let { min(text.length, document.protocolOffset(it)) } ?: -1
                         if (bodyEnd > end) {
                             val function = symbol.kind == SymbolKind.Function || symbol.kind == SymbolKind.Method
