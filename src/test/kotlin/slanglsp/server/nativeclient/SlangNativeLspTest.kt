@@ -37,6 +37,7 @@ import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.roots.ModuleRootModificationUtil
 import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.util.TextRange
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.openapi.vfs.LocalFileSystem
@@ -81,6 +82,7 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.api.parallel.Isolated
@@ -220,12 +222,16 @@ internal class SlangNativeLspTest {
     }
 
     enum class HeaderEdit {
-        SAVED_LOCAL, SAVED_SEARCH_PATH, CREATED_SEARCH_PATH, SAVED_EXTERNAL, UNSAVED_EXTERNAL
+        SAVED_LOCAL, SAVED_SEARCH_PATH, CREATED_SEARCH_PATH, SAVED_EXTERNAL, UNSAVED_EXTERNAL, UNSAVED_EXTERNAL_CASE_ALIAS
     }
 
     @ParameterizedTest
     @EnumSource(HeaderEdit::class)
     fun refreshesSemanticColorsAndHoverWhenAHeaderChanges(edit: HeaderEdit, @TempDir outside: Path) {
+        val caseAlias = edit == HeaderEdit.UNSAVED_EXTERNAL_CASE_ALIAS
+        val unsaved = edit == HeaderEdit.UNSAVED_EXTERNAL || caseAlias
+        if (caseAlias) assumeTrue(SystemInfo.isWindows, "Requires the Windows slangd path lookup")
+
         val fixture = NativeServerSupport.isolatedFixture("SlangHeaderColors")
         val definition = "float4 chooseColor(float oldParameter) { return oldParameter; }\n"
         val replacement = "typedef float4 chooseColor;\n"
@@ -248,10 +254,18 @@ internal class SlangNativeLspTest {
                         "\"${header.name}\""
                     }
                 } else {
-                    val name = if (edit == HeaderEdit.UNSAVED_EXTERNAL) "selection.slangh" else "selection.h"
+                    val name = if (unsaved) "selection.slangh" else "selection.h"
                     val path = Files.writeString(outside.resolve(name), definition)
                     header = checkNotNull(LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path))
-                    if (edit == HeaderEdit.SAVED_SEARCH_PATH) "<$name>" else "\"${path.toString().replace('\\', '/')}\""
+                    val include = if (caseAlias) {
+                        // Resolve the same file with a different spelling from its editor URI.
+                        val alternate = path.resolveSibling("Selection.slangh")
+                        assumeTrue(Files.isRegularFile(alternate), "Requires a case-insensitive directory")
+                        alternate
+                    } else {
+                        path
+                    }
+                    if (edit == HeaderEdit.SAVED_SEARCH_PATH) "<$name>" else "\"${include.toString().replace('\\', '/')}\""
                 }
                 source = "#include $operand\nfloat4 shader() { return chooseColor(1.0); }\n"
                 file = fixture.addFileToProject("shader.slang", source)
@@ -282,7 +296,7 @@ internal class SlangNativeLspTest {
                 NativeHoverDocumentation.html(file, start)?.takeIf { "oldParameter" in it }
             }) { "The original function signature should appear in hover" }
             runInEdtAndWait {
-                if (edit == HeaderEdit.UNSAVED_EXTERNAL) {
+                if (unsaved) {
                     val editors = FileEditorManager.getInstance(fixture.project)
                     val headerEditor = checkNotNull(editors.openTextEditor(OpenFileDescriptor(fixture.project, header), true))
                     WriteCommandAction.runWriteCommandAction(fixture.project) {
@@ -837,12 +851,12 @@ internal class SlangNativeLspTest {
 
             runInEdtAndWait {
                 WriteCommandAction.runWriteCommandAction(fixture.project) {
-                    editor.document.insertString(emptyArgument, "m")
+                    editor.document.insertString(emptyArgument, "mat")
                 }
                 PsiDocumentManager.getInstance(fixture.project).commitDocument(editor.document)
             }
             assertTrue(requestSymbols().get(12, TimeUnit.SECONDS)?.any { it.name == "draft" } == true)
-            assertParameterInfo(file, editor, emptyArgument, "evaluateSurface", "material", "The input surface.")
+            assertParameterInfo(file, editor, emptyArgument + 1, "evaluateSurface", "material", "The input surface.")
 
             runInEdtAndWait {
                 val documents = PsiDocumentManager.getInstance(fixture.project)

@@ -18,14 +18,13 @@
 
 ### Definitions and usages
 
-- **Uses in constructor and `if (let ...)` bodies can fail to resolve.** Valid references can be missed by navigation, Find Usages, and rename.
-- **Definition columns can shift across imports.** The same declaration can be reported at different columns, sometimes landing on another overload.
-- **A missing definition can come back as `{}`.** Some versions return an empty object, which is not a valid `textDocument/definition` result.
+- **Find Usages misses references inside constructors.** `slangd` can fail to resolve valid references inside a struct's `__init` body, such as a call to an imported function. Go to Declaration can fail at the call site, and rename can miss the call.
+- **Go to Declaration can fail inside `if (let ...)` bodies.** `slangd` can fail to resolve a method call on the value bound by `if (let ...)`.
+- **Definition columns can shift across imports.** `slangd` can use the calling file's text to convert the target's column. The same declaration can be reported at different columns, sometimes landing on another overload. This still occurs in 2026.23.1.
 
 ### Hover and parameter info
 
 - **Autodiff hover shows the wrong signature.** Hover over `fwd_diff` or `bwd_diff` can show an empty `() -> void` signature instead of the derivative's parameters and result.
-- **Signature help can disappear inside a partially typed argument.** A request at the caret can return no signatures even for a recognized call.
 - **Doxygen block margins leak into documentation replies.** Leading `*` characters can turn comment paragraphs and commands into Markdown bullets.
 
 ### Clang-Format
@@ -51,14 +50,12 @@
 
 ### Definitions and usages
 
-- **Verify unresolved uses with the compiler.** The plugin uses declaration-specific warnings from `slangc` on a temporary source snapshot to check which declaration each use binds to.
+- **Recover constructor references and other unresolved uses with the compiler.** The plugin uses declaration-specific warnings from `slangc` on a temporary source snapshot to check which declaration each use binds to. The [constructor regression test](src/test/kotlin/slanglsp/editor/rename/RenameTest.kt#L102) checks that Find Usages and rename pick the right overload.
 - **Correct definition columns.** The plugin matches the identifier against the source line and uses the selected signature to distinguish overloads on the same line.
-- **Handle empty definition objects.** The plugin's background LSP client decodes `{}` as `null`.
 
 ### Hover and parameter info
 
 - **Recover autodiff signatures.** The plugin asks for signature help on the outer call, as in `bwd_diff(f)(...)`, and uses the matching derivative signature.
-- **Retry signature help for partial arguments.** If the caret request returns no signatures for a recognized call, the plugin retries at the start of the argument.
 - **Clean up Doxygen block margins.** The plugin strips leading `*` margins when doing so recovers Doxygen commands, preserving ordinary Markdown lists.
 
 ### Clang-Format

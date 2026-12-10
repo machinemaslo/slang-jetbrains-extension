@@ -12,6 +12,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.ProjectFileIndex
 import com.intellij.openapi.roots.ProjectRootModificationTracker
 import com.intellij.openapi.util.Key
+import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.VirtualFileManager
 import com.intellij.util.containers.CollectionFactory
@@ -272,12 +273,17 @@ internal class NativeVerification internal constructor(
         if (paths.isEmpty()) return emptyMap()
 
         val documents = FileDocumentManager.getInstance()
+        if (documents.unsavedDocuments.isEmpty()) return emptyMap()
+
+        val files = LocalFileSystem.getInstance()
         return buildMap {
-            for (document in documents.unsavedDocuments) {
+            for (path in paths) {
                 ProgressManager.checkCanceled()
-                val file = documents.getFile(document)?.takeIf { it.isValid && it.isInLocalFileSystem } ?: continue
-                val path = file.toNioPath().normalize()
-                if (path !in paths) continue
+                // VFS expands Windows short names. Keep the include's spelling on the wire so
+                // slangd can find the opened buffer when it resolves that include.
+                val file = files.findFileByNioFile(path)?.takeIf { it.isValid } ?: continue
+                val document = documents.getCachedDocument(file) ?: continue
+                if (!documents.isDocumentUnsaved(document)) continue
 
                 val uri = path.toUri().toASCIIString()
                 if (uri !in projectDocuments) put(uri, Source(document))

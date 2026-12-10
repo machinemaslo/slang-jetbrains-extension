@@ -89,8 +89,10 @@ internal class EditorIncludeInputs(private val project: Project) : Disposable {
             val snapshot = candidates.paths.takeIf { needsSnapshot }
             if (disposed || project.isDisposed || !editors.isFileOpen(file)) return Selection(includes.scope, snapshot, 0)
 
-            val selection = previous?.takeIf { it.includes == includes && it.selection.snapshotPaths == snapshot }?.selection
-                ?: Selection(includes.scope, snapshot, ++nextRevision)
+            // Windows Path equality ignores case, but the verifier sends the include spelling to slangd.
+            val selection = previous?.selection?.takeIf {
+                previous.includes == includes && it.snapshotPaths?.map(Path::toString) == snapshot?.map(Path::toString)
+            } ?: Selection(includes.scope, snapshot, ++nextRevision)
             entries[file] = Entry(input, includes, selection)
             updateWatches(previous?.includes?.candidates, candidates)
             return selection

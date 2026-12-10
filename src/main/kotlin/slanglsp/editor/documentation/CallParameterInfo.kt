@@ -24,7 +24,6 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
 import org.eclipse.lsp4j.MarkupKind
 import org.eclipse.lsp4j.ParameterInformation
-import org.eclipse.lsp4j.SignatureHelp
 import slanglsp.SlangBundle
 import slanglsp.editor.initializers.BraceInitializers
 import slanglsp.editor.navigation.NavigationTargets
@@ -254,15 +253,9 @@ internal class CallParameterInfo : ParameterInfoHandler<PsiElement, CallParamete
         val document = context.editor.document
         val project = context.project
         val requests = project.service<NativeSignatureRequests>()
-        fun request(offset: Int): SignatureHelp? {
-            val remaining = deadline.remainingMillis() ?: return null
-            return requests.inEditor(file, document, offset, remaining)?.takeIf { !it.signatures.isNullOrEmpty() }
-        }
-
-        // slangd can miss a call at a position inside a partially typed argument.
-        val argumentStart = call.argumentStartOffset
-        val help = request(context.offset)
-            ?: argumentStart.takeIf { it != context.offset }?.let(::request)
+        val signatureTimeout = deadline.remainingMillis() ?: return null
+        val help = requests.inEditor(file, document, context.offset, signatureTimeout)
+            ?.takeIf { !it.signatures.isNullOrEmpty() }
             ?: return null
         val activeIndex = (help.activeSignature ?: 0).takeIf { it in help.signatures.indices } ?: 0
         val ordered = listOf(help.signatures[activeIndex]) + help.signatures.filterIndexed { index, _ -> index != activeIndex }

@@ -13,10 +13,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.eclipse.lsp4j.*
 import org.eclipse.lsp4j.jsonrpc.Launcher
-import org.eclipse.lsp4j.jsonrpc.json.JsonRpcMethod
 import org.eclipse.lsp4j.services.LanguageClient
 import org.eclipse.lsp4j.services.LanguageServer
-import slanglsp.server.protocol.allowEmptyDefinitionResult
 
 /** Background LSP transport. Neither startup nor server callbacks depend on IDE write actions. */
 internal class HeadlessSlangSession private constructor(
@@ -60,7 +58,7 @@ internal class HeadlessSlangSession private constructor(
                         // Keep the process available for cleanup if the dispatcher handoff is canceled.
                         .also { process = it }
                 }
-                val launcher = SessionLauncher()
+                val launcher = Launcher.Builder<LanguageServer>()
                     .setLocalService(SessionClient(settings, listOf(folder)))
                     .setRemoteInterface(LanguageServer::class.java)
                     .setInput(started.inputStream)
@@ -99,11 +97,6 @@ internal class HeadlessSlangSession private constructor(
             process.descendants().use { children -> children.forEach { it.destroyForcibly() } }
             process.destroyForcibly()
         }
-    }
-
-    private class SessionLauncher : Launcher.Builder<LanguageServer>() {
-        override fun getSupportedMethods(): MutableMap<String, JsonRpcMethod> =
-            super.getSupportedMethods().also { it.allowEmptyDefinitionResult() }
     }
 
     private class SessionClient(
