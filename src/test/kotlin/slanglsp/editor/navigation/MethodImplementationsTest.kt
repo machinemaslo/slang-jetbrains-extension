@@ -373,7 +373,7 @@ internal class MethodImplementationsTest {
                     healthy = fixture.addFileToProject(
                         "healthy.slang", "module healthy;\npublic interface Contract {}\npublic struct Working : Contract {}\n",
                     )
-                    fixture.addFileToProject("broken.slang", "module broken;\npublic struct Broken { MissingType value; }\n")
+                    fixture.addFileToProject("broken.slang", "module broken;\npublic interface Broken { MissingType value(); }\n")
                     FileDocumentManager.getInstance().saveAllDocuments()
                     fixture.tempDirPath
                 }
@@ -618,7 +618,7 @@ internal class MethodImplementationsTest {
             lateinit var callers: PsiFile
             runInEdtAndWait {
                 NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
-                    fixture.addFileToProject("separate/other.slang", "module other; struct Unrelated { int x; };")
+                    fixture.addFileToProject("separate/other.slang", "module other; public interface Unrelated {}")
                     contract = fixture.addFileToProject(
                         "contract.slang",
                         """
@@ -721,7 +721,7 @@ internal class MethodImplementationsTest {
                 assertEquals(markers, repeated.markers(path))
                 view
             }
-            val unchanged = warmed.graphs.single { it.paths.isEmpty() }
+            val unchanged = warmed.graphs.single { graph -> graph.paths.any { it.fileName.toString() == "other.slang" } }
             val defaultTargets = setOf(site(contract, "alpha()"), site(implementation, "alpha()"))
             assertEquals(defaultTargets, targets(contract, site(contract, "alpha()").second))
             val decoy = runReadActionBlocking { implementation.text.lastIndexOf("shade(int") }
@@ -786,6 +786,13 @@ internal class MethodImplementationsTest {
             runInEdtAndWait {
                 added = fixture.addFileToProject("other/unrelated.slang", "module unrelated; public struct Unrelated {}")
             }
+            assertEquals(originalGraphs, view().graphs, "A standalone struct does not need its own compiler batch")
+            runInEdtAndWait {
+                val document = checkNotNull(PsiDocumentManager.getInstance(fixture.project).getDocument(added))
+                WriteCommandAction.runWriteCommandAction(fixture.project) {
+                    document.insertString(document.textLength, "\npublic interface Contract {}\n")
+                }
+            }
             val expanded = view()
             assertEquals(3, expanded.graphs.size)
             assertTrue(expanded.graphs.containsAll(originalGraphs), "Adding an unrelated root keeps both compiled batches")
@@ -801,6 +808,57 @@ internal class MethodImplementationsTest {
             val withoutImplementation = view()
             assertTrue(withoutImplementation.children(contract).none())
             assertTrue(withoutImplementation.graphs.single() in originalGraphs)
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    fun recompilesPreviouslySkippedIncludersWhenAConstantHeaderGainsCode() {
+        val fixture = NativeServerSupport.isolatedFixture("ConformanceConstantHeader")
+        lateinit var header: PsiFile
+        lateinit var source: PsiFile
+        val constants = "#pragma once\n#define DERIVE 0\n"
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                    header = fixture.addFileToProject("settings.slangh", constants)
+                    source = fixture.addFileToProject("value.slang", """
+                        #include "settings.slangh"
+                        public struct Value {}
+                        #if DERIVE
+                        EXTEND Value : Contract {}
+                        #endif
+                    """.trimIndent() + "\n")
+                    FileDocumentManager.getInstance().saveAllDocuments()
+                    fixture.tempDirPath
+                }
+            }
+
+            val index = fixture.project.service<ConformanceIndex>()
+            fun view() = AnalysisDeadline.open().use { index.view() }
+            assertTrue(view().graphs.isEmpty(), "A shader with only a numeric include has no conformance batch")
+
+            fun editHeader(text: String) {
+                runInEdtAndWait {
+                    val document = checkNotNull(PsiDocumentManager.getInstance(fixture.project).getDocument(header))
+                    WriteCommandAction.runWriteCommandAction(fixture.project) { document.replaceAllText(text) }
+                    PsiDocumentManager.getInstance(fixture.project).commitDocument(document)
+                }
+            }
+            editHeader("#pragma once\n#define DERIVE 1\n#define EXTEND extension\npublic interface Contract {}\n")
+            val value = NavigationSite(source.virtualFile.toNioPath(), site(source, "Value").second, "Value")
+            val contract = NavigationSite(header.virtualFile.toNioPath(), site(header, "Contract").second, "Contract")
+            assertEquals(listOf(contract), view().parents(value).toList())
+
+            editHeader(constants)
+            assertTrue(view().graphs.isEmpty(), "Restoring the constant header drops its includer's batch")
         } finally {
             try {
                 NativeServerSupport.stop(fixture.project)

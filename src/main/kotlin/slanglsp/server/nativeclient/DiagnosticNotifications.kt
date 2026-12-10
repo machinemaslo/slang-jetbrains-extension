@@ -22,11 +22,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import org.eclipse.lsp4j.Diagnostic
 import org.eclipse.lsp4j.DocumentSymbolParams
 import org.eclipse.lsp4j.PublishDiagnosticsParams
 import org.eclipse.lsp4j.TextDocumentIdentifier
@@ -45,7 +47,11 @@ internal class DiagnosticNotifications(private val project: Project, private val
             override fun fileClosed(source: FileEditorManager, file: VirtualFile) {
                 if (!source.isFileOpen(file)) {
                     // A pending clear still needs to reach the native cache if the editor closes.
-                    discard { _, report -> report.file == file && report.confirmation == null }
+                    discard { _, report ->
+                        if (report.file != file) return@discard false
+                        report.recheckReady?.trySend(Unit)
+                        report.confirmation == null
+                    }
                 }
             }
         })
@@ -71,15 +77,18 @@ internal class DiagnosticNotifications(private val project: Project, private val
         val key = Key(client.descriptor, uri)
         synchronized(reported) {
             val report = reported[key] ?: return null
-            if (report.confirmation == null || report.document.modificationStamp != report.stamp) return null
+            if (report.confirmation == null || !isCurrentBuffer(report)) return null
 
-            val revision = revisions.sourceRevision()
-            val coverage = report.coverage?.takeIf { it.revision == revision }
-                ?: Coverage(revision).also { report.coverage = it }
+            val revision = revisions.workspaceRevision()
+            val stamp = report.document.modificationStamp
+            val coverage = report.coverage?.takeIf { it.revision == revision && it.stamp == stamp }
+                ?: Coverage(revision, stamp).also { report.coverage = it }
             coverage.pending++
             return { success ->
                 synchronized(reported) {
-                    if (success) coverage.completed.complete(TimeSource.Monotonic.markNow())
+                    if (success && coverage.completed.complete(TimeSource.Monotonic.markNow())) {
+                        report.recheckReady?.trySend(Unit)
+                    }
                     coverage.pending--
                     if (coverage.pending == 0 && !coverage.completed.isCompleted) {
                         if (report.coverage === coverage) report.coverage = null
@@ -105,7 +114,7 @@ internal class DiagnosticNotifications(private val project: Project, private val
             val file = descriptor.findFileByUri(params.uri)?.takeIf(editors::isFileOpen)
             val document = file?.let { FileDocumentManager.getInstance().getCachedDocument(it) }
             if (file != null && document != null) {
-                Report(file, document, document.modificationStamp)
+                Report(file, document, document.modificationStamp, revisions.editorRevision(), params.diagnostics.toList())
             } else {
                 null
             }
@@ -116,11 +125,14 @@ internal class DiagnosticNotifications(private val project: Project, private val
         synchronized(reported) {
             val previous = reported[key]
             if (client != null && params.diagnostics.isEmpty() && previous != null &&
-                previous.document.modificationStamp == previous.stamp && editors.isFileOpen(previous.file) &&
-                FileDocumentManager.getInstance().getCachedDocument(previous.file) === previous.document
+                editors.isFileOpen(previous.file) && isCurrentBuffer(previous) &&
+                (previous.document.modificationStamp == previous.stamp || previous.editorRevision != revisions.editorRevision())
             ) {
+                // slangd can retain the same report across an edit and then clear it on a tab change.
                 if (previous.confirmation == null) {
-                    previous.confirmation = scope.launch { confirmClear(client, key, previous, downstream, params) }
+                    val ready = Channel<Unit>(Channel.CONFLATED)
+                    previous.recheckReady = ready
+                    previous.confirmation = scope.launch { confirmClear(client, key, previous, downstream, params, ready) }
                 }
                 return
             }
@@ -129,6 +141,12 @@ internal class DiagnosticNotifications(private val project: Project, private val
             reported.remove(key)
             if (next != null && editors.isFileOpen(next.file)) {
                 reported[key] = next
+                if (previous != null && previous.document === next.document &&
+                    previous.stamp == next.stamp && previous.diagnostics == next.diagnostics
+                ) {
+                    // A workspace rebuild can reproduce the exact report IntelliJ already paints.
+                    return
+                }
             }
             downstream.publishDiagnostics(params)
         }
@@ -140,58 +158,89 @@ internal class DiagnosticNotifications(private val project: Project, private val
         previous: Report,
         downstream: LspServerNotificationsHandler,
         params: PublishDiagnosticsParams,
+        ready: Channel<Unit>,
     ) {
         try {
-            do {
-                val revision = revisions.sourceRevision()
+            var failures = 0
+            while (isCurrentBuffer(previous) && editors.isFileOpen(previous.file)) {
+                val stamp = previous.document.modificationStamp
+                val revision = revisions.workspaceRevision()
                 // Let the semantic worker or a foreground request cover this file first.
                 delay(ANALYSIS_GRACE)
-                if (previous.document.modificationStamp != previous.stamp || !editors.isFileOpen(previous.file)) break
-                if (revisions.sourceRevision() != revision) continue
+                if (!isCurrentBuffer(previous) || !editors.isFileOpen(previous.file)) break
+                if (previous.document.modificationStamp != stamp || revisions.workspaceRevision() != revision) continue
 
-                val covered = coverage(previous, revision)?.let {
+                val covered = coverage(previous, revision, stamp)?.let {
                     withTimeoutOrNull(REQUEST_TIMEOUT) { it.completed.await() }
                 }
-                val checked = covered ?: gate.recheck {
-                    if (!editors.isFileOpen(previous.file) || previous.document.modificationStamp != previous.stamp ||
-                        revisions.sourceRevision() != revision
-                    ) return@recheck null
+                val checked = covered ?: try {
+                    gate.recheck {
+                        if (!editors.isFileOpen(previous.file) || !isCurrentBuffer(previous) ||
+                            previous.document.modificationStamp != stamp || revisions.workspaceRevision() != revision
+                        ) return@recheck null
 
-                    val completed = coverage(previous, revision)?.completed
-                    if (completed?.isCompleted == true) {
-                        completed.await()?.let { return@recheck it }
+                        val completed = coverage(previous, revision, stamp)?.completed
+                        if (completed?.isCompleted == true) {
+                            completed.await()?.let { return@recheck it }
+                        }
+                        // A fresh document-symbol request loads this file into slangd's current workspace.
+                        withTimeoutOrNull(REQUEST_TIMEOUT) {
+                            val request = DocumentSymbolParams(client.getDocumentIdentifier(previous.file))
+                            client.sendRequest { it.textDocumentService.documentSymbol(request) }
+                                ?.let { TimeSource.Monotonic.markNow() }
+                        }
                     }
-                    // A fresh document-symbol request loads this file into slangd's current workspace.
-                    withTimeoutOrNull(REQUEST_TIMEOUT) {
-                        val request = DocumentSymbolParams(client.getDocumentIdentifier(previous.file))
-                        client.sendRequest { it.textDocumentService.documentSymbol(request) }
-                            ?.let { TimeSource.Monotonic.markNow() }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    LOG.debug("Could not recheck Slang diagnostics", failure)
+                    null
+                }
+                if (checked == null) {
+                    if (!isCurrentBuffer(previous) || !editors.isFileOpen(previous.file)) break
+                    if (previous.document.modificationStamp != stamp || revisions.workspaceRevision() != revision) continue
+                    // Stop sending retries to a slow server. A later successful editor request can confirm the clear.
+                    if (++failures >= 2) ready.receive()
+                    continue
+                }
+                failures = 0
+                // Allow one stock slangd publish interval. A clean file produces no second empty list.
+                delay(PUBLISH_INTERVAL - checked.elapsedNow())
+                synchronized(reported) {
+                    if (reported[key] !== previous || !isCurrentBuffer(previous)) return
+                    if (previous.document.modificationStamp == stamp && revisions.workspaceRevision() == revision) {
+                        reported.remove(key)
+                        downstream.publishDiagnostics(params)
+                        return
                     }
                 }
-                if (checked == null && revisions.sourceRevision() == revision) break
-                // Allow one stock slangd publish interval. A clean file produces no second empty list.
-                if (checked != null) delay(PUBLISH_INTERVAL - checked.elapsedNow())
-            } while (revisions.sourceRevision() != revision && editors.isFileOpen(previous.file) &&
-                previous.document.modificationStamp == previous.stamp
-            )
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            LOG.debug("Could not recheck Slang diagnostics", failure)
+            }
         } finally {
             if (currentCoroutineContext().isActive) {
                 synchronized(reported) {
                     if (reported[key] === previous) {
-                        reported.remove(key)
-                        downstream.publishDiagnostics(params)
+                        val open = editors.isFileOpen(previous.file)
+                        previous.confirmation = null
+                        previous.coverage = null
+                        previous.recheckReady = null
+                        if (!open || !isCurrentBuffer(previous)) {
+                            reported.remove(key)
+                            if (!open && isCurrentBuffer(previous) && previous.document.modificationStamp == previous.stamp) {
+                                downstream.publishDiagnostics(params)
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    private fun coverage(report: Report, revision: LiveSourceRevisions.SourceRevision): Coverage? =
-        synchronized(reported) { report.coverage?.takeIf { it.revision == revision } }
+    private fun isCurrentBuffer(report: Report): Boolean =
+        report.file.isValid &&
+            FileDocumentManager.getInstance().getCachedDocument(report.file) === report.document
+
+    private fun coverage(report: Report, revision: LiveSourceRevisions.WorkspaceRevision, stamp: Long): Coverage? =
+        synchronized(reported) { report.coverage?.takeIf { it.revision == revision && it.stamp == stamp } }
 
     private fun discard(matches: (Key, Report) -> Boolean) {
         synchronized(reported) {
@@ -206,12 +255,19 @@ internal class DiagnosticNotifications(private val project: Project, private val
 
     private data class Key(val descriptor: LspClientDescriptor, val uri: String)
 
-    private class Report(val file: VirtualFile, val document: Document, val stamp: Long) {
+    private class Report(
+        val file: VirtualFile,
+        val document: Document,
+        val stamp: Long,
+        val editorRevision: Long,
+        val diagnostics: List<Diagnostic>,
+    ) {
         var confirmation: Job? = null
         var coverage: Coverage? = null
+        var recheckReady: Channel<Unit>? = null
     }
 
-    private class Coverage(val revision: LiveSourceRevisions.SourceRevision) {
+    private class Coverage(val revision: LiveSourceRevisions.WorkspaceRevision, val stamp: Long) {
         val completed = CompletableDeferred<TimeMark?>()
         var pending = 0
     }

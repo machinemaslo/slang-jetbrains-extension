@@ -13,7 +13,6 @@ import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.TaskAction
 
 /** Starts the installed native launcher after sandbox preparation, without a Gradle-owned IDE process. */
-@Suppress("unused") // Registered in the root build.gradle.kts.
 abstract class LaunchPlayground : DefaultTask() {
     @get:Internal abstract val installation: DirectoryProperty
     @get:Internal abstract val playgroundDirectory: DirectoryProperty

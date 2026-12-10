@@ -16,9 +16,11 @@ import com.intellij.psi.PsiFile
 import com.intellij.psi.util.PsiTreeUtil
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
+import kotlin.time.Duration.Companion.milliseconds
 import org.eclipse.lsp4j.MarkupKind
 import slanglsp.SlangBundle
 import slanglsp.analysis.AnalysisDeadline
+import slanglsp.analysis.EditorIncludeInputs
 import slanglsp.editor.navigation.NavigationTargets
 import slanglsp.editor.navigation.isSlangIdentifier
 import slanglsp.language.adjacentCodeToken
@@ -31,18 +33,23 @@ import slanglsp.server.nativeclient.runningSlangClient
 internal object NativeHoverDocumentation {
     private val logger = Logger.getInstance(NativeHoverDocumentation::class.java)
 
-    data class Page(val html: String, val externalUrl: String? = null)
+    data class Page(val html: String, val externalUrl: String? = null, val reusable: Boolean = true)
+
+    class Hover(val preview: Page?, val finish: () -> Page?)
 
     private data class HoverSite(
         val document: Document,
         val stamp: Long,
-        val pageKey: ShaderInterfaceHoverPages.Key?,
-        val cachedPage: Page?,
+        val offset: Int,
+        val pageKey: HoverPages.Key?,
+        val includes: EditorIncludeInputs.Selection?,
     )
 
     fun html(file: PsiFile, offset: Int): String? = page(file, offset)?.html
 
-    fun page(file: PsiFile, offset: Int): Page? {
+    fun page(file: PsiFile, offset: Int): Page? = prepare(file, offset)?.finish?.invoke()
+
+    fun prepare(file: PsiFile, offset: Int): Hover? {
         val project = file.project
         if (project.isDisposed) {
             return null
@@ -50,57 +57,111 @@ internal object NativeHoverDocumentation {
 
         val virtualFile = file.virtualFile ?: return null
         val client = runningSlangClient(project)
-        val pages = client?.let { project.service<ShaderInterfaceHoverPages>() }
-        val (document, stamp, pageKey, cachedPage) = runReadActionBlocking {
+        val pages = client?.let { project.service<HoverPages>() }
+        val includes = if (client != null && virtualFile.isInLocalFileSystem) project.service<EditorIncludeInputs>() else null
+        val site = runReadActionBlocking {
             if (!file.isValid) return@runReadActionBlocking null
 
             val documents = PsiDocumentManager.getInstance(project)
             val document = documents.getDocument(file) ?: return@runReadActionBlocking null
+            val leaf = file.findElementAt(offset)
+            val tokenOffset = leaf?.textOffset ?: offset
+            val inputs = includes?.select(virtualFile, document, forHover = true)
             val pageKey = if (client != null && pages != null && documents.isCommitted(document)) {
-                file.findElementAt(offset)?.takeIf(::isSlangIdentifier)?.let {
-                    pages.key(virtualFile, document, client, it.textOffset)
-                }
+                pages.key(virtualFile, document, client, tokenOffset, inputs?.revision ?: 0L)
             } else {
                 null
             }
-            HoverSite(document, document.modificationStamp, pageKey, pageKey?.let { pages?.get(it) })
+            HoverSite(document, document.modificationStamp, tokenOffset, pageKey, inputs)
         } ?: return null
-        if (cachedPage != null) return cachedPage
+        val (document, stamp, tokenOffset, pageKey) = site
 
-        val sizeExpression = runReadActionBlocking { if (file.isValid) VerifiedConstant.sizeExpressionAt(file, offset) else null }
-        val hoverOffset = sizeExpression?.bindingOffset ?: offset
+        fun current(forReuse: Boolean = false): Boolean = runReadActionBlocking {
+            if (project.isDisposed || !file.isValid || document.modificationStamp != stamp) return@runReadActionBlocking false
+            if (includes?.revision(virtualFile) != site.includes?.revision) return@runReadActionBlocking false
+            if (pageKey == null || pages == null) return@runReadActionBlocking true
+            if (runningSlangClient(project) !== client) return@runReadActionBlocking false
+
+            val now = pages.key(virtualFile, document, pageKey.source.client, tokenOffset, pageKey.includes)
+            // Unrelated VFS changes retire cached pages without discarding the current reply.
+            if (forReuse) pageKey == now else pageKey.matchesSourceInputs(now)
+        }
+        if (pageKey != null) {
+            pages?.get(pageKey)?.let { cached -> return Hover(null) { cached.takeIf { current(forReuse = true) } } }
+        }
+
+        val sizeExpression = runReadActionBlocking { if (file.isValid) VerifiedConstant.sizeExpressionAt(file, tokenOffset) else null }
+        val hoverOffset = sizeExpression?.bindingOffset ?: tokenOffset
         val requests = project.service<NativeNavigationRequests>()
         val local = runReadActionBlocking {
             if (file.isValid && sizeExpression == null) SourceDocumentation.forDeclaration(file, hoverOffset) else null
         }
-        val markup = await(requests.hover(virtualFile, document, hoverOffset))
-        if (document.modificationStamp != stamp) {
-            return null
+        fun request() = await(requests.hover(virtualFile, document, hoverOffset, includePaths = site.includes?.snapshotPaths))
+        val markup = if (pageKey != null && pages != null) {
+            pages.markup(pageKey, { current(forReuse = true) }, ::request)
+        } else {
+            request()
         }
+        if (!current()) return null
 
         val text = markup.documentationText()
         val markdown = markup?.kind == MarkupKind.MARKDOWN
         val parts = HoverParts(text)
-        derivativeCallHover(file, document, stamp, hoverOffset, parts)?.let { return it }
-        val description = if (local == null) parts.description(project.takeIf { markdown }) else ""
         val name = runReadActionBlocking {
             if (file.isValid) file.findElementAt(hoverOffset)?.takeIf(::isSlangIdentifier)?.text else null
         }
+        val builtin = local == null && sizeExpression == null && markdown && parts.signature.isNotEmpty() &&
+            parts.sourceLocation?.let {
+                BuiltinFiles.moduleName(it) != null || BuiltinHoverDocumentation.builtinModuleAtLocation(it) != null
+            } == true
+        val externalUrl = name?.takeIf { builtin }?.let { ReferencePages.forBuiltin(it, parts.signature) }
+        val preview = if (builtin && name !in derivativeOperators) {
+            runReadActionBlocking { Page(HoverDefinition(parts.signature).render(project).toString(), externalUrl) }
+        } else null
+
+        return Hover(preview) {
+            fun render() = render(
+                file, site, sizeExpression, local, parts, markdown, name, externalUrl,
+            )
+            if (!current()) return@Hover null
+
+            val page = if (pageKey != null && pages != null && markup != null) {
+                pages.render(pageKey, { current(forReuse = true) }, ::render)
+            } else {
+                render()
+            }
+            page?.takeIf { current() }
+        }
+    }
+
+    private fun render(
+        file: PsiFile,
+        site: HoverSite,
+        sizeExpression: VerifiedConstant.SizeExpression?,
+        local: SourceDocumentation.Comment?,
+        parts: HoverParts,
+        markdown: Boolean,
+        name: String?,
+        externalUrl: String?,
+    ): Page? {
+        val project = file.project
+        val virtualFile = file.virtualFile ?: return null
+        val requests = project.service<NativeNavigationRequests>()
+        val (document, stamp, offset) = site
+        val hoverOffset = sizeExpression?.bindingOffset ?: offset
+        val snapshotPaths = site.includes?.snapshotPaths
+        derivativeCallHover(file, site, hoverOffset, parts)?.let { return it.copy(reusable = false) }
+        val description = if (local == null) parts.description(project.takeIf { markdown }) else ""
         val declarationSpelling = if (parts.isConstructor && name != "init") "__init" else name
         val memberName = name?.takeIf { parts.hasMemberName(it) }
-        val externalUrl = if (name != null && local == null && sizeExpression == null && markdown && parts.signature.isNotEmpty()) {
-            ReferencePages.forBuiltin(name, parts.signature)?.takeIf {
-                val location = parts.sourceLocation ?: return@takeIf false
-                BuiltinFiles.moduleName(location) != null || BuiltinHoverDocumentation.builtinModuleAtLocation(location) != null
-            }
-        } else {
-            null
-        }
         val globalSignature = parts.bindingSignature("global")
         val localSignature = parts.bindingSignature("local")
-        val roots = (client ?: runningSlangClient(project))?.descriptor?.roots.orEmpty()
+        val roots = runningSlangClient(project)?.descriptor?.roots.orEmpty()
+        var reusable = true
         val target = if (declarationSpelling != null && (parts.signature.isNotEmpty() || local == null && description.isBlank())) {
-            val locations = await(requests.definitions(virtualFile, document, hoverOffset, verify = false)).orEmpty().distinct()
+            val reply = await(requests.definitions(virtualFile, document, hoverOffset, verify = false, includePaths = snapshotPaths))
+            reusable = reply != null
+            val locations = reply.orEmpty().distinct()
             val definitions = locations.mapNotNull { NavigationTargets.toPsiElement(it, project) }
             definitions.singleOrNull() ?: runReadActionBlocking {
                 definitions.filter { candidate ->
@@ -146,8 +207,11 @@ internal object NativeHoverDocumentation {
         }
         val aggregate = localVariable?.aggregate
         val structTarget = aggregate?.takeIf { it.document.modificationStamp == it.stamp }?.let { value ->
-            val type = await(requests.definitions(value.file, value.document, value.typeOffset, verify = false))
-                ?.distinct()?.singleOrNull()
+            val reply = await(
+                requests.definitions(value.file, value.document, value.typeOffset, verify = false, includePaths = snapshotPaths),
+            )
+            reusable = reusable && reply != null
+            val type = reply?.distinct()?.singleOrNull()
             type?.let { NavigationTargets.toPsiElement(it, project) }
         }
 
@@ -204,7 +268,7 @@ internal object NativeHoverDocumentation {
                 return@runReadActionBlocking Page(HoverDefinition(sizeExpression.text, constantSize = size).render(project).toString())
             }
 
-            val page = buildString {
+            buildString {
                 if (presentation.signature.isNotEmpty()) {
                     append(shaderInterface?.html(project) ?: presentation.render(project))
                 }
@@ -215,25 +279,19 @@ internal object NativeHoverDocumentation {
                     }
                 } else if (markdown) {
                     append(SourceDocumentation.render(project, SourceDocumentation.parseHover(description), escapeHtml = false))
-                } else if (text.isNotBlank()) {
-                    append(DocumentationMarkup.CONTENT_ELEMENT.child(HtmlChunk.raw(renderPlainDocumentation(text))))
+                } else if (parts.markdown.isNotBlank()) {
+                    append(DocumentationMarkup.CONTENT_ELEMENT.child(HtmlChunk.raw(renderPlainDocumentation(parts.markdown))))
                 }
                 val fileName = parts.fileName ?: virtualFile.name.takeIf { local != null }
                 if (fileName != null) {
                     append(DocumentationMarkup.BOTTOM_ELEMENT.child(HtmlChunk.tag("code").addText(fileName)))
                 }
-            }.takeIf { it.isNotBlank() }?.let { Page(it, externalUrl) }
-            if (page != null && shaderInterface != null && markup != null && pages != null && pageKey != null &&
-                runningSlangClient(project) === client &&
-                pageKey == pages.key(virtualFile, document, pageKey.source.client, pageKey.offset)
-            ) {
-                pages.put(pageKey, page)
-            }
-            page
+            }.takeIf { it.isNotBlank() }?.let { Page(it, externalUrl, reusable) }
         }
     }
 
-    private fun derivativeCallHover(file: PsiFile, document: Document, stamp: Long, offset: Int, hover: HoverParts): Page? {
+    private fun derivativeCallHover(file: PsiFile, site: HoverSite, offset: Int, hover: HoverParts): Page? {
+        val (document, stamp) = site
         val (spelling, argumentOffset) = runReadActionBlocking {
             if (!file.isValid || document.modificationStamp != stamp ||
                 !PsiDocumentManager.getInstance(file.project).isCommitted(document)
@@ -259,9 +317,16 @@ internal object NativeHoverDocumentation {
         val operator = spelling.removePrefix("__")
         val virtualFile = file.virtualFile ?: return null
         val project = file.project
-        val call = argumentOffset?.let {
-            project.service<NativeSignatureRequests>().inEditor(virtualFile, document, it, DERIVATIVE_SIGNATURE_TIMEOUT_MS)
-                ?.signatures?.singleOrNull()?.takeIf { signature -> signature.label.startsWith("func $operator(") }
+        val call = argumentOffset?.let { argument ->
+            val paths = site.includes?.snapshotPaths
+            val help = if (paths == null) {
+                project.service<NativeSignatureRequests>().inEditor(virtualFile, document, argument, DERIVATIVE_SIGNATURE_TIMEOUT_MS)
+            } else {
+                AnalysisDeadline.open(DERIVATIVE_SIGNATURE_TIMEOUT_MS.milliseconds).use {
+                    await(project.service<NativeNavigationRequests>().snapshotSignatureHelp(virtualFile, document, argument, paths))
+                }
+            }
+            help?.signatures?.singleOrNull()?.takeIf { signature -> signature.label.startsWith("func $operator(") }
         }
         val location = hover.sourceLocation
         val builtin = location != null &&
@@ -347,7 +412,7 @@ internal object NativeHoverDocumentation {
         }
     }
 
-    private class HoverParts(private val markdown: String) {
+    private class HoverParts(val markdown: String) {
         private val fence = SIGNATURE.find(markdown)
         val signature = fence?.groupValues?.get(1).orEmpty()
         val isFunction = signature.lineSequence().firstOrNull()?.let(FUNCTION::containsMatchIn) == true

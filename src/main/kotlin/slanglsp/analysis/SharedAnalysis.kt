@@ -19,6 +19,7 @@ internal class SharedAnalysis<K : Any, V>(
         checkBeforeJoin: () -> Unit = ProgressManager::checkCanceled,
         checkAfterJoin: () -> Unit = {},
         shareable: (V) -> Boolean = { true },
+        accept: (V) -> Boolean = { true },
         calculate: () -> V,
     ): V {
         while (true) {
@@ -67,7 +68,9 @@ internal class SharedAnalysis<K : Any, V>(
             }
             checkAfterJoin()
             if (result != null) {
-                return result
+                if (accept(result)) return result
+
+                forget(key, pending)
             }
             // A failed producer leaves waiters free to retry with their own deadline.
         }

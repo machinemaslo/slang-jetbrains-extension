@@ -13,7 +13,6 @@ import org.gradle.api.provider.ProviderFactory
 
 /** Resolves installed IDEs from Toolbox's local inventory without scanning install directories. */
 object ToolboxInstallations {
-    @Suppress("unused") // Called from the root build.gradle.kts.
     fun inventory(providers: ProviderFactory, layout: ProjectLayout): Provider<String> {
         val home = providers.systemProperty("user.home").get()
         val os = providers.systemProperty("os.name").get()

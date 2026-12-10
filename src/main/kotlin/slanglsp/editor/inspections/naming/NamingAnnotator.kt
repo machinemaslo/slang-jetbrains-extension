@@ -98,7 +98,8 @@ class NamingAnnotator : ExternalAnnotator<NamingAnnotator.Input, NamingAnnotator
 
     override fun doAnnotate(input: Input): Result? {
         AnalysisTiming.start(if (input.batchOnly) "batch naming" else "editor naming", input.source.file.name).use {
-            return annotate(input)
+            val source = input.source.refreshForAnalysis() ?: input.source
+            return annotate(if (source === input.source) input else input.copy(source = source))
         }
     }
 

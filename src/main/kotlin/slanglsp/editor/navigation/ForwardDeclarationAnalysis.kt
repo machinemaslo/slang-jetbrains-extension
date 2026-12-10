@@ -47,6 +47,7 @@ import slanglsp.language.ModuleDirectives
 import slanglsp.language.SlangFileType
 import slanglsp.language.SlangLanguage
 import slanglsp.server.nativeclient.LiveSourceRevisions
+import slanglsp.settings.project.ProjectSettings
 import slanglsp.server.nativeclient.NativeVerification
 import slanglsp.server.nativeclient.forEachVerificationReply
 import slanglsp.server.nativeclient.runningSlangClient
@@ -183,6 +184,7 @@ internal class ForwardDeclarationAnalysis(private val project: Project, private 
     /** Text and the document are local to inspection. Cached sites point only to their revision. */
     private class Snapshot(val version: SourceVersion, val document: Document, val text: CharSequence) {
         val header by lazy(LazyThreadSafetyMode.NONE) { ModuleDirectives.header(text) }
+        val tokens by lazy(LazyThreadSafetyMode.NONE) { FunctionRedeclarations.tokenize(text) }
     }
 
     private data class DeclaredSymbol(val name: String, val offset: Int, val owners: List<String>)
@@ -222,7 +224,16 @@ internal class ForwardDeclarationAnalysis(private val project: Project, private 
             }
             // Concurrent editors share the same inspection and verification work for this revision.
             withTimeoutOrNull(8.seconds) {
-                val origin = inspect(file) ?: return@withTimeoutOrNull null
+                val origin = inspected[file] ?: run {
+                    val snapshot = snapshot(file) ?: return@withTimeoutOrNull null
+                    val macros = ProjectSettings.getInstance(project).sourceAnalysisSettings().predefinedMacros
+                    if (macros.isEmpty() && snapshot.text.length <= MAX_PROTOTYPE_PROOF_CHARS &&
+                        !mayJoinModuleParts.containsMatchIn(snapshot.text) &&
+                        !FunctionRedeclarations.Scanner(snapshot.tokens).hasPrototype()
+                    ) return@withTimeoutOrNull null
+
+                    inspect(snapshot) ?: return@withTimeoutOrNull null
+                }
                 if (origin.candidates.isEmpty()) {
                     return@withTimeoutOrNull null
                 }
@@ -355,7 +366,7 @@ internal class ForwardDeclarationAnalysis(private val project: Project, private 
         private suspend fun inspect(snapshot: Snapshot): FileData? {
             val (file, stamp) = snapshot.version
             val document = snapshot.document
-            val tokens = lazy(LazyThreadSafetyMode.NONE) { FunctionRedeclarations.tokenize(snapshot.text) }
+            val tokens = lazy(LazyThreadSafetyMode.NONE) { snapshot.tokens }
             val references = if ("__include" in snapshot.text || "implementing" in snapshot.text) {
                 ModuleDirectives.references(tokens.value.iterator())
             } else {
@@ -522,3 +533,6 @@ internal class ForwardDeclarationAnalysis(private val project: Project, private 
         const val REQUEST_WINDOW = 16
     }
 }
+
+private val mayJoinModuleParts = Regex("""[#\u0000]|%:|\\(?:[ \t]*\R|[0-7uUxX])|__include|implementing|syntax|__file_decl""")
+private const val MAX_PROTOTYPE_PROOF_CHARS = 128 * 1024

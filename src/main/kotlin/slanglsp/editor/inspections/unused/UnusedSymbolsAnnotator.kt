@@ -24,6 +24,7 @@ import com.intellij.openapi.roots.ProjectFileIndex
 import com.intellij.openapi.util.Key
 import com.intellij.openapi.util.TextRange
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.openapi.vfs.VirtualFileManager
 import com.intellij.profile.codeInspection.InspectionProfileManager
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiFile
@@ -34,6 +35,7 @@ import slanglsp.analysis.AnalysisTiming
 import slanglsp.analysis.DocumentSymbolRequests
 import slanglsp.analysis.ProjectSlangChanges
 import slanglsp.analysis.SharedAnalysis
+import slanglsp.compiler.isStandaloneSlangSource
 import slanglsp.editor.inspections.DeclarationFacts
 import slanglsp.editor.inspections.DeclarationPrefixes
 import slanglsp.editor.inspections.InspectionSuppressions
@@ -51,19 +53,18 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
     class Source internal constructor(
         val file: PsiFile,
         val document: Document,
+        usage: ProjectUsageCandidates.Revision = file.project.service<ProjectUsageCandidates>().revision(),
     ) {
         val stamp: Long = document.modificationStamp
-        internal val revision = UnusedRevision(
-            file, document, stamp, file.project.service<ProjectUsageCandidates>().revision(),
-        )
+        internal val revision = UnusedRevision(file, document, stamp, usage)
 
         internal fun isCurrent(): Boolean =
-            file.isValid && document.modificationStamp == stamp &&
+            document.modificationStamp == stamp && file.isValid &&
                 file.project.service<ProjectUsageCandidates>().revision() == revision.usage
 
         internal fun declarationsCurrent(): Boolean =
             file.isValid && document.modificationStamp == stamp &&
-            file.project.service<ProjectSlangChanges>().slangPsiRevision == revision.usage.sources.psi
+                file.project.service<ProjectSlangChanges>().slangPsiRevision == revision.usage.sources.psi
 
         internal fun checkCurrent() {
             ProgressManager.checkCanceled()
@@ -91,6 +92,28 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
         val stamp: Long get() = source.stamp
 
         internal fun checkCurrent() = source.checkCurrent()
+
+        internal fun refreshForAnalysis(): Input? {
+            if (batchOnly) return this
+
+            return runReadActionBlocking {
+                if (document.modificationStamp != stamp || !file.isValid || isDumb(file.project)) {
+                    return@runReadActionBlocking null
+                }
+
+                val previous = source.revision.usage
+                val current = file.project.service<ProjectUsageCandidates>().revision()
+                if (previous == current) return@runReadActionBlocking this
+
+                // Refresh queued work after VFS, roots, or PSI changes. Edits in other buffers and
+                // changes to the server or its settings still need a new inspection pass.
+                if (previous.sources.documents != current.sources.documents ||
+                    previous.server != current.server || previous.settings != current.settings
+                ) return@runReadActionBlocking null
+
+                copy(source = Source(file, document, current))
+            }
+        }
 
         internal fun prefixes(): DeclarationPrefixes = DeclarationPrefixes.forSnapshot(document, stamp, text)
     }
@@ -138,8 +161,12 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
         @JvmField val failure: String?,
         internal val removalRanges: Map<Candidate, TextRange> = emptyMap(),
         internal val parameterRemovalOwners: Set<Int> = emptySet(),
+        private val dependencyRevision: Long? = null,
     ) {
         constructor(input: Input, unused: List<Candidate>) : this(input.source, unused, null)
+
+        internal fun dependenciesCurrent(): Boolean =
+            dependencyRevision == null || dependencyRevision == VirtualFileManager.getInstance().modificationCount
     }
 
     override fun getPairedBatchInspectionShortName(): String {
@@ -182,8 +209,19 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
                     } else {
                         null
                     }
-                }) { annotate(input, timing) }
+                }) { annotateQueuedInput(input, timing) }
             }
+    }
+
+    private fun annotateQueuedInput(input: Input, timing: AnalysisTiming?): Result? {
+        val current = input.refreshForAnalysis() ?: return null
+        return try {
+            annotate(current, timing)
+        } catch (_: StaleInput) {
+            // Retry one time within the same deadline if startup changed the project during analysis.
+            val refreshed = current.refreshForAnalysis() ?: return null
+            annotate(refreshed, timing)
+        }
     }
 
     private fun <T> analyzeSafely(onFailure: (RuntimeException) -> T? = { null }, analyze: () -> T?): T? {
@@ -203,12 +241,21 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
 
     private fun annotate(input: Input, timing: AnalysisTiming?): Result? {
         val slot = Analysis.slot(input) ?: return null
-        return slot.compute(input.source.revision, checkBeforeJoin = input::checkCurrent, checkAfterJoin = input::checkCurrent) {
-            analyze(input, timing).also { input.checkCurrent() }
+        return slot.compute(
+            input.source.revision, checkBeforeJoin = input::checkCurrent, checkAfterJoin = input::checkCurrent,
+            accept = { it?.dependenciesCurrent() == true },
+        ) {
+            analyze(input, timing).also { result ->
+                input.checkCurrent()
+                if (result?.dependenciesCurrent() == false) throw StaleInput()
+            }
         }
     }
 
     private fun analyze(input: Input, timing: AnalysisTiming?): Result? {
+        val disk = VirtualFileManager.getInstance().modificationCount
+        val macros = ProjectSettings.getInstance(input.file.project).sourceAnalysisSettings().predefinedMacros
+        var diskDependent = macros.isNotEmpty() || !isStandaloneSlangSource(input.file.virtualFile, input.text)
         val tokens = tokensFor(input)
         val candidates = declarationCandidates(input, tokens) ?: return null
         val declarations = candidates.filter { it.kind != "parameter" }
@@ -216,7 +263,13 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
         val occurrences = if (names.isEmpty()) emptyMap() else UsageCandidates.index(input.text, names, tokens.value)
         val unusedOffsets = UsageSearch.unusedOffsets(
             input.file, input.document, declarations.map { it.range.startOffset },
-            timing, input.batchOnly, occurrences, check = input::checkCurrent,
+            timing, input.batchOnly, occurrences,
+            onVerification = { file, text ->
+                if (!diskDependent && file != input.file.virtualFile) {
+                    diskDependent = !isStandaloneSlangSource(file, text)
+                }
+            },
+            check = input::checkCurrent,
         )
         val unused = candidates.filter { it.kind == "parameter" || it.range.startOffset in unusedOffsets }
 
@@ -234,7 +287,7 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
             }
         }
         val parameterRemovalOwners = UnusedParameterRemoval.eligibleOwners(input.text, unused, input::prefixes)
-        return Result(input.source, unused, null, removalRanges, parameterRemovalOwners)
+        return Result(input.source, unused, null, removalRanges, parameterRemovalOwners, disk.takeIf { diskDependent })
     }
 
     internal fun refreshFix(input: Input, expected: Candidate, offset: Int): UnusedSymbolFix? = analyzeSafely {
@@ -283,7 +336,7 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
         }
 
         val source = result.source
-        if (!source.isCurrent()) {
+        if (!source.isCurrent() || !result.dependenciesCurrent()) {
             return
         }
         if (result.failure != null) {

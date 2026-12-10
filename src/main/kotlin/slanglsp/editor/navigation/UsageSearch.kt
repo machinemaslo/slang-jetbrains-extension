@@ -121,6 +121,7 @@ internal object UsageSearch {
         timing: AnalysisTiming?,
         batch: Boolean,
         sourceOccurrences: Map<String, List<Int>>? = null,
+        onVerification: (VirtualFile, CharSequence) -> Unit = { _, _ -> },
         check: () -> Unit = {},
     ): Set<Int> {
         val project = file.project
@@ -164,11 +165,15 @@ internal object UsageSearch {
             buffer: Document,
             bufferStamp: Long,
             occurrences: Map<String, List<Int>>,
+            content: CharSequence,
         ) {
             val inSource = candidate === file
             val windows = unusedReferenceWindows(occurrences, pending.keys) { name ->
                 if (inSource) pending.getValue(name).locations.keys.singleOrNull() else null
-            }
+            }.iterator()
+            if (!windows.hasNext()) return
+
+            onVerification(candidate.virtualFile, content)
             for (window in windows) {
                 val names = window.map { it.second }
                 val started = if (timing != null) System.nanoTime() else 0L
@@ -222,13 +227,13 @@ internal object UsageSearch {
             val occurrences = candidates.occurrences.index(origin, buffer, bufferStamp, content, pending.keys)
             if (occurrences.isNotEmpty()) {
                 val psi = runReadActionBlocking { PsiManager.getInstance(project).findFile(origin) } ?: return false
-                verify(psi, buffer, bufferStamp, occurrences)
+                verify(psi, buffer, bufferStamp, occurrences, content)
             }
             return true
         }
 
         // Verify the declaration file first. Candidate search checks unsaved buffers before disk postings.
-        verify(file, document, stamp, sourceOccurrences ?: UsageCandidates.index(text, pending.keys))
+        verify(file, document, stamp, sourceOccurrences ?: UsageCandidates.index(text, pending.keys), text)
         if (pending.isNotEmpty() &&
             !IndexedSourceFiles.processWordCandidates(project, pending.keys, sourceFile, candidates.postings, ::verifyFile)) {
             return emptySet()

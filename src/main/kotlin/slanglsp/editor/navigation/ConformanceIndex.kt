@@ -110,6 +110,7 @@ internal class ConformanceIndex(private val project: Project) : Disposable {
     private class Inventory(
         val files: PersistentMap<Path, Input> = persistentHashMapOf(),
         val roots: PersistentMap<Path, PersistentSet<Path>> = persistentHashMapOf(),
+        val headerUsers: PersistentMap<Path, PersistentSet<Path>> = persistentHashMapOf(),
         val nextId: Int = 0,
     )
 
@@ -154,10 +155,20 @@ internal class ConformanceIndex(private val project: Project) : Disposable {
         val path: Path,
         val revision: FileRevision,
         text: CharSequence,
+        predefinedMacros: Boolean,
     ) {
         val header = ModuleDirectives.header(text)
         val hasRemappedLines = lineDirective.containsMatchIn(text)
         val primary: Boolean get() = header?.primary != false
+        val proof = if (primary && !predefinedMacros) ConformanceSourceProof.scan(path, text) else null
+
+        fun needsCompilation(files: Map<Path, Input>): Boolean {
+            if (!primary) return false
+
+            val known = proof ?: return true
+            val headerPath = known.constantHeader ?: return false
+            return files[headerPath]?.proof?.definesOnlyConstants != true
+        }
 
         fun isCurrent(): Boolean = revision.file.isValid && revision == fileRevision(revision.file)
 
@@ -338,9 +349,11 @@ internal class ConformanceIndex(private val project: Project) : Disposable {
         val inventory = previous?.inventory ?: Inventory()
         val index = revision.index
         val old = previous?.revision?.index
+        val predefinedMacros = index.settings.predefinedMacros.isNotEmpty()
         val (changed, needsDiscovery) = synchronized(publicationLock) {
             pending.toMap() to (rescan || old == null || index.structure != old.structure ||
-                index.roots != old.roots || index.fileTypes != old.fileTypes)
+                index.roots != old.roots || index.fileTypes != old.fileTypes ||
+                predefinedMacros != old.settings.predefinedMacros.isNotEmpty())
         }
         if (!needsDiscovery && changed.isEmpty()) {
             return@runReadActionBlocking SourceDelta(inventory, inventory, emptyMap(), emptySet(), emptySet(), true)
@@ -364,45 +377,68 @@ internal class ConformanceIndex(private val project: Project) : Disposable {
         var nextId = inventory.nextId
         var complete = true
 
-        fun setPrimary(path: Path, primary: Boolean) {
-            val directory = path.parent
-            val current = roots[directory] ?: persistentHashSetOf()
-            val next = if (primary) current.adding(path) else current.removing(path)
-            if (next.isEmpty()) roots.remove(directory) else roots[directory] = next
-            regroup.add(directory)
-        }
         for (path in removed) {
             ProgressManager.checkCanceled()
-            val input = files.remove(path) ?: continue
-            if (input.primary) setPrimary(path, false)
+            files.remove(path)
         }
         for ((path, file) in candidates) {
             ProgressManager.checkCanceled()
             if (!file.isValid) throw ProcessCanceledException()
 
             val oldInput = files[path]
-            if (oldInput?.revision == fileRevision(file)) continue
+            if (oldInput?.revision == fileRevision(file) &&
+                predefinedMacros == old?.settings?.predefinedMacros?.isNotEmpty()) continue
 
             val document = FileDocumentManager.getInstance().getDocument(file)
             if (document == null) {
                 complete = false
                 if (oldInput != null) {
                     files.remove(path)
-                    if (oldInput.primary) setPrimary(path, false)
                     removed.add(path)
                 }
                 continue
             }
-            val input = Input(oldInput?.id ?: nextId++, path, fileRevision(file), document.immutableCharSequence)
+            val input = Input(oldInput?.id ?: nextId++, path, fileRevision(file), document.immutableCharSequence, predefinedMacros)
             files[path] = input
             updated[path] = input
-            if ((oldInput?.primary ?: false) != input.primary) setPrimary(path, input.primary)
+        }
+
+        val headerUsers = inventory.headerUsers.builder()
+        val affectedRoots = removed + updated.keys
+        val dependentRoots = hashSetOf<Path>()
+        for (path in affectedRoots) {
+            ProgressManager.checkCanceled()
+            dependentRoots.addAll(inventory.headerUsers[path].orEmpty())
+            val before = inventory.files[path]?.proof?.constantHeader
+            val after = files[path]?.proof?.constantHeader
+            if (before == after) continue
+
+            if (before != null) {
+                val users = headerUsers.getValue(before).removing(path)
+                if (users.isEmpty()) headerUsers.remove(before) else headerUsers[before] = users
+            }
+            if (after != null) {
+                val users = headerUsers[after] ?: persistentHashSetOf()
+                headerUsers[after] = users.adding(path)
+            }
+        }
+        // A header that acquires code must put its previously skipped includers back into the plan.
+        for (path in affectedRoots + dependentRoots) {
+            ProgressManager.checkCanceled()
+            val directory = path.parent
+            val current = roots[directory] ?: persistentHashSetOf()
+            val compile = files[path]?.needsCompilation(files) == true
+            if (compile == (path in current)) continue
+
+            val next = if (compile) current.adding(path) else current.removing(path)
+            if (next.isEmpty()) roots.remove(directory) else roots[directory] = next
+            regroup.add(directory)
         }
         val snapshot = files.build()
         val next = if (snapshot === inventory.files) {
             inventory
         } else {
-            Inventory(snapshot, roots.build(), nextId)
+            Inventory(snapshot, roots.build(), headerUsers.build(), nextId)
         }
         SourceDelta(inventory, next, updated, removed, regroup, complete)
     }
@@ -441,7 +477,7 @@ internal class ConformanceIndex(private val project: Project) : Disposable {
         val files = delta.inventory.files
         val index = revision.index
         val settings = index.settings
-        val selected = if (files.isEmpty()) null else toolchain(settings)
+        val selected = if (delta.inventory.roots.isEmpty()) null else toolchain(settings)
         val oldIndex = previous?.revision?.index
         val workspace = if (previous != null && index == oldIndex) {
             previous.workspace

@@ -16,6 +16,7 @@ import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 import slanglsp.SlangBundle
 import slanglsp.language.SlangFileType
 
@@ -41,7 +42,9 @@ class BuiltinFiles(private val project: Project) : Disposable {
         executable = null
     }
 
-    fun resolve(uri: String): BuiltinFile? {
+    fun resolve(uri: String): BuiltinFile? = resolve(uri, null)
+
+    internal fun resolve(uri: String, timeoutMillis: Int?): BuiltinFile? {
         val module: String = moduleName(uri) ?: return null
 
         val load: Load
@@ -56,13 +59,17 @@ class BuiltinFiles(private val project: Project) : Disposable {
             load.waiters++
         }
 
+        var timedOut = false
         try {
-            return ProgressIndicatorUtils.awaitWithCheckCanceled(load.result)
+            val result = if (timeoutMillis == null || load.result.isDone) load.result else {
+                load.result.copy().completeOnTimeout(null, timeoutMillis.toLong(), TimeUnit.MILLISECONDS)
+            }
+            return ProgressIndicatorUtils.awaitWithCheckCanceled(result).also { timedOut = result !== load.result && !load.result.isDone }
         } catch (_: CancellationException) {
             throw ProcessCanceledException()
         } finally {
             synchronized(this) {
-                if (--load.waiters == 0 && !load.result.isDone) {
+                if (--load.waiters == 0 && !load.result.isDone && !timedOut) {
                     load.indicator.cancel()
                     load.result.cancel(false)
                     modules.remove(module, load)

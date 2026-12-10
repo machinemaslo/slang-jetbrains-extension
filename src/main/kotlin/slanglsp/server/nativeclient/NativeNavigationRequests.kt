@@ -9,9 +9,9 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.platform.lsp.api.LspClient
 import com.intellij.platform.lsp.util.getLsp4jPosition
+import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
-import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -21,7 +21,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.future.await
 import kotlinx.coroutines.future.future
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import org.eclipse.lsp4j.DefinitionParams
 import org.eclipse.lsp4j.HoverParams
 import org.eclipse.lsp4j.Location
@@ -29,6 +28,8 @@ import org.eclipse.lsp4j.MarkupContent
 import org.eclipse.lsp4j.Position
 import org.eclipse.lsp4j.ReferenceContext
 import org.eclipse.lsp4j.ReferenceParams
+import org.eclipse.lsp4j.SignatureHelp
+import org.eclipse.lsp4j.SignatureHelpParams
 import org.eclipse.lsp4j.TextDocumentIdentifier
 import org.eclipse.lsp4j.services.LanguageServer
 import slanglsp.analysis.AnalysisDeadline
@@ -44,8 +45,9 @@ internal class NativeNavigationRequests(private val project: Project, private va
         document: Document,
         offset: Int,
         verify: Boolean,
+        includePaths: Set<Path>? = null,
     ): CompletableFuture<List<Location>?> =
-        request(file, document, offset, verify, send = ::sendDefinitionRequest, convert = ::definitionLocations)
+        request(file, document, offset, verify, includePaths, send = ::sendDefinitionRequest, convert = ::definitionLocations)
 
     class DefinitionBatch(
         val replies: List<CompletableFuture<List<Location>?>>,
@@ -137,15 +139,14 @@ internal class NativeNavigationRequests(private val project: Project, private va
         file: VirtualFile,
         document: Document,
         offset: Int,
-        responseTimeoutMillis: Int,
+        timeoutMillis: Int,
     ): List<Location>? {
         val request = request(
-            file, document, offset, verify = true, snapshotResponseTimeout = responseTimeoutMillis.milliseconds,
-            send = ::sendDefinitionRequest, convert = ::definitionLocations,
+            file, document, offset, verify = true, send = ::sendDefinitionRequest, convert = ::definitionLocations,
         )
         return try {
             // The verification server has its own startup deadline. Bound the total wait as well.
-            AnalysisDeadline.open().use { AnalysisDeadline.awaitOwned(request) }
+            AnalysisDeadline.open(timeoutMillis.milliseconds).use { AnalysisDeadline.awaitOwned(request) }
         } catch (failure: CompletionException) {
             log.debug("Snapshot definition unavailable", failure)
             null
@@ -173,11 +174,22 @@ internal class NativeNavigationRequests(private val project: Project, private va
         document: Document,
         offset: Int,
         verify: Boolean = false,
+        includePaths: Set<Path>? = null,
     ): CompletableFuture<MarkupContent?> {
-        return request(file, document, offset, verify, coversDiagnostics = true, send = { server, identifier, position ->
+        return request(file, document, offset, verify, includePaths, coversDiagnostics = true, send = { server, identifier, position ->
             server.textDocumentService.hover(HoverParams(identifier, position))
         }) { response -> response?.contents?.right }
     }
+
+    fun snapshotSignatureHelp(
+        file: VirtualFile,
+        document: Document,
+        offset: Int,
+        includePaths: Set<Path>,
+    ): CompletableFuture<SignatureHelp?> =
+        request(file, document, offset, includePaths = includePaths, send = { server, identifier, position ->
+            server.textDocumentService.signatureHelp(SignatureHelpParams(identifier, position))
+        }, convert = { it })
 
     class HoverCache<T : Any>(val convert: (String) -> T?) {
         private data class Entry<T>(val revision: Any, val values: MutableMap<Int, T>)
@@ -241,8 +253,8 @@ internal class NativeNavigationRequests(private val project: Project, private va
         document: Document,
         offset: Int,
         verify: Boolean = false,
+        includePaths: Set<Path>? = null,
         supported: (LspClient) -> Boolean = { true },
-        snapshotResponseTimeout: Duration? = null,
         coversDiagnostics: Boolean = false,
         send: (LanguageServer, TextDocumentIdentifier, Position) -> CompletableFuture<Wire>,
         convert: (Wire?) -> T?,
@@ -257,14 +269,10 @@ internal class NativeNavigationRequests(private val project: Project, private va
                 getLsp4jPosition(document, offset)
             } ?: return@future null
 
-            if (verify) {
-                return@future project.service<NativeVerification>().request(file, document, stamp) { server, identifier ->
-                    val response = if (snapshotResponseTimeout == null) {
-                        send(server, identifier, position).await()
-                    } else {
-                        withTimeoutOrNull(snapshotResponseTimeout) { send(server, identifier, position).await() }
-                    }
-                    convert(response)
+            if (verify || includePaths != null) {
+                val verification = project.service<NativeVerification>()
+                return@future verification.request(file, document, stamp, includePaths.orEmpty()) { server, identifier ->
+                    convert(send(server, identifier, position).await())
                 }
             }
 

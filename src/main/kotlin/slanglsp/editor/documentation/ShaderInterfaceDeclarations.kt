@@ -28,7 +28,7 @@ internal fun shaderInterfaceDeclaration(name: PsiElement): ShaderInterfaceDeclar
 }
 
 private fun isShaderInterfaceKeyword(name: PsiElement): Boolean =
-    name.node.elementType === SlangLexer.KEYWORD && name.containingFile.language === SlangLanguage.INSTANCE &&
+    name.node?.elementType === SlangLexer.KEYWORD && name.containingFile.language === SlangLanguage.INSTANCE &&
         (name.textMatches("layout") || name.text in shaderInterfaceModifiers)
 
 internal class ShaderInterfaceDeclaration(val definition: HoverDefinition, val enrichesUsage: Boolean = false) {

@@ -2,6 +2,7 @@ package slanglsp.server.nativeclient
 
 import com.intellij.codeInsight.CodeInsightSettings
 import com.intellij.codeInsight.daemon.impl.DaemonCodeAnalyzerEx
+import com.intellij.codeInsight.daemon.impl.HighlightInfo
 import com.intellij.codeInsight.daemon.impl.analysis.FileHighlightingSetting
 import com.intellij.codeInsight.daemon.impl.analysis.HighlightingSettingsPerFile
 import com.intellij.codeInsight.hint.ShowParameterInfoHandler
@@ -17,20 +18,31 @@ import com.intellij.lang.parameterInfo.ParameterInfoUIContext
 import com.intellij.lang.parameterInfo.UpdateParameterInfoContext
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.impl.SimpleDataContext
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.colors.CodeInsightColors
+import com.intellij.openapi.editor.ex.MarkupModelEx
+import com.intellij.openapi.editor.ex.RangeHighlighterEx
 import com.intellij.openapi.editor.impl.DocumentMarkupModel
+import com.intellij.openapi.editor.impl.event.MarkupModelListener
 import com.intellij.openapi.editor.markup.HighlighterLayer
+import com.intellij.openapi.editor.markup.HighlighterTargetArea
+import com.intellij.openapi.editor.markup.MarkupEditorFilter
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.roots.ModuleRootModificationUtil
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.TextRange
 import com.intellij.openapi.util.text.StringUtil
+import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.platform.lsp.api.LspClientManager
+import com.intellij.platform.lsp.api.LspServerNotificationsHandler
 import com.intellij.platform.lsp.api.getClients
 import com.intellij.platform.lsp.api.stopClients
 import com.intellij.platform.lsp.util.getLsp4jPosition
@@ -45,21 +57,39 @@ import com.intellij.usageView.UsageInfo
 import com.intellij.util.Processor
 import java.lang.reflect.InvocationHandler
 import java.lang.reflect.Proxy
+import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.eclipse.lsp4j.CompletionParams
+import org.eclipse.lsp4j.Diagnostic
+import org.eclipse.lsp4j.PublishDiagnosticsParams
 import org.eclipse.lsp4j.SemanticTokensParams
+import org.jetbrains.annotations.NonNls
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotSame
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.api.parallel.Isolated
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.EnumSource
+import org.junit.jupiter.params.provider.ValueSource
 import slanglsp.TestDependencies
 import slanglsp.analysis.DocumentSymbolRequests
+import slanglsp.analysis.EditorIncludeInputs
 import slanglsp.discovery.ExecutableLocator
 import slanglsp.editor.AnnotationRecorder
 import slanglsp.editor.NativeServerSupport
@@ -77,19 +107,224 @@ import slanglsp.server.ServerSettings
 import slanglsp.editor.rename.VerifiedRenameHandler
 import slanglsp.highlighting.SyntaxColors
 import slanglsp.highlighting.semanticColor
+import slanglsp.language.SlangLexer
 import slanglsp.replaceAllText
 import slanglsp.settings.project.ProjectSettings
 
 @Isolated
 internal class SlangNativeLspTest {
     @Test
-    fun keepsUnchangedWarningsWhenAnotherFileOpensAndClearsGenuineResults() {
+    fun showsLiveDiagnosticsWithoutShowingRestoredWarningAndUnusedMarkupOnOpen() {
+        val fixture = NativeServerSupport.isolatedFixture("SlangOpeningDiagnostics")
+        runInEdtAndWait {
+            fixture.setUp()
+            try {
+                val file = fixture.addFileToProject("opened.slang", "float unusedValue;")
+                val editor = checkNotNull(FileEditorManager.getInstance(fixture.project).openTextEditor(
+                    OpenFileDescriptor(fixture.project, file.virtualFile), true,
+                ))
+                val model = DocumentMarkupModel.forDocument(editor.document, fixture.project, true)
+                val warning = model.addRangeHighlighter(
+                    CodeInsightColors.WARNINGS_ATTRIBUTES, 0, 5, HighlighterLayer.WARNING, HighlighterTargetArea.EXACT_RANGE,
+                )
+                val unused = model.addRangeHighlighter(
+                    CodeInsightColors.NOT_USED_ELEMENT_ATTRIBUTES, 6, 17,
+                    HighlighterLayer.WEAK_WARNING, HighlighterTargetArea.EXACT_RANGE,
+                )
+                val color = model.addRangeHighlighter(
+                    SyntaxColors.VARIABLE, 6, 17, HighlighterLayer.ADDITIONAL_SYNTAX, HighlighterTargetArea.EXACT_RANGE,
+                )
+                assertFalse(warning.editorFilter.avaliableIn(editor), "Restored warning must not flash on open")
+                assertFalse(unused.editorFilter.avaliableIn(editor), "Restored unused mark must not flash on open")
+                assertTrue(color.editorFilter.avaliableIn(editor), "Semantic color must remain visible without a tooltip")
+
+                warning.errorStripeTooltip = "A live warning"
+                unused.errorStripeTooltip = "A live unused symbol"
+                assertTrue(warning.editorFilter.avaliableIn(editor), "A live warning can reuse the same marker")
+                assertTrue(unused.editorFilter.avaliableIn(editor), "A live unused result can reuse the same marker")
+                assertNotSame(MarkupEditorFilter.EMPTY, warning.editorFilter, "Live warnings should stay out of the disk cache")
+                assertNotSame(MarkupEditorFilter.EMPTY, unused.editorFilter, "Live unused marks should stay out of the disk cache")
+                assertSame(MarkupEditorFilter.EMPTY, color.editorFilter, "Unrelated markup keeps its original filter")
+            } finally {
+                fixture.tearDown()
+            }
+        }
+    }
+
+    @Test
+    fun rechecksTheEditedBufferBeforeForwardingAPendingDiagnosticClear() {
+        val fixture = NativeServerSupport.isolatedFixture("SlangPendingDiagnosticClear")
+        val scope = CoroutineScope(Dispatchers.Default)
+        val release = CompletableDeferred<Unit>()
+        lateinit var file: PsiFile
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd())
+                file = fixture.addFileToProject("shader.slang", "float main() { return 1.0; }\n")
+                FileEditorManager.getInstance(fixture.project).openFile(file.virtualFile, true)
+                fixture.configureFromExistingVirtualFile(file.virtualFile)
+            }
+            NativeServerSupport.awaitLiveSymbols(file)
+            val acquired = CompletableDeferred<Unit>()
+            scope.launch {
+                fixture.project.service<BackgroundLspRequests>().refresh {
+                    acquired.complete(Unit)
+                    release.await()
+                }
+            }
+            runBlocking { withTimeout(10.seconds) { acquired.await() } }
+
+            runInEdtAndWait {
+                val client = checkNotNull(runningSlangClient(fixture.project))
+                val cleared = AtomicBoolean()
+                val recorder = testContext<LspServerNotificationsHandler> { _, method, arguments ->
+                    if (method.name == "publishDiagnostics" && (arguments?.first() as PublishDiagnosticsParams).diagnostics.isEmpty()) {
+                        cleared.set(true)
+                    }
+                    null
+                }
+                val diagnostics = DiagnosticNotifications(fixture.project, scope)
+                try {
+                    val listener = diagnostics.wrap(client.descriptor, recorder)
+                    val uri = client.getDocumentIdentifier(file.virtualFile).uri
+                    listener.publishDiagnostics(PublishDiagnosticsParams(uri, listOf(Diagnostic().apply { message = "warning" })))
+                    listener.publishDiagnostics(PublishDiagnosticsParams(uri, emptyList()))
+                    val document = fixture.editor.document
+                    WriteCommandAction.runWriteCommandAction(fixture.project) {
+                        document.insertString(document.textLength, "// edit while the clear is pending\n")
+                    }
+                    PsiDocumentManager.getInstance(fixture.project).commitDocument(document)
+
+                    val edited = TimeSource.Monotonic.markNow()
+                    PlatformTestUtil.waitWithEventsDispatching(
+                        "wait past the initial diagnostic grace period",
+                        { edited.elapsedNow() >= 1.seconds },
+                        5,
+                    )
+                    assertFalse(cleared.get(), "An edit cannot turn an unconfirmed report into a clear")
+                    release.complete(Unit)
+                    PlatformTestUtil.waitWithEventsDispatching("the current buffer is confirmed clear", cleared::get, 10)
+                } finally {
+                    Disposer.dispose(diagnostics)
+                }
+            }
+        } finally {
+            scope.cancel()
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
+    enum class HeaderEdit {
+        SAVED_LOCAL, SAVED_SEARCH_PATH, CREATED_SEARCH_PATH, SAVED_EXTERNAL, UNSAVED_EXTERNAL
+    }
+
+    @ParameterizedTest
+    @EnumSource(HeaderEdit::class)
+    fun refreshesSemanticColorsAndHoverWhenAHeaderChanges(edit: HeaderEdit, @TempDir outside: Path) {
+        val fixture = NativeServerSupport.isolatedFixture("SlangHeaderColors")
+        val definition = "float4 chooseColor(float oldParameter) { return oldParameter; }\n"
+        val replacement = "typedef float4 chooseColor;\n"
+        val createsHeader = edit == HeaderEdit.CREATED_SEARCH_PATH
+        lateinit var header: VirtualFile
+        lateinit var source: String
+        lateinit var file: PsiFile
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                    if (edit == HeaderEdit.SAVED_SEARCH_PATH || createsHeader) outside.toString() else fixture.tempDirPath
+                }
+                val operand = if (edit == HeaderEdit.SAVED_LOCAL || createsHeader) {
+                    header = fixture.addFileToProject("selection.slangh", definition).virtualFile
+                    if (createsHeader) {
+                        checkNotNull(LocalFileSystem.getInstance().refreshAndFindFileByNioFile(outside))
+                        "<${header.name}>"
+                    } else {
+                        "\"${header.name}\""
+                    }
+                } else {
+                    val name = if (edit == HeaderEdit.UNSAVED_EXTERNAL) "selection.slangh" else "selection.h"
+                    val path = Files.writeString(outside.resolve(name), definition)
+                    header = checkNotNull(LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path))
+                    if (edit == HeaderEdit.SAVED_SEARCH_PATH) "<$name>" else "\"${path.toString().replace('\\', '/')}\""
+                }
+                source = "#include $operand\nfloat4 shader() { return chooseColor(1.0); }\n"
+                file = fixture.addFileToProject("shader.slang", source)
+                FileEditorManager.getInstance(fixture.project).openFile(file.virtualFile, true)
+                fixture.configureFromExistingVirtualFile(file.virtualFile)
+            }
+            NativeServerSupport.awaitLiveSymbols(file)
+
+            val document = runReadActionBlocking { checkNotNull(PsiDocumentManager.getInstance(fixture.project).getDocument(file)) }
+            val stamp = document.modificationStamp
+            val start = source.indexOf("chooseColor")
+            fun color() = DocumentMarkupModel.forDocument(document, fixture.project, false).allHighlighters.firstOrNull {
+                it.layer == HighlighterLayer.ADDITIONAL_SYNTAX && it.startOffset == start
+            }?.textAttributesKey
+
+            runInEdtAndWait {
+                PlatformTestUtil.waitWithEventsDispatching("the header function is colored", { color() == SyntaxColors.FUNCTION }, 10)
+            }
+            val shadow = outside.resolve(header.name)
+            if (createsHeader) {
+                runReadActionBlocking {
+                    val includes = fixture.project.service<EditorIncludeInputs>()
+                    assertTrue(includes.watches(shadow), "The missing external header can be created later")
+                    assertNull(includes.select(file.virtualFile, document).snapshotPaths, "An empty search directory should keep live analysis")
+                }
+            }
+            checkNotNull(NativeServerSupport.awaitResult {
+                NativeHoverDocumentation.html(file, start)?.takeIf { "oldParameter" in it }
+            }) { "The original function signature should appear in hover" }
+            runInEdtAndWait {
+                if (edit == HeaderEdit.UNSAVED_EXTERNAL) {
+                    val editors = FileEditorManager.getInstance(fixture.project)
+                    val headerEditor = checkNotNull(editors.openTextEditor(OpenFileDescriptor(fixture.project, header), true))
+                    WriteCommandAction.runWriteCommandAction(fixture.project) {
+                        headerEditor.document.replaceAllText(replacement)
+                    }
+                    PsiDocumentManager.getInstance(fixture.project).commitDocument(headerEditor.document)
+                    editors.openFile(file.virtualFile, true)
+                    assertTrue(FileDocumentManager.getInstance().isDocumentUnsaved(headerEditor.document))
+                } else if (createsHeader) {
+                    Files.writeString(shadow, replacement)
+                    checkNotNull(LocalFileSystem.getInstance().refreshAndFindFileByNioFile(shadow))
+                } else {
+                    WriteCommandAction.runWriteCommandAction(fixture.project) {
+                        header.setBinaryContent(replacement.encodeToByteArray())
+                    }
+                }
+                PlatformTestUtil.waitWithEventsDispatching("the usage is recolored as a type", { color() == SyntaxColors.TYPE_NAME }, 10)
+                assertEquals(stamp, document.modificationStamp, "The editor buffer was not edited to trigger a refresh")
+            }
+            val hover = checkNotNull(NativeHoverDocumentation.html(file, start))
+            assertTrue("typedef" in hover && "oldParameter" !in hover, "Hover should describe the updated header: $hover")
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun keepsUnchangedWarningsWhenAnotherFileOpensAndClearsGenuineResults(editFirst: Boolean) {
         val fixture = NativeServerSupport.isolatedFixture("SlangDiagnosticContinuity")
+        val firstWarning = "First shader warning"
+        val secondWarning = "Second shader warning"
+        val unusedLocal = "unusedLocal"
         val source = """
             #ifndef HIDE_WARNING
-            #warning "first shader warning"
+            #warning "$firstWarning"
             #endif
-            float first() { return 1.0; }
+            float first() { float $unusedLocal = 0.0; return 1.0; }
         """.trimIndent()
         lateinit var file: PsiFile
         lateinit var other: PsiFile
@@ -98,8 +333,9 @@ internal class SlangNativeLspTest {
         try {
             runInEdtAndWait {
                 NativeServerSupport.configure(fixture, TestDependencies.slangd())
+                fixture.enableInspections(UnusedSymbolsInspection())
                 file = fixture.addFileToProject("first.slang", source)
-                other = fixture.addFileToProject("second.slang", "#warning \"second shader warning\"\nfloat second() { return 2.0; }")
+                other = fixture.addFileToProject("second.slang", "#warning \"$secondWarning\"\nfloat second() { return 2.0; }")
                 FileEditorManager.getInstance(fixture.project).openFile(file.virtualFile, true)
                 fixture.configureFromExistingVirtualFile(file.virtualFile)
                 document = fixture.editor.document
@@ -107,25 +343,66 @@ internal class SlangNativeLspTest {
             NativeServerSupport.awaitLiveSymbols(file)
 
             runInEdtAndWait {
-                fun hasWarning(document: Document, message: String): Boolean =
+                fun hasHighlight(document: Document, @NonNls fragment: String): Boolean =
                     !DaemonCodeAnalyzerEx.processHighlights(document, fixture.project, null, 0, document.textLength) {
-                        it.description?.contains(message) != true
+                        it.description?.contains(fragment) != true
                     }
 
                 PlatformTestUtil.waitWithEventsDispatching(
-                    "the first warning is shown",
-                    { fixture.doHighlighting().any { it.description?.contains("first shader warning") == true } },
+                    "the first warning and unused local are shown",
+                    {
+                        val descriptions = fixture.doHighlighting().mapNotNull { it.description }
+                        descriptions.any { firstWarning in it } && descriptions.any { unusedLocal in it }
+                    },
                     10,
                 )
+                if (editFirst) {
+                    WriteCommandAction.runWriteCommandAction(fixture.project) {
+                        document.insertString(document.textLength, "\n// This edit leaves the warning unchanged.\n")
+                    }
+                    PsiDocumentManager.getInstance(fixture.project).commitDocument(document)
+                    val settled = TimeSource.Monotonic.markNow()
+                    PlatformTestUtil.waitWithEventsDispatching(
+                        "wait for the edited shader to be analyzed without changing its diagnostics",
+                        { settled.elapsedNow() >= 2.seconds },
+                        5,
+                    )
+                    assertTrue(hasHighlight(document, firstWarning))
+                }
+                val messages = listOf(firstWarning, unusedLocal)
+                val model = DocumentMarkupModel.forDocument(document, fixture.project, false) as MarkupModelEx
+                val missing = mutableSetOf<String>()
+                val watch = Disposer.newCheckedDisposable(fixture.testRootDisposable)
+                model.addMarkupModelListener(watch, object : MarkupModelListener {
+                    override fun beforeRemoved(highlighter: RangeHighlighterEx) {
+                        val description = HighlightInfo.fromRangeHighlighter(highlighter)?.description ?: return
+                        val message = messages.firstOrNull { it in description } ?: return
+                        // Removing and replacing a marker in one EDT turn doesn't produce a visible gap.
+                        ApplicationManager.getApplication().invokeLater {
+                            if (!watch.isDisposed && !hasHighlight(document, message)) missing.add(message)
+                        }
+                    }
+                })
                 val editor = FileEditorManager.getInstance(fixture.project)
+                val revision = fixture.project.service<LiveSourceRevisions>().sourceRevision()
                 editor.openFile(other.virtualFile, true)
                 val otherDocument = checkNotNull(PsiDocumentManager.getInstance(fixture.project).getDocument(other))
                 PlatformTestUtil.waitWithEventsDispatching(
                     "the server has published diagnostics for the newly opened file",
-                    { hasWarning(otherDocument, "second shader warning") },
+                    { hasHighlight(otherDocument, secondWarning) },
                     10,
                 )
-                assertTrue(hasWarning(document, "first shader warning"), "Opening another file must not erase the first warning")
+                editor.openFile(file.virtualFile, true)
+                val settling = TimeSource.Monotonic.markNow()
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "wait through slangd's diagnostic republish interval",
+                    { settling.elapsedNow() >= 2.seconds },
+                    5,
+                )
+                Disposer.dispose(watch)
+                assertTrue(missing.isEmpty(), "Existing highlights disappeared: $missing")
+                assertTrue(messages.all { hasHighlight(document, it) }, "Opening another file must preserve existing highlights")
+                assertEquals(revision, fixture.project.service<LiveSourceRevisions>().sourceRevision())
 
                 val stamp = document.modificationStamp
                 val settings = ProjectSettings.getInstance(fixture.project)
@@ -133,7 +410,7 @@ internal class SlangNativeLspTest {
                 ServerSettings.notifySettingsChanged(fixture.project)
                 PlatformTestUtil.waitWithEventsDispatching(
                     "a fresh analysis clears the first warning even though the document is unchanged",
-                    { !hasWarning(document, "first shader warning") },
+                    { !hasHighlight(document, firstWarning) },
                     10,
                 )
                 assertEquals(stamp, document.modificationStamp)
@@ -217,6 +494,11 @@ internal class SlangNativeLspTest {
                 file = fixture.addFileToProject("colors.slang", source)
                 FileEditorManager.getInstance(fixture.project).openFile(file.virtualFile, true)
                 fixture.configureFromExistingVirtualFile(file.virtualFile)
+                val field = fixture.editor.highlighter.createIterator(source.indexOf("roughness"))
+                assertEquals(SlangLexer.FIELD, field.tokenType, "The field should have its final color on first paint")
+                val memberOffset = source.indexOf("material.roughness") + "material.".length
+                val member = fixture.editor.highlighter.createIterator(memberOffset)
+                assertEquals(SlangLexer.FIELD, member.tokenType, "Member access should have its field color on first paint")
             }
             NativeServerSupport.awaitLiveSymbols(file)
             val document = runReadActionBlocking { checkNotNull(PsiDocumentManager.getInstance(fixture.project).getDocument(file)) }
@@ -232,9 +514,9 @@ internal class SlangNativeLspTest {
                 }
                 PlatformTestUtil.waitWithEventsDispatching("semantic field colors are applied", { declaredField(fieldStart) != null }, 10)
                 val initial = declaredField(fieldStart)
-                val colors = semanticMarks().map { highlight ->
+                val colors = semanticMarks().associate { highlight ->
                     TextRange(highlight.startOffset, highlight.endOffset) to highlight.textAttributesKey
-                }.toMap()
+                }
                 fun colorAt(offset: Int, name: String) = colors[TextRange.from(offset, name.length)]
 
                 assertEquals(SyntaxColors.FIELD, colorAt(source.indexOf(field), field))
@@ -464,9 +746,16 @@ internal class SlangNativeLspTest {
             val typeHover = NativeHoverDocumentation.html(file, source.lastIndexOf("Material"))
             assertTrue(typeHover?.contains("Material") == true, typeHover)
             val callOffset = source.lastIndexOf("evaluate")
-            val callHover = NativeHoverDocumentation.html(file, callOffset)
-            assertTrue(callHover?.contains("evaluate") == true, callHover)
-            val builtinHover = checkNotNull(NativeHoverDocumentation.page(file, source.indexOf("sin(")))
+            val callHover = checkNotNull(NativeServerSupport.awaitResult {
+                val page = NativeHoverDocumentation.page(file, callOffset) ?: return@awaitResult null
+                page.takeIf { it === NativeHoverDocumentation.page(file, callOffset + 1) }
+            })
+            assertTrue("evaluate" in callHover.html, callHover.html)
+            val builtin = checkNotNull(NativeHoverDocumentation.prepare(file, source.indexOf("sin(")))
+            val initial = checkNotNull(builtin.preview)
+            assertTrue("sin" in initial.html, initial.html)
+            assertFalse("The angle in radians" in initial.html, initial.html)
+            val builtinHover = checkNotNull(builtin.finish())
             assertTrue("The angle in radians" in builtinHover.html, builtinHover.html)
             assertEquals(
                 "https://docs.shader-slang.org/en/latest/external/core-module-reference/global-decls/sin.html",

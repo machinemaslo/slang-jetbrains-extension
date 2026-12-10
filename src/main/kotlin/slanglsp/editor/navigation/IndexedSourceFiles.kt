@@ -10,7 +10,6 @@ import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.IndexNotReadyException
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
-import com.intellij.openapi.vfs.VirtualFileManager
 import com.intellij.psi.search.FileTypeIndex
 import com.intellij.psi.search.GlobalSearchScope
 import com.intellij.psi.search.LocalSearchScope
@@ -174,7 +173,6 @@ internal object IndexedSourceFiles {
     data class WordIndexRevision(
         val sources: ProjectSlangChanges.Revision,
         val dumbMode: Long,
-        val structure: Long,
         val fileTypes: Long,
     )
 
@@ -203,7 +201,6 @@ internal object IndexedSourceFiles {
         return WordIndexRevision(
             project.service<ProjectSlangChanges>().projectRevision(),
             indexing.modificationTracker.modificationCount,
-            VirtualFileManager.VFS_STRUCTURE_MODIFICATIONS.modificationCount,
             service<LocalSourceChanges>().fileTypeRevision,
         )
     }

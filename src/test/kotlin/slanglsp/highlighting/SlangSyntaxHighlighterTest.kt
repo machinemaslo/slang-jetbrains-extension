@@ -120,6 +120,67 @@ internal class SlangSyntaxHighlighterTest {
     }
 
     @Test
+    fun colorsStructFieldsBeforeSemanticHighlightingAndAcrossRestarts() {
+        val source = """
+            struct Forward;
+            struct Material {
+                float roughness : TEXCOORD0;
+                var metallic : float = 0.5;
+                static float sharedValue;
+                float evaluate() { float roughness = 0; return roughness; }
+            };
+            float outside;
+        """.trimIndent()
+        val lexer = SlangSyntaxHighlighter.highlightingLexer
+        val restarted = SlangSyntaxHighlighter.highlightingLexer
+        val fields = mutableListOf<String>()
+        lexer.start(source)
+        while (true) {
+            val token = lexer.tokenType ?: break
+            restarted.start(source, lexer.tokenStart, source.length, lexer.state)
+            assertEquals(token, restarted.tokenType, "Restart at ${lexer.tokenStart}")
+            if (SyntaxColors.FIELD in SlangSyntaxHighlighter.getTokenHighlights(token)) {
+                fields.add(source.substring(lexer.tokenStart, lexer.tokenEnd))
+            }
+            lexer.advance()
+        }
+        assertEquals(listOf("roughness", "metallic"), fields)
+    }
+
+    @Test
+    fun colorsMemberAccessBeforeSemanticHighlightingAndAcrossRestarts() {
+        val source = """
+            import example.materials;
+            float getRoughness(PlaygroundMaterial value) {
+                return value.roughness + value . /* member */ Roughness;
+            }
+            value.evaluate();
+            value.evaluate /* call */ (1);
+            value.evaluate<float>(1);
+            let range = 1..limit;
+        """.trimIndent()
+        val lexer = SlangSyntaxHighlighter.highlightingLexer
+        val restarted = SlangSyntaxHighlighter.highlightingLexer
+        val fields = mutableListOf<String>()
+        val calls = mutableListOf<String>()
+        lexer.start(source)
+        while (true) {
+            val token = lexer.tokenType ?: break
+            restarted.start(source, lexer.tokenStart, source.length, lexer.state)
+            assertEquals(token, restarted.tokenType, "Restart at ${lexer.tokenStart}")
+            val spelling = source.substring(lexer.tokenStart, lexer.tokenEnd)
+            when (SlangSyntaxHighlighter.getTokenHighlights(token).singleOrNull()) {
+                SyntaxColors.FIELD -> fields.add(spelling)
+                SyntaxColors.FUNCTION -> calls.add(spelling)
+            }
+            lexer.advance()
+        }
+
+        assertEquals(listOf("roughness", "Roughness"), fields)
+        assertEquals(listOf("getRoughness", "evaluate", "evaluate", "evaluate"), calls)
+    }
+
+    @Test
     fun reusesHighlightArraysForTokensWithTheSameColor() {
         val type = SlangSyntaxHighlighter.getTokenHighlights(SlangLexer.TYPE)
         val brace = SlangSyntaxHighlighter.getTokenHighlights(SlangLexer.LBRACE)

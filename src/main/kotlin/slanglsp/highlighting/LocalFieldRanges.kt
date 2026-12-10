@@ -6,8 +6,7 @@ import com.intellij.openapi.util.text.Strings
 import slanglsp.language.SimpleStructFields
 import slanglsp.language.SlangLexer
 import slanglsp.language.afterPreprocessorDirective
-import slanglsp.language.isSlangIdentifierToken
-import slanglsp.language.isSlangTrivia
+import slanglsp.language.startsSimpleAggregate
 
 /** A null result means declaration colors need the server's view of this file. */
 internal fun localFieldRanges(text: CharSequence): List<TextRange>? {
@@ -27,22 +26,11 @@ internal fun localFieldRanges(text: CharSequence): List<TextRange>? {
                 continue
             }
             's', 'c' -> {
-                val simpleAggregate = length == 6 && Strings.startsWith(text, start, "struct") ||
-                    length == 5 && Strings.startsWith(text, start, "class")
-                if (simpleAggregate && lexer.tokenType === SlangLexer.KEYWORD) {
-                    lexer.nextCodeToken()
-                    if (lexer.tokenType?.isSlangIdentifierToken() != true) return null
-                    lexer.nextCodeToken()
-                    when (lexer.tokenType) {
-                        SlangLexer.SEMICOLON -> Unit // Forward declaration.
-                        SlangLexer.LBRACE -> {
-                            val parsed = members.read(allowSemantics = true, allowMethods = false) ?: return null
-                            // The server can distinguish aggregate variables from instance fields.
-                            if (parsed.any { it.isStatic }) return null
-                            parsed.mapTo(fields, SimpleStructFields.Field::name)
-                        }
-                        else -> return null
-                    }
+                if (lexer.tokenType === SlangLexer.KEYWORD && text.startsSimpleAggregate(start, lexer.tokenEnd)) {
+                    val parsed = members.readAggregate(allowMethods = false) ?: return null
+                    // The server can distinguish aggregate variables from instance fields.
+                    if (parsed.any { it.isStatic }) return null
+                    parsed.mapTo(fields, SimpleStructFields.Field::name)
                 } else if (length == 7 && Strings.startsWith(text, start, "cbuffer")) return null
             }
             't' -> if (length == 7 && Strings.startsWith(text, start, "tbuffer")) return null
@@ -54,11 +42,4 @@ internal fun localFieldRanges(text: CharSequence): List<TextRange>? {
         lexer.advance()
     }
     return fields
-}
-
-private fun SlangLexer.nextCodeToken() {
-    do {
-        ProgressManager.checkCanceled()
-        advance()
-    } while (tokenType.isSlangTrivia())
 }

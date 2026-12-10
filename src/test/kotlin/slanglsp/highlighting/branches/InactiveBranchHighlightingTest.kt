@@ -6,6 +6,7 @@ import com.intellij.openapi.editor.colors.CodeInsightColors
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiFile
+import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.runInEdtAndWait
 import java.nio.file.Files
 import java.nio.file.Path
@@ -102,7 +103,16 @@ internal class InactiveBranchHighlightingTest {
             val shader = fixture.addFileToProject("shaders/test.slang", source)
             fixture.configureFromExistingVirtualFile(shader.virtualFile)
             fun shaded(): List<String> {
-                val text = fixture.editor.document.text
+                val document = fixture.editor.document
+                val virtualFile = shader.virtualFile
+                val cache = fixture.project.service<BranchHighlights>()
+                fixture.doHighlighting()
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "the background compiler publishes the current inactive ranges",
+                    { cache.cached(cache.entry(shader, document.modificationStamp, virtualFile.toNioPath().normalize())) != null },
+                    10,
+                )
+                val text = document.text
                 return fixture.doHighlighting().filter {
                     it.forcedTextAttributesKey == CodeInsightColors.NOT_USED_ELEMENT_ATTRIBUTES
                 }.map { text.substring(it.startOffset, it.endOffset).trim() }

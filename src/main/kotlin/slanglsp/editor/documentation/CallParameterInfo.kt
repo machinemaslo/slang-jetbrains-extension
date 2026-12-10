@@ -19,6 +19,9 @@ import com.intellij.openapi.util.text.StringUtil
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiElement
+import kotlin.time.ComparableTimeMark
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeSource
 import org.eclipse.lsp4j.MarkupKind
 import org.eclipse.lsp4j.ParameterInformation
 import org.eclipse.lsp4j.SignatureHelp
@@ -76,16 +79,17 @@ internal class CallParameterInfo : ParameterInfoHandler<PsiElement, CallParamete
     data class Item(val state: State, val index: Int)
 
     override fun findElementForParameterInfo(context: CreateParameterInfoContext): PsiElement? {
+        val deadline = TimeSource.Monotonic.markNow() + REQUEST_TIMEOUT_MS.milliseconds
         val state = when (val site = argumentSiteAt(context.file, context.offset)) {
             is CallSite -> {
-                val presentation = signaturesAt(context, site) ?: return null
+                val presentation = signaturesAt(context, site, deadline) ?: return null
                 State(presentation, site.openingOffset)
             }
             is InitializerSite -> {
                 val slot = BraceInitializers.slot(site) ?: return null
                 val initializerCall = slot.enclosingCall(context.file)
-                val fields = if (initializerCall == null) initializerFields(context, slot)
-                else argumentInitializerFields(context, initializerCall, slot.opening)
+                val fields = if (initializerCall == null) initializerFields(context, slot, deadline)
+                else argumentInitializerFields(context, initializerCall, slot.opening, deadline)
                 val initializer = slot.withFields(fields) ?: return null
                 State(initializerPresentation(context, initializer), initializer.opening, initializer, initializerCall)
             }
@@ -115,7 +119,8 @@ internal class CallParameterInfo : ParameterInfoHandler<PsiElement, CallParamete
             return context.file
         }
         val call = CallSite.at(context.file, context.offset)?.takeIf { it.openingOffset == context.parameterListStart } ?: return null
-        state.presentation = signaturesAt(context, call, state.presentation) ?: return null
+        val deadline = TimeSource.Monotonic.markNow() + REQUEST_TIMEOUT_MS.milliseconds
+        state.presentation = signaturesAt(context, call, deadline, state.presentation) ?: return null
         return context.file
     }
 
@@ -185,11 +190,15 @@ internal class CallParameterInfo : ParameterInfoHandler<PsiElement, CallParamete
         )
     }
 
-    private fun initializerFields(context: ParameterInfoContext, slot: BraceInitializers.Slot): List<BraceInitializers.Field>? {
+    private fun initializerFields(
+        context: ParameterInfoContext,
+        slot: BraceInitializers.Slot,
+        deadline: ComparableTimeMark,
+    ): List<BraceInitializers.Field>? {
         val type = slot.declaredType ?: return null
         BraceInitializers.localFields(context.file, slot)?.let { return it }
         val file = context.file.virtualFile ?: return null
-        val target = uniqueDefinition(context.project, file, context.editor.document, type.offset) ?: return null
+        val target = uniqueDefinition(context.project, file, context.editor.document, type.offset, deadline) ?: return null
         return BraceInitializers.fieldsAtDeclaration(target.containingFile, target.textOffset, type.name)
     }
 
@@ -197,19 +206,21 @@ internal class CallParameterInfo : ParameterInfoHandler<PsiElement, CallParamete
         context: ParameterInfoContext,
         call: CallSite,
         brace: Int,
+        deadline: ComparableTimeMark,
     ): List<BraceInitializers.Field>? {
         val file = context.file.virtualFile ?: return null
         val document = context.editor.document
         val project = context.project
         // A definition at the callee must be unambiguous. activeSignature alone can be a guess at an empty call.
-        val callable = uniqueDefinition(project, file, document, call.calleeOffset) ?: return null
-        val help = project.service<NativeSignatureRequests>().inEditor(file, document, brace, REQUEST_TIMEOUT_MS) ?: return null
+        val callable = uniqueDefinition(project, file, document, call.calleeOffset, deadline) ?: return null
+        val remaining = deadline.remainingMillis() ?: return null
+        val help = project.service<NativeSignatureRequests>().inEditor(file, document, brace, remaining) ?: return null
         val signature = help.signatures.orEmpty().getOrNull(help.activeSignature ?: 0) ?: return null
         val parameter = signature.activeParameter ?: help.activeParameter ?: return null
         val type = SourceFunctionSignature.simpleParameterType(callable.containingFile, callable.textOffset, parameter) ?: return null
         val typeFile = type.containingFile.virtualFile ?: return null
         val typeDocument = PsiDocumentManager.getInstance(project).getDocument(type.containingFile) ?: return null
-        val target = uniqueDefinition(project, typeFile, typeDocument, type.textOffset, verifyClosedFile = true)
+        val target = uniqueDefinition(project, typeFile, typeDocument, type.textOffset, deadline, verifyClosedFile = true)
             ?: return null
         return BraceInitializers.fieldsAtDeclaration(target.containingFile, target.textOffset, type.text)
     }
@@ -219,16 +230,16 @@ internal class CallParameterInfo : ParameterInfoHandler<PsiElement, CallParamete
         file: VirtualFile,
         document: Document,
         offset: Int,
+        deadline: ComparableTimeMark,
         verifyClosedFile: Boolean = false,
     ): PsiElement? {
+        val remaining = deadline.remainingMillis() ?: return null
         val requests = project.service<NativeNavigationRequests>()
-        val candidates = requests.definitionsInEditor(file, document, offset, REQUEST_TIMEOUT_MS).orEmpty().ifEmpty {
+        val candidates = requests.definitionsInEditor(file, document, offset, remaining).orEmpty().ifEmpty {
             // The live server does not answer queries in unopened modules.
-            if (verifyClosedFile) {
-                requests.definitionsInSnapshot(file, document, offset, REQUEST_TIMEOUT_MS).orEmpty()
-            } else {
-                emptyList()
-            }
+            if (!verifyClosedFile) return null
+            val retry = deadline.remainingMillis() ?: return null
+            requests.definitionsInSnapshot(file, document, offset, retry).orEmpty()
         }
         return candidates.distinct().singleOrNull()?.let { NavigationTargets.toPsiElement(it, project) }
     }
@@ -236,14 +247,17 @@ internal class CallParameterInfo : ParameterInfoHandler<PsiElement, CallParamete
     private fun signaturesAt(
         context: ParameterInfoContext,
         call: CallSite,
+        deadline: ComparableTimeMark,
         previous: Presentation? = null,
     ): Presentation? {
         val file = context.file.virtualFile ?: return null
         val document = context.editor.document
         val project = context.project
         val requests = project.service<NativeSignatureRequests>()
-        fun request(offset: Int): SignatureHelp? =
-            requests.inEditor(file, document, offset, REQUEST_TIMEOUT_MS)?.takeIf { !it.signatures.isNullOrEmpty() }
+        fun request(offset: Int): SignatureHelp? {
+            val remaining = deadline.remainingMillis() ?: return null
+            return requests.inEditor(file, document, offset, remaining)?.takeIf { !it.signatures.isNullOrEmpty() }
+        }
 
         // slangd can miss a call at a position inside a partially typed argument.
         val argumentStart = call.argumentStartOffset
@@ -272,15 +286,16 @@ internal class CallParameterInfo : ParameterInfoHandler<PsiElement, CallParamete
             var docs = SourceDocumentation.parameterDescriptions(input.documentation)
             if (previous == null && docs.isEmpty()) {
                 val sourceDocs = if (help.signatures.size == 1) {
-                    val element = uniqueDefinition(project, file, document, call.calleeOffset)
+                    val element = uniqueDefinition(project, file, document, call.calleeOffset, deadline)
                     element?.let {
                         SourceDocumentation.forDeclaration(it.containingFile, it.textOffset)?.parameterDescriptions()
                     }.orEmpty()
                 } else {
                     emptyMap()
                 }
-                if (input.documentation.isNotBlank()) {
-                    val enriched = BuiltinHoverDocumentation.enrich(project, input.documentation)
+                val remaining = deadline.remainingMillis()
+                if (remaining != null && input.documentation.isNotBlank()) {
+                    val enriched = BuiltinHoverDocumentation.enrich(project, input.documentation, remaining)
                     if (enriched != input.documentation) {
                         docs = SourceDocumentation.parameterDescriptions(enriched)
                     }
@@ -434,6 +449,10 @@ private fun CallParameterInfo.Signature.withSyntaxColors(
 }
 
 private const val REQUEST_TIMEOUT_MS = 800
+
+private fun ComparableTimeMark.remainingMillis(): Int? =
+    (-elapsedNow()).inWholeMilliseconds.takeIf { it > 0 }?.toInt()
+
 private val modernName = Regex("""^\s*([\p{L}_][\p{L}\p{N}_]*)\s*:(?!:)""")
 private val trailingName = Regex("""\s([\p{L}_][\p{L}\p{N}_]*)\s*$""")
 

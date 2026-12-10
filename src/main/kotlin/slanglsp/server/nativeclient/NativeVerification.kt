@@ -5,6 +5,8 @@ import com.intellij.openapi.application.readAction
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.Document
+import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.progress.checkCanceled
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.ProjectFileIndex
@@ -15,6 +17,7 @@ import com.intellij.openapi.vfs.VirtualFileManager
 import com.intellij.util.containers.CollectionFactory
 import java.lang.ref.Reference
 import java.lang.ref.WeakReference
+import java.net.URI
 import java.nio.file.Path
 import kotlin.io.path.isDirectory
 import kotlin.time.Duration
@@ -81,8 +84,9 @@ internal class NativeVerification internal constructor(
         file: VirtualFile,
         document: Document,
         stamp: Long,
+        includePaths: Set<Path> = emptySet(),
         send: suspend (LanguageServer, TextDocumentIdentifier) -> T?,
-    ): T? = withSnapshot(file, document, stamp) { it.send(send) }
+    ): T? = withSnapshot(file, document, stamp, includePaths) { it.send(send) }
 
     class SnapshotRequest(
         val revision: Any,
@@ -113,10 +117,11 @@ internal class NativeVerification internal constructor(
         file: VirtualFile,
         document: Document,
         stamp: Long,
+        includePaths: Set<Path> = emptySet(),
         use: suspend (SnapshotRequest) -> T?,
     ): T? = lock.withLock {
         try {
-            useSnapshot(file, document, stamp, use)
+            useSnapshot(file, document, stamp, includePaths, use)
         } finally {
             closeWhenIdle()
         }
@@ -126,6 +131,7 @@ internal class NativeVerification internal constructor(
         file: VirtualFile,
         document: Document,
         stamp: Long,
+        includePaths: Set<Path>,
         use: suspend (SnapshotRequest) -> T?,
     ): T? {
         if (project.isDisposed || !ProjectTrust.isTrusted(project)) {
@@ -135,7 +141,7 @@ internal class NativeVerification internal constructor(
 
         val snapshot = readAction {
             AnalysisTiming.start("verification snapshot", file.name).use {
-                snapshot(cache, file, document, stamp)
+                snapshot(cache, file, document, stamp, includePaths)
             }
         } ?: return null
 
@@ -175,6 +181,7 @@ internal class NativeVerification internal constructor(
                 }
                 active.workspace = workspace
                 active.noteTargetDirectory(snapshot.directory)
+                snapshot.includeDirectories.forEach(active::noteTargetDirectory)
                 server
             },
             symbols = { documentSymbols(cache, revision, workspace.vfs, document, it, ::selfContained) },
@@ -231,7 +238,13 @@ internal class NativeVerification internal constructor(
         return symbols
     }
 
-    private fun snapshot(cache: RequestCache, file: VirtualFile, document: Document, stamp: Long): RequestSnapshot? {
+    private fun snapshot(
+        cache: RequestCache,
+        file: VirtualFile,
+        document: Document,
+        stamp: Long,
+        includePaths: Set<Path>,
+    ): RequestSnapshot? {
         if (!file.isValid || !file.isInLocalFileSystem || document.modificationStamp != stamp) {
             return null
         }
@@ -243,13 +256,33 @@ internal class NativeVerification internal constructor(
             ?: path.parent
         val revision = documentRevision()
         val overlays = sources(cache, revision, index)
-        val documents = overlays.documents
+        val includes = unsavedIncludes(includePaths, overlays.documents)
+        val documents = if (includes.isEmpty()) overlays.documents else overlays.documents + includes
+        val overlayRevision = if (includes.isEmpty()) overlays.version else overlays.version to includes.mapValues { it.value.version }
         val target = documents[uri]?.takeIf { it.matches(document, stamp) } ?: Source(document)
         val replyRevision = ReplyRevision(
-            uri, root, target.version, file.modificationStamp, revision.workspace.environment, overlays.version,
+            uri, root, target.version, file.modificationStamp, revision.workspace.environment, overlayRevision,
             ServerSettings.semanticGeneration(project), projectSettings.sourceAnalysisSettings(),
         )
-        return RequestSnapshot(replyRevision, revision.workspace, path.parent, target, documents)
+        val includeDirectories = includes.keys.mapNotNull { Path.of(URI.create(it)).parent }
+        return RequestSnapshot(replyRevision, revision.workspace, path.parent, target, documents, includeDirectories)
+    }
+
+    private fun unsavedIncludes(paths: Set<Path>, projectDocuments: Map<String, Source>): Map<String, Source> {
+        if (paths.isEmpty()) return emptyMap()
+
+        val documents = FileDocumentManager.getInstance()
+        return buildMap {
+            for (document in documents.unsavedDocuments) {
+                ProgressManager.checkCanceled()
+                val file = documents.getFile(document)?.takeIf { it.isValid && it.isInLocalFileSystem } ?: continue
+                val path = file.toNioPath().normalize()
+                if (path !in paths) continue
+
+                val uri = path.toUri().toASCIIString()
+                if (uri !in projectDocuments) put(uri, Source(document))
+            }
+        }
     }
 
     private fun documentRevision() = DocumentRevision(
@@ -484,6 +517,7 @@ internal class NativeVerification internal constructor(
         val directory: Path,
         val target: Source,
         val documents: Map<String, Source>,
+        val includeDirectories: List<Path>,
     )
     private data class ReplyRevision(
         val uri: String,

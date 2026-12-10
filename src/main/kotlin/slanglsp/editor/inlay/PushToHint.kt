@@ -273,7 +273,7 @@ internal class PushToHint(private val project: Project, private val scope: Corou
         val virtualFile = file.virtualFile?.takeIf { it.isValid } ?: return null
         val live = if (settings.remote) project.service<NativeInlayRequests>().capture(virtualFile, document) else null
         val revision = HintRevision(
-            virtualFile.url, stamp, file.modificationStamp, manager.isCommitted(document), settings, live?.source,
+            virtualFile.url, stamp, file.modificationStamp, manager.isCommitted(document), settings, live?.workspace,
         )
         return HintInput(file, virtualFile, revision, live)
     }
@@ -333,14 +333,14 @@ internal class PushToHint(private val project: Project, private val scope: Corou
         val psiStamp: Long,
         val committed: Boolean,
         val settings: HintSettings,
-        val source: LiveSourceRevisions.SourceRevision?,
+        val workspace: LiveSourceRevisions.WorkspaceRevision?,
     )
 
     private class HintInput(
         val file: PsiFile,
         val virtualFile: VirtualFile,
         val revision: HintRevision,
-        val live: LiveSourceRevisions.Revision?,
+        val live: NativeInlayRequests.Revision?,
     )
 
     private class PreparedHints(document: Document, input: HintInput, val hints: List<Hint>, val complete: Boolean) {
@@ -348,12 +348,12 @@ internal class PushToHint(private val project: Project, private val scope: Corou
 
         // The key compares identities without keeping an editor buffer or server client alive.
         private val document = WeakReference(document)
-        private val client = input.live?.client?.let(::WeakReference)
+        private val client = input.live?.inputs?.client?.let(::WeakReference)
 
         fun belongsTo(document: Document): Boolean = this.document.get() === document
 
         fun matches(document: Document, input: HintInput): Boolean =
-            belongsTo(document) && client?.get() === input.live?.client && revision == input.revision
+            belongsTo(document) && client?.get() === input.live?.inputs?.client && revision == input.revision
     }
 
     internal data class Hint(

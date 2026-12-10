@@ -29,6 +29,7 @@ internal object SlangSyntaxHighlighter : SyntaxHighlighter {
         register(SyntaxColors.SEMICOLON, SlangLexer.SEMICOLON)
         register(SyntaxColors.FUNCTION, SlangLexer.FUNCTION)
         register(SyntaxColors.VARIABLE, SlangLexer.VARIABLE)
+        register(SyntaxColors.FIELD, SlangLexer.FIELD)
         register(SyntaxColors.STRING, SlangLexer.STRING)
         register(SyntaxColors.NUMBER, SlangLexer.NUMBER)
         register(SyntaxColors.LINE_COMMENT, SlangLexer.COMMENT)
@@ -36,7 +37,7 @@ internal object SlangSyntaxHighlighter : SyntaxHighlighter {
     }
 
     override fun getHighlightingLexer(): Lexer {
-        return SlangLexer(highlightCallables = true)
+        return SlangLexer(highlightDeclarations = true)
     }
 
     override fun getTokenHighlights(tokenType: IElementType): Array<out TextAttributesKey> {

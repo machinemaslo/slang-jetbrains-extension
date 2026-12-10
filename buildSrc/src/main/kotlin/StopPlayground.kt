@@ -13,7 +13,6 @@ import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.TaskAction
 
 /** Stops only the IDE owning this sandbox's configuration lock, before any files are staged. */
-@Suppress("unused") // Registered in the root build.gradle.kts.
 abstract class StopPlayground : DefaultTask() {
     @get:Internal abstract val configDirectory: DirectoryProperty
     @get:Internal abstract val systemDirectory: DirectoryProperty

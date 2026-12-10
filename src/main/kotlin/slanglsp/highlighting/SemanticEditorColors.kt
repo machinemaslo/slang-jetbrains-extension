@@ -12,24 +12,33 @@ import com.intellij.openapi.vfs.VirtualFile
 
 /** Owns only the additional syntax colors, shared by split editors of the same document. Runs on the EDT. */
 internal class SemanticEditorColors(private val project: Project) {
-    private class Painted(val document: Document, val stamp: Long) {
-        var revision = -1L
+    data class Revision(val environment: Long, val project: Long?, val external: Long?) {
+        fun matches(current: Revision): Boolean = environment == current.environment &&
+            (project == null || project == current.project) && (external == null || external == current.external)
+    }
+
+    private class Painted(val document: Document, val stamp: Long, val url: String) {
+        var revision: Revision? = null
         val marks = mutableMapOf<TextRange, RangeHighlighter>()
     }
 
     private val painted = mutableMapOf<VirtualFile, Painted>()
 
-    fun isPainted(file: VirtualFile, document: Document, revision: Long): Boolean =
-        painted[file]?.let { it.document === document && it.stamp == document.modificationStamp && it.revision == revision } == true
+    fun isPainted(file: VirtualFile, document: Document, revision: Revision): Boolean {
+        val current = painted[file] ?: return false
+        val atPaint = current.revision ?: return false
+        return current.document === document && current.stamp == document.modificationStamp &&
+            current.url == file.url && atPaint.matches(revision)
+    }
 
-    fun publish(file: VirtualFile, document: Document, revision: Long, colors: Map<TextRange, TextAttributesKey>) {
+    fun publish(file: VirtualFile, document: Document, revision: Revision, colors: Map<TextRange, TextAttributesKey>) {
         val stamp = document.modificationStamp
         val previous = painted[file]
-        val current = if (previous?.document === document && previous.stamp == stamp) {
+        val current = if (previous?.document === document && previous.stamp == stamp && previous.url == file.url) {
             previous
         } else {
             clear(file)
-            Painted(document, stamp).also { painted[file] = it }
+            Painted(document, stamp, file.url).also { painted[file] = it }
         }
         val model = DocumentMarkupModel.forDocument(document, project, true)
         val existing = current.marks.iterator()

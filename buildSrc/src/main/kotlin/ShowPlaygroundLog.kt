@@ -5,7 +5,6 @@ import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.TaskAction
 
 /** Shows plugin-owned log entries without attaching Gradle to the running IDE. */
-@Suppress("unused") // Registered in the root build.gradle.kts.
 abstract class ShowPlaygroundLog : DefaultTask() {
     @get:Internal abstract val logDirectory: DirectoryProperty
 
