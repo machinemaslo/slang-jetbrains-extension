@@ -1,0 +1,10 @@
+<html lang="en">
+<body>
+Reports Slang structs whose array stride can be reduced in at least one known buffer layout
+without increasing it in another. Explicit buffer layouts take precedence over the inspection defaults.
+Vulkan defaults to std430 for structured buffers and std140 for constant buffers.
+Match the layout and matrix order options to your compiler flags.
+The quick fix removes unused padding fields and reorders members only when needed.
+It changes the shader layout, including field offsets, without updating host-side declarations.
+</body>
+</html>
