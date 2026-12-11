@@ -21,9 +21,11 @@ import com.intellij.openapi.ui.TestDialog
 import com.intellij.openapi.ui.TestDialogManager
 import com.intellij.openapi.util.Computable
 import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiFile
 import com.intellij.psi.util.PsiModificationTracker
+import com.intellij.testFramework.IndexingTestUtil
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.runInEdtAndWait
 import com.intellij.ui.SimpleColoredComponent
@@ -32,6 +34,7 @@ import com.intellij.usages.UsageGroup
 import com.intellij.usages.UsageView
 import com.intellij.usages.UsageViewManager
 import com.intellij.util.ui.UIUtil
+import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CyclicBarrier
@@ -43,6 +46,7 @@ import javax.swing.tree.TreePath
 import org.junit.jupiter.api.Assertions
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
+import org.junit.jupiter.api.io.TempDir
 import slanglsp.TestDependencies
 import slanglsp.analysis.DocumentSymbolRequests
 import slanglsp.editor.AnnotationRecorder
@@ -51,9 +55,63 @@ import slanglsp.editor.inspections.DeclarationFacts
 import slanglsp.editor.inspections.naming.InconsistentNamingInspection
 import slanglsp.editor.navigation.UsageCandidates
 import slanglsp.editor.navigation.UsageSearch
+import slanglsp.replaceAllText
+import slanglsp.server.nativeclient.LiveSourceRevisions
 import slanglsp.settings.project.ProjectSettings
 
 internal class UnusedSymbolsTest {
+    @Test
+    @Timeout(60)
+    fun analyzesAnUnchangedBufferAfterAQueuedProjectChange(@TempDir outsideProject: Path) {
+        val fixture = NativeServerSupport.isolatedFixture("QueuedUnusedAnalysis")
+        val annotator = UnusedSymbolsAnnotator()
+        lateinit var file: PsiFile
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            runInEdtAndWait {
+                fixture.enableInspections(UnusedSymbolsInspection())
+                NativeServerSupport.configure(fixture, TestDependencies.slangd())
+                file = fixture.addFileToProject("first.slang", "float unusedValue;")
+                fixture.configureFromExistingVirtualFile(file.virtualFile)
+                FileEditorManager.getInstance(fixture.project).openFile(file.virtualFile, true)
+            }
+            NativeServerSupport.awaitLiveSymbols(file)
+            val queued = runReadActionBlocking { checkNotNull(annotator.collectForEditor(file)) }
+            runInEdtAndWait {
+                fixture.addFileToProject("other.slang", "float unrelated;")
+            }
+            Assertions.assertFalse(runReadActionBlocking { queued.source.isCurrent() }, "The queued input must outlive a project revision")
+            Assertions.assertEquals(queued.stamp, queued.document.modificationStamp)
+            val result = checkNotNull(annotator.doAnnotate(queued))
+            Assertions.assertEquals(listOf("unusedValue"), result.unused.map { it.name })
+
+            val revisions = fixture.project.service<LiveSourceRevisions>()
+            val before = runReadActionBlocking { revisions.documentSymbolsRevision(file.virtualFile, queued.document) }
+            val workspace = revisions.workspaceRevision()
+            val outside = Files.writeString(outsideProject.resolve("unrelated.txt"), "not a shader input")
+            runInEdtAndWait { checkNotNull(LocalFileSystem.getInstance().refreshAndFindFileByNioFile(outside)) }
+            IndexingTestUtil.waitUntilIndexesAreReady(fixture.project)
+            val after = runReadActionBlocking { revisions.documentSymbolsRevision(file.virtualFile, queued.document) }
+            Assertions.assertNotEquals(workspace, revisions.workspaceRevision())
+            Assertions.assertEquals(before, after)
+            Assertions.assertSame(result, annotator.doAnnotate(queued))
+
+            runInEdtAndWait {
+                WriteCommandAction.runWriteCommandAction(fixture.project) {
+                    queued.document.replaceAllText("float changed;")
+                }
+                PsiDocumentManager.getInstance(fixture.project).commitDocument(queued.document)
+            }
+            Assertions.assertNull(annotator.doAnnotate(queued), "An edited buffer needs a new inspection pass")
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
     @Test
     @Timeout(60)
     fun removesBothSelectedDeclarationsAfterTheFirstEditShiftsTheSecond() {

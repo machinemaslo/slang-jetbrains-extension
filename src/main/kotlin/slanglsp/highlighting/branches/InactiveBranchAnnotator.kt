@@ -9,13 +9,15 @@ import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.colors.CodeInsightColors
 import com.intellij.openapi.progress.ProcessCanceledException
+import com.intellij.openapi.util.TextRange
 import com.intellij.psi.PsiFile
+import slanglsp.analysis.AnalysisTiming
 import slanglsp.analysis.ProjectTrust
 import slanglsp.compiler.Compiler
 import slanglsp.language.PreprocessorDirectives
 import slanglsp.settings.project.ProjectSettings
 
-/** Editor-only: the platform coalesces external annotators after typing and cancels obsolete passes. */
+/** Paint cached ranges on the daemon pass; compiler work runs independently of other inspections. */
 internal class InactiveBranchAnnotator : ExternalAnnotator<InactiveBranchAnnotator.Input, InactiveBranchAnnotator.Input>() {
     class Input(val file: PsiFile, val document: Document, val text: CharSequence, val entry: BranchHighlights.Entry)
 
@@ -44,33 +46,42 @@ internal class InactiveBranchAnnotator : ExternalAnnotator<InactiveBranchAnnotat
         val cache = file.project.service<BranchHighlights>()
         if (!ProjectTrust.isTrusted(file.project)) return null
         if (cache.cached(entry) != null) return input
+
+        cache.request(file, entry) { analyze(input, cache) }
+        return null
+    }
+
+    private fun analyze(input: Input, cache: BranchHighlights): List<TextRange>? {
+        val file = input.file
+        val entry = input.entry
         val text = input.text
-        val directives = PreprocessorDirectives.scan(input.document, entry.stamp, input.text).completeDirectives
-        val probe = directives?.let { BranchProbe.create(text, entry.path, it) }
-        if (probe == null) {
-            cache.publish(file, entry, emptyList())
-            return input
-        }
-        try {
+        if (!ProjectTrust.isTrusted(file.project)) return null
+
+        val directives = PreprocessorDirectives.scan(input.document, entry.stamp, text).completeDirectives ?: return emptyList()
+        val probe = BranchProbe.create(text, entry.path, directives) ?: return emptyList()
+        return try {
             val compiler = Compiler.forProject(file.project, entry.path, entry.settings)
             val includes = ProbeIncludes(cache.headers)
             val before = cache.revision()
             val ready = directives.none { it.name == "include" } ||
                 includes.collect(entry.path, text, directives, compiler.searchPaths)
             if (!cache.watch(file, entry, includes, before)) return null
-            val ranges = if (ready) includes.run(compiler, entry.path, text, probe) else emptyList()
-            cache.publish(file, entry, ranges)
-            return input
+            if (!ready) return emptyList()
+
+            AnalysisTiming.start("inactive-branch compiler", entry.path.fileName.toString()).use {
+                includes.run(compiler, entry.path, text, probe)
+            }
         } catch (cancelled: ProcessCanceledException) {
             throw cancelled
         } catch (failure: Exception) {
             LOG.debug("Inactive Slang branches unavailable for ${entry.path}", failure)
-            return null
+            null
         }
     }
 
     override fun apply(file: PsiFile, result: Input?, holder: AnnotationHolder) {
-        if (result == null || result.document.modificationStamp != result.entry.stamp ||
+        if (result == null || !ProjectTrust.isTrusted(file.project) ||
+            result.document.modificationStamp != result.entry.stamp ||
             ProjectSettings.getInstance(file.project).sourceAnalysisSettings() != result.entry.settings) return
         val cache = file.project.service<BranchHighlights>()
         if (!cache.current(file, result.entry)) return

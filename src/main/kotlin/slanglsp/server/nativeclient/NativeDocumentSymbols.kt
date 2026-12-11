@@ -13,7 +13,6 @@ import com.intellij.platform.lsp.api.LspClient
 import com.intellij.platform.lsp.api.LspClientManager
 import com.intellij.platform.lsp.api.LspServerState
 import com.intellij.platform.lsp.api.getClients
-import com.intellij.psi.util.PsiModificationTracker
 import java.lang.ref.SoftReference
 import java.util.concurrent.CompletableFuture
 import kotlin.time.Duration.Companion.milliseconds
@@ -22,9 +21,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.future.future
 import kotlinx.coroutines.withTimeoutOrNull
+import slanglsp.analysis.ProjectSlangChanges
 import org.eclipse.lsp4j.DocumentSymbolParams
 import slanglsp.analysis.DocumentSymbolReply
-import slanglsp.language.SlangLanguage
 
 @Service(Service.Level.PROJECT)
 internal class NativeDocumentSymbols(
@@ -33,7 +32,7 @@ internal class NativeDocumentSymbols(
 ) : Disposable {
     private val editors = FileEditorManager.getInstance(project)
     private val sources = project.service<LiveSourceRevisions>()
-    private val slangPsi = PsiModificationTracker.getInstance(project).forLanguage(SlangLanguage.INSTANCE)
+    private val projectSources = project.service<ProjectSlangChanges>()
     private val indexing = DumbService.getInstance(project).modificationTracker
     private val slots = mutableMapOf<VirtualFile, Slot>()
     private var disposed = false
@@ -57,7 +56,8 @@ internal class NativeDocumentSymbols(
             slots.getOrPut(file, ::Slot)
         }
         val revision = Revision(
-            document, stamp, sources.sourceRevision(), slangPsi.modificationCount, indexing.modificationCount,
+            document, stamp, sources.documentSymbolsRevision(file, document), projectSources.slangPsiRevision,
+            indexing.modificationCount,
         )
         return slot.share(revision) { requestSymbols(file) }
     }

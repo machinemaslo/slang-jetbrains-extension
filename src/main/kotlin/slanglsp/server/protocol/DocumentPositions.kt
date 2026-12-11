@@ -41,7 +41,7 @@ internal class ProtocolTextLines(private val source: CharSequence) {
 
     /** A position must refer to an existing line and a column within its text. */
     fun offsetOrInvalid(line: Int, column: Int): Int {
-        if (line !in 0..<starts.size) return -1
+        if (line !in starts.indices) return -1
 
         val start = starts.getInt(line)
         return if (column in 0..(lineEnd(line) - start)) start + column else -1

@@ -12,7 +12,7 @@ private val asciiIdentifier = Regex("[A-Za-z_][A-Za-z_0-9]*")
 internal fun CharSequence.isAsciiIdentifier(): Boolean = asciiIdentifier.matches(this)
 
 internal fun IElementType.isSlangIdentifierToken(): Boolean =
-    this === SlangLexer.TYPE || this === SlangLexer.FUNCTION || this === SlangLexer.VARIABLE
+    this === SlangLexer.TYPE || this === SlangLexer.FUNCTION || this === SlangLexer.VARIABLE || this === SlangLexer.FIELD
 
 internal data class CodeToken(val text: String, val start: Int, val type: IElementType) {
     val end: Int get() = start + text.length

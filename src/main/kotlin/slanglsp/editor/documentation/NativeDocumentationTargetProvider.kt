@@ -1,14 +1,20 @@
 package slanglsp.editor.documentation
 
 import com.intellij.model.Pointer
+import com.intellij.openapi.progress.coroutineToIndicator
 import com.intellij.openapi.util.TextRange
+import com.intellij.platform.backend.documentation.DocumentationContent
 import com.intellij.platform.backend.documentation.DocumentationResult
 import com.intellij.platform.backend.documentation.DocumentationTarget
 import com.intellij.platform.backend.documentation.DocumentationTargetProvider
 import com.intellij.platform.backend.presentation.TargetPresentation
 import com.intellij.psi.PsiFile
-import java.util.function.Supplier
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.withContext
 import slanglsp.language.SlangLanguage
+import slanglsp.language.SlangLexer
+import slanglsp.language.adjacentCodeToken
 
 internal class NativeDocumentationTargetProvider : DocumentationTargetProvider {
     override fun documentationTargets(psiFile: PsiFile, offset: Int): List<DocumentationTarget> {
@@ -21,7 +27,12 @@ internal class NativeDocumentationTargetProvider : DocumentationTargetProvider {
 
     private fun targetAt(file: PsiFile, offset: Int): Target? {
         val leaf = file.findElementAt(offset) ?: return null
-        if (leaf.text.isBlank() || file.virtualFile?.isInLocalFileSystem != true) {
+        val type = leaf.node.elementType
+        val ordinaryOpening = type === SlangLexer.LPAREN &&
+            leaf.adjacentCodeToken(forward = false)?.text !in callableDeclarationKeywords
+        if (leaf.text.isBlank() || ordinaryOpening ||
+            file.virtualFile?.isInLocalFileSystem != true
+        ) {
             return null
         }
 
@@ -49,11 +60,22 @@ internal class NativeDocumentationTargetProvider : DocumentationTargetProvider {
                 return DocumentationResult.documentation(declaration.html(file.project))
             }
 
-            return DocumentationResult.asyncDocumentation(Supplier {
-                NativeHoverDocumentation.page(file, offset)?.let { page ->
-                    DocumentationResult.documentation(page.html).externalUrl(page.externalUrl)
-                }
-            })
+            return DocumentationResult.asyncDocumentation {
+                val hover = withContext(Dispatchers.IO) {
+                    coroutineToIndicator { NativeHoverDocumentation.prepare(file, offset) }
+                } ?: return@asyncDocumentation null
+
+                val preview = hover.preview
+                    ?: return@asyncDocumentation withContext(Dispatchers.IO) {
+                        coroutineToIndicator { hover.finish() }
+                    }?.let { DocumentationResult.documentation(it.html).externalUrl(it.externalUrl) }
+                DocumentationResult.documentation(preview.html).externalUrl(preview.externalUrl).updates(flow {
+                    val page = withContext(Dispatchers.IO) { coroutineToIndicator { hover.finish() } }
+                    if (page != null && page.html != preview.html) emit(DocumentationContent.content(page.html))
+                })
+            }
         }
     }
 }
+
+private val callableDeclarationKeywords = setOf("operator", "__init", "__subscript")

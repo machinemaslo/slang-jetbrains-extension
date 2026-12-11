@@ -3,6 +3,7 @@ package slanglsp.highlighting.branches
 import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.EDT
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.event.DocumentEvent
@@ -10,6 +11,7 @@ import com.intellij.openapi.editor.event.DocumentListener
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.FileEditorManagerListener
+import com.intellij.openapi.progress.coroutineToIndicator
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.TextRange
 import com.intellij.openapi.vfs.VirtualFile
@@ -23,13 +25,19 @@ import com.intellij.psi.PsiFile
 import java.lang.ref.ReferenceQueue
 import java.lang.ref.WeakReference
 import java.nio.file.Path
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import slanglsp.server.nativeclient.serverStatusChanged
 import slanglsp.settings.project.ProjectSettings
 import slanglsp.settings.project.SourceAnalysisSettings
 
 /** Reuse the last editor pass; restart just its consumers when a candidate include changes. */
 @Service(Service.Level.PROJECT)
-internal class BranchHighlights(private val project: Project) : Disposable {
+internal class BranchHighlights(private val project: Project, private val scope: CoroutineScope) : Disposable {
     class Entry(
         file: PsiFile,
         collected: ReferenceQueue<PsiFile>,
@@ -41,6 +49,7 @@ internal class BranchHighlights(private val project: Project) : Disposable {
         var watches: WatchGroup? = null
         val includes: Set<Path> get() = watches?.key?.paths.orEmpty()
         var ranges: List<TextRange>? = null
+        var task: Job? = null
     }
 
     class WatchKey(val paths: Set<Path>, val missingNames: Set<String>) {
@@ -61,6 +70,7 @@ internal class BranchHighlights(private val project: Project) : Disposable {
     private val groups = mutableMapOf<WatchKey, WatchGroup>()
     private val byPath = mutableMapOf<Path, MutableSet<WatchGroup>>()
     private val byMissingName = mutableMapOf<String, MutableSet<WatchGroup>>()
+    private val compiler = Mutex()
     private var revision = 0L
     private val projectSettings = ProjectSettings.getInstance(project)
     val headers = ProbeHeaders()
@@ -79,7 +89,10 @@ internal class BranchHighlights(private val project: Project) : Disposable {
         EditorFactory.getInstance().eventMulticaster.addDocumentListener(object : DocumentListener {
             override fun documentChanged(event: DocumentEvent) {
                 val file = FileDocumentManager.getInstance().getFile(event.document) ?: return
-                if (file.isInLocalFileSystem) changed(setOf(file.toNioPath()))
+                if (file.isInLocalFileSystem) {
+                    close(file)
+                    changed(setOf(file.toNioPath()))
+                }
             }
         }, this)
         ApplicationManager.getApplication().messageBus.connect(this).subscribe(
@@ -102,7 +115,7 @@ internal class BranchHighlights(private val project: Project) : Disposable {
                     if (event is VFilePropertyChangeEvent && event.isRename) record(event.oldPath)
                 }
                 if (paths.isNotEmpty()) changed(paths, directories)
-                }
+            }
             },
         )
     }
@@ -116,7 +129,7 @@ internal class BranchHighlights(private val project: Project) : Disposable {
         if (last != null && last.get() === file && last.stamp == stamp && last.settings == settings && last.path == path) {
             return last
         }
-        last?.let(::unwatch)
+        last?.let(::discard)
         return Entry(file, collected, stamp, path, settings).also { entries[virtualFile] = it }
     }
 
@@ -125,6 +138,26 @@ internal class BranchHighlights(private val project: Project) : Disposable {
 
     @Synchronized
     fun cached(entry: Entry) = entry.ranges
+
+    @Synchronized
+    fun request(file: PsiFile, entry: Entry, compute: () -> List<TextRange>?) {
+        if (!owns(file, entry) || entry.ranges != null || entry.task != null) return
+
+        entry.task = scope.launch(Dispatchers.IO) {
+            try {
+                val ranges = compiler.withLock { coroutineToIndicator { compute() } } ?: return@launch
+                val published = synchronized(this@BranchHighlights) {
+                    if (!owns(file, entry)) return@synchronized false
+
+                    entry.ranges = ranges
+                    true
+                }
+                if (published && ranges.isNotEmpty()) restart(listOf(file))
+            } finally {
+                synchronized(this@BranchHighlights) { entry.task = null }
+            }
+        }
+    }
 
     @Synchronized
     fun watch(file: PsiFile, entry: Entry, includes: ProbeIncludes, before: Long): Boolean {
@@ -180,23 +213,23 @@ internal class BranchHighlights(private val project: Project) : Disposable {
         }
     }
 
+    private fun discard(entry: Entry) {
+        entry.task?.cancel()
+        unwatch(entry)
+    }
+
     private fun removeCollected() {
         while (true) {
             val entry = collected.poll() as? Entry ?: return
             entries.remove(entry.editorFile, entry)
-            unwatch(entry)
+            discard(entry)
         }
     }
 
     @Synchronized
     private fun close(file: VirtualFile) {
         removeCollected()
-        entries.remove(file)?.let(::unwatch)
-    }
-
-    @Synchronized
-    fun publish(file: PsiFile, entry: Entry, ranges: List<TextRange>) {
-        if (owns(file, entry)) entry.ranges = ranges
+        entries.remove(file)?.let(::discard)
     }
 
     @Synchronized
@@ -213,6 +246,7 @@ internal class BranchHighlights(private val project: Project) : Disposable {
             revision++
             val files = entries.values.mapNotNull(Entry::get)
             for (entry in entries.values) {
+                entry.task?.cancel()
                 entry.watches = null
             }
             entries.clear()
@@ -240,7 +274,7 @@ internal class BranchHighlights(private val project: Project) : Disposable {
                 }
             }
             affectedGroups.flatMap(WatchGroup::entries).mapNotNull { entry ->
-                unwatch(entry)
+                discard(entry)
                 if (entries.remove(entry.editorFile, entry)) entry.get() else null
             }
         }
@@ -249,14 +283,20 @@ internal class BranchHighlights(private val project: Project) : Disposable {
 
     private fun restart(files: List<PsiFile>) {
         if (files.isEmpty()) return
-        ApplicationManager.getApplication().invokeLater({
+        scope.launch(Dispatchers.EDT) {
+            if (project.isDisposed) return@launch
+
             for (file in files) {
                 if (file.isValid && FileEditorManager.getInstance(project).isFileOpen(file.virtualFile)) {
-                    DaemonCodeAnalyzer.getInstance(project).restart(file, this)
+                    DaemonCodeAnalyzer.getInstance(project).restart(file, this@BranchHighlights)
                 }
             }
-        }, project.disposed)
+        }
     }
 
-    override fun dispose() = Unit
+    @Synchronized
+    override fun dispose() {
+        for (entry in entries.values) entry.task?.cancel()
+        entries.clear()
+    }
 }

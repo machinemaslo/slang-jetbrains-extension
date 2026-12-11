@@ -7,8 +7,8 @@ import com.intellij.psi.TokenType
 import com.intellij.psi.tree.IElementType
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap
 
-class SlangLexer(private val highlightCallables: Boolean) : LexerBase() {
-    constructor() : this(highlightCallables = false)
+class SlangLexer(private val highlightDeclarations: Boolean) : LexerBase() {
+    constructor() : this(highlightDeclarations = false)
 
     private var buffer: CharSequence? = null
     private var endOffset = 0
@@ -18,8 +18,9 @@ class SlangLexer(private val highlightCallables: Boolean) : LexerBase() {
     private var tokenType: IElementType? = null
     private var state = 0
     private var tokenState = 0
-    private val operands = if (highlightCallables) CallableOperandScanner() else null
+    private val operands = if (highlightDeclarations) CallableOperandScanner() else null
     private val attributes = operands?.let(::AttributeLookahead)
+    private val fields = if (highlightDeclarations) FieldLookahead() else null
 
     override fun start(buffer: CharSequence, startOffset: Int, endOffset: Int, initialState: Int) {
         this.buffer = buffer
@@ -27,7 +28,8 @@ class SlangLexer(private val highlightCallables: Boolean) : LexerBase() {
         this.position = startOffset
         this.state = initialState
         operands?.reset(buffer, startOffset)
-        attributes?.restart(buffer, startOffset, endOffset, initialState ushr ATTRIBUTE_SHIFT)
+        attributes?.restart(buffer, startOffset, endOffset, attributeDistance(initialState))
+        fields?.restart(buffer, startOffset, endOffset, initialState ushr FIELD_SHIFT)
         advance()
     }
 
@@ -154,8 +156,17 @@ class SlangLexer(private val highlightCallables: Boolean) : LexerBase() {
                         peek++
                     }
 
+                    val suffix = if (peek < endOffset) source[peek] else null
                     tokenType = when {
-                        peek < endOffset && buffer!![peek] == '(' -> FUNCTION
+                        suffix == '(' -> FUNCTION
+                        state == MEMBER_ACCESS -> {
+                            // Leave exact resolution (for example, enum members) to semantic highlighting.
+                            if ((suffix == '<' || suffix == '/') && operands?.hasArgumentsAfter(source, peek, endOffset) == true) {
+                                FUNCTION
+                            } else {
+                                FIELD
+                            }
+                        }
                         Character.isUpperCase(c) -> TYPE
                         else -> VARIABLE
                     }
@@ -168,6 +179,8 @@ class SlangLexer(private val highlightCallables: Boolean) : LexerBase() {
                 if (peek(0) == '.') {
                     position++
                 }
+            } else if (c == '.' && highlightDeclarations) {
+                nextState = MEMBER_ACCESS
             }
 
             tokenType =
@@ -200,10 +213,14 @@ class SlangLexer(private val highlightCallables: Boolean) : LexerBase() {
                 }
         }
 
-        state = if (highlightCallables) callableHighlighting(nextState) else nextState
-        if (attributes != null && (tokenState ushr ATTRIBUTE_SHIFT != 0 || tokenType === LBRACKET)) {
+        state = if (highlightDeclarations) callableHighlighting(nextState) else nextState
+        if (attributes != null && (attributeDistance(tokenState) != 0 || tokenType === LBRACKET)) {
             tokenType = attributes.color(buffer!!, tokenStart, endOffset, tokenType)
             state = state or (attributes.distance(position) shl ATTRIBUTE_SHIFT)
+        }
+        if (fields != null && (tokenState ushr FIELD_SHIFT != 0 || tokenType === KEYWORD)) {
+            tokenType = fields.color(buffer!!, tokenStart, position, endOffset, tokenType)
+            state = state or (fields.distance(position) shl FIELD_SHIFT)
         }
         tokenEnd = position
     }
@@ -225,8 +242,7 @@ class SlangLexer(private val highlightCallables: Boolean) : LexerBase() {
         // The nonzero state keeps incremental highlighting anchored before the lookahead.
         return when {
             state > CALLABLE_OPERAND -> (state - (position - tokenStart)).takeIf { it >= CALLABLE_OPERAND } ?: 0
-            state == CALLABLE_OPEN -> if (tokenType.isSlangTrivia()) state else 0
-            state == CALLABLE_OPERAND -> 0
+            state == CALLABLE_OPEN && tokenType.isSlangTrivia() -> state
             else -> nextState
         }
     }
@@ -285,10 +301,15 @@ class SlangLexer(private val highlightCallables: Boolean) : LexerBase() {
     companion object {
         private const val MODULE_PATH = 1
         private const val CALLABLE_OPEN = 2
-        private const val CALLABLE_OPERAND = 3
-        // The callable lookahead is bounded to 1024 characters; the remaining bits store the attribute anchor.
+        private const val MEMBER_ACCESS = 3
+        private const val CALLABLE_OPERAND = 4
+        // The low bits store the lexical state; the higher bits store the two lookahead anchors.
         private const val ATTRIBUTE_SHIFT = 11
+        private const val FIELD_SHIFT = 22
         private const val LEXICAL_STATE_MASK = (1 shl ATTRIBUTE_SHIFT) - 1
+
+        private fun attributeDistance(state: Int): Int = (state ushr ATTRIBUTE_SHIFT) and LEXICAL_STATE_MASK
+
         private fun isBuiltinType(text: CharSequence, start: Int, end: Int): Boolean {
             if (end - start !in 3..9) return false
             val base = when (text[start]) {
@@ -323,6 +344,7 @@ class SlangLexer(private val highlightCallables: Boolean) : LexerBase() {
         val TYPE: IElementType = IElementType("TYPE", SlangLanguage.INSTANCE)
         val FUNCTION: IElementType = IElementType("FUNCTION", SlangLanguage.INSTANCE)
         @JvmField val VARIABLE: IElementType = IElementType("VARIABLE", SlangLanguage.INSTANCE)
+        val FIELD: IElementType = IElementType("FIELD", SlangLanguage.INSTANCE)
         val STRING: IElementType = IElementType("STRING", SlangLanguage.INSTANCE)
         @JvmField val NUMBER: IElementType = IElementType("NUMBER", SlangLanguage.INSTANCE)
         val COMMENT: IElementType = IElementType("COMMENT", SlangLanguage.INSTANCE)
@@ -525,9 +547,7 @@ internal class CallableOperandScanner {
         private set
 
     fun findStart(source: CharSequence, start: Int, end: Int): Int {
-        // Keep speculative highlighting bounded while a call is incomplete.
-        lexer.start(source, start, start + minOf(end - start, MAX_LOOKAHEAD))
-        skipTrivia()
+        startLookahead(source, start, end)
         while (lexer.tokenType.isCallableName() ||
             lexer.tokenType === SlangLexer.KEYWORD && isCallableKeyword(source, lexer.tokenStart, lexer.tokenEnd)
         ) {
@@ -535,17 +555,8 @@ internal class CallableOperandScanner {
             val endOfName = lexer.tokenEnd
             lexer.advance()
             skipTrivia()
-            if (at('<')) {
-                var depth = 1
-                lexer.advance()
-                while (depth > 0) {
-                    if (lexer.tokenType == null || at(';') || at('{') || at('}')) return -1
-                    if (at('<')) depth++
-                    if (at('>')) depth--
-                    lexer.advance()
-                }
-                skipTrivia()
-            }
+            if (!skipTypeArguments()) return -1
+
             if (at(')') || at(',') || at('(')) {
                 nameEnd = endOfName
                 return nameStart
@@ -562,9 +573,35 @@ internal class CallableOperandScanner {
         return -1
     }
 
+    fun hasArgumentsAfter(source: CharSequence, start: Int, end: Int): Boolean {
+        startLookahead(source, start, end)
+        return skipTypeArguments() && at('(')
+    }
+
     fun reset(source: CharSequence, offset: Int) {
         // A reused highlighter must not retain its previous buffer through the speculative lexer.
         lexer.start(source, offset, offset, 0)
+    }
+
+    private fun startLookahead(source: CharSequence, start: Int, end: Int) {
+        // Keep speculative highlighting bounded while a call is incomplete.
+        lexer.start(source, start, start + minOf(end - start, MAX_LOOKAHEAD))
+        skipTrivia()
+    }
+
+    private fun skipTypeArguments(): Boolean {
+        if (!at('<')) return true
+
+        var depth = 1
+        lexer.advance()
+        while (depth > 0) {
+            if (lexer.tokenType == null || at(';') || at('{') || at('}')) return false
+            if (at('<')) depth++
+            if (at('>')) depth--
+            lexer.advance()
+        }
+        skipTrivia()
+        return true
     }
 
     private fun skipTrivia() {

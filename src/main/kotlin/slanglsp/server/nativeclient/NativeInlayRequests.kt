@@ -19,19 +19,25 @@ import org.eclipse.lsp4j.Range
 /** A full-file request for transient hints; failures and canceled activations can be retried. */
 @Service(Service.Level.PROJECT)
 internal class NativeInlayRequests(private val project: Project) {
+    data class Revision(val inputs: LiveSourceRevisions.Revision, val editors: Long) {
+        val workspace: LiveSourceRevisions.WorkspaceRevision
+            get() = LiveSourceRevisions.WorkspaceRevision(inputs.source, editors)
+    }
+
     /** Capture under read access before checking for prepared hints. */
-    fun capture(file: VirtualFile, document: Document): LiveSourceRevisions.Revision? {
+    fun capture(file: VirtualFile, document: Document): Revision? {
         val client = runningSlangClient(project) ?: return null
         if (!file.isValid || !client.descriptor.isSupportedFile(file)) {
             return null
         }
-        return project.service<LiveSourceRevisions>().capture(file, document, client)
+        val revisions = project.service<LiveSourceRevisions>()
+        return Revision(revisions.capture(file, document, client), revisions.editorRevision())
     }
 
-    suspend fun inEditor(file: VirtualFile, revision: LiveSourceRevisions.Revision): List<InlayHint>? {
-        val client = revision.client
+    suspend fun inEditor(file: VirtualFile, revision: Revision): List<InlayHint>? {
+        val client = revision.inputs.client
         val params = readAction {
-            val document = revision.document
+            val document = revision.inputs.document
             if (revision != capture(file, document)) {
                 return@readAction null
             }

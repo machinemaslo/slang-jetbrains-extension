@@ -123,6 +123,8 @@ internal object FunctionRedeclarations {
 
         fun closingToken(index: Int): Int? = delimiters.closing(index)
 
+        fun hasPrototype(): Boolean = checkNotNull(headers).hasPrototype()
+
         fun at(offset: Int): Site? {
             val name = tokens.binarySearchBy(offset, selector = CodeToken::start)
             if (name < 0) {
@@ -251,6 +253,15 @@ internal object FunctionRedeclarations {
                     parsed[header] = function(header.start, header.end, hasBody = word(end) == "{")
                 }
                 return parsed[header]
+            }
+
+            fun hasPrototype(): Boolean {
+                for (index in tokens.indices) {
+                    ProgressManager.checkCanceled()
+                    val end = ends[index + 1]
+                    if (end >= 0 && word(end) == ";" && at(index)?.offset == tokens[index].start) return true
+                }
+                return false
             }
         }
 

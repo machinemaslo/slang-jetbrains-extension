@@ -108,6 +108,7 @@
     <depends optional="true" config-file="slang-mcp.xml">com.intellij.mcpServer</depends>
 
     <extensions defaultExtensionNs="com.intellij">
+        <editorFactoryListener implementation="slanglsp.highlighting.DiagnosticEditorListener"/>
         <editorFactoryMouseListener implementation="slanglsp.editor.navigation.cpp.CppUsagePopupListener"/>
         <fileType name="Slang"
                   implementationClass="slanglsp.language.SlangFileType"

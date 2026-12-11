@@ -8,6 +8,19 @@ import com.intellij.openapi.util.text.Strings
 internal class SimpleStructFields(private val lexer: SlangLexer, private val rejectDirectives: Boolean = false) {
     class Field(val type: TextRange, val name: TextRange, val isStatic: Boolean)
 
+    /** Starts on `struct` or `class`. Like [read], leaves the cursor on the declaration's last token. */
+    fun readAggregate(allowMethods: Boolean): List<Field>? {
+        advance()
+        if (lexer.tokenType?.isSlangIdentifierToken() != true) return null
+
+        advance()
+        return when (lexer.tokenType) {
+            SlangLexer.SEMICOLON -> emptyList()
+            SlangLexer.LBRACE -> read(allowSemantics = true, allowMethods = allowMethods)
+            else -> null
+        }
+    }
+
     /** Starts on the opening brace and, on success, leaves the cursor on the closing brace. */
     fun read(allowSemantics: Boolean = false, allowMethods: Boolean = true): List<Field>? {
         val fields = mutableListOf<Field>()
@@ -112,3 +125,7 @@ internal class SimpleStructFields(private val lexer: SlangLexer, private val rej
 
 private val fieldModifiers = arrayOf("const", "static", "public", "private", "protected", "internal")
 private val initializerBoundaries = arrayOf("}", ")", "]", ",", "<", ">")
+
+internal fun CharSequence.startsSimpleAggregate(start: Int, end: Int): Boolean =
+    end - start == 6 && Strings.startsWith(this, start, "struct") ||
+        end - start == 5 && Strings.startsWith(this, start, "class")

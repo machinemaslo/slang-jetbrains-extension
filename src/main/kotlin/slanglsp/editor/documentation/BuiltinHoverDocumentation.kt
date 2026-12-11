@@ -13,19 +13,19 @@ import slanglsp.server.BuiltinFiles
 
 /** Recovers standard-library comments when slangd only supplies a signature. */
 internal object BuiltinHoverDocumentation {
-    fun enrich(project: Project, markdown: String): String {
+    fun enrich(project: Project, markdown: String, timeoutMillis: Int? = null): String {
         val location = definitionFooter(markdown) ?: return markdown
         val prefix = markdown.substring(0, location.range.first)
-        val documentation = recover(project, location, prefix) ?: return markdown
+        val documentation = recover(project, location, prefix, timeoutMillis) ?: return markdown
         return "${prefix.trimEnd()}\n\n$documentation\n\n${markdown.substring(location.range.first)}"
     }
 
-    fun recover(project: Project, location: MatchResult, prefix: String): String? {
+    fun recover(project: Project, location: MatchResult, prefix: String, timeoutMillis: Int? = null): String? {
         if (!lacksExplanation(prefix)) return null
 
         val module = builtinModuleAtLocation(location.groupValues[1]) ?: return null
         val line = location.groupValues[2].toIntOrNull() ?: return null
-        val builtin = project.service<BuiltinFiles>().resolve("slang-synth://$module/$module.builtin")
+        val builtin = project.service<BuiltinFiles>().resolve("slang-synth://$module/$module.builtin", timeoutMillis)
             ?: return null
         val index = builtin.getUserData(builtinComments) ?: builtin.putUserDataIfAbsent(
             builtinComments, BuiltinCommentIndex(builtin),
