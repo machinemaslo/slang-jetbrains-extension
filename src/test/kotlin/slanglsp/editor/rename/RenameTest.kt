@@ -41,6 +41,111 @@ import slanglsp.settings.project.ProjectSettings
 
 internal class RenameTest {
     @Test
+    @Timeout(60)
+    fun verifiesPrivateRayFieldsWithoutCompilingUnrelatedImplementationFragments() {
+        val fixture = NativeServerSupport.isolatedFixture("RayFieldBindings")
+        val source = """
+            module ray_bounds;
+            public struct Ray {
+                private float3 ray_origin;
+                private float3 ray_direction;
+                public __init(float3 origin, float3 direction) {
+                    ray_origin = origin;
+                    ray_direction = direction;
+                }
+                public func origin() -> float3 { return ray_origin; }
+                public func direction() -> float3 { return ray_direction; }
+            };
+        """.trimIndent()
+        val fragment = "implementing raytracing;\nvoid trace(float3 rayOrigin, float3 rayDirection) {}\n"
+        lateinit var ray: PsiFile
+        lateinit var trace: PsiFile
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                    ray = fixture.addFileToProject("ray_bounds.slang", source)
+                    trace = fixture.addFileToProject("slang/raytracing/trace.slang", fragment)
+                    fixture.addFileToProject("other.slang", "func f(ray_origin: float) -> float { return ray_origin; }")
+                    fixture.tempDirPath
+                }
+                fixture.configureFromExistingVirtualFile(ray.virtualFile)
+            }
+            NativeServerSupport.awaitLiveSymbols(ray)
+            // Renaming to the constructor parameter would turn the assignment into a self-assignment.
+            Assertions.assertThrows(IllegalArgumentException::class.java) {
+                collect(ray, source.indexOf("ray_origin"), "origin")
+            }
+            val origin = checkNotNull(collect(ray, source.indexOf("ray_origin"), "rayOrigin"))
+            runInEdtAndWait { origin.apply() }
+            val updated = source.replace("ray_origin", "rayOrigin")
+            val direction = checkNotNull(collect(ray, updated.indexOf("ray_direction ="), "rayDirection"))
+            runInEdtAndWait {
+                direction.apply()
+                Assertions.assertEquals(updated.replace("ray_direction", "rayDirection"), ray.text)
+                Assertions.assertEquals(fragment, trace.text)
+            }
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    fun verifiesConstructorFieldsAndNamespaceQualifiersAcrossModules() {
+        val fixture = NativeServerSupport.isolatedFixture("ShaderBindings")
+        val colors = "module color;\nnamespace color { public float linear(float x) { return x; } }\n"
+        val source = """
+            import shared.color;
+            public struct Ray {
+                private float ray_origin;
+                public __init(float x) { ray_origin = color::linear(x); }
+                public func origin() -> float { return ray_origin; }
+            };
+        """.trimIndent()
+        val unrelated = "struct Other { float ray_origin; };\nMissingType unrelated;\n"
+        lateinit var namespace: PsiFile
+        lateinit var ray: PsiFile
+        lateinit var other: PsiFile
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                    namespace = fixture.addFileToProject("shared/color.slang", colors)
+                    ray = fixture.addFileToProject("ray.slang", source)
+                    other = fixture.addFileToProject("other.slang", unrelated)
+                    fixture.tempDirPath
+                }
+                fixture.configureFromExistingVirtualFile(ray.virtualFile)
+            }
+            NativeServerSupport.awaitLiveSymbols(ray)
+            val field = checkNotNull(collect(ray, source.indexOf("ray_origin"), "rayOrigin"))
+            val renamed = source.replace("ray_origin", "rayOrigin")
+            runInEdtAndWait {
+                field.apply()
+                Assertions.assertEquals(renamed, ray.text)
+                Assertions.assertEquals(unrelated, other.text)
+            }
+            val plan = checkNotNull(collect(namespace, colors.lastIndexOf("color"), "Color"))
+            runInEdtAndWait {
+                plan.apply()
+                Assertions.assertEquals(colors.replace("namespace color", "namespace Color"), namespace.text)
+                Assertions.assertEquals(renamed.replace("color::", "Color::"), ray.text)
+            }
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
+    @Test
     fun rejectsKeywordsTypesAndNonIdentifiers() {
         for (name in mutableListOf<String?>("", "struct", "float4", "true", "1value", "a.b", "a b", "a\nb")) {
             Assertions.assertFalse(validName(name), name)

@@ -4,6 +4,7 @@ import com.intellij.openapi.Disposable
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.EditorKind
 import com.intellij.openapi.editor.colors.CodeInsightColors
 import com.intellij.openapi.editor.event.EditorFactoryEvent
 import com.intellij.openapi.editor.event.EditorFactoryListener
@@ -22,12 +23,19 @@ internal class DiagnosticEditorListener : EditorFactoryListener {
     override fun editorCreated(event: EditorFactoryEvent) {
         val editor = event.editor
         val project = editor.project ?: return
-        if (FileDocumentManager.getInstance().getFile(editor.document)?.fileType === SlangFileType) {
+        val file = FileDocumentManager.getInstance().getFile(editor.document) ?: return
+        if (file.fileType === SlangFileType) {
             project.service<DiagnosticMarkup>().watch(editor)
+            if (editor.editorKind == EditorKind.DIFF && file.isInLocalFileSystem) {
+                project.service<SemanticHighlighting>().diffOpened(editor, file)
+            }
         }
     }
 
     override fun editorReleased(event: EditorFactoryEvent) {
+        if (event.editor.editorKind == EditorKind.DIFF) {
+            event.editor.project?.getServiceIfCreated(SemanticHighlighting::class.java)?.diffClosed(event.editor)
+        }
         event.editor.project?.getServiceIfCreated(DiagnosticMarkup::class.java)?.unwatch(event.editor)
     }
 }

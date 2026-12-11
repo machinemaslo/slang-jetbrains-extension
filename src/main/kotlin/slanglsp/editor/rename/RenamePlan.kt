@@ -462,14 +462,21 @@ private constructor(
             replacement: String,
         ): Boolean {
             val project = declaration.candidate.source.file.project
-            val probe = CompilerBindingProbe.capture(project) ?: return false
             val target = Site(declaration.candidate.source.file.virtualFile, declaration.offset)
+            // Files containing only verified, unrelated symbols need not compile as standalone modules.
+            val checked = unresolved.mapTo(linkedSetOf(), Site::file)
+            edits.mapTo(checked) { it.source.file.virtualFile }
+            val local = if (checked.singleOrNull() == target.file) {
+                CompilerBindingProbe.privateField(project, target, declaration.candidate.text)
+            } else {
+                null
+            }
+            val probe = local ?: CompilerBindingProbe.capture(project) ?: return false
             val marks = probe.declarationStarts(candidates.flatMap { candidate ->
                 candidate.offsets.map { Site(candidate.source.file.virtualFile, it) }
             })
             val targetMark = marks[target] ?: return false
             val byFile = candidates.associateBy { it.source.file.virtualFile }
-            val checked = byFile.filterValues { it.offsets.isNotEmpty() }.keys
             val original = probe.bindings(name, marks, checked) ?: return false
             val boundToTarget = original.filterValues { target in it }.keys
             for (site in unresolved) {

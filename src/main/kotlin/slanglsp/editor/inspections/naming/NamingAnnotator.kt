@@ -162,7 +162,7 @@ class NamingAnnotator : ExternalAnnotator<NamingAnnotator.Input, NamingAnnotator
     ): Set<Int> {
         val unused = annotator.doAnnotate(source)?.unused ?: return emptySet()
         val offsets = violations.mapTo(hashSetOf()) { it.candidate.range.startOffset }
-        return unused.mapNotNullTo(hashSetOf()) { it.range.startOffset.takeIf(offsets::contains) }
+        return unused.filterNot { it.isPadding }.mapNotNullTo(hashSetOf()) { it.range.startOffset.takeIf(offsets::contains) }
     }
 
     override fun apply(file: PsiFile, result: Result?, holder: AnnotationHolder) {
@@ -359,6 +359,7 @@ private class NamingRenameFix(element: PsiElement, private val newName: String) 
         val requests = fixes.groupBy({ it.first }, { it.second }).map { (fix, problems) ->
             fix.request { problems.forEach(BatchInspectionResults::resolve) }
         }
+        BatchInspectionResults.suppressPrematureSuccess(project)
         VerifiedRenameHandler.RenameUi.queueBatch(project, requests, refreshViews.takeIf { fixes.size == descriptors.size })
     }
 

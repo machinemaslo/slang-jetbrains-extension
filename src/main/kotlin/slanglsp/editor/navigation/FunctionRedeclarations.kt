@@ -141,6 +141,7 @@ internal object FunctionRedeclarations {
                 val site = at(offset)
                 val name = tokens.binarySearchBy(offset, selector = CodeToken::start)
                 val start = site?.declarationRange?.startOffset
+                    ?: namespaceStart(name)
                     ?: variableStart(name)
                     ?: continue
                 put(offset, start)
@@ -156,6 +157,11 @@ internal object FunctionRedeclarations {
                     if (offset in offsets) put(offset, start)
                 }
             }
+        }
+
+        private fun namespaceStart(name: Int): Int? {
+            if (word(name - 1) != "namespace" || word(name + 1) != "{") return null
+            return tokens[name - 1].start
         }
 
         private fun variableStart(name: Int): Int? {

@@ -4,6 +4,9 @@ import com.intellij.analysis.AnalysisScope
 import com.intellij.codeInspection.BatchQuickFix
 import com.intellij.codeInspection.InspectionManager
 import com.intellij.codeInspection.ex.GlobalInspectionContextEx
+import com.intellij.modcommand.ModCommandExecutor
+import com.intellij.notification.NotificationGroupManager
+import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.CustomizedDataContext
 import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.actionSystem.UiDataProvider
@@ -21,6 +24,7 @@ import com.intellij.openapi.ui.TestDialog
 import com.intellij.openapi.ui.TestDialogManager
 import com.intellij.openapi.util.Computable
 import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.util.text.HtmlChunk
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiFile
@@ -140,8 +144,20 @@ internal class UnusedSymbolsTest {
                 val fix = problems.first().fixes!!.filterIsInstance<BatchQuickFix>().single()
                 var refreshed = false
                 fix.applyFix(project, problems.toTypedArray(), mutableListOf()) { refreshed = true }
+                val group = NotificationGroupManager.getInstance().getNotificationGroup("Batch quick fix")
+                val message = HtmlChunk.text(ModCommandExecutor.Result.SUCCESS.message).toString()
+                val success = group.createNotification(message, NotificationType.WARNING)
+                success.notify(project)
+                Assertions.assertTrue(success.isExpired)
                 PlatformTestUtil.waitWithEventsDispatching("Both unused declarations removed", { refreshed }, 30)
                 Assertions.assertTrue(fixture.editor.document.text.isBlank())
+                val unrelated = group.createNotification(message, NotificationType.WARNING)
+                try {
+                    unrelated.notify(project)
+                    Assertions.assertFalse(unrelated.isExpired)
+                } finally {
+                    unrelated.expire()
+                }
             }
         } finally {
             try {
@@ -569,6 +585,9 @@ internal class UnusedSymbolsTest {
                         "unused.slang",
                         """
                         public struct PrimaryHitGpu { public uint flags; }
+                        public struct PageGridGPU { public uint pad0; public uint pad1; }
+                        struct OtherGrid { uint pad0; uint pad1; }
+                        uint readPad(OtherGrid grid) { return grid.pad0; }
                         struct UsedType { float field; }
                         float unusedGlobal;
                         public float unusedPublicGlobal;
@@ -612,6 +631,7 @@ internal class UnusedSymbolsTest {
                     "consumer.slang",
                     """
                         import unused;
+                        struct Camera { uint pad0; uint pad1; }
                         ImportedType imported;
                         
                         """
@@ -644,6 +664,11 @@ internal class UnusedSymbolsTest {
                         Assertions.assertNotNull(result)
                         Assertions.assertNull(result!!.failure, "Batch analysis must work before the file is opened")
                         val names = result.unused.map(UnusedSymbolsAnnotator.Candidate::name)
+                        val unusedPads = result.unused.filter { it.name == "pad0" || it.name == "pad1" }
+                        Assertions.assertEquals(
+                            setOf(input.text.indexOf("pad0"), input.text.indexOf("pad1"), input.text.lastIndexOf("pad1")),
+                            unusedPads.mapTo(hashSetOf()) { it.range.startOffset },
+                        )
                         val occurrences = UsageCandidates.find(input.text, "sameName")
                         Assertions.assertEquals(3, occurrences.size)
                         val declarations = listOf(occurrences.first(), occurrences.last())

@@ -123,6 +123,8 @@
         <externalAnnotator language="Slang"
                            implementationClass="slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator"/>
         <externalAnnotator language="Slang"
+                           implementationClass="slanglsp.editor.inspections.packing.StructPackingAnnotator"/>
+        <externalAnnotator language="Slang"
                            implementationClass="slanglsp.editor.inspections.naming.NamingAnnotator"/>
         <externalAnnotator language="Slang"
                            implementationClass="slanglsp.editor.inspections.diagnostics.BatchDiagnosticsAnnotator"/>
@@ -136,6 +138,11 @@
                          groupBundle="messages.SlangBundle" groupKey="inspection.group.slang"
                          enabledByDefault="true" level="WARNING"
                          implementationClass="slanglsp.editor.inspections.naming.InconsistentNamingInspection"/>
+        <localInspection language="Slang" shortName="SlangStructPacking"
+                         bundle="messages.SlangBundle" key="packing.inspection"
+                         groupBundle="messages.SlangBundle" groupKey="inspection.group.slang"
+                         enabledByDefault="true" level="WEAK WARNING"
+                         implementationClass="slanglsp.editor.inspections.packing.StructPackingInspection"/>
         <localInspection language="Slang" shortName="SlangUnusedSymbols"
                          bundle="messages.SlangBundle" key="inspection.unused.name"
                          groupBundle="messages.SlangBundle" groupKey="inspection.group.slang"

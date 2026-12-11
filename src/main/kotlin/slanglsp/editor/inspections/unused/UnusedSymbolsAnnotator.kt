@@ -14,6 +14,7 @@ import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.colors.CodeInsightColors
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.FileEditorManagerListener
 import com.intellij.openapi.progress.ProcessCanceledException
@@ -125,6 +126,8 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
         @JvmField val range: TextRange,
         val parameterOwner: Int? = null,
     ) {
+        internal val isPadding: Boolean get() = kind == "field" && paddingName.matches(name)
+
         fun message(): String {
             return when (kind) {
                 "function" -> SlangBundle.message("unused.symbol.function", name)
@@ -280,7 +283,7 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
             buildMap {
                 for (candidate in unused) {
                     ProgressManager.checkCanceled()
-                    if (candidate.kind != "parameter") {
+                    if (candidate.kind != "parameter" && !candidate.isPadding) {
                         removal.range(candidate)?.let { put(candidate, it) }
                     }
                 }
@@ -295,6 +298,7 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
         val candidate = declarationCandidates(input, tokens, offset)?.firstOrNull {
             it.range.startOffset == offset && it.name == expected.name && it.kind == expected.kind
         } ?: return@analyzeSafely null
+        if (candidate.isPadding) return@analyzeSafely null
         val eligible = runReadActionBlocking {
             input.checkCurrent()
             !InspectionSuppressions.forDocument(input.document).suppresses(input.document, offset, UnusedSymbolsInspection.ID)
@@ -351,6 +355,15 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
         val inspectionAction = EmptyIntentionAction(SlangBundle.message("inspection.unused.name"))
         for (candidate in result.unused) {
             if (suppressions.suppresses(source.document, candidate.range.startOffset, UnusedSymbolsInspection.ID)) continue
+            if (candidate.isPadding) {
+                if (!batch) {
+                    holder.newSilentAnnotation(HighlightSeverity.INFORMATION)
+                        .range(candidate.range)
+                        .textAttributes(CodeInsightColors.NOT_USED_ELEMENT_ATTRIBUTES)
+                        .create()
+                }
+                continue
+            }
             // This warning owns the hover when both inspections report the same name.
             val annotation = if (!batch && level == HighlightDisplayLevel.DO_NOT_SHOW) {
                 holder.newSilentAnnotation(HighlightSeverity.INFORMATION)
@@ -436,6 +449,8 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
         }
     }
 }
+
+private val paddingName = Regex("_*pad(?:ding)?(?:_?[0-9]+)?_*", RegexOption.IGNORE_CASE)
 
 internal data class UnusedRevision(
     val file: PsiFile,

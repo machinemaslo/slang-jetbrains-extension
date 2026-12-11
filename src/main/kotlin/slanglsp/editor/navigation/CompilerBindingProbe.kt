@@ -24,6 +24,9 @@ import slanglsp.analysis.ProjectTrust
 import slanglsp.analysis.projectSourceRevision
 import slanglsp.compiler.Compiler
 import slanglsp.compiler.CompilerSourceOverlay
+import slanglsp.compiler.isStandaloneSlangSource
+import slanglsp.language.SlangLexer
+import slanglsp.language.sourceTokens
 import slanglsp.settings.project.ProjectSettings
 import slanglsp.settings.project.SourceAnalysisSettings
 
@@ -283,6 +286,38 @@ internal class CompilerBindingProbe private constructor(
     }
 
     companion object {
+        /** A private instance field cannot capture names in unrelated modules. In particular,
+         * an `implementing` fragment containing the proposed spelling is not a compilation unit. */
+        fun privateField(project: Project, target: Site, text: CharSequence): CompilerBindingProbe? {
+            if (!isStandaloneSlangSource(target.file, text)) return null
+            val tokens = sourceTokens(text).takeWhile { it.start <= target.offset }.toList()
+            val name = tokens.lastIndex
+            if (name < 3 || tokens[name].start != target.offset || tokens[name - 1].type !== SlangLexer.BUILTIN_TYPE ||
+                tokens[name - 2].text != "private" || tokens[name - 3].text !in setOf("{", ";", "}")
+            ) return null
+
+            var depth = 0
+            for (index in name - 3 downTo 0) {
+                ProgressManager.checkCanceled()
+                when (tokens[index].type) {
+                    SlangLexer.RBRACE -> depth++
+                    SlangLexer.LBRACE -> {
+                        if (depth == 0) {
+                            if (tokens.getOrNull(index - 2)?.text != "struct") return null
+                            return runReadActionBlocking {
+                                if (project.isDisposed || !ProjectTrust.isTrusted(project)) return@runReadActionBlocking null
+                                val snapshot = Snapshot(project)
+                                if (snapshot.settings.predefinedMacros.any { !it.isNullOrBlank() }) return@runReadActionBlocking null
+                                CompilerBindingProbe(project, mapOf(target.file to text.toString()), snapshot)
+                            }
+                        }
+                        depth--
+                    }
+                }
+            }
+            return null
+        }
+
         /** The common null declaration-site reply stays on the normal document-symbol path. */
         fun resolveUse(project: Project, source: Site, text: CharSequence, name: String): Site? {
             if (project.isDisposed || text.length > MAX_CHARACTERS) return null

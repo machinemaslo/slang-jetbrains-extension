@@ -24,6 +24,8 @@ import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.EditorFactory
+import com.intellij.openapi.editor.EditorKind
 import com.intellij.openapi.editor.colors.CodeInsightColors
 import com.intellij.openapi.editor.ex.MarkupModelEx
 import com.intellij.openapi.editor.ex.RangeHighlighterEx
@@ -470,6 +472,40 @@ internal class SlangNativeLspTest {
                 )
                 val keyword = "__func_extension"
                 assertEquals(TextRange.from(source.indexOf(keyword), keyword.length), warningRange)
+            }
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
+    @Test
+    fun colorsNewFilesInCommitDiffBeforeOpeningAnEditor() {
+        val fixture = NativeServerSupport.isolatedFixture("SlangDiffColors")
+        val source = "struct Ray { float value; __init(float x) { value = x; } };"
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd())
+                val file = fixture.addFileToProject("ray.slang", source).virtualFile
+                val document = checkNotNull(FileDocumentManager.getInstance().getDocument(file))
+                val factory = EditorFactory.getInstance()
+                val editor = factory.createEditor(document, fixture.project, file, true, EditorKind.DIFF)
+                val model = DocumentMarkupModel.forDocument(document, fixture.project, true)
+                fun hasConstructor() = model.allHighlighters.any {
+                    it.startOffset == source.indexOf("__init") && it.textAttributesKey == SyntaxColors.FUNCTION
+                }
+                try {
+                    assertEquals(SlangLexer.FUNCTION, editor.highlighter.createIterator(source.indexOf("__init")).tokenType)
+                    PlatformTestUtil.waitWithEventsDispatching("semantic constructor color", ::hasConstructor, 15)
+                    assertFalse(FileEditorManager.getInstance(fixture.project).isFileOpen(file))
+                } finally {
+                    factory.releaseEditor(editor)
+                }
+                assertFalse(hasConstructor())
             }
         } finally {
             try {

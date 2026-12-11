@@ -6,6 +6,14 @@ import com.intellij.psi.TokenType
 
 /** Only simple, syntactically unambiguous named parameters are supplemented locally. */
 internal object DeclarationParameters {
+    fun usesNamedSyntax(text: CharSequence, nameStart: Int): Boolean {
+        var end = nameStart
+        while (end > 0 && text[end - 1].isWhitespace()) end--
+        val start = end - 4
+        return start >= 0 && text.startsWith("func", start) &&
+            (start == 0 || !text[start - 1].isLetterOrDigit() && text[start - 1] != '_')
+    }
+
     data class Parameter(val name: String, val range: TextRange, val generic: Boolean, val input: Boolean = false)
     data class Syntax(val parameters: List<Parameter>, val inputs: List<Parameter>, val close: Int?)
 
@@ -39,16 +47,17 @@ internal object DeclarationParameters {
         val parameters = mutableListOf<Parameter>()
         val inputs = mutableListOf<Parameter>()
         val close = scan(next) { segment, generic, delimiter ->
-            val parameter = if (generic) genericParameter(segment) else traditionalParameter(segment)
+            val parameter = when {
+                generic -> genericParameter(segment)
+                namedSyntax -> namedParameter(segment)
+                else -> traditionalParameter(segment)
+            }
             // Naming keeps the reported range, even if a delimiter just beyond it proved completeness.
             if (parameter != null && delimiter.start < namingEnd) {
                 parameters.add(parameter)
             }
-            if (!generic) {
-                val input = if (namedSyntax) namedParameter(segment) else parameter
-                if (input?.input == true) {
-                    inputs.add(input)
-                }
+            if (!generic && parameter?.input == true) {
+                inputs.add(parameter)
             }
         }
         return Syntax(parameters, inputs, close)

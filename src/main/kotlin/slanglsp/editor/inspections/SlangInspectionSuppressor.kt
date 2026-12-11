@@ -13,6 +13,7 @@ import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiWhiteSpace
 import slanglsp.SlangBundle
 import slanglsp.editor.inspections.naming.InconsistentNamingInspection
+import slanglsp.editor.inspections.packing.StructPackingInspection
 import slanglsp.editor.inspections.unused.UnusedSymbolsInspection
 
 class SlangInspectionSuppressor : InspectionSuppressor {
@@ -27,7 +28,8 @@ class SlangInspectionSuppressor : InspectionSuppressor {
         return arrayOf(SuppressInspectionFix(toolId, wholeFile = false), SuppressInspectionFix(toolId, wholeFile = true))
     }
 
-    private fun supports(id: String): Boolean = id == InconsistentNamingInspection.ID || id == UnusedSymbolsInspection.ID
+    private fun supports(id: String): Boolean =
+        id == InconsistentNamingInspection.ID || id == UnusedSymbolsInspection.ID || id == StructPackingInspection.ID
 }
 
 private class SuppressInspectionFix(private val id: String, private val wholeFile: Boolean) :

@@ -83,7 +83,7 @@ internal class RenameDeclarations(private val name: String) {
                         val bodyEnd = range.end?.let { min(text.length, document.protocolOffset(it)) } ?: -1
                         if (bodyEnd > end) {
                             val function = symbol.kind == SymbolKind.Function || symbol.kind == SymbolKind.Method
-                            candidates.add(DeclarationRange(text, name, end, bodyEnd, function))
+                            candidates.add(DeclarationRange(text, name, start, end, bodyEnd, function))
                         }
                     }
                     else -> Unit
@@ -100,9 +100,17 @@ internal class RenameDeclarations(private val name: String) {
         }
     }
 
-    private class DeclarationRange(text: CharSequence, name: String, val start: Int, val end: Int, function: Boolean) {
+    private class DeclarationRange(
+        text: CharSequence,
+        name: String,
+        nameStart: Int,
+        val start: Int,
+        val end: Int,
+        function: Boolean,
+    ) {
         private val parameters by lazy(LazyThreadSafetyMode.NONE) {
-            DeclarationParameters.syntax(text, start, end).parameters.asSequence()
+            val named = function && DeclarationParameters.usesNamedSyntax(text, nameStart)
+            DeclarationParameters.syntax(text, start, end, namedSyntax = named).parameters.asSequence()
                 .filter { it.name == name }
                 .mapTo(hashSetOf()) { it.range.startOffset }
         }
