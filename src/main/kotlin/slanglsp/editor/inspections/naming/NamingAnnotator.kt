@@ -363,8 +363,26 @@ private class NamingRenameFix(element: PsiElement, private val newName: String) 
         VerifiedRenameHandler.RenameUi.queueBatch(project, requests, refreshViews.takeIf { fixes.size == descriptors.size })
     }
 
-    private fun request(onApplied: Runnable? = null) =
-        VerifiedRenameHandler.RenameUi.Request(newName, onApplied, BatchFixSummary.Symbol(oldName, pointer)) {
-            pointer.element?.takeIf { it.text == oldName }
+    private fun request(onApplied: Runnable? = null): VerifiedRenameHandler.RenameUi.Request {
+        // A preceding rename can reparse the whole file and invalidate a leaf pointer. Track the
+        // selected range across those writes, never search by spelling (parameter names repeat).
+        val file = pointer.containingFile
+        val range = pointer.range
+        val marker = if (onApplied != null && file != null && range != null) {
+            PsiDocumentManager.getInstance(file.project).getDocument(file)
+                ?.createRangeMarker(range.startOffset, range.endOffset)
+        } else null
+        fun current(): PsiElement? {
+            if (marker == null) return pointer.element
+            if (!marker.isValid || file == null || !file.isValid) return null
+            return file.findElementAt(marker.startOffset)?.takeIf {
+                it.textRange.startOffset == marker.startOffset && it.textRange.endOffset == marker.endOffset
+            }
         }
+        return VerifiedRenameHandler.RenameUi.Request(
+            newName, onApplied, BatchFixSummary.Symbol(oldName, pointer),
+            alreadyApplied = { current()?.textMatches(newName) == true },
+            marker = marker,
+        ) { current()?.takeIf { it.textMatches(oldName) } }
+    }
 }

@@ -1,6 +1,7 @@
 package slanglsp.editor.inspections.packing
 
 import com.intellij.codeInsight.daemon.HighlightDisplayKey
+import com.intellij.codeInsight.intention.HighPriorityAction
 import com.intellij.codeInspection.IntentionAndQuickFixAction
 import com.intellij.codeInspection.LocalInspectionTool
 import com.intellij.codeInspection.ex.ExternalAnnotatorBatchInspection
@@ -9,15 +10,18 @@ import com.intellij.lang.annotation.AnnotationHolder
 import com.intellij.lang.annotation.ExternalAnnotator
 import com.intellij.lang.annotation.HighlightSeverity
 import com.intellij.openapi.application.runReadActionBlocking
+import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.ProjectFileIndex
+import com.intellij.openapi.util.TextRange
 import com.intellij.profile.codeInspection.InspectionProfileManager
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiFile
 import slanglsp.SlangBundle
+import slanglsp.analysis.EditorAnalysisTasks
 import slanglsp.analysis.ProjectSlangChanges
 import slanglsp.editor.inspections.InspectionSuppressions
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator
@@ -79,7 +83,9 @@ internal class StructPackingAnnotator : ExternalAnnotator<Input, StructPackingAn
         return Input(file, document, document.text, batch)
     }
 
-    override fun doAnnotate(input: Input): Result? {
+    override fun doAnnotate(input: Input): Result? = input.refreshForAnalysis()?.let(::analyze)
+
+    private fun analyze(input: Input): Result? {
         val project = input.file.project
         val (target, rowMajor) = runReadActionBlocking {
             val profile = InspectionProfileManager.getInstance(project).currentProfile
@@ -111,13 +117,17 @@ internal class StructPackingAnnotator : ExternalAnnotator<Input, StructPackingAn
         val suppressions = InspectionSuppressions.forDocument(source.document)
         for (plan in result.plans) {
             if (suppressions.suppresses(source.document, plan.name.startOffset, StructPackingInspection.ID)) continue
+            val line = source.document.getLineNumber(plan.name.startOffset)
+            val actionRange = if (holder.isBatchMode) plan.name else {
+                TextRange(source.document.getLineStartOffset(line), plan.name.endOffset)
+            }
             holder.newAnnotation(
                 HighlightSeverity.WEAK_WARNING,
                 plan.savings.joinToString("; ") {
                     SlangBundle.message("packing.warning", it.layout.label, it.before, it.after, it.before - it.after)
                 },
             ).range(plan.name)
-                .newFix(RepackStruct(result, plan)).key(key).registerFix()
+                .newFix(RepackStruct(result, plan, holder.isBatchMode)).range(actionRange).key(key).registerFix()
                 .create()
         }
     }
@@ -126,16 +136,51 @@ internal class StructPackingAnnotator : ExternalAnnotator<Input, StructPackingAn
 private class RepackStruct(
     private val result: StructPackingAnnotator.Result,
     private val plan: StructPacking.Plan,
-) : IntentionAndQuickFixAction() {
+    private val batch: Boolean,
+) : IntentionAndQuickFixAction(), HighPriorityAction {
     override fun getFamilyName(): String = SlangBundle.message("packing.fix")
 
     override fun getName(): String = familyName
 
-    override fun isAvailable(project: Project, editor: Editor?, file: PsiFile?): Boolean =
-        file === result.source.file && file.isWritable && result.current()
+    override fun startInWriteAction(): Boolean = batch
+
+    override fun isAvailable(project: Project, editor: Editor?, file: PsiFile?): Boolean {
+        val source = result.source
+        return file === source.file && file.isWritable && source.document.isWritable &&
+            source.stamp == source.document.modificationStamp && !DumbService.isDumb(project) &&
+            (!batch || result.current())
+    }
 
     override fun applyFix(project: Project, file: PsiFile?, editor: Editor?) {
-        if (!isAvailable(project, editor, file)) return
+        if (file == null || !isAvailable(project, editor, file)) return
+        if (batch) {
+            replaceMembers()
+            return
+        }
+        // A project edit can invalidate usage results while the highlight is still displayed.
+        // Keep the action on the unchanged declaration; reverify before writing, off the EDT.
+        if (result.current()) {
+            applyCurrent(project, result)
+            return
+        }
+        project.service<EditorAnalysisTasks>().launch(name, compute = {
+            val annotator = StructPackingAnnotator()
+            val input = runReadActionBlocking {
+                if (!file.isValid) null else annotator.collectInformation(file)
+            }
+            input?.let(annotator::doAnnotate)
+        }) { refreshed ->
+            if (refreshed != null && plan in refreshed.plans) applyCurrent(project, refreshed)
+        }
+    }
+
+    private fun applyCurrent(project: Project, verified: StructPackingAnnotator.Result) {
+        WriteCommandAction.runWriteCommandAction(project, SlangBundle.message("packing.command"), null, {
+            if (verified.current() && verified.source.stamp == result.source.stamp) replaceMembers()
+        }, result.source.file)
+    }
+
+    private fun replaceMembers() {
         result.source.document.replaceString(plan.members.startOffset, plan.members.endOffset, plan.replacement)
     }
 }

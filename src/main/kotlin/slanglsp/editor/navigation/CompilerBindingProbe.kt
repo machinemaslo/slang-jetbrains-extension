@@ -25,6 +25,7 @@ import slanglsp.analysis.projectSourceRevision
 import slanglsp.compiler.Compiler
 import slanglsp.compiler.CompilerSourceOverlay
 import slanglsp.compiler.isStandaloneSlangSource
+import slanglsp.language.ModuleDirectives
 import slanglsp.language.SlangLexer
 import slanglsp.language.sourceTokens
 import slanglsp.settings.project.ProjectSettings
@@ -50,8 +51,41 @@ internal class CompilerBindingProbe private constructor(
 
     private val settings: SourceAnalysisSettings get() = snapshot.settings
 
-    fun filesWithName(name: String): Set<VirtualFile> =
-        sources.asSequence().filter { (_, text) -> text.contains(name) }.mapTo(linkedSetOf()) { it.key }
+    fun filesWithName(name: String): Set<VirtualFile> {
+        val identifier = Regex("""\b${Regex.escape(name)}\b""")
+        return sources.asSequence().filter { (_, text) ->
+            text.contains(name) && identifier.containsMatchIn(text)
+        }.mapTo(linkedSetOf()) { it.key }
+    }
+
+    /** A dotted entry filename cannot be named by a dotted import (dots map to directories).
+     * Exclude quoted imports, textual inclusion and multi-file modules before limiting verification.
+     * Keep all sources in the compiler overlay so the entry's own imports still resolve. */
+    fun isolatedEntry(file: VirtualFile): Boolean {
+        val text = sources[file] ?: return false
+        val stem = file.name.removeSuffix(".slang")
+        if (!stem.endsWith(".entry") || settings.predefinedMacros.any { !it.isNullOrBlank() } ||
+            sourceTokens(text).any { it.text in setOf("module", "implementing", "__include", "__file_decl") }
+        ) return false
+        return sources.none { (other, content) ->
+            ProgressManager.checkCanceled()
+            other != file && (content.contains(stem, ignoreCase = true) || indirectLookup.containsMatchIn(content))
+        }
+    }
+
+    private fun compilationUnit(file: VirtualFile): VirtualFile? {
+        val header = ModuleDirectives.header(sources[file] ?: return null)
+        if (header == null || header.primary) return file
+        // An implementing file is only valid inside its owning module. Keep its markers and
+        // diagnostics in the fragment, but compile the primary that actually includes it.
+        return sources.keys.singleOrNull { candidate ->
+            candidate.parent == file.parent && candidate.name in ModuleDirectives.sourceFileNames(header.name) &&
+                ModuleDirectives.header(sourceTokens(sources.getValue(candidate)).dropWhile {
+                    it.text != "module" && it.text != "implementing" && it.text != ";"
+                }.iterator()) == ModuleDirectives.Header(true, header.name) &&
+                ModuleDirectives.includeFileNames(sources.getValue(candidate))?.any { file.name in it } == true
+        }
+    }
 
     fun declarationStarts(candidates: Collection<Site>): Map<Site, Int> = buildMap {
         for ((file, sites) in candidates.groupBy(Site::file)) {
@@ -166,7 +200,7 @@ internal class CompilerBindingProbe private constructor(
             }
 
             val result = mutableMapOf<Site, MutableSet<Site>>()
-            for (file in checkedFiles) {
+            for (file in checkedFiles.mapTo(linkedSetOf()) { compilationUnit(it) ?: return null }) {
                 ProgressManager.checkCanceled()
                 val path = paths[file] ?: return null
                 val input = overlay.staged(path)
@@ -372,5 +406,6 @@ internal class CompilerBindingProbe private constructor(
         private const val MAX_CHARACTERS = 4 * 1024 * 1024
         private const val MAX_MARKERS = 32
         private val sourceRemapping = Regex("""(?m)^\s*#\s*(?:line\b|\d)""")
+        private val indirectLookup = Regex("""(?m)^\s*#\s*include\b""")
     }
 }

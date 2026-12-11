@@ -42,6 +42,161 @@ import slanglsp.settings.project.ProjectSettings
 internal class RenameTest {
     @Test
     @Timeout(60)
+    fun verifiesQualifiedMatricesFromConstructorsAndNestedCasts() {
+        val fixture = NativeServerSupport.isolatedFixture("MatrixField")
+        val scene = """
+            module scene;
+            public struct BodyGPU {
+                public column_major float4x4 world_to_object;
+                public row_major float4x4 objectToWorld;
+            };
+        """.trimIndent()
+        val patch = """
+            import scene;
+            struct Patch {
+                float3 position;
+                __init(BodyGPU body, float4 p) {
+                    position = mul(body.world_to_object, p).xyz;
+                }
+            }
+        """.trimIndent()
+        val trace = """
+            import scene;
+            float3 normal(BodyGPU body, float3 n) {
+                return mul(transpose((float3x3)body.world_to_object), n);
+            }
+        """.trimIndent()
+        val other = "struct Other { float world_to_object; }; float f(Other o) { return o.world_to_object; }"
+        lateinit var files: List<PsiFile>
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                    files = listOf(
+                        fixture.addFileToProject("scene.slang", scene),
+                        fixture.addFileToProject("patch.slang", patch),
+                        fixture.addFileToProject("trace.slang", trace),
+                        fixture.addFileToProject("other.slang", other),
+                    )
+                    fixture.tempDirPath
+                }
+                fixture.configureFromExistingVirtualFile(files.first().virtualFile)
+            }
+            NativeServerSupport.awaitLiveSymbols(files.first())
+            for ((index, name, replacement) in listOf(
+                Triple(0, "world_to_object", "worldToObject"),
+                Triple(1, "worldToObject", "world_to_object"),
+                Triple(2, "world_to_object", "worldToObject"),
+            )) {
+                val offset = runReadActionBlocking { files[index].text.indexOf(name) }
+                val plan = checkNotNull(collect(files[index], offset, replacement))
+                Assertions.assertEquals(3, plan.usages().size)
+                runInEdtAndWait {
+                    plan.apply()
+                    Assertions.assertEquals(
+                        listOf(scene, patch, trace).map { it.replace("world_to_object", replacement) } + other,
+                        files.map { it.text },
+                    )
+                }
+            }
+        } finally {
+            NativeServerSupport.stop(fixture.project)
+            runInEdtAndWait { fixture.tearDown() }
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    fun renamesOnlyConnectedNamespacePartsFromAQualifiedUse() {
+        val fixture = NativeServerSupport.isolatedFixture("NamespaceParts")
+        val consumer = "import lighting.a; import lighting.b; float f() { return lighting::a(); }"
+        val other = "namespace lighting { public float c() { return 3; } }"
+        lateinit var files: List<PsiFile>
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                    files = listOf(
+                        fixture.addFileToProject("lighting/a.slang", "namespace lighting { public float a() { return 1; } }"),
+                        fixture.addFileToProject("lighting/b.slang", "namespace lighting { public float b() { return 2; } }"),
+                        fixture.addFileToProject("other.slang", other),
+                        fixture.addFileToProject("consumer.slang", consumer),
+                    )
+                    fixture.tempDirPath
+                }
+                fixture.configureFromExistingVirtualFile(files.last().virtualFile)
+            }
+            NativeServerSupport.awaitLiveSymbols(files.last())
+            val plan = checkNotNull(collect(files.last(), consumer.indexOf("lighting::"), "Lighting"))
+            Assertions.assertEquals(3, plan.usages().size)
+            runInEdtAndWait {
+                plan.apply()
+                Assertions.assertTrue(files.take(2).all { it.text.startsWith("namespace Lighting ") })
+                Assertions.assertEquals(other, files[2].text)
+                Assertions.assertEquals(consumer.replace("lighting::", "Lighting::"), files.last().text)
+            }
+        } finally {
+            NativeServerSupport.stop(fixture.project)
+            runInEdtAndWait { fixture.tearDown() }
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    fun verifiesParametersLocalsAndPushConstantsWithUnrelatedLibraryFragments() {
+        val fixture = NativeServerSupport.isolatedFixture("EntryBindings")
+        val grid = "module grid;\npublic func setup(ray_dir: float3) -> float { return ray_dir.x; }"
+        val entry = """
+            import grid;
+            struct TonemapParams { float exposure; };
+            [[vk::push_constant]]
+            ConstantBuffer<TonemapParams> params;
+            float trace() {
+                float3 ray_dir = float3(params.exposure);
+                return setup(ray_dir);
+            }
+        """.trimIndent()
+        val other = "struct Traversal { __init(float3 v) { let ray_dir = v; let x = ray_dir.x; } };"
+        lateinit var module: PsiFile
+        lateinit var shader: PsiFile
+        lateinit var traversal: PsiFile
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                    module = fixture.addFileToProject("grid.slang", grid)
+                    shader = fixture.addFileToProject("trace.comp.entry.slang", entry)
+                    traversal = fixture.addFileToProject("traversal.slang", other)
+                    fixture.addFileToProject("lib/trace.slang", "implementing portable; float3 rayDirection;")
+                    fixture.addFileToProject("lib/encoder.slang", "implementing neural; float f() { return params; }")
+                    fixture.tempDirPath
+                }
+                fixture.configureFromExistingVirtualFile(shader.virtualFile)
+            }
+            NativeServerSupport.awaitLiveSymbols(shader)
+            for ((file, name, replacement) in listOf(
+                Triple(module, "ray_dir", "rayDir"),
+                Triple(shader, "ray_dir", "rayDir"),
+                Triple(shader, "params", "gParams"),
+            )) {
+                val offset = runReadActionBlocking { file.text.indexOf(name) }
+                val plan = checkNotNull(collect(file, offset, replacement))
+                Assertions.assertEquals(2, plan.usages().size)
+                runInEdtAndWait { plan.apply() }
+            }
+            runInEdtAndWait {
+                Assertions.assertEquals(grid.replace("ray_dir", "rayDir"), module.text)
+                Assertions.assertEquals(entry.replace("ray_dir", "rayDir").replace("params", "gParams"), shader.text)
+                Assertions.assertEquals(other, traversal.text)
+            }
+        } finally {
+            NativeServerSupport.stop(fixture.project)
+            runInEdtAndWait { fixture.tearDown() }
+        }
+    }
+
+    @Test
+    @Timeout(60)
     fun verifiesPrivateRayFieldsWithoutCompilingUnrelatedImplementationFragments() {
         val fixture = NativeServerSupport.isolatedFixture("RayFieldBindings")
         val source = """

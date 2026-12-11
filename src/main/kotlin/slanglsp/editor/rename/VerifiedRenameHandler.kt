@@ -4,10 +4,12 @@ import com.intellij.ide.TitledHandler
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.application.EDT
+import com.intellij.openapi.application.readAction
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.RangeMarker
 import com.intellij.openapi.project.DumbService.Companion.isDumb
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogWrapper
@@ -94,6 +96,8 @@ class VerifiedRenameHandler : RenameHandler, TitledHandler {
             val replacement: String,
             val onApplied: Runnable? = null,
             val symbol: BatchFixSummary.Symbol = BatchFixSummary.Symbol(replacement),
+            val alreadyApplied: () -> Boolean = { false },
+            val marker: RangeMarker? = null,
             val resolve: () -> PsiElement?,
         )
 
@@ -140,28 +144,35 @@ class VerifiedRenameHandler : RenameHandler, TitledHandler {
                     }
                     if (applied == 0) {
                         reportProgress(requests.size) { reporter ->
-                            for ((replacement, onRequestApplied, symbol, resolve) in requests) {
-                                reporter.itemStep(SlangBundle.message("naming.rename", replacement)) {
+                            for (request in requests) {
+                                reporter.itemStep(SlangBundle.message("naming.rename", request.replacement)) {
                                     try {
+                                        // A merged namespace (or duplicate inspection result) can already
+                                        // have been updated by an earlier verified plan in this batch.
+                                        if (readAction { request.alreadyApplied() }) {
+                                            withContext(Dispatchers.EDT) { request.onApplied?.run() }
+                                            applied++
+                                            return@itemStep
+                                        }
                                         val plan = runInterruptible(Dispatchers.IO) {
-                                            collectPlan(replacement, resolve)
+                                            collectPlan(request.replacement, request.resolve)
                                         }
                                         val renamed = finishBatchRename(project, plan) {
                                             changed.addAll(plan.applyAndCollectDocuments())
-                                            onRequestApplied?.run()
+                                            request.onApplied?.run()
                                         }
                                         if (renamed) {
                                             applied++
                                         } else {
                                             unresolved.add(BatchFixSummary.Unresolved(
-                                                symbol, SlangBundle.message("batch.fix.preview.dismissed"),
+                                                request.symbol, SlangBundle.message("batch.fix.preview.dismissed"),
                                             ))
                                         }
                                     } catch (cancelled: CancellationException) {
                                         throw cancelled
                                     } catch (failure: Exception) {
                                         unresolved.add(BatchFixSummary.Unresolved(
-                                            symbol,
+                                            request.symbol,
                                             failure.message ?: SlangBundle.message("rename.slangd.could.not.verify.the.rename"),
                                         ))
                                     }
@@ -176,6 +187,7 @@ class VerifiedRenameHandler : RenameHandler, TitledHandler {
                         }
                     }
                 } finally {
+                    requests.forEach { it.marker?.dispose() }
                     if (changed.isNotEmpty()) {
                         // Already applied renames still need regeneration even when the remaining batch is canceled.
                         withContext(Dispatchers.EDT + NonCancellable) {

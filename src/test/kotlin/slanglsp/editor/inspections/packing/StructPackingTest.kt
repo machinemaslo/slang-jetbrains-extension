@@ -1,5 +1,6 @@
 package slanglsp.editor.inspections.packing
 
+import com.intellij.codeInsight.daemon.impl.tooltips.TooltipActionProvider
 import com.intellij.codeInspection.InspectionManager
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.colors.CodeInsightColors
@@ -7,6 +8,7 @@ import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.roots.ModuleRootModificationUtil
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiFile
+import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.runInEdtAndWait
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -16,6 +18,7 @@ import org.junit.jupiter.api.Timeout
 import slanglsp.TestDependencies
 import slanglsp.editor.NativeServerSupport
 import slanglsp.editor.inspections.unused.UnusedSymbolsInspection
+import slanglsp.server.ServerSettings
 
 internal class StructPackingTest {
     @Test
@@ -176,7 +179,20 @@ internal class StructPackingTest {
             val warning = packing.checkFile(file, context, manager).single()
             assertTrue(warning.descriptionTemplate.contains("96 to 80"), warning.descriptionTemplate)
             runInEdtAndWait {
+                val offset = source.indexOf("PageGridGPU")
+                fixture.editor.caretModel.moveToOffset(offset + 2)
                 val highlights = fixture.doHighlighting()
+                val tooltip = highlights.single { it.startOffset == offset && it.description?.contains("96 to 80") == true }
+                val fix = checkNotNull(tooltip.findRegisteredQuickFix { descriptor, _ ->
+                    descriptor.action.takeIf { it.text == "Repack Slang struct" }
+                })
+                assertEquals(1, fixture.filterAvailableIntentions("Repack Slang struct").size)
+                fixture.editor.caretModel.moveToOffset(source.indexOf("struct") + 1)
+                assertEquals(1, fixture.filterAvailableIntentions("Repack Slang struct").size)
+                ServerSettings.invalidateAnalysis(fixture.project)
+                assertTrue(fix.isAvailable(fixture.project, fixture.editor, file))
+                val action = TooltipActionProvider.calcTooltipAction(tooltip, fixture.project, fixture.editor)
+                assertEquals("Repack Slang struct", action?.text)
                 for (i in 0..4) {
                     val pad = highlights.single {
                         it.startOffset == source.indexOf("pad$i") &&
@@ -184,9 +200,11 @@ internal class StructPackingTest {
                     }
                     assertEquals(null, pad.description)
                 }
-                WriteCommandAction.runWriteCommandAction(fixture.project) {
-                    warning.fixes!!.single().applyFix(fixture.project, warning)
-                }
+                assertEquals("Repack Slang struct", warning.fixes!!.single().name)
+                fix.invoke(fixture.project, fixture.editor, file)
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Editor repack applied", { fixture.editor.document.text != source }, 30,
+                )
                 val result = fixture.editor.document.text
                 assertEquals(
                     source.lines().filterNot { it.contains("public uint pad") || it.contains("public float pad") }
