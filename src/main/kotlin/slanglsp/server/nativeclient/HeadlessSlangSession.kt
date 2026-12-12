@@ -3,6 +3,7 @@ package slanglsp.server.nativeclient
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.util.EnvironmentUtil
 import com.intellij.util.concurrency.AppExecutorUtil
+import com.intellij.util.io.awaitExit
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Future
@@ -36,6 +37,11 @@ internal class HeadlessSlangSession private constructor(
     override fun close() {
         listening.cancel(true)
         stop(process)
+    }
+
+    /** Closing requests termination; callers releasing the workspace can wait for the OS to finish. */
+    suspend fun awaitExit() {
+        process.awaitExit()
     }
 
     companion object {

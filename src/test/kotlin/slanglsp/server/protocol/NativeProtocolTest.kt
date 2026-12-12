@@ -53,7 +53,7 @@ internal class NativeProtocolTest {
         val session = runBlocking {
             withTimeout(15.seconds) { HeadlessSlangSession.start(executable, project!!, "Shaders", settings) }
         }
-        session.use {
+        try {
             val server = session.server
             server.textDocumentService.didOpen(
                 DidOpenTextDocumentParams(
@@ -90,6 +90,10 @@ internal class NativeProtocolTest {
             assertHoverContains(server, source, Position(2, 17), "surface lighting")
             assertHoverContains(server, source, Position(3, 2), "material properties")
             runBlocking { session.shutdown() }
+        } finally {
+            session.close()
+            // Windows keeps the working directory locked until slangd has actually exited.
+            runBlocking { withTimeout(5.seconds) { session.awaitExit() } }
         }
     }
 
