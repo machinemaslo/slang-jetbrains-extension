@@ -204,10 +204,10 @@ internal class BraceInitializersTest {
             }
             NativeServerSupport.awaitLiveSymbols(file)
 
-            runReadActionBlocking {
-                val handler = CallParameterInfo()
-                val text = editor.document.text
-                fun itemAt(opening: Int): CallParameterInfo.Item? {
+            val handler = CallParameterInfo()
+            val text = runReadActionBlocking { editor.document.text }
+            fun itemAt(opening: Int): CallParameterInfo.Item? =
+                runReadActionBlocking {
                     var items = emptyArray<Any>()
                     var anchor: Int? = null
                     val context = proxy<CreateParameterInfoContext> { method, args ->
@@ -228,15 +228,22 @@ internal class BraceInitializersTest {
                             else -> error(method)
                         }
                     }
-                    val owner = handler.findElementForParameterInfo(context) ?: return null
+                    val owner = handler.findElementForParameterInfo(context) ?: return@runReadActionBlocking null
                     handler.showParameterInfo(owner, context)
                     assertEquals(opening, anchor)
-                    return items.single() as CallParameterInfo.Item
+                    items.single() as CallParameterInfo.Item
                 }
 
-                assertHighlightedField(handler, checkNotNull(itemAt(empty)), "roughness")
-                val filled = text.indexOf("{min")
-                val item = checkNotNull(itemAt(filled))
+            // Live symbols for the consumer don't guarantee that the closed module's snapshot is ready.
+            fun awaitItem(opening: Int) = checkNotNull(NativeServerSupport.awaitResult { itemAt(opening) }) {
+                "No parameter info for imported initializer at offset $opening in $text"
+            }
+
+            val first = awaitItem(empty)
+            val filled = text.indexOf("{min")
+            val item = awaitItem(filled)
+            runReadActionBlocking {
+                assertHighlightedField(handler, first, "roughness")
                 val update = proxy<UpdateParameterInfoContext> { method, _ ->
                     when (method) {
                         "getFile" -> file
@@ -250,8 +257,8 @@ internal class BraceInitializersTest {
                 }
                 assertNotNull(handler.findElementForUpdatingParameterInfo(update))
                 assertHighlightedField(handler, item, "metallic")
-                assertNull(itemAt(text.indexOf("ambiguous({") + "ambiguous(".length))
             }
+            assertNull(itemAt(text.indexOf("ambiguous({") + "ambiguous(".length))
             runInEdtAndWait {
                 assertFalse(FileEditorManager.getInstance(fixture.project).isFileOpen(library.virtualFile))
             }
