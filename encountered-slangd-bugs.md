@@ -87,4 +87,4 @@
 
 ### Struct packing
 
-- **Check explicit layouts against emitted SPIR-V.** The [packing tests](src/test/kotlin/slanglsp/editor/inspections/packing/BufferLayoutTest.kt#L25) compare field offsets and array stride against `Offset` and `ArrayStride` in the assembly. I still use JSON reflection to check the compiler defaults.
+- **Check explicit layouts against emitted SPIR-V.** The [packing tests](src/test/kotlin/slanglsp/editor/inspections/packing/BufferLayoutTest.kt) compare field offsets and array stride against `Offset` and `ArrayStride` in the assembly before and after repacking. I still use JSON reflection to check the compiler defaults.

@@ -13,6 +13,7 @@ import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.colors.CodeInsightColors
 import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.ProjectFileIndex
@@ -30,21 +31,26 @@ import java.io.IOException
 
 class StructPackingInspection : LocalInspectionTool(), ExternalAnnotatorBatchInspection {
     @JvmField
-    var target = PackingTarget.VULKAN
+    var target = PackingTarget.AUTO
 
     @JvmField
     var rowMajor = false
 
+    @JvmField
+    var layoutHints = false
+
     override fun getOptionsPane(): OptPane = OptPane.pane(
         OptPane.dropdown("target", SlangBundle.message("packing.target"), PackingTarget::class.java) {
             when (it) {
+                PackingTarget.AUTO -> SlangBundle.message("packing.auto")
                 PackingTarget.VULKAN -> "Vulkan (std430 / std140)"
                 PackingTarget.SCALAR -> "-fvk-use-scalar-layout"
                 PackingTarget.C -> "-fvk-use-c-layout"
-                PackingTarget.DIRECTX -> "-fvk-use-dx-layout"
+                PackingTarget.DIRECTX -> "DirectX (DXIL / -fvk-use-dx-layout)"
             }
         },
         OptPane.checkbox("rowMajor", SlangBundle.message("packing.row.major")),
+        OptPane.checkbox("layoutHints", SlangBundle.message("packing.hints")),
     )
 
     override fun getShortName(): String = ID
@@ -59,8 +65,15 @@ internal class StructPackingAnnotator : ExternalAnnotator<Input, StructPackingAn
         val source: UnusedSymbolsAnnotator.Source,
         private val usage: UnusedSymbolsAnnotator.Result?,
         val plans: List<StructPacking.Plan>,
+        private val tool: StructPackingInspection,
+        private val target: PackingTarget,
+        private val rowMajor: Boolean,
+        private val hints: Boolean,
+        private val buildStamp: Long?,
     ) {
-        fun current(): Boolean = source.isCurrent() && usage?.dependenciesCurrent() != false
+        fun current(): Boolean = source.isCurrent() && usage?.dependenciesCurrent() != false &&
+            tool.target == target && tool.rowMajor == rowMajor && tool.layoutHints == hints &&
+            (buildStamp == null || source.file.project.service<PackingBuilds>().revision == buildStamp)
     }
 
     override fun getPairedBatchInspectionShortName(): String = StructPackingInspection.ID
@@ -87,27 +100,32 @@ internal class StructPackingAnnotator : ExternalAnnotator<Input, StructPackingAn
 
     private fun analyze(input: Input): Result? {
         val project = input.file.project
-        val (target, rowMajor) = runReadActionBlocking {
+        val tool = runReadActionBlocking {
             val profile = InspectionProfileManager.getInstance(project).currentProfile
-            val tool = profile.getUnwrappedTool(StructPackingInspection.ID, input.file) as? StructPackingInspection
-            tool?.let { it.target to it.rowMajor }
+            profile.getUnwrappedTool(StructPackingInspection.ID, input.file) as? StructPackingInspection
         } ?: return null
+        val target = tool.target
+        val rowMajor = tool.rowMajor
+        val hints = tool.layoutHints
+        val buildStamp = if (target == PackingTarget.AUTO) project.service<PackingBuilds>().revision else null
         val snapshot = try {
             val revision = project.service<ProjectSlangChanges>().projectRevision()
-            project.service<PackingSources>().snapshot(revision, target, rowMajor)
+            project.service<PackingSources>().snapshot(revision, target, rowMajor, buildStamp)
         } catch (_: IOException) {
             return null
         }
         val file = snapshot.files[input.file.virtualFile] ?: return null
         val types = snapshot.types
-        if (file.records.none { types.layouts(it.name.text).isNotEmpty() }) return null
+        val records = file.records.filter { it.movable && types.layouts(types.key(it)).isNotEmpty() }
+        if (records.isEmpty()) return null
         // Implicit alignment gaps need no project reference search.
-        val usage = if (input.text.contains("pad", ignoreCase = true)) {
+        val usage = if (records.any { it.members.any(Member::padding) }) {
             UnusedSymbolsAnnotator().doAnnotate(input)
         } else null
         val padding = usage?.unused.orEmpty().filter { it.isPadding }.mapTo(hashSetOf()) { it.range.startOffset }
         if (!input.source.isCurrent()) return null
-        return Result(input.source, usage, StructPacking.plans(input.text, padding, file, types))
+        val plans = snapshot.plans(input.text, file, padding, hints && !input.batchOnly)
+        return Result(input.source, usage, plans, tool, target, rowMajor, hints, buildStamp)
     }
 
     override fun apply(file: PsiFile, result: Result?, holder: AnnotationHolder) {
@@ -121,14 +139,21 @@ internal class StructPackingAnnotator : ExternalAnnotator<Input, StructPackingAn
             val actionRange = if (holder.isBatchMode) plan.name else {
                 TextRange(source.document.getLineStartOffset(line), plan.name.endOffset)
             }
-            holder.newAnnotation(
-                HighlightSeverity.WEAK_WARNING,
-                plan.savings.joinToString("; ") {
-                    SlangBundle.message("packing.warning", it.layout.label, it.before, it.after, it.before - it.after)
-                },
-            ).range(plan.name)
-                .newFix(RepackStruct(result, plan, holder.isBatchMode)).range(actionRange).key(key).registerFix()
-                .create()
+            val savings = plan.savings.joinToString("; ") {
+                SlangBundle.message("packing.warning", it.layout.label, it.before, it.after, it.before - it.after)
+            }
+            val message = when {
+                plan.hint -> SlangBundle.message("packing.hint", savings)
+                plan.canRepack -> savings
+                else -> SlangBundle.message("packing.positional", savings)
+            }
+            val severity = if (plan.hint) HighlightSeverity.INFORMATION else HighlightSeverity.WEAK_WARNING
+            val warning = holder.newAnnotation(severity, message).range(plan.name)
+            if (plan.hint) warning.textAttributes(CodeInsightColors.INFORMATION_ATTRIBUTES)
+            if (plan.canRepack) {
+                warning.newFix(RepackStruct(result, plan, holder.isBatchMode)).range(actionRange).key(key).registerFix()
+            }
+            warning.create()
         }
     }
 }

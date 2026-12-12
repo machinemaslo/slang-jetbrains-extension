@@ -126,7 +126,7 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
         @JvmField val range: TextRange,
         val parameterOwner: Int? = null,
     ) {
-        internal val isPadding: Boolean get() = kind == "field" && paddingName.matches(name)
+        internal val isPadding: Boolean get() = kind == "field" && isPaddingName(name)
 
         fun message(): String {
             return when (kind) {
@@ -451,6 +451,8 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
 }
 
 private val paddingName = Regex("_*pad(?:ding)?(?:_?[0-9]+)?_*", RegexOption.IGNORE_CASE)
+
+internal fun isPaddingName(name: String): Boolean = paddingName.matches(name)
 
 internal data class UnusedRevision(
     val file: PsiFile,

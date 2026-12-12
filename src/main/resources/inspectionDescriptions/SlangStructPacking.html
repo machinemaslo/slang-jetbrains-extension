@@ -2,8 +2,17 @@
 <body>
 Reports Slang structs whose array stride can be reduced in at least one known buffer layout
 without increasing it in another. Explicit buffer layouts take precedence over the inspection defaults.
-Vulkan defaults to std430 for structured buffers and std140 for constant buffers.
-Match the layout and matrix order options to your compiler flags.
+Auto prefers matching slangc commands in compile_commands.json in ancestor directories or their build subdirectories.
+It also checks CMake, Make, MSBuild and shell scripts up to the project content root.
+Targets propagate through Slang imports and literal includes.
+It checks the targets found for each buffer. If the target is unknown, the stride must decrease in every plausible layout.
+Enable layout-specific hints to see possible savings for individual layouts in the editor.
+These hints do not offer a quick fix and are excluded from batch inspection.
+Vulkan defaults to std430 for structured buffers and std140 for constant buffers. DirectX uses scalar
+packing for structured buffers and register packing for constant buffers.
+For runtime compilation or dynamic build logic, select the layout and matrix order manually.
+The inspection skips conditional struct declarations. If positional initialization may depend on field order,
+the warning remains but the quick fix is unavailable.
 The quick fix removes unused padding fields and reorders members only when needed.
 It changes the shader layout, including field offsets, without updating host-side declarations.
 </body>

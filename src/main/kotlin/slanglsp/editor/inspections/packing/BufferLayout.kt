@@ -2,7 +2,7 @@ package slanglsp.editor.inspections.packing
 
 import com.intellij.openapi.progress.ProgressManager
 
-enum class PackingTarget { VULKAN, SCALAR, C, DIRECTX }
+enum class PackingTarget { AUTO, VULKAN, SCALAR, C, DIRECTX }
 
 internal enum class BufferLayout(val label: String) {
     STD430("std430"), STD140("std140"), SCALAR("ScalarDataLayout"), C("CDataLayout"), DX("DirectX cbuffer");
@@ -26,7 +26,16 @@ internal enum class BufferLayout(val label: String) {
         return RecordLayout(Extent(size, alignment), offsets, stride, stride - fields.sumOf { it.size })
     }
 
-    private fun aggregateAlignment(alignment: Int): Int =
+    fun end(order: List<Int>, fields: List<Extent>): Long {
+        var end = 0L
+        for (index in order) {
+            val field = fields[index]
+            end = start(end, field) + field.size
+        }
+        return end
+    }
+
+    fun aggregateAlignment(alignment: Int): Int =
         if (this == STD140 || this == DX) maxOf(16, alignment) else alignment
 
     fun array(element: Extent, count: Int): Extent? {
@@ -74,47 +83,131 @@ private val numericType = Regex(
 /** Follow known buffer types through aliases and nested members. Never pick a winner for duplicate names. */
 internal class PackingTypes(
     files: Collection<PackingFile>,
-    target: PackingTarget = PackingTarget.VULKAN,
-    private val rowMajor: Boolean = false,
+    graph: PackingGraph? = null,
+    defaultsFor: (PackingFile) -> PackingDefaults,
 ) {
-    private val ambiguous = files.flatMap { it.names }.groupingBy { it }.eachCount().filterValues { it > 1 }.keys
-    private val records = files.flatMap { it.records }.associateBy { it.name.text }
-    private val aliases = files.flatMap { it.aliases }.toMap()
+    constructor(files: Collection<PackingFile>, target: PackingTarget = PackingTarget.VULKAN, rowMajor: Boolean = false) :
+        this(files, defaultsFor = { PackingDefaults(setOf(target), rowMajor) })
+
+    private val symbols = PackingSymbols(files, graph)
+    private val records = symbols.records
+    private val aliases = symbols.aliases
     private val uses = mutableMapOf<String, MutableSet<BufferLayout?>>()
+    private val uncertain = mutableSetOf<String>()
+    private val matrixOrders = mutableMapOf<String, Boolean?>()
+    private val positional = mutableSetOf<String>()
+    private val nested = mutableSetOf<String>()
 
     init {
+        // A nested list can initialize a field through an outer aggregate or a type alias.
+        val initialized = ArrayDeque(symbols.positional)
+        while (initialized.isNotEmpty()) {
+            ProgressManager.checkCanceled()
+            val name = initialized.removeFirst()
+            if (!positional.add(name)) continue
+            aliases[name]?.let { initialized.add(it.name) }
+            records[name]?.members?.forEach { initialized.add(it.type.name) }
+        }
         for (file in files) {
+            if (file.buffers.isEmpty()) continue
+            val (targets, rowMajor) = defaultsFor(file)
+            val unknown = targets.isEmpty() || PackingTarget.AUTO in targets
+            val defaults = if (unknown) PackingTarget.entries - PackingTarget.AUTO else targets
+            val uniform = defaults.mapTo(mutableSetOf()) { it.defaultLayout(true) }
+            val storage = defaults.mapTo(mutableSetOf()) { it.defaultLayout(false) }
             for (use in file.buffers) {
-                val layout = when (layoutName(use.layout)) {
-                    "Std430DataLayout" -> BufferLayout.STD430
-                    "Std140DataLayout" -> BufferLayout.STD140
-                    "ScalarDataLayout" -> BufferLayout.SCALAR
-                    "CDataLayout" -> BufferLayout.C
-                    null, "DefaultDataLayout" -> when (target) {
-                        PackingTarget.VULKAN -> if (use.uniform) BufferLayout.STD140 else BufferLayout.STD430
-                        PackingTarget.SCALAR -> BufferLayout.SCALAR
-                        PackingTarget.C -> BufferLayout.C
-                        PackingTarget.DIRECTX -> if (use.uniform) BufferLayout.DX else BufferLayout.SCALAR
-                    }
-                    else -> null
+                val name = layoutName(use.layout?.let { symbols.resolve(file, use.namespace, it) })
+                val implicit = name == null || name == "DefaultDataLayout"
+                val layouts = when (name) {
+                    "Std430DataLayout" -> setOf(BufferLayout.STD430)
+                    "Std140DataLayout" -> setOf(BufferLayout.STD140)
+                    "ScalarDataLayout" -> setOf(BufferLayout.SCALAR)
+                    "CDataLayout" -> setOf(BufferLayout.C)
+                    null, "DefaultDataLayout" -> if (use.uniform) uniform else storage
+                    else -> setOf(null)
                 }
                 val pending = ArrayDeque<String>()
-                pending.add(use.name)
+                pending.add(symbols.resolve(file, use.namespace, use.name))
                 while (pending.isNotEmpty()) {
                     ProgressManager.checkCanceled()
-                    val name = pending.removeFirst()
-                    if (!uses.getOrPut(name) { mutableSetOf() }.add(layout) || name in ambiguous) continue
-                    aliases[name]?.let { pending.add(it.name) }
-                    records[name]?.members?.forEach { pending.add(it.type.name) }
+                    val type = pending.removeFirst()
+                    val newlyUncertain = unknown && implicit && uncertain.add(type)
+                    val conflict = matrixOrders[type]?.let { it != rowMajor } == true
+                    if (type !in matrixOrders) matrixOrders[type] = rowMajor
+                    if (conflict) matrixOrders[type] = null
+                    if (!uses.getOrPut(type) { mutableSetOf() }.addAll(layouts) && !newlyUncertain && !conflict) continue
+                    aliases[type]?.let { pending.add(it.name) }
+                    records[type]?.members?.forEach {
+                        markNested(it.type.name)
+                        pending.add(it.type.name)
+                    }
                 }
             }
         }
     }
 
+    private tailrec fun markNested(name: String) {
+        val alias = aliases[name]
+        if (alias == null) {
+            if (name in records) nested.add(name)
+        } else if (nested.add(name)) {
+            markNested(alias.name)
+        }
+    }
+
+    fun key(record: Record): String = symbols.key(record)
+
+    /** Compare resolved identities, not just spellings: a new import can rebind an unchanged alias.
+     * Propagate changes back from nested members to the records whose stride depends on them. */
+    fun changedFrom(old: PackingTypes): Set<String> {
+        val reverse = mutableMapOf<String, MutableSet<String>>()
+        val changed = mutableSetOf<String>()
+        for ((key, record) in records) {
+            ProgressManager.checkCanceled()
+            if (record != old.records[key] || matrixOrders[key] != old.matrixOrders[key] ||
+                uses[key] != old.uses[key] || (key in uncertain) != (key in old.uncertain) ||
+                (key in positional) != (key in old.positional) || (key in nested) != (key in old.nested)
+            ) changed.add(key)
+            for (field in record.members) {
+                val type = field.type.name
+                if (type in aliases || type in records || type in old.aliases || type in old.records) {
+                    reverse.getOrPut(type) { mutableSetOf() }.add(key)
+                }
+            }
+        }
+        for ((key, alias) in aliases) {
+            if (alias != old.aliases[key]) changed.add(key)
+            reverse.getOrPut(alias.name) { mutableSetOf() }.add(key)
+        }
+        old.aliases.keys.filterTo(changed) { it !in aliases }
+        old.records.keys.filterTo(changed) { it !in records }
+        val pending = ArrayDeque(changed)
+        while (pending.isNotEmpty()) {
+            val name = pending.removeFirst()
+            for (owner in reverse[name].orEmpty()) {
+                if (changed.add(owner)) pending.add(owner)
+            }
+        }
+        return changed
+    }
+
+    fun requiresSavingsInEveryLayout(name: String): Boolean = name in uncertain
+
+    fun hasPositionalInitializer(name: String): Boolean = name in positional
+
+    fun isNested(name: String): Boolean = name in nested
+
+    private fun PackingTarget.defaultLayout(uniform: Boolean): BufferLayout = when (this) {
+        PackingTarget.AUTO -> error("Unresolved target")
+        PackingTarget.VULKAN -> if (uniform) BufferLayout.STD140 else BufferLayout.STD430
+        PackingTarget.SCALAR -> BufferLayout.SCALAR
+        PackingTarget.C -> BufferLayout.C
+        PackingTarget.DIRECTX -> if (uniform) BufferLayout.DX else BufferLayout.SCALAR
+    }
+
     private fun layoutName(layout: String?): String? {
         var name = layout ?: return null
         repeat(64) {
-            if (name in ambiguous) return ""
             name = aliases[name]?.name ?: return name
         }
         return ""
@@ -122,22 +215,25 @@ internal class PackingTypes(
 
     fun layouts(name: String): List<BufferLayout> {
         val layouts = uses[name] ?: return emptyList()
-        if (name in ambiguous || null in layouts) return emptyList()
+        if (name !in records || null in layouts) return emptyList()
         return layouts.filterNotNull().sorted()
     }
 
     fun fields(record: Record, layout: BufferLayout): List<Extent>? {
         val resolved = mutableMapOf<MemberType, Extent?>()
-        return record.members.map { resolve(it.type, layout, 0, resolved) ?: return null }
+        val key = key(record)
+        val order = matrixOrders[key]
+        return records[key]?.members?.map { resolve(it.type, layout, order, 0, resolved) ?: return null }
     }
 
     private fun resolve(
         type: MemberType,
         layout: BufferLayout,
+        rowMajor: Boolean?,
         depth: Int,
         resolved: MutableMap<MemberType, Extent?>,
     ): Extent? {
-        if (depth > 64 || type.name in ambiguous) return null
+        if (depth > 64) return null
         if (type in resolved) return resolved[type]
         resolved[type] = null // Break cycles in incomplete source.
         val alias = aliases[type.name]
@@ -149,13 +245,18 @@ internal class PackingTypes(
                     rowMajor = type.rowMajor ?: alias.rowMajor,
                     shape = type.shape.ifEmpty { alias.shape },
                 )
-                resolve(base, layout, depth + 1, resolved)
+                resolve(base, layout, rowMajor, depth + 1, resolved)
             }
             record != null && type.shape.isNotEmpty() -> null
             record != null -> layout.record(record.members.map {
-                resolve(it.type, layout, depth + 1, resolved) ?: return null
+                resolve(it.type, layout, rowMajor, depth + 1, resolved) ?: return null
             }).extent
-            else -> layout.numeric(type.name + type.shape, type.rowMajor ?: rowMajor)
+            else -> {
+                val order = type.rowMajor ?: rowMajor
+                val numeric = type.name + type.shape
+                if (order == null && 'x' in numeric) return null
+                layout.numeric(numeric, order ?: false)
+            }
         } ?: return null
         for (count in type.dimensions.asReversed()) {
             extent = layout.array(extent, count) ?: return null
