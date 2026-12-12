@@ -4,7 +4,7 @@ import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.vfs.VfsUtilCore
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.VirtualFileManager
-import com.intellij.util.containers.CollectionFactory
+import com.intellij.util.containers.ContainerUtil
 import com.intellij.psi.PsiFile
 import com.intellij.psi.PsiFileFactory
 import com.intellij.psi.codeStyle.CodeStyleSettings
@@ -73,7 +73,7 @@ class ClangFormatSettingsImporter : CodeStyleSettingsModifier {
 
     internal object Options {
         val LOG = Logger.getInstance(ClangFormatSettingsImporter::class.java)
-        private val parsedConfigs = CollectionFactory.createConcurrentWeakMap<VirtualFile, ParsedConfig>()
+        private val parsedConfigs = ContainerUtil.createConcurrentWeakMap<VirtualFile, ParsedConfig>()
         private val CONFIG_NAMES = listOf(".clang-format", "_clang-format")
         private val TAB_MODES = setOf("ForIndentation", "ForContinuationAndIndentation", "AlignWithSpaces", "Always")
         private const val MAX_CONFIG_BYTES = 1_000_000L

@@ -2,7 +2,7 @@ package slanglsp.server
 
 import com.intellij.openapi.project.Project
 import com.intellij.psi.codeStyle.CodeStyleSettings
-import com.intellij.util.containers.CollectionFactory
+import com.intellij.util.containers.ContainerUtil
 import slanglsp.formatting.clang.ClangFormatStyle
 import slanglsp.server.nativeclient.notifyNativeSettingsChanged
 import slanglsp.settings.codestyle.SlangCodeStyleSettings
@@ -12,7 +12,7 @@ import slanglsp.settings.project.ProjectSettings
 internal object ServerSettings {
     private data class Generations(val live: Long = 0, val semantic: Long = 0)
     // Project user data survives a dynamic unload and would retain the Slang classloader.
-    private val generations = CollectionFactory.createConcurrentWeakMap<Project, Generations>()
+    private val generations = ContainerUtil.createConcurrentWeakMap<Project, Generations>()
 
     fun notifySettingsChanged(project: Project) {
         advance(project, semantic = false)

@@ -15,7 +15,7 @@ import com.intellij.openapi.util.Key
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.VirtualFileManager
-import com.intellij.util.containers.CollectionFactory
+import com.intellij.util.containers.ContainerUtil
 import java.lang.ref.Reference
 import java.lang.ref.WeakReference
 import java.net.URI
@@ -725,7 +725,7 @@ private const val MAX_DEFINITION_REPLY_BYTES = 2L * 1024 * 1024
 private const val MAX_LOCATIONS_PER_REPLY = 32
 private const val MAX_TRACKED_TARGET_DIRECTORIES = 1024
 private val documentIdentityKey = Key.create<Any>("slang.verification.documentIdentity")
-private val lookupProofs = CollectionFactory.createConcurrentWeakMap<Document, LookupProof>()
+private val lookupProofs = ContainerUtil.createConcurrentWeakMap<Document, LookupProof>()
 
 private class LookupProof(val stamp: Long, val noFileLookups: Boolean)
 

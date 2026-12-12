@@ -294,8 +294,7 @@ internal class PackingFile(source: CharSequence) {
                         continue
                     }
                     if (tokens.getOrNull(i + 1)?.text == "}") continue
-                    val previous = tokens.getOrNull(i - 1)?.text
-                    when (previous) {
+                    when (val previous = tokens.getOrNull(i - 1)?.text) {
                         "=" -> {
                             val type = initializerType(tokens, i)
                             if (type == null) contextualInitializer = true else positional.add(type)

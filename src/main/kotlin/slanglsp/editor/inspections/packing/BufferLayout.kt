@@ -115,19 +115,19 @@ internal class PackingTypes(
             val defaults = if (unknown) PackingTarget.entries - PackingTarget.AUTO else targets
             val uniform = defaults.mapTo(mutableSetOf()) { it.defaultLayout(true) }
             val storage = defaults.mapTo(mutableSetOf()) { it.defaultLayout(false) }
-            for (use in file.buffers) {
-                val name = layoutName(use.layout?.let { symbols.resolve(file, use.namespace, it) })
+            for ((typeName, isUniform, layout, namespace) in file.buffers) {
+                val name = layoutName(layout?.let { symbols.resolve(file, namespace, it) })
                 val implicit = name == null || name == "DefaultDataLayout"
                 val layouts = when (name) {
                     "Std430DataLayout" -> setOf(BufferLayout.STD430)
                     "Std140DataLayout" -> setOf(BufferLayout.STD140)
                     "ScalarDataLayout" -> setOf(BufferLayout.SCALAR)
                     "CDataLayout" -> setOf(BufferLayout.C)
-                    null, "DefaultDataLayout" -> if (use.uniform) uniform else storage
+                    null, "DefaultDataLayout" -> if (isUniform) uniform else storage
                     else -> setOf(null)
                 }
                 val pending = ArrayDeque<String>()
-                pending.add(symbols.resolve(file, use.namespace, use.name))
+                pending.add(symbols.resolve(file, namespace, typeName))
                 while (pending.isNotEmpty()) {
                     ProgressManager.checkCanceled()
                     val type = pending.removeFirst()

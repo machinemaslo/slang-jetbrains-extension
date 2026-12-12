@@ -11,7 +11,7 @@ import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiFile
 import com.intellij.psi.util.CachedValueProvider
 import com.intellij.psi.util.CachedValuesManager
-import com.intellij.util.containers.CollectionFactory
+import com.intellij.util.containers.ContainerUtil
 import java.lang.ref.SoftReference
 import slanglsp.analysis.AnalysisTiming
 import slanglsp.language.SourceEdit
@@ -19,7 +19,7 @@ import slanglsp.language.SourceEdit
 /** Shares the lexical context between the live document and PSI at the same revision. */
 @Service
 internal class GenericDocuments : Disposable {
-    private val parsedDocuments = CollectionFactory.createConcurrentWeakMap<Document, Slot>()
+    private val parsedDocuments = ContainerUtil.createConcurrentWeakMap<Document, Slot>()
 
     init {
         EditorFactory.getInstance().eventMulticaster.addDocumentListener(object : DocumentListener {

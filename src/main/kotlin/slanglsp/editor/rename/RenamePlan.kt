@@ -544,7 +544,7 @@ private constructor(
                     else -> return false
                 }
             }
-            val updated = edits.mapTo(hashSetOf()) { Site(it.source.file.virtualFile, it.offset) }
+            val updated = edits.mapTo(hashSetOf()) { (source, offset) -> Site(source.file.virtualFile, offset) }
             // The marker must account for every edited use. Unexpected uses can include macro expansions.
             if (boundToTarget != updated - target || boundToTarget.any { original[it] != setOf(target) }) return false
 

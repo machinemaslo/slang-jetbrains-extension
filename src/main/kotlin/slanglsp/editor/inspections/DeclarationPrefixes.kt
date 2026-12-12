@@ -2,7 +2,7 @@ package slanglsp.editor.inspections
 
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.progress.ProgressManager
-import com.intellij.util.containers.CollectionFactory
+import com.intellij.util.containers.ContainerUtil
 import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap
 import it.unimi.dsi.fastutil.ints.IntArrayList
@@ -103,7 +103,7 @@ internal class DeclarationPrefixes private constructor(private val text: String,
     }
 
     companion object {
-        private val snapshots = CollectionFactory.createConcurrentWeakMap<Document, Snapshot>()
+        private val snapshots = ContainerUtil.createConcurrentWeakMap<Document, Snapshot>()
 
         fun forSnapshot(document: Document, stamp: Long, text: String): DeclarationPrefixes {
             val snapshot = synchronized(snapshots) {

@@ -2,7 +2,7 @@ package slanglsp.language
 
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.progress.ProgressManager
-import com.intellij.util.containers.CollectionFactory
+import com.intellij.util.containers.ContainerUtil
 import it.unimi.dsi.fastutil.ints.IntArrayList
 
 /** UTF-16 offsets in the editor snapshot, including the complete logical directive line. */
@@ -23,7 +23,7 @@ internal object PreprocessorDirectives {
         val completeDirectives: List<Directive>? get() = directives.takeIf { complete }
     }
 
-    private val cache = CollectionFactory.createConcurrentWeakMap<Document, Slot>()
+    private val cache = ContainerUtil.createConcurrentWeakMap<Document, Slot>()
     private val EMPTY = Scan(emptyList(), complete = true)
 
     private data class CachedScan(val stamp: Long, val scan: Scan)

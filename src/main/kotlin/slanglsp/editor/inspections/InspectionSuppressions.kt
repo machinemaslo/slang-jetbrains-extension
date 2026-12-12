@@ -4,7 +4,7 @@ import com.intellij.codeInspection.SuppressionUtil
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.util.text.Strings
-import com.intellij.util.containers.CollectionFactory
+import com.intellij.util.containers.ContainerUtil
 import com.intellij.util.text.CharArrayUtil
 import slanglsp.language.SlangLexer
 import slanglsp.language.forEachCodeToken
@@ -104,7 +104,7 @@ internal class InspectionSuppressions private constructor(
             (lineStart..<offset).all { text[it] == ' ' || text[it] == '\t' }
 
         private data class Snapshot(val stamp: Long, val suppressions: InspectionSuppressions)
-        private val snapshots = CollectionFactory.createConcurrentWeakMap<Document, Snapshot>()
+        private val snapshots = ContainerUtil.createConcurrentWeakMap<Document, Snapshot>()
         private val emptySuppressions = InspectionSuppressions(emptyList(), emptyMap())
         // The platform patterns use regex \s. Newlines cannot be inside a standalone line comment.
         private const val MARKER_WHITESPACE = " \t\u000B\u000C"

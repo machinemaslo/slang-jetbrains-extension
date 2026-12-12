@@ -4,6 +4,7 @@ import com.intellij.codeInsight.daemon.impl.tooltips.TooltipActionProvider
 import com.intellij.codeInspection.InspectionManager
 import com.intellij.lang.annotation.HighlightSeverity
 import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.colors.CodeInsightColors
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.roots.ModuleRootModificationUtil
@@ -97,11 +98,12 @@ internal class StructPackingTest {
     @Test
     fun resolvesSimpleBuildVariables() {
         val commands = PackingCommands()
-        commands.scan("""
+        commands.scan(
+            $$"""
             set(SHADER_TARGET spirv)
             set(SHADER_FLAGS -fvk-use-scalar-layout)
             set(SLANG_COMPILER slangc)
-            add_custom_command(COMMAND ${'$'}{SLANG_COMPILER} -target ${'$'}{SHADER_TARGET} ${'$'}{SHADER_FLAGS})
+            add_custom_command(COMMAND ${SLANG_COMPILER} -target ${SHADER_TARGET} ${SHADER_FLAGS})
         """.trimIndent(), cmake = true)
         assertEquals(setOf(PackingTarget.SCALAR), commands.defaults().targets)
     }
@@ -140,7 +142,7 @@ internal class StructPackingTest {
             runInEdtAndWait {
                 val document = checkNotNull(PsiDocumentManager.getInstance(fixture.project).getDocument(database))
                 WriteCommandAction.runWriteCommandAction(fixture.project) {
-                    document.setText(document.text.replace("spirv", "dxil"))
+                    document.replaceTarget("spirv", "dxil")
                 }
             }
             assertTrue(inspection.checkFile(file, context, manager).isEmpty())
@@ -173,8 +175,8 @@ internal class StructPackingTest {
     fun treatsDynamicOrConflictingFlagsAsUnknown() {
         for (command in listOf(
             "slangc -target spirv @flags.rsp",
-            "slangc -target spirv \${SHADER_OPTIONS}",
-            "slangc -target \${OUTPUT_FORMAT}",
+            $$"slangc -target spirv ${SHADER_OPTIONS}",
+            $$"slangc -target ${OUTPUT_FORMAT}",
             "slangc -target spirv -fvk-use-c-layout -fvk-use-scalar-layout",
         )) {
             val commands = PackingCommands()
@@ -248,7 +250,7 @@ internal class StructPackingTest {
                 val documents = PsiDocumentManager.getInstance(fixture.project)
                 val command = checkNotNull(documents.getDocument(build))
                 WriteCommandAction.runWriteCommandAction(fixture.project) {
-                    command.setText(command.text.replace("spirv", "dxil"))
+                    command.replaceTarget("spirv", "dxil")
                     problem.fixes!!.single().applyFix(fixture.project, problem)
                 }
                 assertEquals(source, documents.getDocument(file)!!.text)
@@ -257,13 +259,19 @@ internal class StructPackingTest {
             runInEdtAndWait {
                 val command = checkNotNull(PsiDocumentManager.getInstance(fixture.project).getDocument(build))
                 WriteCommandAction.runWriteCommandAction(fixture.project) {
-                    command.setText(command.text.replace("dxil", "spirv"))
+                    command.replaceTarget("dxil", "spirv")
                 }
             }
             assertTrue(inspection.checkFile(file, context, manager).single().descriptionTemplate.contains("32 to 16"))
         } finally {
             runInEdtAndWait { fixture.tearDown() }
         }
+    }
+
+    private fun Document.replaceTarget(previous: String, target: String) {
+        val start = text.indexOf(previous)
+        check(start >= 0)
+        replaceString(start, start + previous.length, target)
     }
 
     @Test
@@ -489,7 +497,7 @@ internal class StructPackingTest {
                 val documents = PsiDocumentManager.getInstance(fixture.project)
                 val binding = checkNotNull(documents.getDocument(consumer))
                 WriteCommandAction.runWriteCommandAction(fixture.project) {
-                    binding.setText("StructuredBuffer<Item, ScalarDataLayout> items;")
+                    binding.insertString(binding.text.indexOf('>'), ", ScalarDataLayout")
                 }
                 documents.commitDocument(binding)
                 val original = file.text

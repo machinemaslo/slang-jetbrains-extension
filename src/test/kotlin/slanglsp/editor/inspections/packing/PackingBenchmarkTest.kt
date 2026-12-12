@@ -60,7 +60,7 @@ internal class PackingBenchmarkTest {
             report("edit", List(80) { i ->
                 runInEdtAndWait {
                     WriteCommandAction.runWriteCommandAction(project) {
-                        edit.setText("int f() { return ${i + 1}; }")
+                        edit.replaceString(0, edit.textLength, "int f() { return ${i + 1}; }")
                     }
                     PsiDocumentManager.getInstance(project).commitDocument(edit)
                 }

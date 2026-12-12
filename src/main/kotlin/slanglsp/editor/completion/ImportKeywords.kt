@@ -8,7 +8,7 @@ import com.intellij.openapi.editor.event.DocumentEvent
 import com.intellij.openapi.editor.event.DocumentListener
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.util.text.StringUtil
-import com.intellij.util.containers.CollectionFactory
+import com.intellij.util.containers.ContainerUtil
 import it.unimi.dsi.fastutil.ints.IntArrayList
 import it.unimi.dsi.fastutil.ints.IntImmutableList
 import it.unimi.dsi.fastutil.ints.IntList
@@ -21,7 +21,7 @@ internal class ImportKeywords : Disposable {
 
     private class Snapshot(val stamp: Long, val offsets: Offsets, val pending: SourceEdit? = null)
 
-    private val cache = CollectionFactory.createConcurrentWeakMap<Document, Snapshot>()
+    private val cache = ContainerUtil.createConcurrentWeakMap<Document, Snapshot>()
 
     init {
         EditorFactory.getInstance().eventMulticaster.addDocumentListener(object : DocumentListener {
