@@ -15,6 +15,7 @@ import slanglsp.language.SlangLexer
 import slanglsp.language.adjacentCodeToken
 import slanglsp.language.filePresentation
 import slanglsp.language.isSlangIdentifierToken
+import slanglsp.language.shaderDeclarationModifiers
 
 /** Present shader declarations as written, without an LSP request. */
 internal fun shaderInterfaceDeclaration(name: PsiElement): ShaderInterfaceDeclaration? {

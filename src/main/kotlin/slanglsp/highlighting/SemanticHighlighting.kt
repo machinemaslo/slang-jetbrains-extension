@@ -13,6 +13,7 @@ import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Document
+import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.colors.TextAttributesKey
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
@@ -76,13 +77,14 @@ internal class SemanticHighlighting(private val project: Project, scope: Corouti
         val url: String,
         val revision: SemanticEditorColors.Revision,
         val text: CharSequence,
-        val client: LspClient,
+        val client: LspClient?,
         val snapshotPaths: Set<Path>? = null,
     )
 
     private class Attempt(val source: Source, val job: Job)
 
     private val editors = FileEditorManager.getInstance(project)
+    private val diffs = mutableMapOf<Editor, VirtualFile>()
     private val documents = FileDocumentManager.getInstance()
     private val files = ProjectFileIndex.getInstance(project)
     private val psi = PsiManager.getInstance(project)
@@ -124,10 +126,7 @@ internal class SemanticHighlighting(private val project: Project, scope: Corouti
 
             override fun fileClosed(source: FileEditorManager, file: VirtualFile) {
                 onEdt {
-                    if (!source.isFileOpen(file)) {
-                        painting.clear(file)
-                        includes.forget(file)
-                    }
+                    clearIfClosed(file)
                 }
                 editorChanged(file)
             }
@@ -201,6 +200,26 @@ internal class SemanticHighlighting(private val project: Project, scope: Corouti
             invalidate(dependenciesOnly = true, projectChanged = files.isInContent(file))
         } else {
             wake()
+        }
+    }
+
+    fun diffOpened(editor: Editor, file: VirtualFile) {
+        diffs[editor] = file
+        wake()
+    }
+
+    fun diffClosed(editor: Editor) {
+        val file = diffs.remove(editor) ?: return
+        clearIfClosed(file)
+    }
+
+    private fun isOpen(file: VirtualFile) = editors.isFileOpen(file) || file in diffs.values
+
+    private fun clearIfClosed(file: VirtualFile) {
+        if (!isOpen(file)) {
+            active.get()?.takeIf { it.source.file == file }?.job?.cancel()
+            painting.clear(file)
+            includes.forget(file)
         }
     }
 
@@ -288,7 +307,7 @@ internal class SemanticHighlighting(private val project: Project, scope: Corouti
                 val candidate = withContext(Dispatchers.EDT) { nextSource(settled, attempted) } ?: break
                 attempted.add(candidate.file)
                 val source = readAction {
-                    if (!editors.isFileOpen(candidate.file) || !isCurrent(candidate)) return@readAction null
+                    if (!isCurrent(candidate)) return@readAction null
 
                     val inputs = includes.select(candidate.file, candidate.document)
                     val revision = when (inputs.scope) {
@@ -301,7 +320,7 @@ internal class SemanticHighlighting(private val project: Project, scope: Corouti
                 val request = launch(start = CoroutineStart.LAZY) {
                     val colors = analyze(source) ?: return@launch
                     withContext(Dispatchers.EDT) {
-                        if (!project.isDisposed && isCurrent(source) && editors.isFileOpen(source.file) && canPaint(source.file)) {
+                        if (!project.isDisposed && isCurrent(source) && isOpen(source.file) && canPaint(source.file)) {
                             painting.publish(source.file, source.document, source.revision, colors)
                         }
                     }
@@ -320,17 +339,23 @@ internal class SemanticHighlighting(private val project: Project, scope: Corouti
 
     private fun nextSource(settled: Long, attempted: Set<VirtualFile>): Source? {
         if (project.isDisposed || changes.get() != settled) return null
-        val client = runningSlangClient(project) ?: return null
-        val full = client.initializeResult?.capabilities?.semanticTokensProvider?.full ?: return null
-        if (full.isLeft && full.left != true) return null
+        val client = runningSlangClient(project)
+        val full = client?.initializeResult?.capabilities?.semanticTokensProvider?.full
 
         val active = editors.selectedTextEditor?.document?.let(documents::getFile)
         val revision = currentRevision()
-        for (file in listOfNotNull(active) + editors.selectedFiles) {
-            if (file in attempted || !file.isValid || !client.descriptor.isSupportedFile(file)) continue
+        val selected = (listOfNotNull(active) + editors.selectedFiles).toSet()
+        for (file in selected + diffs.values) {
+            if (file in attempted || !file.isValid) continue
+            // A commit diff does not send didOpen to the editor's server.
+            val live = client?.takeIf {
+                file in selected && editors.isFileOpen(file) && it.descriptor.isSupportedFile(file) &&
+                    full != null && (!full.isLeft || full.left == true)
+            }
+            if (live == null && file !in diffs.values) continue
             val document = documents.getCachedDocument(file) ?: continue
             if (painting.isPainted(file, document, revision) || !canPaint(file)) continue
-            return Source(file, document, document.modificationStamp, file.url, revision, document.immutableCharSequence, client)
+            return Source(file, document, document.modificationStamp, file.url, revision, document.immutableCharSequence, live)
         }
         return null
     }
@@ -352,8 +377,8 @@ internal class SemanticHighlighting(private val project: Project, scope: Corouti
 
     private suspend fun analyze(source: Source): Map<TextRange, TextAttributesKey>? {
         try {
+            if (source.client == null || source.snapshotPaths != null) return analyzeSnapshot(source)
             val legend = source.client.initializeResult?.capabilities?.semanticTokensProvider?.legend ?: return null
-            source.snapshotPaths?.let { return analyzeIncludeSnapshot(source, legend, it) }
 
             val tokens = gate.refresh {
                 val visible = withContext(Dispatchers.EDT) {
@@ -386,19 +411,13 @@ internal class SemanticHighlighting(private val project: Project, scope: Corouti
         if (sourceSettings.predefinedMacros.none { !it.isNullOrBlank() }) localSemanticHighlights(source.text, legend, tokens)
         else null
 
-    private suspend fun analyzeIncludeSnapshot(
-        source: Source,
-        legend: SemanticTokensLegend,
-        paths: Set<Path>,
-    ): Map<TextRange, TextAttributesKey>? =
-        withTimeoutOrNull(REQUEST_TIMEOUT) {
-            // The live slangd workspace does not reload a changed header that it never opened.
+    private suspend fun analyzeSnapshot(source: Source): Map<TextRange, TextAttributesKey>? =
+        withTimeoutOrNull(if (source.client == null) 10.seconds else REQUEST_TIMEOUT) {
+            val paths = source.snapshotPaths.orEmpty()
             project.service<NativeVerification>().withSnapshot(source.file, source.document, source.stamp, paths) { snapshot ->
-                val tokens = snapshot.send { server, identifier ->
-                    server.textDocumentService.semanticTokensFull(SemanticTokensParams(identifier)).await()
-                } ?: return@withSnapshot null
-                localColors(source, legend, tokens.data)
-                    ?: semanticHighlights(source.text, legend, tokens.data, snapshot.documentSymbols()?.nested.orEmpty())
+                val (legend, tokens) = snapshot.semanticTokens() ?: return@withSnapshot null
+                localColors(source, legend, tokens)
+                    ?: semanticHighlights(source.text, legend, tokens, snapshot.documentSymbols()?.nested.orEmpty())
             }
         }
 

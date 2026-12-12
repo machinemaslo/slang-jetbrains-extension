@@ -72,6 +72,7 @@ internal abstract class UnusedSymbolFix(
         }
         if (requests.isEmpty()) return
 
+        BatchInspectionResults.suppressPrematureSuccess(project)
         val tasks = project.service<EditorAnalysisTasks>()
         tasks.launchBatch(SlangBundle.message("unused.removing.symbols")) {
             var applied = 0

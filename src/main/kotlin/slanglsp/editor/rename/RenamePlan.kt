@@ -33,6 +33,8 @@ import slanglsp.editor.navigation.SymbolLocation
 import slanglsp.editor.navigation.UsageCandidates
 import slanglsp.editor.navigation.UsageSearch
 import slanglsp.language.isAsciiIdentifier
+import slanglsp.language.sourceTokens
+import slanglsp.server.BuiltinFiles
 import slanglsp.server.ServerSettings
 import slanglsp.server.protocol.DocumentUris
 import slanglsp.settings.project.ProjectSettings
@@ -316,10 +318,13 @@ private constructor(
             val targets = verifiedOrigin?.locations?.mapTo(hashSetOf(), SymbolLocation::from).orEmpty()
 
             if (targets.size > 1) {
-                throw invalidRename("rename.the.symbol.has.multiple.definitions.and.cannot.be.renamed.safely")
+                return targets.map {
+                    namespacePart(snapshot.candidates, it)
+                        ?: throw invalidRename("rename.the.symbol.has.multiple.definitions.and.cannot.be.renamed.safely")
+                }.first()
             }
 
-            if (targets.isEmpty()) {
+            if (targets.all { BuiltinFiles.moduleName(it.uri.toString()) != null }) {
                 val binding = CompilerBindingProbe.resolveUse(
                     origin.file.project, Site(origin.file.virtualFile, originOffset), originCandidate.text, name,
                 )
@@ -372,6 +377,22 @@ private constructor(
             return if (candidate.offsets.binarySearch(offset) >= 0) offset else -1
         }
 
+        private fun namespacePart(candidates: List<SearchSource>, symbol: SymbolLocation): Declaration? {
+            val candidate = candidates.singleOrNull { it.source.uri == symbol.uri } ?: return null
+            val offset = declarationOffset(candidate, symbol)
+            if (offset < 0) return null
+            val tokens = sourceTokens(candidate.text).iterator()
+            var previous = ""
+            for (token in tokens) {
+                if (token.start == offset) {
+                    if (previous != "namespace" || !tokens.hasNext() || tokens.next().text != "{") return null
+                    return Declaration(candidate, symbol, offset, null)
+                }
+                previous = token.text
+            }
+            return null
+        }
+
         private fun collectEdits(
             candidates: List<SearchSource>,
             declaration: Declaration,
@@ -380,10 +401,12 @@ private constructor(
             replacement: String,
         ): MutableList<Edit> {
             val origin = declaration.candidate
-            val edits: MutableList<Edit> = ArrayList()
-            edits.add(Edit(origin.source, declaration.offset))
+            val sites = linkedSetOf(Edit(origin.source, declaration.offset))
             val definitions = DefinitionLocations(deduplicateWireLocations = true)
             val unresolved = linkedSetOf<Site>()
+            val builtinReplies = linkedSetOf<Site>()
+            val references = mutableMapOf<SymbolLocation, MutableList<Edit>>()
+            val linked = mutableMapOf<SymbolLocation, MutableSet<SymbolLocation>>()
 
             for (candidate in candidates) {
                 val source = candidate.source
@@ -406,7 +429,7 @@ private constructor(
                 }
                 if (verifiedOrigin != null) {
                     // Its single normalized target is the declaration we selected above.
-                    edits.add(Edit(source, verifiedOrigin.offset))
+                    sites.add(Edit(source, verifiedOrigin.offset))
                 }
 
                 val offsets = if (declarationOffset != null || verifiedOrigin != null) {
@@ -419,6 +442,12 @@ private constructor(
                     source.file, source.document, offsets, verify = true, check = { source.check() }, definitions = definitions,
                 ) { offset, locations ->
                     val targets = locations.mapTo(mutableSetOf(), SymbolLocation::from)
+                    // Inside a cast slangd can point at the conversion's builtin __init instead
+                    // of the field under the cursor. Ask the compiler before discarding that site.
+                    if (locations.isNotEmpty() && locations.all { BuiltinFiles.moduleName(it.uri) != null }) {
+                        builtinReplies.add(Site(source.file.virtualFile, offset))
+                        return@processDefinitions true
+                    }
                     if (targets.isEmpty() &&
                         !declarations.contains(
                             source.file, source.document, source.stamp, candidate.text, offset, source::check,
@@ -427,18 +456,39 @@ private constructor(
                         unresolved.add(Site(source.file.virtualFile, offset))
                     }
 
-                    if (declaration.symbol in targets) {
-                        if (targets.size != 1) {
-                            throw invalidRename("rename.an.ambiguous.usage.prevents.a.safe.rename")
-                        }
-
-                        edits.add(Edit(source, offset))
+                    val first = targets.firstOrNull() ?: return@processDefinitions true
+                    references.getOrPut(first) { mutableListOf() }.add(Edit(source, offset))
+                    for (target in targets) {
+                        if (target == first) continue
+                        linked.getOrPut(first) { mutableSetOf() }.add(target)
+                        linked.getOrPut(target) { mutableSetOf() }.add(first)
                     }
                     true
                 }
             }
 
-            if (unresolved.isNotEmpty() && !verifyWithCompiler(candidates, declaration, edits, unresolved, name, replacement)) {
+            // Slang merges namespaces from imported modules. Only link declarations that slangd
+            // returned together for a use, never unrelated namespaces with the same spelling.
+            val pending = ArrayDeque<SymbolLocation>()
+            val seen = hashSetOf<SymbolLocation>()
+            pending.add(declaration.symbol)
+            while (pending.isNotEmpty()) {
+                ProgressManager.checkCanceled()
+                val symbol = pending.removeFirst()
+                if (!seen.add(symbol)) continue
+                if (symbol in linked) {
+                    val part = namespacePart(candidates, symbol)
+                        ?: throw invalidRename("rename.an.ambiguous.usage.prevents.a.safe.rename")
+                    sites.add(Edit(part.candidate.source, part.offset))
+                    pending.addAll(linked.getValue(symbol))
+                }
+                sites.addAll(references[symbol].orEmpty())
+            }
+            val edits = sites.toMutableList()
+
+            if ((unresolved.isNotEmpty() || builtinReplies.isNotEmpty()) &&
+                !verifyWithCompiler(candidates, declaration, edits, unresolved, builtinReplies, name, replacement)
+            ) {
                 throw invalidRename("rename.slangd.could.not.verify.the.rename")
             }
 
@@ -458,25 +508,39 @@ private constructor(
             declaration: Declaration,
             edits: MutableList<Edit>,
             unresolved: Set<Site>,
+            builtinReplies: Set<Site>,
             name: String,
             replacement: String,
         ): Boolean {
             val project = declaration.candidate.source.file.project
-            val probe = CompilerBindingProbe.capture(project) ?: return false
             val target = Site(declaration.candidate.source.file.virtualFile, declaration.offset)
-            val marks = probe.declarationStarts(candidates.flatMap { candidate ->
+            // Files containing only verified, unrelated symbols need not compile as standalone modules.
+            val checked = unresolved.mapTo(linkedSetOf(), Site::file)
+            builtinReplies.mapTo(checked) { it.file }
+            edits.mapTo(checked) { it.source.file.virtualFile }
+            val local = if (checked.singleOrNull() == target.file) {
+                CompilerBindingProbe.privateField(project, target, declaration.candidate.text)
+            } else {
+                null
+            }
+            val probe = local ?: CompilerBindingProbe.capture(project) ?: return false
+            val isolated = edits.all { it.source.file.virtualFile == target.file } && probe.isolatedEntry(target.file)
+            if (isolated) checked.retainAll(setOf(target.file))
+            val relevant = if (isolated) listOf(declaration.candidate) else candidates
+            val marks = probe.declarationStarts(relevant.flatMap { candidate ->
                 candidate.offsets.map { Site(candidate.source.file.virtualFile, it) }
             })
             val targetMark = marks[target] ?: return false
             val byFile = candidates.associateBy { it.source.file.virtualFile }
-            val checked = byFile.filterValues { it.offsets.isNotEmpty() }.keys
             val original = probe.bindings(name, marks, checked) ?: return false
             val boundToTarget = original.filterValues { target in it }.keys
-            for (site in unresolved) {
+            for (site in unresolved + builtinReplies) {
+                if (site.file !in checked) continue
                 val bound = original[site]?.singleOrNull()
                 when {
                     bound == target -> edits.add(Edit(byFile.getValue(site.file).source, site.offset))
                     site in marks || bound in marks -> Unit
+                    site in builtinReplies && site !in original -> Unit
                     else -> return false
                 }
             }
@@ -490,7 +554,8 @@ private constructor(
                 site.copy(offset = site.offset + replacements.getValue(site.file).count { it < site.offset } * delta)
             }
             val proposed = probe.bindings(
-                name, mapOf(target to targetMark), checked + probe.filesWithName(replacement), replacements, replacement,
+                name, mapOf(target to targetMark), if (isolated) checked else checked + probe.filesWithName(replacement),
+                replacements, replacement,
             ) ?: return false
             return proposed.keys == expected
         }

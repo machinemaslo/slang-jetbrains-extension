@@ -41,6 +41,8 @@ import org.eclipse.lsp4j.DocumentSymbolParams
 import org.eclipse.lsp4j.Location
 import org.eclipse.lsp4j.Position
 import org.eclipse.lsp4j.Range
+import org.eclipse.lsp4j.SemanticTokensLegend
+import org.eclipse.lsp4j.SemanticTokensParams
 import org.eclipse.lsp4j.TextDocumentIdentifier
 import org.eclipse.lsp4j.TextDocumentItem
 import org.eclipse.lsp4j.services.LanguageServer
@@ -93,16 +95,25 @@ internal class NativeVerification internal constructor(
         val revision: Any,
         private val identifier: TextDocumentIdentifier,
         private val fileName: String,
-        private val connect: suspend () -> LanguageServer?,
+        private val connect: suspend () -> HeadlessSlangSession?,
         private val symbols: suspend (SnapshotRequest) -> DocumentSymbolReply?,
         private val definition: (Int) -> List<Location>?,
         private val remember: suspend (Int, List<Location>) -> Unit,
     ) {
         suspend fun <T> send(request: suspend (LanguageServer, TextDocumentIdentifier) -> T?): T? {
-            val server = connect() ?: return null
+            val server = connect()?.server ?: return null
             return AnalysisTiming.start("verification server requests", fileName).use {
                 request(server, identifier)
             }
+        }
+
+        suspend fun semanticTokens(): Pair<SemanticTokensLegend, List<Int>>? {
+            val session = connect() ?: return null
+            val provider = session.capabilities.semanticTokensProvider ?: return null
+            val full = provider.full ?: return null
+            if (full.isLeft && full.left != true) return null
+            val tokens = session.server.textDocumentService.semanticTokensFull(SemanticTokensParams(identifier)).await()
+            return provider.legend to (tokens?.data ?: return null)
         }
 
         suspend fun documentSymbols(): DocumentSymbolReply? = symbols(this)
@@ -183,7 +194,7 @@ internal class NativeVerification internal constructor(
                 active.workspace = workspace
                 active.noteTargetDirectory(snapshot.directory)
                 snapshot.includeDirectories.forEach(active::noteTargetDirectory)
-                server
+                active.session
             },
             symbols = { documentSymbols(cache, revision, workspace.vfs, document, it, ::selfContained) },
             definition = { offset -> definitions()?.get(revision, offset, workspace.vfs) },

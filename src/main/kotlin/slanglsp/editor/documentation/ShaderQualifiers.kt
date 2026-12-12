@@ -8,6 +8,7 @@ import slanglsp.language.SlangLexer
 import slanglsp.language.adjacentCodeToken
 import slanglsp.language.forEachCodeToken
 import slanglsp.language.matchingCodeDelimiter
+import slanglsp.language.shaderDeclarationModifiers
 
 internal enum class ShaderQualifier(
     val detailKey: String? = null,
@@ -362,11 +363,3 @@ private val imageFormats = setOf(
 internal const val SHADER_SCAN_LIMIT = 256
 internal const val SHADER_SOURCE_LIMIT = 16 * 1024
 private const val SHADER_ARGUMENT_LIMIT = 32
-
-internal val shaderDeclarationModifiers = setOf(
-    "public", "private", "protected", "internal", "export", "extern", "static", "const", "constexpr", "uniform",
-    "in", "out", "inout", "ref", "__ref", "__constref", "nointerpolation", "noperspective", "linear", "sample",
-    "centroid", "precise", "row_major", "column_major", "groupshared", "volatile", "coherent", "restrict",
-    "readonly", "writeonly", "inline", "no_diff", "point", "line", "triangle", "vertices", "indices", "primitives",
-    "payload",
-)

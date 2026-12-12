@@ -62,8 +62,9 @@ internal object ModuleDirectives {
     }
 
     /** Possible file spellings for literal module requests, including precompiled import candidates. */
-    fun fileLookups(text: CharSequence): List<FileLookup>? {
-        val tokens = tokens(text).iterator()
+    fun fileLookups(text: CharSequence): List<FileLookup>? = fileLookups(tokens(text).iterator())
+
+    fun fileLookups(tokens: Iterator<String>): List<FileLookup>? {
         return buildList {
             while (tokens.hasNext()) {
                 val command = tokens.next()

@@ -12,6 +12,7 @@ import slanglsp.analysis.sourceNameEnd
 import slanglsp.editor.inspections.unused.UnusedDeclarations
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator.Input
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator.StaleInput
+import slanglsp.language.DeclarationParameters
 import slanglsp.server.protocol.protocolOffset
 
 /** Source facts for one document-symbol response, shared by Naming and Unused Symbols. */
@@ -119,9 +120,7 @@ internal object DeclarationFacts {
         val bodyEnd = input.document.protocolOffset(endPosition).coerceAtMost(text.length)
         val body = if (kind == SymbolKind.Struct || kind == SymbolKind.Class) text.indexOf('{', end) else -1
         val function = if (kind == SymbolKind.Function || kind == SymbolKind.Method) {
-            var beforeName = start
-            while (beforeName > prefix.start && text[beforeName - 1].isWhitespace()) beforeName--
-            val namedSyntax = beforeName - 4 >= prefix.start && text.startsWith("func", beforeName - 4)
+            val namedSyntax = DeclarationParameters.usesNamedSyntax(text, start)
             UnusedDeclarations.Function(end, bodyEnd, namedSyntax, memo)
         } else {
             null

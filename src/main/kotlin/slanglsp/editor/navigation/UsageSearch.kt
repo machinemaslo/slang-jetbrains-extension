@@ -19,11 +19,14 @@ import com.intellij.util.Processor
 import java.util.concurrent.CompletableFuture
 import kotlin.math.max
 import org.eclipse.lsp4j.Location
+import org.eclipse.lsp4j.SymbolKind
 import slanglsp.SlangBundle
 import slanglsp.analysis.AnalysisDeadline
 import slanglsp.analysis.AnalysisTiming
+import slanglsp.analysis.DocumentSymbolRequests
 import slanglsp.analysis.ProjectSourceRevision
 import slanglsp.analysis.projectSourceRevision
+import slanglsp.analysis.sourceNameEnd
 import slanglsp.editor.navigation.CompilerBindingProbe.Site
 import slanglsp.language.SlangLanguage
 import slanglsp.server.BuiltinFiles.BuiltinFile
@@ -32,6 +35,7 @@ import slanglsp.server.nativeclient.NativeNavigationRequests
 import slanglsp.server.nativeclient.runningSlangClient
 import slanglsp.server.protocol.DocumentUris.findLocalFile
 import slanglsp.server.protocol.DocumentUris.fileUri
+import slanglsp.server.protocol.protocolOffset
 
 /** Indexed candidates verified with bounded requests. Callers may hold an outer read lock. */
 internal object UsageSearch {
@@ -174,6 +178,9 @@ internal object UsageSearch {
             if (!windows.hasNext()) return
 
             onVerification(candidate.virtualFile, content)
+            val fields by lazy(LazyThreadSafetyMode.NONE) {
+                fieldDeclarations(candidate, buffer, bufferStamp, content)
+            }
             for (window in windows) {
                 val names = window.map { it.second }
                 val started = if (timing != null) System.nanoTime() else 0L
@@ -195,8 +202,10 @@ internal object UsageSearch {
                         val declarations = pending.getValue(name)
                         val ownDeclaration = if (inSource) declarations.locations[offset] else null
                         if (targets.isEmpty()) {
-                            // An unresolved occurrence may use any remaining declaration except its own.
-                            declarations.unused.keys.removeIf { it != ownDeclaration }
+                            // A declaration is not a use of another struct's same-named field.
+                            if (offset !in fields) {
+                                declarations.unused.keys.removeIf { it != ownDeclaration }
+                            }
                         } else {
                             for (target in targets) {
                                 val location = SymbolLocation.from(target)
@@ -247,6 +256,24 @@ internal object UsageSearch {
             }
         }
         return pending.values.flatMapTo(mutableSetOf()) { it.unused.values }
+    }
+
+    private fun fieldDeclarations(file: PsiFile, document: Document, stamp: Long, text: CharSequence): Set<Int> {
+        val symbols = DocumentSymbolRequests.await(file, document, stamp, batch = true) ?: return emptySet()
+        return runReadActionBlocking {
+            if (!file.isValid || document.modificationStamp != stamp) throw ProcessCanceledException()
+            buildSet {
+                val remaining = ArrayDeque(symbols.nested)
+                while (remaining.isNotEmpty()) {
+                    ProgressManager.checkCanceled()
+                    val symbol = remaining.removeLast()
+                    val start = symbol.selectionRange?.start?.let(document::protocolOffset) ?: continue
+                    if (symbol.sourceNameEnd(text, start) < 0) continue
+                    if (symbol.kind == SymbolKind.Field) add(start)
+                    remaining.addAll(symbol.children.orEmpty())
+                }
+            }
+        }
     }
 
     /** Round-robin sites within one file, dropping names resolved in earlier windows. */

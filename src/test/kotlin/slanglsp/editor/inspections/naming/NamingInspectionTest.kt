@@ -43,6 +43,62 @@ import slanglsp.settings.project.ProjectSettings
 internal class NamingInspectionTest {
     @Test
     @Timeout(60)
+    fun tracksRepeatedParametersAndMergedNamespacesAcrossBatchEdits() {
+        val fixture = NativeServerSupport.isolatedFixture("RelatedNaming")
+        val first = """
+            namespace lighting {
+                public func first(page_grid: float, chunk_slot: float) -> float { return page_grid + chunk_slot; }
+                public func next(page_grid: float) -> float { return page_grid; }
+            }
+        """.trimIndent()
+        val second = "namespace lighting { public func other(page_grid: float) -> float { return page_grid; } }"
+        val calls = "import first; import second; float f() { return lighting::first(1, 2) + lighting::other(3); }"
+        lateinit var files: List<PsiFile>
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            runInEdtAndWait {
+                fixture.enableInspections(InconsistentNamingInspection())
+                NativeServerSupport.configure(fixture, TestDependencies.slangd())
+                files = listOf(
+                    fixture.addFileToProject("first.slang", first),
+                    fixture.addFileToProject("second.slang", second),
+                    fixture.addFileToProject("calls.slang", calls),
+                )
+                CodeStyle.getSettings(files.first()).getCustomSettings(SlangCodeStyleSettings::class.java)
+                    .setNamingRules(listOf(
+                        NamingRule("Parameters", NamingRule.Category.PARAMETERS, NamingRule.Style.LOWER_CAMEL_CASE, "", ""),
+                        NamingRule("Namespaces", NamingRule.Category.NAMESPACES, NamingRule.Style.UPPER_CAMEL_CASE, "", ""),
+                    ))
+            }
+            val project = fixture.project
+            val manager = InspectionManager.getInstance(project)
+            val context = manager.createNewGlobalContext()
+            val problems = files.take(2).flatMap { InconsistentNamingInspection().checkFile(it, context, manager).asList() }
+            Assertions.assertEquals(6, problems.size, problems.joinToString { it.descriptionTemplate })
+            runInEdtAndWait {
+                val views = UsageViewManager.getInstance(project)
+                val fix = problems.first().fixes!!.filterIsInstance<BatchQuickFix>().single()
+                var refreshed = false
+                fix.applyFix(project, problems.toTypedArray(), mutableListOf()) { refreshed = true }
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Related fixes completed", { refreshed || views.selectedUsageView != null }, 30,
+                )
+                Assertions.assertTrue(refreshed, views.selectedUsageView?.usages?.map { it.presentation.plainText }.toString())
+                Assertions.assertEquals(
+                    listOf(first, second, calls).map {
+                        it.replace("lighting", "Lighting").replace("page_grid", "pageGrid").replace("chunk_slot", "chunkSlot")
+                    },
+                    files.map { it.text },
+                )
+            }
+        } finally {
+            NativeServerSupport.stop(fixture.project)
+            runInEdtAndWait { fixture.tearDown() }
+        }
+    }
+
+    @Test
+    @Timeout(60)
     fun showsOneNativeSummaryForStaleNamingFixes() {
         val fixture = NativeServerSupport.isolatedFixture("PartialBatchNaming")
         val source = "float goodName() { return 1; }\nfloat staleName() { return 2; }\n"

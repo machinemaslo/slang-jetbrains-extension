@@ -7,6 +7,7 @@ import slanglsp.language.DelimiterPairs
 import slanglsp.language.SlangLexer
 import slanglsp.language.directiveAwareTokens
 import slanglsp.language.isSlangIdentifierToken
+import slanglsp.language.shaderDeclarationModifiers
 
 /** Reads declaration boundaries and the types reported by slangd. */
 internal object FunctionRedeclarations {
@@ -141,6 +142,7 @@ internal object FunctionRedeclarations {
                 val site = at(offset)
                 val name = tokens.binarySearchBy(offset, selector = CodeToken::start)
                 val start = site?.declarationRange?.startOffset
+                    ?: namespaceStart(name)
                     ?: variableStart(name)
                     ?: continue
                 put(offset, start)
@@ -158,6 +160,11 @@ internal object FunctionRedeclarations {
             }
         }
 
+        private fun namespaceStart(name: Int): Int? {
+            if (word(name - 1) != "namespace" || word(name + 1) != "{") return null
+            return tokens[name - 1].start
+        }
+
         private fun variableStart(name: Int): Int? {
             if (name < 1 || word(name + 1) !in variableSuffixes) return null
 
@@ -168,8 +175,16 @@ internal object FunctionRedeclarations {
                 if (previous == start) break
                 start = previous
             }
+            // A switch label isn't part of the declaration. In particular __target_switch
+            // often starts each backend's case with a local let or var.
+            if (word(start) == "case" || word(start) == "default") {
+                val colon = (name - 1 downTo start).firstOrNull {
+                    word(it) == ":" && word(it - 1) != ":" && word(it + 1) != ":"
+                } ?: return null
+                start = colon + 1
+            }
             var type = afterAttributes(start, name)
-            while (word(type) in declarationModifiers) {
+            while (type < name && word(type) in variableModifiers) {
                 type = afterAttributes(type + 1, name)
             }
             val recognized = if (word(type) in inferredVariables) {
@@ -570,13 +585,16 @@ internal object FunctionRedeclarations {
         "public", "private", "internal", "inline", "extern", "export", "__exported", "differentiable",
         "precise", "constexpr", "no_diff",
     )
+    private val variableModifiers = declarationModifiers + shaderDeclarationModifiers
     private val parameterModifiers = setOf(
         "in", "out", "inout", "const", "uniform", "ref", "constref", "__ref", "__constref",
         "no_diff", "precise", "linear", "sample", "centroid", "nointerpolation", "noperspective",
     )
     private val genericIntroducers = setOf("let", "typename", "class", "each")
     private val genericExpressionFollowers = setOf("(", ".", "[")
-    private val typeModifiers = setOf("const", "volatile", "dyn", "each", "expand", "some")
+    private val typeModifiers = setOf(
+        "const", "volatile", "dyn", "each", "expand", "some", "row_major", "column_major", "snorm", "unorm",
+    )
     private val typeSuffixes = setOf("*", "&", "[")
     private val overloadableOperators = setOf(
         "+", "-", "*", "/", "%", "!", "~", "<<", ">>", "==", "!=", ">", "<", ">=", "<=", "&&", "||",

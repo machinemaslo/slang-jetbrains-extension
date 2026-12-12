@@ -13,6 +13,7 @@ import slanglsp.highlighting.SyntaxColors
 import slanglsp.language.SlangLanguage
 import slanglsp.language.SlangLexer
 import slanglsp.language.adjacentCodeToken
+import slanglsp.language.shaderDeclarationModifiers
 
 /** Match slangd's `type` highlighting for shader attribute names in the local hover snippet. */
 internal fun highlightShaderSignature(project: Project, signature: String): HtmlChunk? {

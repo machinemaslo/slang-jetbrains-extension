@@ -145,7 +145,7 @@ class SlangLexer(private val highlightDeclarations: Boolean) : LexerBase() {
                     it.length == position - tokenStart && Strings.startsWith(source, tokenStart, it)
                 }
                 if (keyword != null) {
-                    tokenType = KEYWORD
+                    tokenType = if (highlightDeclarations && keyword == "__init") FUNCTION else KEYWORD
                     if (keyword == "import" || keyword == "module" || keyword == "implementing") {
                         nextState = MODULE_PATH
                     }

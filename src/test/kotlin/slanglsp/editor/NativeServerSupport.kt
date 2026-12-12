@@ -1,6 +1,7 @@
 package slanglsp.editor
 
 import com.intellij.ide.trustedProjects.TrustedProjects
+import com.intellij.openapi.application.WriteAction
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
@@ -60,7 +61,12 @@ internal object NativeServerSupport {
     fun stop(project: Project) {
         runInEdtAndWait {
             project.service<NativeVerification>().reset()
-            LspClientManager.getInstance(project).stopClients<SlangLspProvider>()
+            val manager = LspClientManager.getInstance(project)
+            // A write invalidates pending didOpen reads so they recheck the running clients
+            // instead of delivering an event to a client stopped during teardown.
+            WriteAction.run<RuntimeException> {
+                manager.stopClients<SlangLspProvider>()
+            }
         }
     }
 

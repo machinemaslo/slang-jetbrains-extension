@@ -14,6 +14,7 @@ import slanglsp.language.adjacentCodeToken
 import slanglsp.language.filePresentation
 import slanglsp.language.generics.GenericDocuments
 import slanglsp.language.matchingCodeDelimiter
+import slanglsp.language.shaderDeclarationModifiers
 
 /** Classifies the occurrence, independently of the declaration being searched. */
 internal object UsageSiteIcon {
@@ -65,7 +66,7 @@ internal object UsageSiteIcon {
 
     private fun startsType(previous: PsiElement?): Boolean {
         var prefix = previous
-        while (prefix?.text in typeModifiers) {
+        while (prefix?.text in shaderDeclarationModifiers) {
             prefix = prefix.adjacentCodeToken(forward = false)
         }
         return prefix == null || prefix.text in declarationBoundaries || prefix.textMatches("]") ||
@@ -154,8 +155,4 @@ internal object UsageSiteIcon {
     private val parameterEndings = setOf(")", ",", ":", "=", "[")
     private val variableEndings = setOf(";", ",", ":", "=", "[")
     private val namedVariables = setOf("let", "var")
-    private val typeModifiers = setOf(
-        "const", "static", "in", "out", "inout", "ref", "constref", "uniform", "varying", "groupshared",
-        "volatile", "precise", "public", "private", "protected", "internal", "export", "extern",
-    )
 }
