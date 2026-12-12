@@ -9,6 +9,7 @@ import com.intellij.psi.PsiElement
 import com.intellij.usages.Usage
 import com.intellij.usageView.UsageInfo
 import com.intellij.util.Processor
+import slanglsp.editor.navigation.gpu.verifiedTargets
 
 class IndexedFindUsagesHandlerFactory : FindUsagesHandlerFactory() {
     override fun canFindUsages(element: PsiElement): Boolean {
@@ -38,8 +39,17 @@ internal class IndexedUsageSearcher : CustomUsageSearcher() {
         if (!runReadActionBlocking { isSlangIdentifier(element) }) {
             return
         }
-        UsageSearch.process(element, options.searchScope) { usage ->
+        val proceed = UsageSearch.process(element, options.searchScope) { usage ->
             usage == null || processor.process(runReadActionBlocking { UsagePositionPresentation(usage) })
+        }
+        if (!proceed) return
+        val implicit = runReadActionBlocking {
+            verifiedTargets(element, producer = false)
+                .filter { options.searchScope.contains(it.containingFile.virtualFile) }
+                .map { UsagePositionPresentation(UsageInfo(it)) }
+        }
+        for (usage in implicit) {
+            if (!processor.process(usage)) return
         }
     }
 }

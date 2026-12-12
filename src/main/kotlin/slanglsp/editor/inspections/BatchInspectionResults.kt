@@ -2,6 +2,7 @@ package slanglsp.editor.inspections
 
 import com.intellij.codeInspection.CommonProblemDescriptor
 import com.intellij.codeInspection.GlobalInspectionContext
+import com.intellij.codeInspection.ProblemDescriptor
 import com.intellij.codeInspection.ProblemDescriptionsProcessor
 import com.intellij.codeInspection.ex.GlobalInspectionContextEx
 import com.intellij.modcommand.ModCommandExecutor
@@ -19,6 +20,7 @@ import java.util.WeakHashMap
 /** Resolves individual rows when the IDE's batch callback would resolve the entire selection. */
 internal object BatchInspectionResults {
     private val presentations = WeakHashMap<CommonProblemDescriptor, WeakReference<ProblemDescriptionsProcessor>>()
+    private val byFile = WeakHashMap<PsiFile, WeakHashMap<ProblemDescriptor, String>>()
 
     // The IDE reports SUCCESS as a warning synchronously when BatchQuickFix returns,
     // before our queued work is complete. Listen only for the rest of this dispatch.
@@ -49,10 +51,23 @@ internal object BatchInspectionResults {
         val wrapper = context.tools[inspection]?.getEnabledTool(file) ?: return
         val presentation = WeakReference<ProblemDescriptionsProcessor>(context.getPresentation(wrapper))
         synchronized(presentations) {
+            val rows = byFile.getOrPut(file) { WeakHashMap() }
             for (descriptor in descriptors) {
                 presentations[descriptor] = presentation
+                if (descriptor is ProblemDescriptor) rows[descriptor] = inspection
             }
         }
+    }
+
+    // Capture before the write: a rename or removal can invalidate the descriptor's PSI immediately.
+    fun matching(file: PsiFile, inspection: String, offsets: Set<Int>): List<ProblemDescriptor> {
+        val candidates = synchronized(presentations) {
+            val rows = byFile[file] ?: return emptyList()
+            rows.mapNotNull { (descriptor, id) ->
+                descriptor.takeIf { id == inspection && presentations.containsKey(it) }
+            }
+        }
+        return candidates.filter { it.psiElement?.textOffset in offsets }
     }
 
     fun resolve(descriptor: CommonProblemDescriptor) {

@@ -24,6 +24,8 @@ import slanglsp.SlangBundle
 import slanglsp.analysis.AnalysisDeadline
 import slanglsp.analysis.ProjectSourceRevision
 import slanglsp.analysis.projectSourceRevision
+import slanglsp.editor.inspections.BatchInspectionResults
+import slanglsp.editor.inspections.naming.InconsistentNamingInspection
 import slanglsp.editor.navigation.CompilerBindingProbe
 import slanglsp.editor.navigation.CompilerBindingProbe.Site
 import slanglsp.editor.navigation.DefinitionLocations
@@ -218,6 +220,9 @@ private constructor(
     }
 
     fun applyAndCollectDocuments(): List<Document> {
+        val rows = edits.groupBy({ it.source.file }, Edit::offset).flatMap { (file, offsets) ->
+            BatchInspectionResults.matching(file, InconsistentNamingInspection.ID, offsets.toSet())
+        }
         WriteCommandAction.runWriteCommandAction(
             project,
             SlangBundle.message("rename.command", oldName, newName),
@@ -231,6 +236,7 @@ private constructor(
                 }
                 PsiDocumentManager.getInstance(project).commitAllDocuments()
             })
+        rows.forEach(BatchInspectionResults::resolve)
         return edits.map { it.source.document }.distinct()
     }
 

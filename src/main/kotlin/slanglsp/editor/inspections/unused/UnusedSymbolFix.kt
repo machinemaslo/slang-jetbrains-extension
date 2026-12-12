@@ -51,8 +51,9 @@ internal abstract class UnusedSymbolFix(
         if (!isAvailable(project, editor, file)) return
 
         val tasks = project.service<EditorAnalysisTasks>()
+        val rows = BatchInspectionResults.matching(input.file, UnusedSymbolsInspection.ID, setOf(candidate.range.startOffset))
         tasks.launchBatch(text) {
-            run(tasks, project, batch = editor == null)
+            run(tasks, project, batch = editor == null) { rows.forEach(BatchInspectionResults::resolve) }
         }
     }
 

@@ -1,9 +1,12 @@
 package slanglsp.editor.inspections.naming
 
+import com.intellij.analysis.AnalysisScope
 import com.intellij.application.options.CodeStyle
 import com.intellij.codeInspection.BatchQuickFix
 import com.intellij.codeInspection.InspectionManager
+import com.intellij.codeInspection.ex.GlobalInspectionContextEx
 import com.intellij.lang.annotation.HighlightSeverity
+import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.command.undo.UndoManager
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.EditorFactory
@@ -32,6 +35,8 @@ import slanglsp.editor.AnnotationRecorder
 import slanglsp.editor.NativeServerSupport
 import slanglsp.editor.inspections.DeclarationFacts
 import slanglsp.editor.inspections.naming.NamingParameters.collect
+import slanglsp.editor.inspections.packing.PackingTarget
+import slanglsp.editor.inspections.packing.StructPackingInspection
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator
 import slanglsp.editor.inspections.unused.UnusedSymbolsInspection
 import slanglsp.language.DeclarationParameters
@@ -41,6 +46,123 @@ import slanglsp.settings.codestyle.SlangCodeStyleSettings
 import slanglsp.settings.project.ProjectSettings
 
 internal class NamingInspectionTest {
+    @Test
+    @Timeout(60)
+    fun batchRenameFollowsAFieldMovedByRepackingAnOpenStruct() {
+        val fixture = NativeServerSupport.isolatedFixture("RepackAndRename")
+        val naming = InconsistentNamingInspection()
+        val packing = StructPackingInspection().apply { target = PackingTarget.VULKAN }
+        val source = """
+            struct Data { float scalar; float3 large_value; };
+            StructuredBuffer<Data> data;
+            float readValue() { return data[0].large_value.x; }
+        """.trimIndent()
+        lateinit var file: PsiFile
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            val project = fixture.project
+            runInEdtAndWait {
+                fixture.enableInspections(naming, packing)
+                NativeServerSupport.configure(fixture, TestDependencies.slangd())
+                file = fixture.addFileToProject("data.slang", source)
+                CodeStyle.getSettings(file).getCustomSettings(SlangCodeStyleSettings::class.java).setNamingRules(listOf(
+                    NamingRule("Fields", NamingRule.Category.FIELDS, NamingRule.Style.LOWER_CAMEL_CASE, "", ""),
+                ))
+            }
+            val manager = InspectionManager.getInstance(project)
+            val context = manager.createNewGlobalContext()
+            val rename = naming.checkFile(file, context, manager).single()
+            val repack = packing.checkFile(file, context, manager).single()
+            runInEdtAndWait { fixture.configureFromExistingVirtualFile(file.virtualFile) }
+            NativeServerSupport.awaitLiveSymbols(file)
+            runInEdtAndWait {
+                val views = UsageViewManager.getInstance(project)
+                for (problem in listOf(repack, rename)) {
+                    val fix = problem.fixes!!.filterIsInstance<BatchQuickFix>().single()
+                    var refreshed = false
+                    fix.applyFix(project, arrayOf(problem), mutableListOf()) { refreshed = true }
+                    PlatformTestUtil.waitWithEventsDispatching(
+                        "Batch fix completed", { refreshed || views.selectedUsageView != null }, 20,
+                    )
+                    Assertions.assertTrue(refreshed, problem.descriptionTemplate)
+                }
+                Assertions.assertEquals(
+                    source.replace("float scalar; float3 large_value;", "float3 large_value; float scalar;")
+                        .replace("large_value", "largeValue"),
+                    fixture.editor.document.text,
+                )
+            }
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    fun editorRenameResolvesOnlyItsRowAndRemainingBatchRenameUsesUpdatedOffsets() {
+        val fixture = NativeServerSupport.isolatedFixture("OpenNamingResults")
+        val inspection = InconsistentNamingInspection()
+        val source = "float firstValue() { return 1; }\nfloat otherValue() { return firstValue(); }"
+        lateinit var file: PsiFile
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            val project = fixture.project
+            runInEdtAndWait {
+                fixture.enableInspections(inspection)
+                NativeServerSupport.configure(fixture, TestDependencies.slangd())
+                file = fixture.addFileToProject("names.slang", source)
+                CodeStyle.getSettings(file).getCustomSettings(SlangCodeStyleSettings::class.java).setNamingRules(defaults(false))
+            }
+            val manager = InspectionManager.getInstance(project)
+            val context = manager.createNewGlobalContext() as GlobalInspectionContextEx
+            runReadActionBlocking {
+                context.currentScope = AnalysisScope(file)
+                context.initializeTools(mutableListOf(), mutableListOf(), mutableListOf())
+            }
+            val problems = inspection.checkFile(file, context, manager)
+            Assertions.assertEquals(2, problems.size)
+            val presentation = runReadActionBlocking {
+                problems.sortBy { it.psiElement.textOffset }
+                val wrapper = context.tools.getValue(inspection.shortName).getEnabledTool(file)!!
+                context.getPresentation(wrapper).also {
+                    it.addProblemElement(checkNotNull(context.refManager.getReference(file)), *problems)
+                }
+            }
+            runInEdtAndWait { fixture.configureFromExistingVirtualFile(file.virtualFile) }
+            NativeServerSupport.awaitLiveSymbols(file)
+            runInEdtAndWait {
+                fixture.editor.caretModel.moveToOffset(source.indexOf("firstValue"))
+                val fix = fixture.availableIntentions.single { it.text.contains("first_value") }
+                fix.invoke(project, fixture.editor, file)
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Editor rename resolved its batch row", { presentation.isProblemResolved(problems.first()) }, 20,
+                )
+                Assertions.assertFalse(presentation.isProblemResolved(problems.last()))
+                val remaining = problems.last()
+                val batch = remaining.fixes!!.filterIsInstance<BatchQuickFix>().single()
+                var refreshed = false
+                batch.applyFix(project, arrayOf(remaining), mutableListOf()) { refreshed = true }
+                val views = UsageViewManager.getInstance(project)
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Remaining rename completed", { refreshed || views.selectedUsageView != null }, 20,
+                )
+                Assertions.assertTrue(refreshed, views.selectedUsageView?.usages?.map { it.presentation.plainText }.toString())
+                Assertions.assertEquals(source.replace("firstValue", "first_value").replace("otherValue", "other_value"), file.text)
+                Assertions.assertTrue(presentation.isProblemResolved(remaining))
+            }
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
     @Test
     @Timeout(60)
     fun tracksRepeatedParametersAndMergedNamespacesAcrossBatchEdits() {

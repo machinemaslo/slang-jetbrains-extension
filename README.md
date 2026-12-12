@@ -46,6 +46,12 @@ Navigation between Slang and generated C++ is available in CLion with CMake, and
 
 It requires adding a header and wiring it to your reflection code. You will be prompted to add it when you try to use the function.
 
+## Render target navigation
+
+Use the gutter or Quick Documentation on a fragment output or a sampled texture declaration to follow
+[render target connections](render-targets.md). The plugin distinguishes probable Vulkan source matches
+from connections verified against a supplied GPU trace.
+
 ## MCP
 
 Enable **MCP Server** in IDE settings to expose Slang tools:

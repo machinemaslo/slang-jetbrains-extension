@@ -424,7 +424,9 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
                     else -> null
                 }
 
-            if (!external && kind != null && (offset == null || offset == symbol.range.startOffset)) {
+            if (!external && kind != null && (offset == null || offset == symbol.range.startOffset) &&
+                (kind != "field" || !hasInterfaceSemantic(tokens.value, symbol.range))
+            ) {
                 result.add(Candidate(symbol.name, kind, symbol.range))
             }
 
@@ -442,6 +444,32 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
             }
         }
 
+        // A pipeline can consume an output by semantic even if the shader only constructs
+        // the containing record positionally. Inspect this declarator, not other fields of the same name.
+        private fun hasInterfaceSemantic(tokens: GenericTokens, range: TextRange): Boolean {
+            val name = tokens.tokenAt(range.startOffset)
+            if (name < 0) return false
+            var needsType = tokens.word(name - 1) in namedFieldKeywords
+            var depth = 0
+            var i = name + 1
+            while (i < tokens.size) {
+                when (tokens.word(i)) {
+                    ";", "{", "}" -> return false
+                    "[", "<", "(" -> depth++
+                    "]", ">", ")" -> if (depth > 0) depth--
+                    "=", "," -> if (depth == 0) return false
+                    ":" -> if (depth == 0) {
+                        // In `var value: float4 : SV_Target1` the first colon introduces the type.
+                        if (tokens.word(i + 1) == ":") i++
+                        else if (needsType) needsType = false
+                        else return true
+                    }
+                }
+                i++
+            }
+            return false
+        }
+
         fun disabled(file: PsiFile): Boolean {
             val key = HighlightDisplayKey.find(UnusedSymbolsInspection.ID)
             return key != null &&
@@ -451,6 +479,7 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
 }
 
 private val paddingName = Regex("_*pad(?:ding)?(?:_?[0-9]+)?_*", RegexOption.IGNORE_CASE)
+private val namedFieldKeywords = setOf("var", "let", "property")
 
 internal fun isPaddingName(name: String): Boolean = paddingName.matches(name)
 

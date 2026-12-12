@@ -165,6 +165,7 @@
         <projectViewNodeDecorator implementation="slanglsp.projectview.FilePresentationDecorator"/>
         <fileBasedIndex implementation="slanglsp.editor.typing.GenericDeclarationsIndex"/>
         <fileBasedIndex implementation="slanglsp.editor.completion.ModuleExportFileIndex"/>
+        <fileBasedIndex implementation="slanglsp.gpu.ResourceIndex"/>
         <lang.formatter language="Slang" implementationClass="slanglsp.formatting.native.NativeFormattingModelBuilder"/>
 
         <!-- Per-file .clang-format overrides require this experimental platform extension. -->
@@ -213,6 +214,8 @@
         <typeHierarchyProvider language="Slang" implementationClass="slanglsp.editor.navigation.TypeHierarchy"/>
         <codeInsight.lineMarkerProvider language="Slang"
                                         implementationClass="slanglsp.editor.navigation.ForwardDeclarationMarkers"/>
+        <codeInsight.lineMarkerProvider language="Slang"
+                                        implementationClass="slanglsp.editor.navigation.gpu.ResourceMarkers"/>
         <codeInsight.lineMarkerProvider language="Slang"
                                         implementationClass="slanglsp.editor.navigation.ImplementationMarkers"/>
 

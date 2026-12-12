@@ -1,6 +1,7 @@
 package slanglsp.editor.documentation
 
 import com.intellij.model.Pointer
+import com.intellij.openapi.application.readAction
 import com.intellij.openapi.progress.coroutineToIndicator
 import com.intellij.openapi.util.TextRange
 import com.intellij.platform.backend.documentation.DocumentationContent
@@ -12,6 +13,8 @@ import com.intellij.psi.PsiFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
+import slanglsp.editor.navigation.gpu.possibleEndpoint
+import slanglsp.editor.navigation.gpu.resourceDocumentation
 import slanglsp.language.SlangLanguage
 import slanglsp.language.SlangLexer
 import slanglsp.language.adjacentCodeToken
@@ -36,7 +39,7 @@ internal class NativeDocumentationTargetProvider : DocumentationTargetProvider {
             return null
         }
 
-        return Target(file, offset, leaf.text, shaderInterfaceDeclaration(leaf))
+        return Target(file, offset, leaf.text, shaderInterfaceDeclaration(leaf), possibleEndpoint(leaf))
     }
 
     private inner class Target(
@@ -44,6 +47,7 @@ internal class NativeDocumentationTargetProvider : DocumentationTargetProvider {
         private val offset: Int,
         private val label: String,
         private val declaration: ShaderInterfaceDeclaration?,
+        private val checkResources: Boolean,
     ) : DocumentationTarget {
         override fun createPointer(): Pointer<out DocumentationTarget> {
             return Pointer.fileRangePointer(file, TextRange(offset, offset)) { restored, range ->
@@ -56,22 +60,29 @@ internal class NativeDocumentationTargetProvider : DocumentationTargetProvider {
         }
 
         override fun computeDocumentation(): DocumentationResult {
-            if (declaration != null) {
+            if (declaration != null && !checkResources) {
                 return DocumentationResult.documentation(declaration.html(file.project))
             }
-
             return DocumentationResult.asyncDocumentation {
+                val extra = if (!checkResources) "" else readAction {
+                    resourceDocumentation(file, offset)
+                }
+                if (declaration != null) {
+                    return@asyncDocumentation DocumentationResult.documentation(
+                        readAction { declaration.html(file.project) } + extra,
+                    )
+                }
                 val hover = withContext(Dispatchers.IO) {
                     coroutineToIndicator { NativeHoverDocumentation.prepare(file, offset) }
-                } ?: return@asyncDocumentation null
+                } ?: return@asyncDocumentation extra.takeIf { it.isNotEmpty() }?.let { DocumentationResult.documentation(it) }
 
                 val preview = hover.preview
                     ?: return@asyncDocumentation withContext(Dispatchers.IO) {
                         coroutineToIndicator { hover.finish() }
-                    }?.let { DocumentationResult.documentation(it.html).externalUrl(it.externalUrl) }
-                DocumentationResult.documentation(preview.html).externalUrl(preview.externalUrl).updates(flow {
+                    }?.let { DocumentationResult.documentation(it.html + extra).externalUrl(it.externalUrl) }
+                DocumentationResult.documentation(preview.html + extra).externalUrl(preview.externalUrl).updates(flow {
                     val page = withContext(Dispatchers.IO) { coroutineToIndicator { hover.finish() } }
-                    if (page != null && page.html != preview.html) emit(DocumentationContent.content(page.html))
+                    if (page != null && page.html != preview.html) emit(DocumentationContent.content(page.html + extra))
                 })
             }
         }

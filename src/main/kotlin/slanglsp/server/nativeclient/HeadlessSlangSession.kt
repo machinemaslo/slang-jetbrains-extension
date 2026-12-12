@@ -16,6 +16,7 @@ import org.eclipse.lsp4j.*
 import org.eclipse.lsp4j.jsonrpc.Launcher
 import org.eclipse.lsp4j.services.LanguageClient
 import org.eclipse.lsp4j.services.LanguageServer
+import slanglsp.analysis.terminateTree
 
 /** Background LSP transport. Neither startup nor server callbacks depend on IDE write actions. */
 internal class HeadlessSlangSession private constructor(
@@ -36,7 +37,7 @@ internal class HeadlessSlangSession private constructor(
 
     override fun close() {
         listening.cancel(true)
-        stop(process)
+        process.terminateTree()
     }
 
     /** Closing requests termination; callers releasing the workspace can wait for the OS to finish. */
@@ -94,14 +95,9 @@ internal class HeadlessSlangSession private constructor(
                 return HeadlessSlangSession(server, capabilities, started, listening)
             } catch (failure: Throwable) {
                 listening?.cancel(true)
-                process?.let(::stop)
+                process?.terminateTree()
                 throw failure
             }
-        }
-
-        private fun stop(process: Process) {
-            process.descendants().use { children -> children.forEach { it.destroyForcibly() } }
-            process.destroyForcibly()
         }
     }
 

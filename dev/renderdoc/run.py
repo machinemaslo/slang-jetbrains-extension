@@ -1,0 +1,60 @@
+"""Build, capture and replay the Linux Vulkan playground without changing user settings."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+
+root = Path(__file__).resolve().parent
+helpers = root.parents[1] / "src/main/resources/renderdoc"
+build = root.parents[1] / "build/renderdoc"
+build.mkdir(parents=True, exist_ok=True)
+headers = build / "sdk/usr/include"
+options = [f"-DVulkan_INCLUDE_DIR={headers}"] if (headers / "vulkan/vulkan.hpp").exists() else []
+subprocess.run(["cmake", "-S", root, "-B", build, "-G", "Ninja", *options], check=True)
+subprocess.run(["cmake", "--build", build], check=True)
+
+settings = {
+    "rdocCaptureSettings": 1,
+    "settings": {
+        "executable": str(build / "playground"),
+        "workingDir": str(build),
+        "autoStart": False,
+        "inject": False,
+        "options": {"apiValidation": True, "allowVSync": True, "allowFullscreen": True},
+    },
+}
+(build / "playground.cap").write_text(json.dumps(settings, indent=2) + "\n")
+
+# A fresh directory prevents accidentally replaying a previous run if capture fails.
+with tempfile.TemporaryDirectory(dir=build) as temp:
+    work = Path(temp)
+    subprocess.run([
+        "renderdoccmd", "capture", "-w", "-c", work / "frame",
+        "--opt-api-validation", "--opt-api-validation-unmute", "./playground",
+    ], cwd=build, check=True, timeout=60)
+    captures = list(work.glob("*.rdc"))
+    if len(captures) != 1:
+        raise SystemExit(f"Expected one RenderDoc capture, got {len(captures)}")
+
+    # Arch packages the Python API inside qrenderdoc, not as a standalone module.
+    config = work / "qrenderdoc/UI.config"
+    config.parent.mkdir()
+    shutil.copyfile(helpers / "UI.config", config)
+    shutil.copyfile(helpers / "rd_replay.py", work / "rd_replay.py")
+    env = dict(os.environ, XDG_DATA_HOME=temp, QT_QPA_PLATFORM="offscreen", PLAYGROUND_RDC=str(captures[0]))
+    with (build / "replay.log").open("w") as log:
+        subprocess.run(["qrenderdoc", "--python", root / "replay.py"], cwd=build, env=env,
+                       stdout=log, stderr=subprocess.STDOUT, check=True, timeout=60)
+    if (work / "failure.txt").exists():
+        raise SystemExit((work / "failure.txt").read_text())
+    trace = work / "frame.slang-gpu.tsv"
+    if not trace.exists():
+        raise SystemExit("RenderDoc did not export a trace. Check the qrenderdoc replay log.")
+    print(trace.read_text())
+    captures[0].replace(build / "frame.rdc")
+    trace.replace(root.parent / "playground/renderdoc" / trace.name)
+    print(f"Open in RenderDoc: {build / 'frame.rdc'}")

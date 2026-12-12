@@ -2,16 +2,12 @@ package slanglsp.discovery
 
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.util.SystemInfo
 import com.intellij.util.EnvironmentUtil
-import java.io.File
 import java.io.IOException
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
 import kotlin.io.path.Path
-import kotlin.io.path.absolute
-import kotlin.io.path.isExecutable as hasExecutePermission
-import kotlin.io.path.isRegularFile
+import slanglsp.discovery.ExecutableFinder.inDirectory
 import slanglsp.discovery.managed.managedSlang
 import slanglsp.settings.ExternalSlangSettings
 import slanglsp.settings.project.SourceAnalysisSettings
@@ -23,7 +19,7 @@ object ExecutableLocator {
     internal data class Executable(val path: String, val source: Source)
 
     internal val slangdName: String
-        get() = if (SystemInfo.isWindows) "slangd.exe" else "slangd"
+        get() = ExecutableFinder.filename("slangd")
 
     internal fun findSlangd(project: Project, settings: SourceAnalysisSettings): String? =
         locateSlangd(project, settings)?.path
@@ -62,7 +58,9 @@ object ExecutableLocator {
                     val directory = explicitDirectory?.takeUnless(String::isBlankPath)?.let {
                         resolveAgainstProject(it, projectBasePath)
                     }
-                    (inDirectory(directory, executableName) ?: inDirectory(defaultDirectory, executableName))?.toString()
+                    val candidate = inDirectory(ExecutableFinder.path(directory), executableName)
+                        ?: inDirectory(ExecutableFinder.path(defaultDirectory), executableName)
+                    candidate?.toString()
                 }
                 Source.VCPKG -> vcpkg()
                 Source.PATH -> onPath(path, executableName)?.toString()
@@ -72,8 +70,8 @@ object ExecutableLocator {
         }
 
     private fun onPath(path: String?, executableName: String): Path? {
-        val entries = path?.split(File.pathSeparatorChar).orEmpty()
-        val direct = entries.firstNotNullOfOrNull { inDirectory(it, executableName) }
+        val entries = ExecutableFinder.directories(path, absoluteOnly = false)
+        val direct = ExecutableFinder.find(entries, executableName)
 
         if (direct != null) {
             return direct
@@ -83,7 +81,7 @@ object ExecutableLocator {
         val compilerName = if (executableName.endsWith(".exe")) "slangc.exe" else "slangc"
         return entries.firstNotNullOfOrNull { entry ->
             val compiler = inDirectory(entry, compilerName) ?: return@firstNotNullOfOrNull null
-            inDirectory(realParent(compiler)?.toString(), executableName)
+            inDirectory(realParent(compiler), executableName)
         }
     }
 
@@ -99,23 +97,7 @@ object ExecutableLocator {
         }
     }
 
-    private fun inDirectory(directory: String?, executableName: String): Path? {
-        if (directory == null || directory.isBlankPath()) {
-            return null
-        }
-
-        return try {
-            Path(directory).resolve(executableName).takeIf(::isExecutable)?.absolute()
-        } catch (_: InvalidPathException) {
-            null
-        } catch (_: SecurityException) {
-            null
-        }
-    }
-
-    fun isExecutable(executable: Path): Boolean {
-        return executable.isRegularFile() && executable.hasExecutePermission()
-    }
+    fun isExecutable(executable: Path): Boolean = ExecutableFinder.isExecutable(executable)
 }
 
 private fun String.isBlankPath() = all(Character::isWhitespace)
