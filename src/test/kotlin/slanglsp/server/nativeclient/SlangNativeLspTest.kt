@@ -47,7 +47,6 @@ import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.platform.lsp.api.LspClientManager
 import com.intellij.platform.lsp.api.LspServerNotificationsHandler
 import com.intellij.platform.lsp.api.getClients
-import com.intellij.platform.lsp.api.stopClients
 import com.intellij.platform.lsp.util.getLsp4jPosition
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiElement
@@ -930,9 +929,10 @@ internal class SlangNativeLspTest {
                 assertNotSame(empty, help(offset))
             }
         } finally {
-            runInEdtAndWait {
-                LspClientManager.getInstance(fixture.project).stopClients<SlangLspProvider>()
-                fixture.tearDown()
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
             }
         }
     }
