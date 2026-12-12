@@ -8,6 +8,15 @@
 
     <change-notes>
         <![CDATA[
+        <p><b>0.1.3</b></p>
+        <ul>
+            <li>Struct packing inspection</li>
+            <li>Fixed unused field checks for fields with the same name in different structs</li>
+            <li>Unused padding fields are now grayed out without warnings or removal suggestions</li>
+            <li>More reliable rename in constructors, casts, and namespaces split across files</li>
+            <li>Fixed batch rename skipping symbols after earlier renames and reporting success too early</li>
+            <li>Fixed semantic highlighting in commit diffs</li>
+        </ul>
         <p><b>0.1.2</b></p>
         <ul>
             <li>Plugin lifecycle fix - loading and unloading is easier</li>
