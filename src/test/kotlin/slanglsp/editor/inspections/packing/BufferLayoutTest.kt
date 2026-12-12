@@ -250,7 +250,7 @@ internal class BufferLayoutTest {
         dir.resolve("layout.slang").writeText(source)
         val log = dir.resolve("compiler.log")
         val process = ProcessBuilder(listOf(
-            compiler.toAbsolutePath().toString(), "layout.slang", "-target", target,
+            compiler.toAbsolutePath().toString(), "layout.slang", "-target", target, "-entry", "main",
             "-reflection-json", "layout.json", "-o", "layout.asm",
         ) + flags).directory(dir.toFile()).redirectErrorStream(true).redirectOutput(log.toFile()).start()
         try {
