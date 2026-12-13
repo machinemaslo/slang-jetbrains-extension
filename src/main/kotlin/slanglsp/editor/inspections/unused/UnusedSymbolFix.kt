@@ -41,7 +41,8 @@ internal abstract class UnusedSymbolFix(
 
     final override fun startInWriteAction(): Boolean = false
 
-    protected fun current(): Boolean = input.isCurrent() && input.file.isWritable && input.document.isWritable
+    protected fun current(): Boolean = input.isCurrent() && input.file.isWritable && input.document.isWritable &&
+        candidate.range.startOffset !in observedUses(input.file)
 
     final override fun isAvailable(project: Project, editor: Editor?, file: PsiFile?): Boolean =
         file === input.file && current() && !DumbService.isDumb(project)

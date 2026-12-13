@@ -19,6 +19,12 @@ internal class McpRegistrationTest {
             val toolset = McpToolset.EP.extensionList.filterIsInstance<SlangToolset>().single()
             val names = toolset.asTools().map { it.descriptor.name }.toSet()
             Assertions.assertEquals(setOf("slang_lookup", "slang_check_files", "slang_symbol"), names)
+            val gpu = McpToolset.EP.extensionList.filterIsInstance<GpuToolset>().single()
+            Assertions.assertEquals(
+                setOf("producers", "consumers", "resource_info", "render_graph", "pipeline", "layout", "impact")
+                    .map { "slang_gpu_$it" }.toSet(),
+                gpu.asTools().map { it.descriptor.name }.toSet(),
+            )
         } finally {
             runInEdtAndWait { fixture.tearDown() }
         }

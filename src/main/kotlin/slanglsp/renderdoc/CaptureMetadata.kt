@@ -18,4 +18,5 @@ internal data class CaptureMetadata(
     val dispatchCount: Long,
     val shaderStages: Set<String>,
     val hasDebugSources: Boolean,
+    val analysis: FrameAnalysis = FrameAnalysis(),
 )

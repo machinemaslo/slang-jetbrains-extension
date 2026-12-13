@@ -1,9 +1,7 @@
 package slanglsp.renderdoc
 
 import com.intellij.openapi.components.Service
-import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
@@ -48,21 +46,29 @@ internal class RenderDocRuntime {
     suspend fun header(path: Path, settings: RenderDocSettings = RenderDocSettings()): CaptureHeader =
         query(path, settings, RenderDocOperation.Header)
 
-    suspend fun inspect(path: Path, settings: RenderDocSettings = RenderDocSettings()): CaptureMetadata =
-        query(path, settings, RenderDocOperation.Inspect)
+    suspend fun inspect(
+        path: Path,
+        settings: RenderDocSettings = RenderDocSettings(),
+        canonical: Boolean = false,
+        timeout: Long = RenderDocOperation.Inspect.timeoutSeconds,
+    ): CaptureMetadata = query(path, settings, RenderDocOperation.Inspect, canonical, timeout.coerceIn(10, 600))
 
-    private suspend fun <T> query(path: Path, settings: RenderDocSettings, operation: RenderDocOperation<T>): T {
+    private suspend fun <T> query(
+        path: Path,
+        settings: RenderDocSettings,
+        operation: RenderDocOperation<T>,
+        canonical: Boolean = false,
+        timeout: Long = operation.timeoutSeconds,
+    ): T {
         val host = installation(settings).host
         return replay.withLock {
             runInterruptible(Dispatchers.IO) {
-                val file = path.toRealPath()
-                val before = Files.readAttributes(file, BasicFileAttributes::class.java)
-                if (!before.isRegularFile) throw RenderDocException(Failure.OPEN, file.toString())
-                val result = RenderDocWorker.request(host, operation, file)
-                val after = Files.readAttributes(file, BasicFileAttributes::class.java)
-                if (before.size() != after.size() || before.lastModifiedTime() != after.lastModifiedTime() ||
-                    before.fileKey() != after.fileKey()
-                ) throw RenderDocException(Failure.CHANGED, file.toString())
+                val revision = captureRevision(path)
+                if (canonical && revision.path != path.toString()) {
+                    throw RenderDocException(Failure.CHANGED, path.toString())
+                }
+                val result = RenderDocWorker.request(host, operation, Path.of(revision.path), timeout)
+                revision.checkCurrent()
                 result
             }
         }

@@ -17,11 +17,12 @@ struct Texture {
     vk::raii::Image image;
     vk::raii::ImageView view{nullptr};
 
-    explicit Texture(const vk::raii::Device& device)
+    explicit Texture(const vk::raii::Device& device, uint32_t levels = 1)
         : image(device, vk::ImageCreateInfo{
-            {}, vk::ImageType::e2D, format, {size.width, size.height, 1}, 1, 1,
+            {}, vk::ImageType::e2D, format, {size.width * levels, size.height * levels, 1}, levels, levels,
             vk::SampleCountFlagBits::e1, vk::ImageTiling::eOptimal,
-            vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled})
+            vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled |
+                vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst})
     {
         const auto requirements = image.getMemoryRequirements();
         memory = vk::raii::DeviceMemory(device, vk::MemoryAllocateInfo{
@@ -97,7 +98,8 @@ vk::raii::Pipeline pipeline(const vk::raii::Device& device, vk::PipelineLayout l
 }
 }
 
-int main() try {
+int main(int argc, char**) try {
+    const bool extended = argc > 1;
     auto getApi = reinterpret_cast<pRENDERDOC_GetAPI>(dlsym(RTLD_DEFAULT, "RENDERDOC_GetAPI"));
     RENDERDOC_API_1_1_2* capture = nullptr;
     if (!getApi || !getApi(eRENDERDOC_API_Version_1_1_2, reinterpret_cast<void**>(&capture))) {
@@ -121,20 +123,47 @@ int main() try {
     vk::raii::Device device(gpu, deviceInfo);
     vk::raii::Queue queue(device, family, 0);
     Texture sky(device), emission(device), finalColor(device);
+    Texture copied(device, 2);
+    const vk::ImageSubresourceRange slice{vk::ImageAspectFlagBits::eColor, 1, 1, 1, 1};
+    const vk::ImageViewCreateInfo alias{{}, *copied.image, vk::ImageViewType::e2D, format, {}, slice};
+    vk::raii::ImageView firstView(device, alias), otherView(device, alias);
+    vk::raii::DeviceMemory memory{nullptr};
+    vk::raii::Buffer tiles(device, vk::BufferCreateInfo{{}, 480, vk::BufferUsageFlagBits::eStorageBuffer});
+    const auto requirements = tiles.getMemoryRequirements();
+    memory = vk::raii::DeviceMemory(device, vk::MemoryAllocateInfo{
+        requirements.size, static_cast<uint32_t>(std::countr_zero(requirements.memoryTypeBits))});
+    tiles.bindMemory(*memory, 0);
     const auto type = vk::DescriptorType::eSampledImage;
     const vk::DescriptorSetLayoutBinding binding{1, type, 1, vk::ShaderStageFlagBits::eFragment};
     const vk::raii::DescriptorSetLayout empty(device, vk::DescriptorSetLayoutCreateInfo{});
-    const vk::raii::DescriptorSetLayout input(device, vk::DescriptorSetLayoutCreateInfo{{}, binding});
+    const auto storage = vk::DescriptorType::eStorageBuffer;
+    const std::array bindings{binding, vk::DescriptorSetLayoutBinding{
+        2, storage, 1, vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute}};
+    const vk::raii::DescriptorSetLayout input(device, vk::DescriptorSetLayoutCreateInfo{{}, bindings});
     const std::array layouts{*empty, *empty, *input};
     const vk::raii::PipelineLayout layout(device, vk::PipelineLayoutCreateInfo{{}, layouts});
-    const vk::DescriptorPoolSize poolSize{type, 1};
+    const std::array poolSize{vk::DescriptorPoolSize{type, 3}, vk::DescriptorPoolSize{storage, 3}};
     vk::raii::DescriptorPool pool(device, vk::DescriptorPoolCreateInfo{
-        vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet, 1, poolSize});
-    const auto sets = device.allocateDescriptorSets(vk::DescriptorSetAllocateInfo{*pool, *input});
-    const vk::DescriptorImageInfo image{{}, *emission.view, sampled};
-    device.updateDescriptorSets(vk::WriteDescriptorSet{*sets[0], 1, 0, type, image}, {});
+        vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet, 3, poolSize});
+    const std::array inputs{*input, *input, *input};
+    const auto sets = device.allocateDescriptorSets(vk::DescriptorSetAllocateInfo{*pool, inputs});
+    const std::array views{*emission.view, *firstView, *otherView};
+    for (size_t i = 0; i < views.size(); ++i) {
+        const vk::DescriptorImageInfo image{{}, views[i], sampled};
+        const vk::DescriptorBufferInfo range{*tiles, 0, 480};
+        device.updateDescriptorSets(vk::WriteDescriptorSet{*sets[i], 1, 0, type, image}, {});
+        device.updateDescriptorSets(vk::WriteDescriptorSet{*sets[i], 2, 0, storage, {}, range}, {});
+    }
     auto resolve = pipeline(device, *layout, "resolve.frag.spv", 2);
     auto tonemap = pipeline(device, *layout, "tonemap.frag.spv", 1);
+    vk::raii::Pipeline fill{nullptr}, blend{nullptr}, stripped{nullptr};
+    if (extended) {
+        auto module = shader(device, "fill.comp.spv");
+        const vk::PipelineShaderStageCreateInfo stage{{}, vk::ShaderStageFlagBits::eCompute, *module, "main"};
+        fill = vk::raii::Pipeline(device, nullptr, vk::ComputePipelineCreateInfo{{}, stage, *layout});
+        blend = pipeline(device, *layout, "blend.frag.spv", 1);
+        stripped = pipeline(device, *layout, "stripped.spv", 1);
+    }
     vk::raii::CommandPool commands(device, vk::CommandPoolCreateInfo{{}, family});
     const auto buffers = device.allocateCommandBuffers({*commands, vk::CommandBufferLevel::ePrimary, 1});
     const auto& cmd = buffers[0];
@@ -157,6 +186,37 @@ int main() try {
     emission.transition(cmd, true);
     cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *layout, 2, *sets[0], {});
     draw(*tonemap, std::array{finalColor.attachment()});
+    if (extended) {
+        using Stage = vk::PipelineStageFlagBits;
+        using Access = vk::AccessFlagBits;
+        using Layout = vk::ImageLayout;
+        cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *fill);
+        cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *layout, 2, *sets[0], {});
+        cmd.dispatch(1, 1, 1);
+        auto consume = [&](size_t index, vk::Pipeline pass) {
+            const vk::MemoryBarrier barrier{Access::eColorAttachmentWrite | Access::eShaderWrite,
+                                            Access::eColorAttachmentWrite | Access::eShaderRead};
+            cmd.pipelineBarrier(Stage::eAllCommands, Stage::eAllCommands, {}, barrier, {}, {});
+            cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *layout, 2, *sets[index], {});
+            draw(pass, std::array{finalColor.attachment()});
+        };
+        consume(0, *blend);
+        const auto src = Layout::eTransferSrcOptimal, dst = Layout::eTransferDstOptimal;
+        const std::array barriers{
+            vk::ImageMemoryBarrier{Access::eShaderRead, Access::eTransferRead, sampled, src,
+                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, *emission.image, color},
+            vk::ImageMemoryBarrier{{}, Access::eTransferWrite, Layout::eUndefined, dst,
+                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, *copied.image, slice}};
+        cmd.pipelineBarrier(Stage::eFragmentShader, Stage::eTransfer, {}, {}, {}, barriers);
+        const auto aspect = vk::ImageAspectFlagBits::eColor;
+        const vk::ImageCopy copy{{aspect, 0, 0, 1}, {}, {aspect, 1, 1, 1}, {}, {256, 256, 1}};
+        cmd.copyImage(*emission.image, src, *copied.image, dst, copy);
+        const vk::ImageMemoryBarrier ready{Access::eTransferWrite, Access::eShaderRead, dst, sampled,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, *copied.image, slice};
+        cmd.pipelineBarrier(Stage::eTransfer, Stage::eFragmentShader, {}, {}, {}, ready);
+        consume(1, *blend);
+        consume(2, *stripped);
+    }
     cmd.end();
     queue.submit(vk::SubmitInfo{{}, {}, *cmd}, nullptr);
     queue.waitIdle();

@@ -21,10 +21,12 @@ internal object RenderDocWorker {
         host: ReplayHost,
         operation: RenderDocOperation<T>,
         path: Path? = null,
+        timeout: Long = operation.timeoutSeconds,
     ): T = temporaryDirectory { work ->
         val script = copyHelper("worker.py", work)
         copyHelper("rd_replay.py", work)
         copyHelper("metadata.py", work)
+        copyHelper("analysis.py", work)
         Files.writeString(work.resolve("request.json"), operation.request(host, path))
         val flag = if (host.standalone) "-I" else "--python"
         val command = ProcessBuilder(host.executable.toString(), flag, script.toString())
@@ -46,7 +48,7 @@ internal object RenderDocWorker {
                 copyHelper("UI.config", Files.createDirectories(work.resolve("qrenderdoc")))
             }
         }
-        runProcess(command, operation.timeoutSeconds)
+        runProcess(command, timeout)
         val reply = work.resolve("reply.json")
         if (!Files.isRegularFile(reply)) throw RenderDocException(Failure.PROTOCOL, "reply.json")
         operation.reply(Files.newInputStream(reply).use { it.readNBytes(MAX_REPLY_BYTES + 1) })

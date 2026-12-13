@@ -296,6 +296,16 @@ tasks {
         inputs.dir(layout.projectDirectory.dir("dev/playground-msbuild")).withPropertyName("msbuildReflectionFixture")
         inputs.property("slangMsbuildFixtureTests", providers.environmentVariable("SLANG_MSBUILD_FIXTURE_TESTS").orElse("0"))
         inputs.property("slangReflectionBenchmark", providers.environmentVariable("SLANG_REFLECTION_BENCHMARK").orElse("0"))
+        val gpuInputs = listOf(
+            "SLANG_GPU_BENCH", "SLANG_GPU_SCALE", "SLANG_RENDERDOC_CAPTURE", "SLANG_RENDERDOC_FIXTURE",
+            "SLANG_RENDERDOC_EXTENDED", "SLANG_RENDERDOC_WINDOWS_FRAMES", "SLANG_RENDERDOC_VKCUBE",
+        )
+        for (variable in gpuInputs) {
+            inputs.property(variable, providers.environmentVariable(variable).orElse(""))
+        }
+        if (providers.environmentVariable("SLANG_GPU_SCALE").orNull == "1") {
+            maxHeapSize = "3g"
+        }
         testLogging {
             events("passed", "skipped", "failed")
             exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL

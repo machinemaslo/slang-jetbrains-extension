@@ -1,5 +1,6 @@
 package slanglsp.renderdoc
 
+import com.google.gson.Gson
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
@@ -8,7 +9,7 @@ import java.io.IOException
 import java.nio.file.Path
 
 private const val PROTOCOL = 1
-internal const val MAX_REPLY_BYTES = 256 * 1024
+internal const val MAX_REPLY_BYTES = 8 * 1024 * 1024
 
 internal enum class Failure {
     UNAVAILABLE, BINDINGS, START, TIMEOUT, EXIT, PROTOCOL, OPEN, UNSUPPORTED, REPLAY, HELPER, CHANGED,
@@ -29,6 +30,10 @@ internal sealed class RenderDocOperation<T>(private val name: String, val timeou
         addProperty("operation", name)
         addProperty("modules", host.modules?.toString())
         addProperty("path", path?.toString())
+        if (this@RenderDocOperation is Control) {
+            addProperty("ident", ident)
+            addProperty("pid", pid)
+        }
     }.toString()
 
     fun reply(bytes: ByteArray): T {
@@ -62,6 +67,10 @@ internal sealed class RenderDocOperation<T>(private val name: String, val timeou
         override fun result(data: JsonObject) = header(data)
     }
 
+    class Control(val ident: Int, val pid: Long) : RenderDocOperation<Long>("control", 15) {
+        override fun result(data: JsonObject) = data.number("pid").takeIf { it > 0 } ?: invalid("pid")
+    }
+
     object Inspect : RenderDocOperation<CaptureMetadata>("inspect", 120) {
         override fun result(data: JsonObject): CaptureMetadata {
             val digest = data.text("sha256")
@@ -73,10 +82,65 @@ internal sealed class RenderDocOperation<T>(private val name: String, val timeou
                 data.number("time").takeIf { it > 0 },
                 data.number("draws"), data.number("dispatches"),
                 data.strings("stages").toSet(), data.flag("debug"),
+                analysis(data),
             )
         }
     }
 }
+
+private fun analysis(data: JsonObject): FrameAnalysis {
+    val json = data.get("analysis")?.takeIf { it.isJsonObject }?.asJsonObject ?: invalid("analysis")
+    if (json.number("version") != ANALYSIS_VERSION.toLong() || json.text("renderDoc").isBlank()) invalid("version")
+    if (json.get("shaders")?.isJsonObject != true || json.get("events")?.isJsonArray != true ||
+        json.get("resources")?.isJsonArray != true
+    ) invalid("analysis")
+    validateTree(json, 0)
+    for ((id, module) in json.getAsJsonObject("shaders").entrySet()) {
+        if (id.length != 64 || !module.isJsonObject) invalid("shader")
+        val shader = module.asJsonObject
+        shader.text("stage")
+        shader.text("entry")
+        val binary = shader.text("binary")
+        if (binary.isNotEmpty() && binary.length != 64) invalid("binary")
+        for (source in shader.objects("sources")) {
+            source.text("path")
+            source.text("digest")
+        }
+    }
+    for (event in json.objects("events")) {
+        for (access in event.objects("accesses")) {
+            val mode = access.text("mode")
+            if (AccessMode.entries.none { it.name == mode }) invalid("mode")
+        }
+    }
+    val frame = try {
+        Gson().fromJson(json, FrameAnalysis::class.java)
+    } catch (error: JsonSyntaxException) {
+        throw RenderDocException(Failure.PROTOCOL, cause = error)
+    }
+    var last = -1L
+    for (event in frame.events) {
+        if (event.id <= last) invalid("event order")
+        last = event.id
+        for (access in event.accesses) {
+            if (access.resource.isBlank() || (access.shader.isNotEmpty() && access.shader !in frame.shaders)) {
+                invalid("access")
+            }
+        }
+    }
+    return frame
+}
+
+private fun validateTree(element: JsonElement, depth: Int) {
+    if (depth > 12 || element.isJsonNull) invalid("analysis")
+    if (element.isJsonArray) element.asJsonArray.forEach { validateTree(it, depth + 1) }
+    if (element.isJsonObject) element.asJsonObject.entrySet().forEach { validateTree(it.value, depth + 1) }
+}
+
+private fun JsonObject.objects(key: String) =
+    get(key)?.takeIf { it.isJsonArray }?.asJsonArray?.asSequence()?.map {
+        if (it.isJsonObject) it.asJsonObject else invalid(key)
+    } ?: invalid(key)
 
 private fun header(data: JsonObject): CaptureHeader {
     val support = when (data.text("support")) {

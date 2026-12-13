@@ -10,7 +10,7 @@ target_compile_features(playground PRIVATE cxx_std_20)
 target_include_directories(playground PRIVATE "${RENDERDOC_INCLUDE}")
 target_link_libraries(playground PRIVATE Vulkan::Vulkan ${CMAKE_DL_LIBS})
 
-foreach(shader fullscreen.vert resolve.frag tonemap.frag)
+foreach(shader fullscreen.vert resolve.frag tonemap.frag fill.comp blend.frag)
     set(source "${CMAKE_CURRENT_SOURCE_DIR}/../playground/renderdoc/${shader}.slang")
     set(output "${CMAKE_CURRENT_BINARY_DIR}/${shader}.spv")
     add_custom_command(OUTPUT "${output}"
@@ -18,3 +18,10 @@ foreach(shader fullscreen.vert resolve.frag tonemap.frag)
         DEPENDS "${source}" VERBATIM)
     target_sources(playground PRIVATE "${output}")
 endforeach()
+
+set(stripped "${CMAKE_CURRENT_BINARY_DIR}/stripped.spv")
+set(source "${CMAKE_CURRENT_SOURCE_DIR}/../playground/renderdoc/blend.frag.slang")
+add_custom_command(OUTPUT "${stripped}"
+    COMMAND "${SLANGC}" "${source}" -entry main -target spirv -profile spirv_1_5 -O3 -g0 -o "${stripped}"
+    DEPENDS "${source}" VERBATIM)
+target_sources(playground PRIVATE "${stripped}")

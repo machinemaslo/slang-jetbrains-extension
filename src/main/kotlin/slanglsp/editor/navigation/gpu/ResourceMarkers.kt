@@ -11,9 +11,11 @@ import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
 import com.intellij.psi.PsiManager
 import slanglsp.SlangBundle
+import slanglsp.gpu.BufferObservation
 import slanglsp.gpu.Kind
 import slanglsp.gpu.Link
 import slanglsp.gpu.ResourceLinks
+import slanglsp.gpu.RuntimeIndex
 import slanglsp.language.adjacentCodeToken
 import slanglsp.language.isSlangIdentifierToken
 
@@ -55,7 +57,29 @@ internal class ResourceMarkers : RelatedItemLineMarkerProvider() {
 private fun Link.label(): String {
     val output = if (source.kind == Kind.OUTPUT) source else target.fact
     val input = if (source.kind == Kind.INPUT) source else target.fact
-    val level = SlangBundle.message(if (verified) "gpu.verified" else "gpu.probable")
+    val level = SlangBundle.message(when {
+        !verified -> "gpu.probable"
+        runtime != null -> "gpu.captured"
+        else -> "gpu.verified"
+    })
+    if (runtime != null) {
+        val resource = runtime.resource
+        val description = if (resource.kind == "Buffer") {
+            SlangBundle.message("gpu.bytes", resource.size)
+        } else {
+            "${resource.format} ${resource.width} × ${resource.height} × ${resource.depth}"
+        }
+        val events = (listOf(runtime.write) + runtime.copies + runtime.read).joinToString(" → ")
+        val capture = runtime.capture.substringAfterLast('/').substringAfterLast('\\')
+        val producer = if (output.set < 0) "SV_Target${output.slot}" else {
+            SlangBundle.message("gpu.binding", output.set, output.slot)
+        }
+        return StringUtil.escapeXmlEntities(SlangBundle.message(
+            "gpu.runtime", level, capture, runtime.digest.take(8), producer, resource.id, runtime.generation,
+            SlangBundle.message("gpu.binding", input.set, input.slot),
+            "${target.path.substringAfterLast('/')}:${target.fact.name}", description, events,
+        ))
+    }
     return SlangBundle.message(
         "gpu.mapping", level, output.slot.toString(), StringUtil.escapeXmlEntities(view),
         input.set.toString(), input.slot.toString(),
@@ -93,6 +117,27 @@ internal fun possibleEndpoint(element: PsiElement): Boolean {
 internal fun resourceDocumentation(file: PsiFile, offset: Int): String {
     if (!file.isValid) return ""
     val element = file.findElementAt(offset) ?: return ""
-    val links = file.project.service<ResourceLinks>().targets(file)[element.textOffset] ?: return ""
-    return links.joinToString("") { "<p>${it.label()}</p>" }
+    val links = file.project.service<ResourceLinks>().targets(file)[element.textOffset].orEmpty()
+    return links.joinToString("") { "<p>${it.label()}</p>" } +
+        bufferDetails(file, element.textOffset).joinToString("") { "<p>${StringUtil.escapeXmlEntities(it)}</p>" }
+}
+
+internal fun bufferDetails(
+    file: PsiFile,
+    offset: Int,
+    savings: (BufferObservation) -> Long? = { null },
+): List<String> {
+    val path = file.virtualFile?.path ?: return emptyList()
+    val rows = file.project.service<RuntimeIndex>().file(path)?.buffers?.get(offset) ?: return emptyList()
+    return rows.map { row -> bufferDetail(row, savings(row)) }.distinct()
+}
+
+internal fun bufferDetail(row: BufferObservation, savings: Long?): String {
+    val capture = row.capture.substringAfterLast('/').substringAfterLast('\\')
+    val fields = row.offsets.entries.joinToString { "${it.key}: ${it.value}" }
+    val detail = SlangBundle.message("gpu.buffer", capture, row.consumer, row.stride, row.offset, row.bytes, fields)
+    val count = row.count ?: return detail
+    val saved = savings?.takeIf { it in 1..row.stride }
+    return detail + SlangBundle.message("gpu.elements", count) +
+        if (saved == null) "" else SlangBundle.message("gpu.saving", row.stride - saved, saved * count)
 }

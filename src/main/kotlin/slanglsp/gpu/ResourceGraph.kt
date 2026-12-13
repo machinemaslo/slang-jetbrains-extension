@@ -28,7 +28,13 @@ internal fun traceFacts(text: CharSequence): List<Fact> {
 }
 
 internal data class Endpoint(val path: String, val fact: Fact)
-internal data class Link(val source: Fact, val target: Endpoint, val view: String, val verified: Boolean)
+internal data class Link(
+    val source: Fact,
+    val target: Endpoint,
+    val view: String,
+    val verified: Boolean,
+    val runtime: RuntimeDetail? = null,
+)
 
 private data class ShaderKey(val path: String, val digest: String, val set: Int, val slot: Int)
 

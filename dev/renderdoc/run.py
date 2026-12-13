@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
@@ -58,3 +59,38 @@ with tempfile.TemporaryDirectory(dir=build) as temp:
     captures[0].replace(build / "frame.rdc")
     trace.replace(root.parent / "playground/renderdoc" / trace.name)
     print(f"Open in RenderDoc: {build / 'frame.rdc'}")
+
+    if "--extended" in sys.argv:
+        subprocess.run([
+            "renderdoccmd", "capture", "-w", "-c", work / "extended",
+            "--opt-api-validation", "--opt-api-validation-unmute", "./playground", "--extended",
+        ], cwd=build, check=True, timeout=60)
+        extended, = work.glob("extended*.rdc")
+        for helper in helpers.glob("*.py"):
+            shutil.copyfile(helper, work / helper.name)
+        env["SLANG_RENDERDOC_WORK"] = str(work)
+        request = dict(protocol=1, operation="inspect", path=str(extended), standalone=False)
+        (work / "request.json").write_text(json.dumps(request))
+        with (build / "extended.log").open("w") as log:
+            subprocess.run(["qrenderdoc", "--python", work / "worker.py"], cwd=work, env=env,
+                           stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120)
+        reply = json.loads((work / "reply.json").read_text())
+        if "error" in reply:
+            raise RuntimeError(reply)
+        data = reply["data"]
+        frame = data["analysis"]
+        accesses = [a for e in frame["events"] for a in e["accesses"]]
+        writes = {a["resource"] for a in accesses if a["evidence"] == "CS_RWResource"}
+        # Vulkan storage buffers are listed as RW even for a StructuredBuffer shader input.
+        reads = {a["resource"] for a in accesses if a["evidence"] in ("PS_Resource", "PS_RWResource")}
+        aliases = {a["view"] for a in accesses if a["mode"] == "READ" and
+                   a["region"]["mip"] == 1 and a["region"]["layer"] == 1}
+        if data["draws"] != 5 or data["dispatches"] != 1 or len(writes & reads) != 1 or len(aliases) != 2:
+            raise RuntimeError(f"Unexpected extended frame: {writes}, {reads}, {aliases}")
+        layouts = [b for shader in frame["shaders"].values() for b in shader["bindings"] if "offsets" in b]
+        if not any(b["offsets"].get("weight") == 32 and b["stride"] == 48 for b in layouts):
+            raise RuntimeError(f"Unexpected reflected layouts: {layouts}")
+        if not any(a["mode"] == "DESTINATION" for a in accesses):
+            raise RuntimeError("Missing copy destination")
+        extended.replace(build / "extended.rdc")
+        print("Verified compute → graphics, intermediate copy and two views of mip 1, layer 1")

@@ -24,7 +24,7 @@ class IndexedFindUsagesHandlerFactory : FindUsagesHandlerFactory() {
                 options: FindUsagesOptions
             ): Boolean {
                 // The native search pipeline also calls IndexedUsageSearcher, which supplies the usage rows.
-                return options.fastTrack != null || UsageSearch.process(target, options.searchScope, processor)
+                return options.fastTrack != null || processUsages(target, options, processor)
             }
         }
     }
@@ -39,17 +39,22 @@ internal class IndexedUsageSearcher : CustomUsageSearcher() {
         if (!runReadActionBlocking { isSlangIdentifier(element) }) {
             return
         }
-        val proceed = UsageSearch.process(element, options.searchScope) { usage ->
+        processUsages(element, options) { usage ->
             usage == null || processor.process(runReadActionBlocking { UsagePositionPresentation(usage) })
         }
-        if (!proceed) return
-        val implicit = runReadActionBlocking {
-            verifiedTargets(element, producer = false)
-                .filter { options.searchScope.contains(it.containingFile.virtualFile) }
-                .map { UsagePositionPresentation(UsageInfo(it)) }
-        }
-        for (usage in implicit) {
-            if (!processor.process(usage)) return
-        }
     }
+}
+
+private fun processUsages(
+    element: PsiElement,
+    options: FindUsagesOptions,
+    processor: Processor<in UsageInfo?>,
+): Boolean {
+    if (!UsageSearch.process(element, options.searchScope, processor)) return false
+    val implicit = runReadActionBlocking {
+        verifiedTargets(element, producer = false)
+            .filter { options.searchScope.contains(it.containingFile.virtualFile) }
+            .map { UsageInfo(it) }
+    }
+    return implicit.all { processor.process(it) }
 }

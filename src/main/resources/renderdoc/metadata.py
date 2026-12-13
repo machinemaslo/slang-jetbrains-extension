@@ -1,8 +1,10 @@
 """Container preflight and replay metadata. No editor or playground dependencies."""
 
 import hashlib
+from time import perf_counter_ns
 import renderdoc as rd
-from rd_replay import Failure, actions, capture_file, replay
+from analysis import extract
+from rd_replay import Failure, capture_file, replay
 
 
 def probe(handle):
@@ -42,39 +44,11 @@ def recorded_vulkan(controller):
     return {"application": application}
 
 
-def counts(controller):
-    draws = dispatches = 0
-    flags = rd.ActionFlags
-    draw = flags.Drawcall | getattr(flags, "MeshDispatch", 0)
-    dispatch = flags.Dispatch | getattr(flags, "DispatchRay", 0)
-    for action in actions(controller):
-        if action.flags & draw:
-            draws += 1
-        if action.flags & dispatch:
-            dispatches += 1
-    return draws, dispatches
-
-
-def shader_summary(controller):
-    # Inventory modules once. Do not replay individual draws or read back texture/buffer data.
-    stages = set()
-    debug = False
-    for resource in controller.GetResources():
-        if resource.type != rd.ResourceType.Shader:
-            continue
-        for entry in controller.GetShaderEntryPoints(resource.resourceId):
-            stages.add(entry.stage.name)
-            if not debug:
-                shader = controller.GetShader(rd.ResourceId.Null(), resource.resourceId, entry)
-                debug = bool(shader and shader.debugInfo.files)
-    return sorted(stages), debug
-
-
 def summarize(controller):
     props = controller.GetAPIProperties()
     frame = controller.GetFrameInfo()
-    draws, dispatches = counts(controller)
-    stages, debug = shader_summary(controller)
+    analysis = extract(controller)
+    modules = analysis["shaders"].values()
     recorded = recorded_vulkan(controller) if props.pipelineType == rd.GraphicsAPI.Vulkan else {}
     return {
         **recorded,
@@ -82,15 +56,17 @@ def summarize(controller):
         "degraded": props.degraded,
         "frame": frame.frameNumber,
         "time": frame.captureTime,
-        "draws": draws,
-        "dispatches": dispatches,
-        "stages": stages,
-        "debug": debug,
+        "draws": sum(bool({"Drawcall", "MeshDispatch"}.intersection(e["flags"])) for e in analysis["events"]),
+        "dispatches": sum(bool({"Dispatch", "DispatchRay"}.intersection(e["flags"])) for e in analysis["events"]),
+        "stages": sorted({m["stage"] for m in modules}),
+        "debug": any(m["sources"] for m in modules),
+        "analysis": analysis,
     }
 
 
 def execute(request):
     path = request["path"]
+    start = perf_counter_ns()
     with capture_file(path) as handle:
         if request["operation"] == "probe":
             return probe(handle)
@@ -103,7 +79,9 @@ def execute(request):
         if request["operation"] == "header":
             return result
         with replay(handle, support) as controller:
+            opened = perf_counter_ns() - start
             result.update(summarize(controller))
+            result["analysis"]["timings"]["open"] = opened
 
     # Only full inspection pays for a content identity. Stream even multi-GB captures.
     digest = hashlib.sha256()

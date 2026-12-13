@@ -26,6 +26,31 @@ import org.junit.jupiter.api.io.TempDir
 
 internal class RenderDocRuntimeTest {
     @Test
+    @EnabledOnOs(OS.WINDOWS)
+    @EnabledIfEnvironmentVariable(named = "SLANG_RENDERDOC_WINDOWS_FRAMES", matches = ".+")
+    fun nativeWindowsFrames() = runBlocking {
+        val directory = Path.of(System.getenv("SLANG_RENDERDOC_WINDOWS_FRAMES"))
+        val runtime = RenderDocRuntime()
+        for (api in listOf("Vulkan", "D3D11", "D3D12")) {
+            val capture = runtime.inspect(directory.resolve("$api.rdc"))
+            assertEquals(api, capture.header.api)
+            assertTrue(capture.analysis.events.isNotEmpty())
+            assertTrue(capture.analysis.shaders.isNotEmpty())
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.MAC)
+    fun unavailableReplayDoesNotDisableShaderFacts(@TempDir temp: Path) = runBlocking {
+        val failure = runCatching {
+            RenderDocRuntime().installation(RenderDocSettings(temp.toString(), null, null, ""))
+        }.exceptionOrNull()
+        assertEquals(Failure.UNAVAILABLE, (failure as RenderDocException).reason)
+        val text = """struct Out { float4 color : SV_Target0; }; [shader("fragment")] Out main() { return {}; }"""
+        assertTrue(slanglsp.gpu.shaderFacts(text).any { it.name == "color" })
+    }
+
+    @Test
     @EnabledOnOs(OS.LINUX)
     fun cachesMissingBindingsUntilRefreshOrSettingsChange(@TempDir temp: Path) = runBlocking(Dispatchers.IO) {
         val runtime = RenderDocRuntime()
@@ -94,7 +119,18 @@ internal class RenderDocRuntimeTest {
         val error = runCatching { runtime.header(copy) }.exceptionOrNull()
         assertEquals(Failure.OPEN, (error as RenderDocException).reason)
         assertEquals(1L, Files.list(temp).use { it.count() })
-        println("RenderDoc ${install.version} ${install.host.executable}: $metadata")
+        val frame = metadata.analysis
+        assertEquals(install.version, frame.renderDoc)
+        assertEquals(3, frame.shaders.size)
+        assertTrue(frame.shaders.values.all { it.encoding == "SPIRV" && it.binary.length == 64 })
+        val output = frame.events.single { it.id == 8L }.accesses.single { it.slot == 1L }
+        val input = frame.events.single { it.id == 14L }.accesses.single { it.mode == AccessMode.READ }
+        assertEquals(output.resource, input.resource)
+        assertFalse(output.partial)
+        assertEquals("PS_Resource", input.evidence)
+        assertTrue(frame.resources.any { it.id == input.resource && it.width == 256L && it.height == 256L })
+        assertTrue(frame.resources.any { it.id == input.view && input.resource in it.parents })
+        assertTrue(frame.resources.any { it.id == input.store && it.kind == "DescriptorStore" })
     }
 
     @Test

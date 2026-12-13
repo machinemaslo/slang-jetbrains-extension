@@ -45,6 +45,7 @@ import slanglsp.editor.navigation.UsageCandidates
 import slanglsp.editor.navigation.UsageSearch
 import slanglsp.language.generics.GenericDocuments
 import slanglsp.language.generics.GenericTokens
+import slanglsp.gpu.RuntimeIndex
 import slanglsp.settings.project.ProjectSettings
 
 /** Network and index work runs outside the read action; stale results are never applied. */
@@ -61,7 +62,8 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
 
         internal fun isCurrent(): Boolean =
             document.modificationStamp == stamp && file.isValid &&
-                file.project.service<ProjectUsageCandidates>().revision() == revision.usage
+                file.project.service<ProjectUsageCandidates>().revision() == revision.usage &&
+                revision.observed == observedUses(file)
 
         internal fun declarationsCurrent(): Boolean =
             file.isValid && document.modificationStamp == stamp &&
@@ -274,7 +276,10 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
             },
             check = input::checkCurrent,
         )
-        val unused = candidates.filter { it.kind == "parameter" || it.range.startOffset in unusedOffsets }
+        val unused = candidates.filter {
+            it.range.startOffset !in input.source.revision.observed &&
+                (it.kind == "parameter" || it.range.startOffset in unusedOffsets)
+        }
 
         val removalRanges = if (unusedOffsets.isEmpty()) {
             emptyMap()
@@ -298,7 +303,7 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
         val candidate = declarationCandidates(input, tokens, offset)?.firstOrNull {
             it.range.startOffset == offset && it.name == expected.name && it.kind == expected.kind
         } ?: return@analyzeSafely null
-        if (candidate.isPadding) return@analyzeSafely null
+        if (candidate.isPadding || offset in input.source.revision.observed) return@analyzeSafely null
         val eligible = runReadActionBlocking {
             input.checkCurrent()
             !InspectionSuppressions.forDocument(input.document).suppresses(input.document, offset, UnusedSymbolsInspection.ID)
@@ -483,11 +488,15 @@ private val namedFieldKeywords = setOf("var", "let", "property")
 
 internal fun isPaddingName(name: String): Boolean = paddingName.matches(name)
 
+internal fun observedUses(file: PsiFile): Set<Int> =
+    file.project.service<RuntimeIndex>().protectedOffsets(file.virtualFile?.path)
+
 internal data class UnusedRevision(
     val file: PsiFile,
     val document: Document,
     val stamp: Long,
     val usage: ProjectUsageCandidates.Revision,
+    val observed: Set<Int> = observedUses(file),
 )
 
 internal typealias UnusedAnalysis = SharedAnalysis<UnusedRevision, UnusedSymbolsAnnotator.Result?>

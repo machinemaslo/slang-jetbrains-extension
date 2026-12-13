@@ -50,7 +50,17 @@ It requires adding a header and wiring it to your reflection code. You will be p
 
 Use the gutter or Quick Documentation on a fragment output or a sampled texture declaration to follow
 [render target connections](render-targets.md). The plugin distinguishes probable Vulkan source matches
-from connections verified against a supplied GPU trace.
+from connections verified in a RenderDoc capture or supplied GPU trace.
+
+Use **Tools → Slang → Import RenderDoc Captures…** to [analyze `.rdc` files](render-targets.md#import-renderdoc-captures).
+You can also select captures in the Project view, drop them into the editor, or trust a directory
+for automatic replay. Capture analysis stays in the IDE system directory. No trace conversion
+is needed. Quick Documentation shows capture-specific events and resource details. For structured
+buffers with matching reflection, the packing inspection estimates savings over the observed range.
+
+Manage captures, installation detection, replay limits and the cache in **Settings → Tools → Slang →
+GPU Analysis**. Use **Tools → Slang → Show GPU Render Graph** to follow event dependencies.
+Optional **Run with RenderDoc** launches a selected executable without changing its run configuration.
 
 ## MCP
 
@@ -59,8 +69,12 @@ Enable **MCP Server** in IDE settings to expose Slang tools:
 - `slang_lookup` — search official Slang documentation.
 - `slang_check_files` — check Slang files for compiler diagnostics.
 - `slang_symbol` — look up symbols and references.
+- `slang_gpu_render_graph` — list cached captures or page through recorded events.
+- `slang_gpu_producers`, `slang_gpu_consumers`, `slang_gpu_impact` — follow captured dependencies.
+- `slang_gpu_resource_info`, `slang_gpu_pipeline`, `slang_gpu_layout` — inspect captured resources and bindings.
 
-Because of the rules of the JetBrains rules, LLM would only see them if you add a skill.
+GPU queries use the IDE's existing analysis. They never start a replay. See the
+[capture query guide](render-targets.md#cached-mcp-queries) for arguments and limits.
 
 ## Development
 

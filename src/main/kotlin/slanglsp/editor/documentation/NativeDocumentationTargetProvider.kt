@@ -2,6 +2,7 @@ package slanglsp.editor.documentation
 
 import com.intellij.model.Pointer
 import com.intellij.openapi.application.readAction
+import com.intellij.openapi.components.service
 import com.intellij.openapi.progress.coroutineToIndicator
 import com.intellij.openapi.util.TextRange
 import com.intellij.platform.backend.documentation.DocumentationContent
@@ -15,6 +16,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
 import slanglsp.editor.navigation.gpu.possibleEndpoint
 import slanglsp.editor.navigation.gpu.resourceDocumentation
+import slanglsp.gpu.RuntimeIndex
 import slanglsp.language.SlangLanguage
 import slanglsp.language.SlangLexer
 import slanglsp.language.adjacentCodeToken
@@ -39,7 +41,11 @@ internal class NativeDocumentationTargetProvider : DocumentationTargetProvider {
             return null
         }
 
-        return Target(file, offset, leaf.text, shaderInterfaceDeclaration(leaf), possibleEndpoint(leaf))
+        val buffers = file.project.service<RuntimeIndex>().file(file.virtualFile?.path)?.buffers
+        return Target(
+            file, offset, leaf.text, shaderInterfaceDeclaration(leaf),
+            possibleEndpoint(leaf) || buffers?.containsKey(leaf.textOffset) == true,
+        )
     }
 
     private inner class Target(
@@ -80,6 +86,7 @@ internal class NativeDocumentationTargetProvider : DocumentationTargetProvider {
                     ?: return@asyncDocumentation withContext(Dispatchers.IO) {
                         coroutineToIndicator { hover.finish() }
                     }?.let { DocumentationResult.documentation(it.html + extra).externalUrl(it.externalUrl) }
+                        ?: extra.takeIf { it.isNotEmpty() }?.let { DocumentationResult.documentation(it) }
                 DocumentationResult.documentation(preview.html + extra).externalUrl(preview.externalUrl).updates(flow {
                     val page = withContext(Dispatchers.IO) { coroutineToIndicator { hover.finish() } }
                     if (page != null && page.html != preview.html) emit(DocumentationContent.content(page.html + extra))

@@ -42,6 +42,8 @@ import slanglsp.editor.inspections.BatchInspectionResults
 import slanglsp.editor.inspections.InspectionSuppressions
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator.Input
+import slanglsp.editor.navigation.gpu.bufferDetails
+import slanglsp.gpu.RuntimeIndex
 
 class StructPackingInspection : LocalInspectionTool(), ExternalAnnotatorBatchInspection {
     @JvmField
@@ -94,6 +96,7 @@ internal class StructPackingAnnotator : ExternalAnnotator<Input, StructPackingAn
         private val rowMajor: Boolean,
         private val hints: Boolean,
         private val buildStamp: Long?,
+        val compiledOffsets: Map<Int, Map<BufferLayout, Map<String, Long>>>,
     ) {
         fun current(): Boolean = source.isCurrent() && usage?.dependenciesCurrent() != false &&
             tool.target == target && tool.rowMajor == rowMajor && tool.layoutHints == hints &&
@@ -149,7 +152,22 @@ internal class StructPackingAnnotator : ExternalAnnotator<Input, StructPackingAn
         val padding = usage?.unused.orEmpty().filter { it.isPadding }.mapTo(hashSetOf()) { it.range.startOffset }
         if (!input.source.isCurrent()) return null
         val plans = snapshot.plans(input.text, file, padding, hints && !input.batchOnly)
-        return Result(input.source, usage, plans, tool, target, rowMajor, hints, buildStamp)
+        // Runtime evidence decorates a plan; it must never change plan equality or fix eligibility.
+        val buffers = project.service<RuntimeIndex>().file(input.file.virtualFile?.path)?.buffers.orEmpty()
+        val observed = if (buffers.isEmpty()) emptyList() else records.filter { it.name.start in buffers }
+        val offsets = observed.associate { record ->
+            val names = record.members.map { field ->
+                var end = field.offset
+                while (end < input.text.length && Character.isJavaIdentifierPart(input.text[end])) end++
+                input.text.substring(field.offset, end)
+            }
+            val layouts = types.layouts(types.key(record)).mapNotNull { layout ->
+                val fields = types.fields(record, layout) ?: return@mapNotNull null
+                layout to names.zip(layout.record(fields).offsets).toMap()
+            }
+            record.name.start to layouts.toMap()
+        }
+        return Result(input.source, usage, plans, tool, target, rowMajor, hints, buildStamp, offsets)
     }
 
     override fun apply(file: PsiFile, result: Result?, holder: AnnotationHolder) {
@@ -166,11 +184,19 @@ internal class StructPackingAnnotator : ExternalAnnotator<Input, StructPackingAn
             val savings = plan.savings.joinToString("; ") {
                 SlangBundle.message("packing.warning", it.layout.label, it.before, it.after, it.before - it.after)
             }
-            val message = when {
+            val static = when {
                 plan.hint -> SlangBundle.message("packing.hint", savings)
                 plan.canRepack -> savings
                 else -> SlangBundle.message("packing.positional", savings)
             }
+            val runtime = bufferDetails(file, plan.name.startOffset) { row ->
+                val layouts = result.compiledOffsets[plan.name.startOffset].orEmpty()
+                layouts.filterValues { it == row.offsets }.keys.map { layout ->
+                    val saving = plan.savings.singleOrNull { it.layout == layout && it.before == row.stride }
+                    if (saving == null) 0L else saving.before - saving.after
+                }.distinct().singleOrNull()
+            }
+            val message = if (runtime.isEmpty()) static else (listOf(static) + runtime).joinToString("\n")
             val severity = if (plan.hint) HighlightSeverity.INFORMATION else HighlightSeverity.WEAK_WARNING
             val warning = holder.newAnnotation(severity, message).range(plan.name)
             if (plan.hint) warning.textAttributes(CodeInsightColors.INFORMATION_ATTRIBUTES)
