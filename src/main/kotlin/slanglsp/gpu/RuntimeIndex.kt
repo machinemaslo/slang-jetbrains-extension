@@ -82,9 +82,11 @@ private val configFiles = setOf("slangconfig.json", "compile_commands.json", "CM
 internal class RuntimeIndex(private val project: Project, scope: CoroutineScope) : Disposable {
     private val registry = project.service<CaptureRegistry>()
     private val edits = MutableStateFlow(0L)
+    private val publications = MutableStateFlow(emptySnapshot)
+    val snapshots = combine(publications, registry.changes, edits) { _, _, _ -> snapshot }
     private val dirty = hashSetOf<String>()
     private var reset = false
-    @Volatile private var published = emptySnapshot
+    private val published get() = publications.value
     @Volatile private var hidden: Set<String> = emptySet()
 
     val snapshot: RuntimeSnapshot
@@ -180,8 +182,8 @@ internal class RuntimeIndex(private val project: Project, scope: CoroutineScope)
             if (captures != registry.changes.value || sources != edits.value) return
             dirty.clear()
             reset = false
-            published = next
             hidden = emptySet()
+            publications.value = next
         }
         if (old.files.isEmpty() && next.files.isEmpty()) return
         withContext(Dispatchers.EDT) {

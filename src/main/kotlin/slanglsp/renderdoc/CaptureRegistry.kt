@@ -31,6 +31,7 @@ internal class CaptureRegistry : SerializablePersistentStateComponent<CaptureReg
     )
 
     val changes = MutableStateFlow(0L)
+    val statusChanges = MutableStateFlow(0L)
     val status = ConcurrentHashMap<String, CaptureStatus>()
     val refreshes = ConcurrentHashMap<String, Long>()
     val errors = ConcurrentHashMap<String, Failure>()
@@ -68,7 +69,7 @@ internal class CaptureRegistry : SerializablePersistentStateComponent<CaptureReg
     }
 
     fun mark(path: String, value: CaptureStatus) {
-        status[path] = value
+        if (status.put(path, value) != value) statusChanges.update { it + 1 }
         if (path in state.captures && state.statuses[path] != value.name) {
             updateState { it.copy(statuses = it.statuses + (path to value.name)) }
             changes.update { it + 1 }
@@ -84,6 +85,7 @@ internal class CaptureRegistry : SerializablePersistentStateComponent<CaptureReg
         val key = path.toString()
         errors.remove(key)
         status[key] = CaptureStatus.ANALYZING
+        statusChanges.update { it + 1 }
         try {
             val capture = service<CaptureAnalysis>().inspect(path, refresh, discovered)
             if (discovered == null || capture.revision.path !in state.excluded) associate(capture, configuration)
@@ -98,6 +100,7 @@ internal class CaptureRegistry : SerializablePersistentStateComponent<CaptureReg
             throw error
         } finally {
             status.remove(key, CaptureStatus.ANALYZING)
+            statusChanges.update { it + 1 }
         }
     }
 

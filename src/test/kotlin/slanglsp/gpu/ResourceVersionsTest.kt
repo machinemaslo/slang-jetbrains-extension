@@ -4,6 +4,8 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import slanglsp.gpu.graph.NodeId
+import slanglsp.gpu.graph.frameGraph
 import slanglsp.renderdoc.AccessMode
 import slanglsp.renderdoc.Binding
 import slanglsp.renderdoc.CaptureHeader
@@ -50,6 +52,23 @@ internal class ResourceVersionsTest {
                 null, null, 0, 0, emptySet(), false, frame,
             ), workspace, "config",
         )
+    }
+
+    @Test
+    fun diagramSeparatesVersionsAndRetainsUnresolvedAccessesWhenFiltering() {
+        val versions = graph(listOf(write), listOf(read), listOf(modify), listOf(read))
+        val diagram = frameGraph(versions)
+        val first = NodeId.Version("a", 1, region, 1)
+        val second = NodeId.Version("a", 2, region, 3)
+        assertEquals(null, diagram.incoming.getValue(first).single().confidence)
+        assertEquals(listOf(Confidence.VERIFIED, Confidence.PROBABLE),
+            diagram.outgoing.getValue(first).map { it.confidence })
+        assertEquals(NodeId.Operation(3), diagram.incoming.getValue(second).single().from)
+        assertEquals(NodeId.Operation(4), diagram.outgoing.getValue(second).single().to)
+        val filtered = frameGraph(versions, probable = false)
+        assertTrue(filtered.edges.none { it.confidence == Confidence.PROBABLE })
+        assertEquals(NodeId.Version("a", 0, region, 3), filtered.incoming.getValue(NodeId.Operation(3)).single().from)
+        assertEquals(first, filtered.incoming.getValue(NodeId.Operation(2)).single().from)
     }
 
     @Test

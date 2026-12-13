@@ -18,6 +18,7 @@ internal data class ResourceVersion(
     val writer: Observation?,
     val copies: List<Long> = emptyList(),
     val uncertain: Boolean = false,
+    val writeAccess: ResourceAccess? = null,
 )
 
 internal data class RuntimeConnection(
@@ -99,9 +100,23 @@ internal class ResourceVersions(
         }
     }
 
-    private fun reaching(access: ResourceAccess): List<ResourceVersion> {
-        val buffer = inventory[access.resource]?.kind == "Buffer"
+    /** Reuse the same range and overwrite rules for transfers without consulting future writes. */
+    internal fun reachingBefore(access: ResourceAccess, event: Long): List<ResourceVersion> {
         val writes = versions(access.resource)
+        var low = 0
+        var high = writes.size
+        while (low < high) {
+            val middle = (low + high) ushr 1
+            if (writes[middle].event < event) low = middle + 1 else high = middle
+        }
+        return reaching(access, writes.subList(0, low))
+    }
+
+    private fun reaching(
+        access: ResourceAccess,
+        writes: List<ResourceVersion> = versions(access.resource),
+    ): List<ResourceVersion> {
+        val buffer = inventory[access.resource]?.kind == "Buffer"
         val latest = writes.lastOrNull() ?: return emptyList()
         if (latest.region == access.region && latest.writer?.access?.partial != true &&
             access.region.precise(buffer)
@@ -201,7 +216,7 @@ internal class ResourceVersions(
         val simultaneous = versions.lastOrNull()?.event == event.id
         versions.add(ResourceVersion(
             resource, versions.size + 1, access.region, event.id, writer, copies,
-            uncertain || simultaneous || shared.isNotEmpty(),
+            uncertain || simultaneous || shared.isNotEmpty(), access,
         ))
         // A shared heap does not prove overlapping allocations. Never manufacture a cross-resource producer.
         for (alias in shared) {

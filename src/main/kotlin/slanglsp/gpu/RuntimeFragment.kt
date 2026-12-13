@@ -46,6 +46,8 @@ internal data class RuntimeFragment(
     val dependencies: Set<String>,
     val events: Map<String, List<FrameEvent>>,
     val files: Map<String, RuntimeFile>,
+    val entryOffsets: Map<String, Int>,
+    val declarations: Map<ResourceAccess, Endpoint>,
 ) {
     val byEvent = versions.capture.analysis.events.associateBy { it.id }
     val byResource = versions.capture.analysis.resources.associateBy { it.id }
@@ -144,6 +146,8 @@ internal fun runtimeFragment(
     val dependencies = graph.matches.values.flatMapTo(hashSetOf()) { it.revisions.keys + listOfNotNull(it.binary) }
     val events = hashMapOf<String, MutableList<FrameEvent>>()
     val entries = hashSetOf<String>()
+    val entryOffsets = hashMapOf<String, Int>()
+    val declarations = hashMapOf<ResourceAccess, Endpoint>()
     val layouts = hashMapOf<Pair<String, Binding>, Pair<String, Pair<Int, Set<Int>>>?>()
     fun row(file: String): Rows = rows.getOrPut(file) { Rows(sources.getValue(file)) }
     val pending = PendingOutputs()
@@ -185,7 +189,10 @@ internal fun runtimeFragment(
             if (!match.current || match.confidence != Confidence.VERIFIED) continue
             val source = sources[match.source] ?: continue
             val shader = frame.shaders[key] ?: continue
-            source.entry(shader)?.let { row(source.file.path).used.add(it) }
+            source.entry(shader)?.let {
+                entryOffsets[key] = it
+                row(source.file.path).used.add(it)
+            }
         }
         for (access in event.accesses) {
             val identity = graph.matches[access.shader]
@@ -200,6 +207,8 @@ internal fun runtimeFragment(
                 report(previous, id, kind, access.resource)
             }
             if (site != null) {
+                declarations[access] = site
+                row(site.path)
                 val module = frame.shaders.getValue(access.shader)
                 mismatch(module, access, resource, module.binding(access))?.let {
                     report(site, event.id, it, access.resource)
@@ -241,5 +250,5 @@ internal fun runtimeFragment(
     pending.finish { source, event, resource -> report(source, event, FindingKind.UNCONSUMED, resource) }
     return RuntimeFragment(metadata.sha256, refresh, graph, dependencies, events, rows.mapValues { (_, r) ->
         RuntimeFile(r.source.file, r.links, r.used, r.buffers, r.findings)
-    })
+    }, entryOffsets, declarations)
 }

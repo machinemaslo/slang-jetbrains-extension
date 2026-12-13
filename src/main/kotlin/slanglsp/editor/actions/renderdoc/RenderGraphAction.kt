@@ -9,7 +9,6 @@ import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogWrapper
-import com.intellij.openapi.ui.popup.JBPopupFactory
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.treeStructure.Tree
 import com.intellij.util.ui.JBUI
@@ -22,6 +21,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import slanglsp.SlangBundle.message
+import slanglsp.editor.rendergraph.GraphEditors
+import slanglsp.editor.rendergraph.stageName
 import slanglsp.gpu.Confidence
 import slanglsp.gpu.RuntimeFragment
 import slanglsp.gpu.RuntimeIndex
@@ -31,16 +32,12 @@ internal class RenderGraphAction : DumbAwareAction() {
     override fun getActionUpdateThread() = ActionUpdateThread.BGT
 
     override fun update(event: AnActionEvent) {
-        event.presentation.isEnabled = event.project?.service<RuntimeIndex>()?.snapshot?.fragments?.isNotEmpty() == true
+        event.presentation.isEnabled = event.project != null
     }
 
     override fun actionPerformed(event: AnActionEvent) {
         val project = event.project ?: return
-        val captures = project.service<RuntimeIndex>().snapshot.fragments
-        JBPopupFactory.getInstance().createPopupChooserBuilder(captures.keys.sorted())
-            .setTitle(event.presentation.text)
-            .setItemChosenCallback { project.service<GraphViewer>().show(it, captures.getValue(it)) }
-            .createPopup().showCenteredInCurrentWindow(project)
+        project.service<GraphEditors>().show()
     }
 }
 
@@ -60,7 +57,7 @@ internal class GraphViewer(private val project: Project, private val scope: Coro
                 for (id in event.shaders) {
                     val shader = frame.shaders[id] ?: continue
                     val file = graph.matches[id]?.takeIf { it.current && it.confidence == Confidence.VERIFIED }?.source
-                    node.add(Node("${shader.stage} · ${shader.entry}  ${file.orEmpty()}", source = file))
+                    node.add(Node("${stageName(shader.stage)} · ${shader.entry}  ${file.orEmpty()}", source = file))
                 }
                 for (access in event.accesses) {
                     val lifetime = fragment.events.getValue(access.resource)

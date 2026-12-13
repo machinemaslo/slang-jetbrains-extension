@@ -10,6 +10,7 @@ import com.intellij.openapi.editor.FileDropHandler
 import com.intellij.openapi.fileChooser.FileChooser
 import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
 import com.intellij.openapi.project.DumbAwareAction
+import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
 import slanglsp.SlangBundle
 import slanglsp.analysis.ProjectTrust
@@ -33,21 +34,26 @@ internal class ImportCaptureAction : DumbAwareAction() {
             project.service<CaptureImportTasks>().start(selection(event).map { it.toNioPath() })
             return
         }
-        val descriptor = FileChooserDescriptorFactory.multiFiles()
-            .withExtensionFilter("rdc")
-            .withTitle(SlangBundle.message("renderdoc.import.title"))
-        FileChooser.chooseFiles(descriptor, project, null) { files ->
-            if (!project.isDisposed) {
-                project.service<CaptureImportTasks>().start(files.filter(::isCapture).map { it.toNioPath() })
-            }
-        }
+        chooseCaptures(project)
     }
 
     private fun selection(event: AnActionEvent): List<VirtualFile> =
         event.getData(CommonDataKeys.VIRTUAL_FILE_ARRAY)?.toList()?.takeIf { it.all(::isCapture) }.orEmpty()
+}
 
-    private fun isCapture(file: VirtualFile) =
-        file.isInLocalFileSystem && !file.isDirectory && file.extension.equals("rdc", ignoreCase = true)
+private fun isCapture(file: VirtualFile) =
+    file.isInLocalFileSystem && !file.isDirectory && file.extension.equals("rdc", ignoreCase = true)
+
+internal fun chooseCaptures(project: Project) {
+    if (!ProjectTrust.isTrusted(project)) return
+    val descriptor = FileChooserDescriptorFactory.multiFiles()
+        .withExtensionFilter("rdc")
+        .withTitle(SlangBundle.message("renderdoc.import.title"))
+    FileChooser.chooseFiles(descriptor, project, null) { files ->
+        if (!project.isDisposed) {
+            project.service<CaptureImportTasks>().start(files.filter(::isCapture).map { it.toNioPath() })
+        }
+    }
 }
 
 internal class CaptureDropHandler : FileDropHandler {

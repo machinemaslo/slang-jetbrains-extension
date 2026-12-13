@@ -123,7 +123,8 @@ internal class CaptureWatcher(private val project: Project, private val scope: C
                     val known = key in registry.state.captures
                     if (!known && !discover && path.parent !in trusted) return@watchCaptures
                     if (revision == null) {
-                        if (known) registry.mark(key, CaptureStatus.MISSING) else registry.status.remove(key)
+                        if (known) registry.mark(key, CaptureStatus.MISSING)
+                        else if (registry.status.remove(key) != null) registry.statusChanges.update { it + 1 }
                     } else if (known && service<CaptureAnalysis>().cached(path)?.metadata?.sha256 ==
                         registry.state.captures[key]
                     ) {
