@@ -8,10 +8,10 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
 
 internal class GraphEditorProvider : FileEditorProvider, DumbAware {
-    override fun accept(project: Project, file: VirtualFile) = file is GraphFile
+    override fun accept(project: Project, file: VirtualFile) = file is GraphFile || file is TextureFile
 
     override fun createEditor(project: Project, file: VirtualFile): FileEditor =
-        GraphEditor(project, file as GraphFile)
+        if (file is TextureFile) TextureEditor(project, file) else GraphEditor(project, file as GraphFile)
 
     override fun getEditorTypeId() = "slang.renderGraph"
     override fun getPolicy() = FileEditorPolicy.HIDE_OTHER_EDITORS

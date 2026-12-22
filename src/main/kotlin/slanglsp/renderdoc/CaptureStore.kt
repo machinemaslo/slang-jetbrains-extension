@@ -131,7 +131,9 @@ internal class CaptureStore(
                 }
                 return gson.fromJson(root, Snapshot::class.java)
             }
-            if (root.asJsonObject.get("version")?.asInt != ANALYSIS_VERSION) return null
+            // Version 2 has the same archive structure but lacks field types and allocation sizes.
+            // Keep its associations; lookup and duplicate require fresh analysis on reimport.
+            if (root.asJsonObject.get("version").asInt !in 2..ANALYSIS_VERSION) return null
             return expand(gson.fromJson(root, Archive::class.java))
         } catch (_: IOException) {
             return null

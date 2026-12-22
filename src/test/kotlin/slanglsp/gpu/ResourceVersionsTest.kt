@@ -4,6 +4,8 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import slanglsp.editor.rendergraph.ImageIssue
+import slanglsp.editor.rendergraph.Inspections
 import slanglsp.gpu.graph.NodeId
 import slanglsp.gpu.graph.frameGraph
 import slanglsp.renderdoc.AccessMode
@@ -19,8 +21,20 @@ import slanglsp.renderdoc.ReplaySupport
 import slanglsp.renderdoc.ResourceAccess
 import slanglsp.renderdoc.ShaderModule
 import slanglsp.renderdoc.Signature
+import slanglsp.renderdoc.TransferArea
 
 internal class ResourceVersionsTest {
+    @Test
+    fun registerReflectionRequiresTheCorrectClassAndSpace() {
+        val source = ShaderSource("pass.slang", "RWStructuredBuffer<uint> output : register(u0, space2);")
+        fun matches(kind: String, space: Long) = source.reflects(
+            ShaderModule(encoding = "DXIL", bindings = listOf(Binding(kind, "output", space, 0))),
+        )
+        assertTrue(matches("storage", 2))
+        assertFalse(matches("read", 2))
+        assertFalse(matches("storage", 0))
+    }
+
     private val source = """[shader("compute")] void dispatch() {}"""
     private val pixel = """[shader("fragment")] float4 main() : SV_Target { return 1; }"""
     private val workspace = ShaderWorkspace(mapOf("compute.slang" to source, "pixel.slang" to pixel), "config")
@@ -44,7 +58,10 @@ internal class ResourceVersionsTest {
         val frame = FrameAnalysis(
             shaders = mapOf("p" to fragment, "c" to compute),
             resources = resources,
-            events = events.mapIndexed { i, accesses -> FrameEvent(i + 1L, accesses = accesses) },
+            events = events.mapIndexed { i, accesses ->
+                val command = if (accesses.any { it.evidence == "Clear" && it.area != null }) "vkCmdClearAttachments" else ""
+                FrameEvent(i + 1L, accesses = accesses, command = command)
+            },
         )
         return ResourceVersions(
             CaptureMetadata(
@@ -52,6 +69,52 @@ internal class ResourceVersionsTest {
                 null, null, 0, 0, emptySet(), false, frame,
             ), workspace, "config",
         )
+    }
+
+    @Test
+    fun partialClearRetainsTheLastVisibleWriteWithoutBecomingAShaderRead() {
+        val clear = ResourceAccess("a", AccessMode.INVALIDATE, "Clear", region = region, partial = true,
+            area = TransferArea(2, 4, 8, 8), aspect = "color")
+        val discard = ResourceAccess("a", AccessMode.INVALIDATE, "Discard")
+        val history = graph(listOf(write), listOf(clear), listOf(read), listOf(discard), listOf(read))
+        val diagram = frameGraph(history)
+        val first = NodeId.Version("a", 1, region, 1)
+        val second = NodeId.Version("a", 2, region, 2)
+        assertEquals(first, diagram.preserved.single().from)
+        assertEquals(NodeId.Operation(2), diagram.preserved.single().to)
+        assertTrue(diagram.incoming[NodeId.Operation(2)].isNullOrEmpty())
+        assertEquals(second, diagram.incoming.getValue(NodeId.Operation(3)).single().from)
+        assertEquals(Confidence.PROBABLE, diagram.incoming.getValue(NodeId.Operation(3)).single().confidence)
+        assertEquals(0, (diagram.incoming.getValue(NodeId.Operation(5)).single().from as NodeId.Version).generation)
+        assertEquals(0, (frameGraph(history, false).incoming.getValue(NodeId.Operation(3)).single().from as NodeId.Version).generation)
+        assertTrue(frameGraph(graph(listOf(write), listOf(discard), listOf(clear))).preserved.isEmpty())
+        for (other in listOf(clear.copy(area = null), clear.copy(partial = false), clear.copy(aspect = "depth"),
+            clear.copy(region = region.copy(layer = 1)))) {
+            assertTrue(frameGraph(graph(listOf(write), listOf(other))).preserved.isEmpty())
+        }
+    }
+
+    @Test
+    fun previewPositionsDistinguishInitialReadModifyWriteAndDiscard() {
+        val texture = GpuResource("a", "Texture", width = 64, height = 64, layers = 1, mips = 1)
+        val versions = graph(
+            listOf(read), listOf(write), listOf(modify.copy(view = "storage")),
+            listOf(ResourceAccess("a", AccessMode.INVALIDATE, "Discard", region = region)),
+            listOf(read), resources = listOf(texture),
+        )
+        val diagram = frameGraph(versions)
+        val previews = Inspections(diagram, versions)
+        val external = previews.cards.getValue(NodeId.Version("a", 0, region, 1))
+        assertTrue(external.request.before)
+        assertEquals(1L, external.request.event)
+        val input = diagram.incoming.getValue(NodeId.Operation(3)).single()
+        val before = previews.edges.getValue(input).request
+        val after = previews.cards.getValue(NodeId.Version("a", 2, region, 3)).request
+        assertEquals("storage", before.view)
+        assertTrue(before.before)
+        assertEquals(after, before.copy(before = false))
+        assertEquals(2L, previews.cards.getValue(input.from as NodeId.Version).request.event)
+        assertEquals(ImageIssue.DISCARD, previews.cards.getValue(NodeId.Version("a", 0, region, 5)).issue)
     }
 
     @Test
@@ -101,18 +164,19 @@ internal class ResourceVersionsTest {
         assertEquals(FindingKind.LAYOUT, mismatch(compute, read.copy(stride = 12), image.copy(kind = "Buffer"), buffer))
         assertEquals(FindingKind.UNBOUND, mismatch(compute, read.copy(evidence = "Unbound"), null, buffer))
         val pending = PendingOutputs()
-        val site = Endpoint("file", Fact(Kind.OUTPUT, "color", 0))
-        val findings = mutableListOf<Pair<Long, FindingKind>>()
-        fun visit(event: Long, access: ResourceAccess) {
-            pending.visit(event, access, site) { _, id, kind -> findings.add(id to kind) }
-        }
-        visit(1, write)
-        visit(2, read)
-        visit(3, write)
-        visit(4, write.copy(mode = AccessMode.BARRIER))
-        visit(5, write)
-        pending.finish { _, id, _ -> findings.add(id to FindingKind.UNCONSUMED) }
-        assertEquals(listOf(3L to FindingKind.OVERWRITE, 5L to FindingKind.UNCONSUMED), findings)
+        pending.visit(1, write, true)
+        pending.visit(2, read, false)
+        pending.visit(3, write, true)
+        pending.visit(4, write.copy(mode = AccessMode.BARRIER), false)
+        pending.visit(5, write, true)
+        assertEquals(listOf(OutputObservation(3, write, 5), OutputObservation(5, write)), pending.finish())
+        pending.visit(6, write.copy(partial = true), true)
+        pending.visit(7, write, true)
+        pending.visit(8, write.copy(region = Region()), true)
+        pending.visit(9, write, true)
+        pending.visit(10, write.copy(mode = AccessMode.OTHER, evidence = "Present"), false)
+        pending.visit(11, write, false)
+        assertEquals(listOf(OutputObservation(3, write, 5)), pending.finish())
     }
 
     @Test

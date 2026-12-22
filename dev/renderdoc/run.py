@@ -46,6 +46,8 @@ with tempfile.TemporaryDirectory(dir=build) as temp:
     config.parent.mkdir()
     shutil.copyfile(helpers / "UI.config", config)
     shutil.copyfile(helpers / "rd_replay.py", work / "rd_replay.py")
+    shutil.copyfile(helpers / "bindings.py", work / "bindings.py")
+    shutil.copyfile(root / "check_bindings.py", work / "check_bindings.py")
     env = dict(os.environ, XDG_DATA_HOME=temp, QT_QPA_PLATFORM="offscreen", PLAYGROUND_RDC=str(captures[0]))
     with (build / "replay.log").open("w") as log:
         subprocess.run(["qrenderdoc", "--python", root / "replay.py"], cwd=build, env=env,
@@ -79,6 +81,11 @@ with tempfile.TemporaryDirectory(dir=build) as temp:
             raise RuntimeError(reply)
         data = reply["data"]
         frame = data["analysis"]
+        blocks = {b["source"]: b for event in frame["events"] for b in event.get("push", [])}
+        material = blocks.get("InlineUniform", {})
+        if ("PushConstants" not in blocks or material.get("slot") != 3 or material.get("space") != 2 or
+                material["fields"][0]["value"] != "1.0, 0.0, 0.0, 1.0"):
+            raise RuntimeError(f"Unexpected inline constants: {blocks}")
         accesses = [a for e in frame["events"] for a in e["accesses"]]
         writes = {a["resource"] for a in accesses if a["evidence"] == "CS_RWResource"}
         # Vulkan storage buffers are listed as RW even for a StructuredBuffer shader input.
@@ -87,10 +94,20 @@ with tempfile.TemporaryDirectory(dir=build) as temp:
                    a["region"]["mip"] == 1 and a["region"]["layer"] == 1}
         if data["draws"] != 5 or data["dispatches"] != 1 or len(writes & reads) != 1 or len(aliases) != 2:
             raise RuntimeError(f"Unexpected extended frame: {writes}, {reads}, {aliases}")
+        storage = [a["mode"] for a in accesses if a["resource"] in writes & reads and
+                   a["evidence"].endswith(("_Resource", "_RWResource"))]
+        if storage != ["WRITE", "READ", "READ", "READ"]:
+            raise RuntimeError(f"Unexpected storage access directions: {storage}")
         layouts = [b for shader in frame["shaders"].values() for b in shader["bindings"] if "offsets" in b]
-        if not any(b["offsets"].get("weight") == 32 and b["stride"] == 48 for b in layouts):
+        if not any(b["offsets"].get("weight") == 32 and b["stride"] == 48 and
+                   [(f["scalar"], f["columns"]) for f in b.get("fields", [])] ==
+                   [("Float", 1), ("Float", 4), ("Float", 1)] for b in layouts):
             raise RuntimeError(f"Unexpected reflected layouts: {layouts}")
+        clear_targets = {r["id"] for r in frame["resources"] if r.get("format") in ("D32", "R32G32B32A32_FLOAT")}
+        clears = [a["resource"] for a in accesses if a["evidence"] == "Clear"]
+        if len(clear_targets) != 2 or any(clears.count(t) != 2 for t in clear_targets):
+            raise RuntimeError("Missing full or partial HDR/depth clears")
         if not any(a["mode"] == "DESTINATION" for a in accesses):
             raise RuntimeError("Missing copy destination")
         extended.replace(build / "extended.rdc")
-        print("Verified compute → graphics, intermediate copy and two views of mip 1, layer 1")
+        print("Verified typed compute → graphics, copy, two views of mip 1/layer 1 and HDR/depth clears")

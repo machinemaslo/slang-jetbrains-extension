@@ -13,6 +13,8 @@ internal data class ShaderMatch(
     val current: Boolean = false,
     val revisions: Map<String, String> = emptyMap(),
     val configuration: String = "",
+    // Keep the path match for comparison even if edits removed the entry or changed its interface.
+    val comparisonPath: String? = null,
 )
 
 private val dependency = Regex("""(?m)^\s*(?:#\s*include\b|(?:public\s+)?import\b|__include\b)""")
@@ -38,6 +40,25 @@ internal class ShaderSource(val path: String, val text: String) {
     val interfaceFacts by lazy { shaderFacts(text) }
 
     fun reflects(module: ShaderModule): Boolean {
+        if (module.encoding in setOf("DXIL", "DXBC")) {
+            return module.bindings.any { binding ->
+                val prefix = when (binding.kind) {
+                    "read" -> "t"
+                    "storage" -> "u"
+                    "constant" -> "b"
+                    "sampler" -> "s"
+                    else -> return@any false
+                }
+                tokens.indices.any { i ->
+                    tokens[i] == binding.name && tokens.getOrNull(i + 1) == ":" &&
+                        tokens.getOrNull(i + 2) == "register" && tokens.getOrNull(i + 3) == "(" &&
+                        tokens.getOrNull(i + 4) == "$prefix${binding.slot}" &&
+                        (binding.space == 0L && tokens.getOrNull(i + 5) == ")" ||
+                            tokens.getOrNull(i + 5) == "," && tokens.getOrNull(i + 6) == "space${binding.space}" &&
+                            tokens.getOrNull(i + 7) == ")")
+                }
+            }
+        }
         for (fact in interfaceFacts) {
             val matches = when (fact.kind) {
                 Kind.OUTPUT -> module.outputs.any {
@@ -128,6 +149,6 @@ internal class ShaderWorkspace(
             source != null -> module.sources.isEmpty() || complete
             else -> artifact != null && (module.sources.isEmpty() || complete)
         }
-        return ShaderMatch(source?.path, artifact, confidence, current, inputs, configuration)
+        return ShaderMatch(source?.path, artifact, confidence, current, inputs, configuration, primary?.path)
     }
 }

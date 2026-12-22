@@ -25,9 +25,16 @@ internal class CaptureAnalysis(scope: CoroutineScope) {
         )
     }
 
-    fun diskBytes(): Long = if (java.nio.file.Files.exists(file)) java.nio.file.Files.size(file) else 0
+    fun diskBytes(): Long {
+        val metadata = if (java.nio.file.Files.exists(file)) java.nio.file.Files.size(file) else 0L
+        return metadata + service<PreviewCache>().store.diskBytes()
+    }
 
-    suspend fun configure(clear: Boolean) = imports.configure(clear)
+    suspend fun configure(clear: Boolean) {
+        service<RenderDocRuntime>().closeSession()
+        imports.configure(clear)
+        if (clear || !preferences.state.retain) service<PreviewCache>().store.clear()
+    }
 
     fun metadata(digest: String) = imports.metadata(digest)
 

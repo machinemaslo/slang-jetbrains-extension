@@ -54,6 +54,7 @@ internal class CaptureRegistry : SerializablePersistentStateComponent<CaptureReg
     }
 
     fun remove(path: String) {
+        val digest = state.captures[path]
         updateState {
             it.copy(
                 captures = it.captures - path, excluded = (it.excluded + path).distinct(),
@@ -66,6 +67,7 @@ internal class CaptureRegistry : SerializablePersistentStateComponent<CaptureReg
         errors.remove(path)
         refreshes.remove(path)
         changes.update { it + 1 }
+        if (digest != null && digest !in state.captures.values) service<PreviewCache>().forget(digest)
     }
 
     fun mark(path: String, value: CaptureStatus) {

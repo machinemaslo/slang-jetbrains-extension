@@ -288,6 +288,8 @@
 
         <fileDropHandler implementation="slanglsp.editor.actions.renderdoc.CaptureDropHandler"/>
         <fileEditorProvider implementation="slanglsp.editor.rendergraph.GraphEditorProvider"/>
+        <toolWindow id="Slang Graph Inspector" anchor="left" icon="AllIcons.Toolwindows.ToolWindowDataView"
+                    factoryClass="slanglsp.editor.rendergraph.GraphInspectorWindow"/>
         <notificationGroup id="Slang LSP"
                            key="notification.group.slang"
                            displayType="BALLOON"/>
@@ -337,7 +339,7 @@
     <actions>
         <group id="Slang.Captures" popup="true">
             <add-to-group group-id="ToolsMenu" anchor="last"/>
-            <action id="Slang.ImportCapture" class="slanglsp.editor.actions.renderdoc.ImportCaptureAction">
+            <action id="Slang.ImportCapture" class="slanglsp.editor.actions.renderdoc.ImportCaptureAction" icon="AllIcons.General.Add">
                 <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
             </action>
             <action id="Slang.DiscoveredCaptures" class="slanglsp.editor.actions.renderdoc.CaptureManagement"/>
@@ -346,7 +348,7 @@
             <action id="Slang.ReanalyzeCapture" class="slanglsp.editor.actions.renderdoc.CaptureManagement"/>
             <action id="Slang.RemoveCapture" class="slanglsp.editor.actions.renderdoc.CaptureManagement"/>
             <action id="Slang.RenderGraph" class="slanglsp.editor.actions.renderdoc.RenderGraphAction"/>
-            <action id="Slang.RunCapture" class="slanglsp.editor.actions.renderdoc.CaptureLaunchAction"/>
+            <action id="Slang.RunCapture" class="slanglsp.editor.actions.renderdoc.CaptureLaunchAction" icon="AllIcons.Actions.Execute"/>
             <action id="Slang.NextFrame" class="slanglsp.editor.actions.renderdoc.CaptureLaunchAction"/>
             <action id="Slang.OpenCapture" class="slanglsp.editor.actions.renderdoc.CaptureLaunchAction"/>
         </group>

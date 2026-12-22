@@ -1,0 +1,109 @@
+package slanglsp.editor.rendergraph
+
+import java.io.IOException
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import slanglsp.gpu.graph.NodeId
+import slanglsp.renderdoc.Failure
+import slanglsp.renderdoc.IMAGE_BATCH
+import slanglsp.renderdoc.ImageRequest
+import slanglsp.renderdoc.Preview
+import slanglsp.renderdoc.RenderDocException
+import slanglsp.renderdoc.TexturePreviews
+
+/** Runs in the editor's EDT scope. Only immutable requests and completed images cross the IO boundary. */
+internal class GraphPreviews(
+    private val source: TexturePreviews,
+    private val path: String,
+    private val scene: GraphScene,
+    private val canvas: GraphCanvas,
+    private val panel: ImagePanel,
+) {
+    private val viewport = MutableStateFlow(0L)
+    private val selection = MutableStateFlow(0L)
+
+    private suspend fun displaySelection() = coroutineScope {
+        val request = panel.request?.takeIf { panel.isShowing } ?: return@coroutineScope
+        val small = request.copy(large = false)
+        val visible = canvas.previews.entries.firstOrNull { scene.inspections.cards[it.key]?.request == small }
+        visible?.let { panel.display(it.value, thumbnail = true) }
+        val indicator = launch {
+            delay(1.seconds)
+            panel.loading()
+        }
+        try {
+            val result = load(listOf(request), 35.milliseconds).getValue(request)
+            ensureActive()
+            if (panel.request != request || !panel.isShowing) return@coroutineScope
+            panel.display(result)
+            if (result.image != null && visible?.value?.failure != null) {
+                canvas.previews.remove(visible.key)
+                viewport.value++
+            }
+        } finally {
+            indicator.cancel()
+        }
+    }
+
+    suspend fun observe() = coroutineScope {
+        canvas.viewportChanged = { viewport.value++ }
+        panel.changed = { selection.value++ }
+        launch { selection.collectLatest { displaySelection() } }
+        viewport.collectLatest {
+            // Coalesce pan events for one frame. Only cold batches need a longer settling period.
+            delay(16.milliseconds)
+            val visible = canvas.visibleTextures()
+            canvas.previews.keys.retainAll(visible.toHashSet())
+            val pending = linkedMapOf<ImageRequest, MutableList<NodeId.Version>>()
+            for (id in visible) {
+                if (id in canvas.previews) continue
+                val selection = scene.inspections.cards.getValue(id)
+                if (selection.issue != null) {
+                    canvas.showPreview(id, Preview(failure = Failure.UNSUPPORTED))
+                } else {
+                    pending.getOrPut(selection.request) { mutableListOf() }.add(id)
+                }
+            }
+            for ((index, batch) in pending.keys.chunked(IMAGE_BATCH).withIndex()) {
+                val results = load(batch, if (index == 0) 124.milliseconds else Duration.ZERO)
+                currentCoroutineContext().ensureActive()
+                if (!canvas.isShowing || !canvas.thumbnails) break
+                for ((request, preview) in results) {
+                    for (id in pending.getValue(request)) canvas.showPreview(id, preview)
+                    if (panel.isShowing && panel.request == request.copy(large = true)) {
+                        panel.display(preview, thumbnail = true)
+                    }
+                }
+            }
+            // Let image previews finish first. Inspector samples may arrive during the settling delay.
+            if (canvas.visibleBuffers().isNotEmpty()) {
+                delay(350.milliseconds)
+                for (preview in canvas.visibleBuffers()) {
+                    val request = preview.request ?: continue
+                    try {
+                        val data = source.inspect(path, scene.graph.digest, request)
+                        currentCoroutineContext().ensureActive()
+                        data.page?.let { canvas.showBuffer(preview.link, it.bytes) }
+                    } catch (error: IOException) {
+                        if (error !is RenderDocException || error.reason != Failure.UNSUPPORTED) break
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun load(requests: List<ImageRequest>, settleDelay: Duration): Map<ImageRequest, Preview> = try {
+        source.load(path, scene.graph.digest, requests, settleDelay)
+    } catch (error: IOException) {
+        val failure = (error as? RenderDocException)?.reason ?: Failure.OPEN
+        requests.associateWith { Preview(failure = failure) }
+    }
+}

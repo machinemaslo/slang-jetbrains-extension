@@ -10,6 +10,16 @@ internal enum class FindingKind { ATTACHMENT, DESCRIPTOR, UNBOUND, OVERWRITE, UN
 
 internal data class Finding(val kind: FindingKind, val capture: String, val event: Long, val resource: String)
 
+internal fun Binding.invalidOffset() = offsets.entries.firstOrNull { stride > 0 && it.value !in 0 until stride }
+
+internal fun Binding.layoutConflict(access: ResourceAccess): Boolean {
+    if (stride <= 0) return false
+    if (invalidOffset() != null) return true
+    // For constant descriptors the reflected stride is a single block's byte size, possibly padded in the view.
+    if (kind == "constant") return access.region.size in 1 until stride
+    return access.stride > 0 && access.stride != stride
+}
+
 /** Only compare known component classes. Normalized attachments accept floating-point output. */
 private fun numeric(type: String) = when (type) {
     "SInt", "SShort", "SByte" -> "signed"
@@ -26,7 +36,7 @@ internal fun mismatch(
 ): FindingKind? {
     if (access.evidence == "Unbound") return FindingKind.UNBOUND
     if (resource == null) return null
-    if (access.mode == AccessMode.WRITE) {
+    if (access.mode == AccessMode.WRITE && access.evidence == "ColorTarget") {
         val output = shader.outputs.singleOrNull { it.system == "ColorOutput" && it.slot == access.slot }
         val actual = numeric(access.component) ?: return null
         val expected = numeric(output?.type.orEmpty()) ?: return null
@@ -36,31 +46,29 @@ internal fun mismatch(
     if (binding.resourceKind.isNotBlank() && resource.kind in setOf("Texture", "Buffer") &&
         binding.resourceKind != resource.kind
     ) return FindingKind.DESCRIPTOR
-    if (resource.kind == "Buffer" && binding.stride > 0 &&
-        (access.stride > 0 && binding.stride != access.stride ||
-            binding.offsets.values.any { it !in 0 until binding.stride })
-    ) return FindingKind.LAYOUT
+    if (resource.kind == "Buffer" && binding.layoutConflict(access)) return FindingKind.LAYOUT
     return null
 }
 
-/** These observations describe the recorded interval only. Unknown uses terminate the candidate. */
-internal class PendingOutputs {
-    private data class Write(val event: Long, val access: ResourceAccess, val source: Endpoint)
-    private val pending = hashMapOf<String, Write>()
+internal data class OutputObservation(val event: Long, val access: ResourceAccess, val nextWrite: Long? = null) {
+    val kind get() = if (nextWrite == null) FindingKind.UNCONSUMED else FindingKind.OVERWRITE
+}
 
-    fun visit(event: Long, access: ResourceAccess, source: Endpoint?, report: (Endpoint, Long, FindingKind) -> Unit) {
+/** Track the recorded interval independently of whether a shader has a project source mapping. */
+internal class PendingOutputs {
+    private val pending = hashMapOf<String, OutputObservation>()
+    private val overwritten = mutableListOf<OutputObservation>()
+
+    fun visit(event: Long, access: ResourceAccess, eligible: Boolean) {
         if (access.mode == AccessMode.BARRIER) return
         val previous = pending.remove(access.resource)
-        if (access.mode != AccessMode.WRITE || access.partial || access.evidence != "ColorTarget") return
+        if (!eligible || access.mode != AccessMode.WRITE || access.partial || access.evidence != "ColorTarget") return
+        if (access.region.mips <= 0 || access.region.layers <= 0) return
         if (previous != null && previous.event != event && previous.access.region == access.region) {
-            report(previous.source, previous.event, FindingKind.OVERWRITE)
+            overwritten.add(previous.copy(nextWrite = event))
         }
-        if (source != null && access.region.mips > 0 && access.region.layers > 0) {
-            pending[access.resource] = Write(event, access, source)
-        }
+        pending[access.resource] = OutputObservation(event, access)
     }
 
-    fun finish(report: (Endpoint, Long, String) -> Unit) {
-        for ((resource, write) in pending) report(write.source, write.event, resource)
-    }
+    fun finish() = overwritten + pending.values
 }

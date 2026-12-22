@@ -3,8 +3,10 @@ package slanglsp.gpu.graph
 import slanglsp.gpu.Confidence
 import slanglsp.renderdoc.FrameEvent
 import slanglsp.renderdoc.GpuResource
+import slanglsp.renderdoc.PushBlock
 import slanglsp.renderdoc.Region
 import slanglsp.renderdoc.ResourceAccess
+import slanglsp.renderdoc.Signature
 
 /** IDs are local to one capture. Generation zero denotes an unresolved input to a particular event. */
 internal sealed interface NodeId {
@@ -14,7 +16,14 @@ internal sealed interface NodeId {
 
 internal enum class OperationKind { DRAW, COMPUTE, RAYS, COPY, RESOLVE, CLEAR, OTHER }
 
-internal data class PassShader(val stage: String, val entry: String, val source: String?)
+internal const val CARD_HEADER = 32
+
+internal data class PassShader(
+    val stage: String,
+    val entry: String,
+    val source: String?,
+    val inputs: List<Signature> = emptyList(),
+)
 
 internal sealed interface FrameNode {
     val id: NodeId
@@ -23,13 +32,27 @@ internal sealed interface FrameNode {
         val event: FrameEvent,
         val kind: OperationKind,
         val shaders: List<PassShader>,
+        val groups: Map<Int, DescriptorGroup> = emptyMap(),
     ) : FrameNode {
         override val id = NodeId.Operation(event.id)
-        val transfer get() = kind == OperationKind.COPY || kind == OperationKind.RESOLVE
+        val transfer get() = kind == OperationKind.COPY || kind == OperationKind.RESOLVE || kind == OperationKind.CLEAR
+        val stageRows = minOf(3, shaders.size)
+        val samplers = event.descriptors.filter { it.sampler.isNotBlank() }.take(3)
+        val headerHeight = CARD_HEADER + when {
+            stageRows > 0 -> 16 + (stageRows + samplers.size) * 22
+            transfer -> 56
+            else -> 0
+        }
+
+        fun group(edge: FrameEdge) = groups[edge.access.group]?.takeIf { edge.access.port in it.slotNumbers }
     }
 
-    data class Resource(override val id: NodeId.Version, val description: GpuResource?) : FrameNode {
-        val external get() = id.generation == 0
+    data class Resource(
+        override val id: NodeId.Version,
+        val description: GpuResource?,
+        val push: PushBlock? = null,
+    ) : FrameNode {
+        val external get() = id.generation == 0 && push == null
     }
 }
 
@@ -45,9 +68,23 @@ internal class FrameGraph(
     val digest: String,
     val nodes: Map<NodeId, FrameNode>,
     val edges: List<FrameEdge>,
+    /** Layout-only links from a previous slice to a partial clear. Never shader reads. */
+    val preserved: List<FrameEdge> = emptyList(),
 ) {
     val incoming = edges.groupBy { it.to }
     val outgoing = edges.groupBy { it.from }
+    val previous = mutableMapOf<NodeId.Version, NodeId.Version>()
+    val next = mutableMapOf<NodeId.Version, NodeId.Version>()
+
+    init {
+        val last = hashMapOf<String, NodeId.Version>()
+        for (id in nodes.keys) {
+            if (id !is NodeId.Version || id.generation == 0) continue
+            val prior = last.put(id.resource, id) ?: continue
+            previous[id] = prior
+            next[prior] = id
+        }
+    }
 
     /** Walk each direction separately: a common ancestor does not make sibling branches dependencies. */
     fun trace(selected: NodeId, edge: FrameEdge? = null): Set<FrameEdge> {

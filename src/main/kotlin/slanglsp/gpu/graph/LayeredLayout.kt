@@ -13,30 +13,65 @@ internal data class GraphLayout(
     val routes: List<Route>,
     val width: Int,
     val height: Int,
+    val preserved: List<Route> = emptyList(),
 )
 
 private const val MARGIN = 32
-internal const val PORT_STEP = 40
-private const val PASS_WIDTH = 288
-private const val RESOURCE_WIDTH = 222
+internal const val PORT_STEP = 28
 
 private data class CardSize(val width: Int, val above: Int, val below: Int)
 
 private fun FrameGraph.measure(id: NodeId): CardSize {
-    val count = maxOf(incoming[id].orEmpty().size, outgoing[id].orEmpty().size)
-    val pass = nodes[id] as? FrameNode.Pass
-    if (pass == null) {
-        val half = maxOf(54, 14 + count * 10)
-        return CardSize(RESOURCE_WIDTH, half, half)
+    val node = nodes.getValue(id)
+    if (node is FrameNode.Resource) {
+        val data = node.description
+        val count = maxOf(incoming[id].orEmpty().size, outgoing[id].orEmpty().size)
+        val ports = 14 + count * (PORT_STEP / 4)
+        val (width, height) = when {
+            node.push != null -> 284 to (92 + node.push.fields.size.coerceIn(1, 3) * 20)
+            data?.kind == "Buffer" -> 284 to 172
+            data != null && data.width > 0 -> {
+                val preview = (268L * data.height / data.width).coerceIn(104, 212).toInt()
+                292 to (CARD_HEADER + 40 + preview)
+            }
+            else -> 208 to 86
+        }
+        val history = if (node.id in previous || node.id in next) 24 else 0
+        val half = maxOf((height + history) / 2, ports)
+        return CardSize(width, half, half)
     }
-    if (pass.transfer && count <= 1) return CardSize(PASS_WIDTH, 56, 56)
-    val header = 48 + minOf(3, pass.shaders.size) * 22
-    return if (count == 0) CardSize(PASS_WIDTH, header / 2, header / 2 + 8)
-    else CardSize(PASS_WIDTH, header + 38, 29 + PORT_STEP * (count - 1))
+    val pass = node as FrameNode.Pass
+    fun ordinary(edges: List<FrameEdge>?) = edges.orEmpty().count { pass.group(it) == null }
+    val reads = ordinary(incoming[id])
+    val writes = ordinary(outgoing[id])
+    val count = if (pass.stageRows > 0) reads + writes else maxOf(reads, writes)
+    val width = when {
+        pass.stageRows > 0 -> 420
+        pass.transfer -> 336
+        pass.groups.isNotEmpty() -> 332
+        count > 1 -> 288
+        incoming[id].isNullOrEmpty() || outgoing[id].isNullOrEmpty() -> 222
+        else -> 254
+    }
+    val header = pass.groups.values.lastOrNull()?.bottom ?: passHeaderHeight(pass)
+    if (count == 0) return CardSize(width, header / 2, header / 2 + 8)
+    return CardSize(width, header + 22, 18 + PORT_STEP * (count - 1))
 }
+
+internal fun passHeaderHeight(pass: FrameNode.Pass): Int =
+    if (pass.transfer && pass.stageRows == 0 && pass.event.command.isNotBlank()) CARD_HEADER + 72
+    else if (pass.stageRows == 0 && pass.groups.isEmpty() && !pass.transfer) CARD_HEADER
+    else pass.headerHeight
 
 /** FrameGraphBuilder emits topological order: external inputs, operation, written versions. */
 internal fun layout(graph: FrameGraph, checkCanceled: () -> Unit = {}): GraphLayout {
+    if (graph.preserved.isNotEmpty()) {
+        val linked = FrameGraph(graph.digest, graph.nodes, graph.edges + graph.preserved)
+        val result = layout(linked, checkCanceled)
+        val history = graph.preserved.toHashSet()
+        val (retained, flow) = result.routes.partition { it.edge in history }
+        return result.copy(routes = flow, preserved = retained)
+    }
     val boxes = linkedMapOf<NodeId, Box>()
     val routes = mutableListOf<Route>()
     val visited = hashSetOf<NodeId>()
@@ -84,7 +119,8 @@ internal fun layout(graph: FrameGraph, checkCanceled: () -> Unit = {}): GraphLay
         val lanes = longEdgeLanes(edges, rank)
         val sizes = component.associateWith { graph.measure(it) }
         val vertical = hashMapOf<NodeId, Box>()
-        var y = top + (lanes.values.maxOrNull()?.plus(1) ?: 0) * LANE_STEP
+        val start = top + (lanes.values.maxOrNull()?.plus(1) ?: 0) * LANE_STEP
+        var y = start
         for ((_, row) in component.groupBy { rows.getValue(it) }.toSortedMap()) {
             val anchor = y + row.maxOf { sizes.getValue(it).above }
             for (id in row) {
@@ -93,20 +129,83 @@ internal fun layout(graph: FrameGraph, checkCanceled: () -> Unit = {}): GraphLay
             }
             y = anchor + row.maxOf { sizes.getValue(it).below } + 42
         }
-        val routing = EdgeRouter(edges, vertical, top, lanes, rank)
+        for (column in columns.values) {
+            graph.placeBindings(column, vertical, start)
+        }
+        val routing = EdgeRouter(edges, vertical, top, lanes, rank, graph)
+        val gutters = hashMapOf<Int, Int>()
         var left = MARGIN
         for ((column, ids) in columns) {
             checkCanceled()
+            val width = ids.maxOf { sizes.getValue(it).width }
             for (id in ids) boxes[id] = vertical.getValue(id).copy(x = left)
-            left += sizes.getValue(ids.first()).width + routing.gap(column)
+            gutters[column] = left + width
+            left += width + routing.gap(column)
         }
-        routes.addAll(routing.routes(boxes))
-        top = y + 38
+        routes.addAll(routing.routes(boxes, gutters))
+        top = vertical.values.maxOf { it.bottom } + 72
     }
     return GraphLayout(
         boxes, routes, (boxes.values.maxOfOrNull { it.right } ?: 0) + MARGIN,
         (boxes.values.maxOfOrNull { it.bottom } ?: 0) + MARGIN,
     )
+}
+
+/** Fit single-use parameters beside their pass instead of spacing them by the tallest image in each row. */
+private fun FrameGraph.placeBindings(column: List<NodeId>, boxes: MutableMap<NodeId, Box>, start: Int) {
+    // A sole buffer output can line up with the writer's declaration without moving adjacent images.
+    val ordered = column.sortedBy { boxes.getValue(it).y }
+    for ((i, id) in ordered.withIndex()) {
+        val resource = nodes[id] as? FrameNode.Resource ?: continue
+        if (resource.description?.kind != "Buffer" || resource.external) continue
+        val writer = incoming[id]?.singleOrNull() ?: continue
+        val pass = nodes[writer.from] as? FrameNode.Pass ?: continue
+        if (pass.stageRows == 0 || pass.groups.isNotEmpty() || outgoing[pass.id]?.size != 1) continue
+        val target = boxes.getValue(pass.id).portY + incoming[pass.id].orEmpty().size * PORT_STEP
+        val box = boxes.getValue(id)
+        val top = target - box.height / 2
+        val low = ordered.getOrNull(i - 1)?.let { boxes.getValue(it).bottom + 30 } ?: start
+        val high = ordered.getOrNull(i + 1)?.let { boxes.getValue(it).y - 30 - box.height } ?: Int.MAX_VALUE
+        if (top in low..high) boxes[id] = box.copy(y = top, portY = target)
+    }
+
+    val groups = column.filterIsInstance<NodeId.Version>().mapNotNull { id ->
+        val resource = nodes[id] as? FrameNode.Resource ?: return@mapNotNull null
+        if (id.generation != 0 || resource.push == null && resource.description?.kind != "Buffer") return@mapNotNull null
+        val edge = outgoing[id]?.singleOrNull() ?: return@mapNotNull null
+        val pass = nodes[edge.to] as? FrameNode.Pass ?: return@mapNotNull null
+        if (pass.group(edge) != null) return@mapNotNull null
+        pass.id to id
+    }.groupBy({ it.first }, { it.second })
+    if (groups.isEmpty()) return
+
+    val gap = 24
+    val movable = groups.values.flatten().toHashSet()
+    val occupied = column.filterNot { it in movable }.map { boxes.getValue(it) }.sortedBy { it.y }
+    var low = start
+    var index = 0
+    for ((pass, ids) in groups.entries.sortedBy { boxes.getValue(it.key).portY }) {
+        val first = boxes.getValue(pass).portY
+        val height = ids.sumOf { boxes.getValue(it).height + gap } - gap
+        val ideal = first + (ids.size - 1) * PORT_STEP / 2 - height / 2 +
+            (boxes.getValue(ids.last()).height - boxes.getValue(ids.first()).height) / 2
+        while (index < occupied.size) {
+            val fixed = occupied[index]
+            val last = fixed.y - gap - height
+            if (last >= low && (ideal <= last || ideal - last <= fixed.bottom + gap - ideal)) break
+            low = fixed.bottom + gap
+            index++
+        }
+        val high = occupied.getOrNull(index)?.let { it.y - gap - height } ?: Int.MAX_VALUE
+        var y = ideal.coerceIn(low, high)
+        for ((i, id) in ids.withIndex()) {
+            val box = boxes.getValue(id)
+            val socket = (first + i * PORT_STEP).coerceIn(y + 10, y + box.height - 10)
+            boxes[id] = box.copy(y = y, portY = socket)
+            y += box.height + gap
+        }
+        low = y
+    }
 }
 
 private fun FrameGraph.spine(component: List<NodeId>, ranks: Map<NodeId, Int>): Set<NodeId> {

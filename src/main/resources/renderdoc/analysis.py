@@ -2,10 +2,11 @@
 
 import hashlib
 import json
+import struct
 from time import perf_counter_ns
 
 import renderdoc as rd
-from rd_replay import Failure, actions
+from rd_replay import Failure, actions, measured
 
 
 def digest(data):
@@ -21,6 +22,25 @@ def signature(params):
                  system=p.systemValue.name, components=p.compCount, type=p.varType.name) for p in params]
 
 
+def fields(members, prefix="", offset=0, depth=0):
+    if depth > 5:
+        raise ValueError()
+    for member in members:
+        t = member.type
+        if member.bitFieldSize or not 1 <= t.elements <= 64:
+            raise ValueError()
+        name = prefix + member.name
+        base = offset + member.byteOffset
+        if t.members:
+            for index in range(t.elements):
+                path = name if t.elements == 1 else f"{name}[{index}]"
+                yield from fields(t.members, path + ".", base + index * t.arrayByteStride, depth + 1)
+        else:
+            yield dict(name=name, offset=base, scalar=t.baseType.name, rows=t.rows, columns=t.columns,
+                       elements=t.elements, arrayStride=t.arrayByteStride, matrixStride=t.matrixByteStride,
+                       rowMajor=t.RowMajor())
+
+
 def buffer_layout(item):
     if item.isTexture:
         return {}
@@ -30,11 +50,93 @@ def buffer_layout(item):
         element = element.members[0].type
     if not element.members:
         return {}
-    return dict(record=element.name, stride=element.arrayByteStride,
-                offsets={member.name: member.byteOffset for member in element.members})
+    return record_layout(element.name, element.arrayByteStride, element.members)
 
 
-def shader_identity(shader):
+def record_layout(name, stride, variables):
+    try:
+        from itertools import islice
+        members = list(islice(fields(variables), 129))
+    except (AttributeError, ValueError):
+        members = []
+    return dict(record=name, stride=stride, fields=members if len(members) <= 128 else [],
+                offsets={member.name: member.byteOffset for member in variables})
+
+
+def storage_directions(raw):
+    """Direct SPIR-V storage pointers only. Anything escaping the chain stays RW."""
+    if len(raw) < 20 or len(raw) > 1024 * 1024 or len(raw) % 4:
+        return {}
+    words = struct.unpack("<%dI" % (len(raw) // 4), raw)
+    if words[0] != 0x07230203:
+        return {}
+    slots, spaces, roots, modes = {}, {}, {}, {}
+    image_types, image_pointers, images = set(), set(), set()
+    entries = functions = 0
+    i = 5
+    while i < len(words):
+        size, op = words[i] >> 16, words[i] & 65535
+        if not size or i + size > len(words):
+            return {}
+        args = words[i + 1:i + size]
+        i += size
+        if op == 15:  # OpEntryPoint
+            entries += 1
+        elif op == 14 and args and args[0] != 0:  # Non-logical addressing
+            return {}
+        elif op == 71 and len(args) == 3:  # OpDecorate
+            if args[1] == 33:
+                slots[args[0]] = args[2]
+            elif args[1] == 34:
+                spaces[args[0]] = args[2]
+        elif op == 25 and len(args) >= 8 and args[6] == 2:  # OpTypeImage, storage
+            image_types.add(args[0])
+        elif op == 32 and len(args) == 3 and args[1] == 0 and args[2] in image_types:
+            image_pointers.add(args[0])
+        elif op == 59 and len(args) >= 3 and args[0] in image_pointers:
+            images.add(args[1])
+            roots[args[1]] = args[1]
+            modes[args[1]] = set()
+        elif op == 59 and len(args) >= 3 and args[2] == 12:  # StorageBuffer
+            roots[args[1]] = args[1]
+            modes[args[1]] = set()
+        elif op == 54:  # OpFunction
+            functions += 1
+        elif functions:
+            if op == 95:  # OpImageFetch: its literal operand mask is not a pointer ID.
+                continue
+            if op == 245:  # OpPhi can reference pointers defined later.
+                return {}
+            if op in (65, 66) and len(args) >= 3 and args[2] in roots:
+                roots[args[1]] = roots[args[2]]
+            elif op == 61 and len(args) >= 3 and args[2] in roots:
+                root = roots[args[2]]
+                if root in images:  # Loading the image handle is not a texel read.
+                    roots[args[1]] = root
+                else:
+                    modes[root].add("READ")
+            elif op == 98 and len(args) >= 4 and roots.get(args[2]) in images:
+                modes[roots[args[2]]].add("READ")
+            elif op == 99 and len(args) >= 3 and roots.get(args[0]) in images:
+                modes[roots[args[0]]].add("WRITE")
+            elif op == 62 and len(args) >= 2 and args[0] in roots and args[1] not in roots:
+                modes[roots[args[0]]].add("WRITE")
+            else:
+                for arg in args:
+                    if arg in roots:
+                        modes[roots[arg]].add("MODIFY")
+    if entries != 1 or functions != 1:
+        return {}
+    result = {}
+    for root, uses in modes.items():
+        if root not in spaces or root not in slots:
+            return {}
+        key = spaces[root], slots[root]
+        result[key] = next(iter(uses)) if len(uses) == 1 and key not in result else "MODIFY"
+    return result
+
+
+def shader_identity(shader, controller=None):
     debug = shader.debugInfo
     sources = []
     for source in debug.files:
@@ -42,12 +144,25 @@ def shader_identity(shader):
         sources.append(dict(path=source.filename, digest=digest(contents.encode()) if contents else "",
                             text=contents if len(contents) <= 65536 else ""))
     bindings = []
+    directions = storage_directions(shader.rawBytes) if shader.readWriteResources else {}
+    dxil = shader.encoding.name == "DXIL"
+    if dxil and shader.readWriteResources and controller and len(shader.rawBytes) <= 2 * 1024 * 1024:
+        from dxil import directions as dxil_directions
+        try:
+            directions = dxil_directions(controller.DisassembleShader(rd.ResourceId.Null(), shader, "DXC DXIL"))
+        except (AttributeError, RuntimeError, TypeError):
+            directions = {}
     for kind, group in (("read", shader.readOnlyResources), ("storage", shader.readWriteResources),
                         ("constant", shader.constantBlocks), ("sampler", shader.samplers)):
         for item in group:
             layout = buffer_layout(item) if kind in ("read", "storage") else {}
+            if kind == "constant" and item.bufferBacked and not item.compileConstants and 0 < item.byteSize <= 65536:
+                # Only reflection here. Read the bound bytes on demand with the normal buffer query.
+                layout = record_layout(item.name, item.byteSize, item.variables)
             if kind in ("read", "storage"):
                 layout["resourceKind"] = "Texture" if item.isTexture else "Buffer"
+            if kind == "storage" and item.bindArraySize == 1:
+                layout["direction"] = directions.get((item.fixedBindSetOrSpace, item.fixedBindNumber), "MODIFY")
             bindings.append(dict(kind=kind, name=item.name, space=item.fixedBindSetOrSpace,
                                  slot=item.fixedBindNumber, count=item.bindArraySize, **layout))
     location = debug.entryLocation
@@ -73,7 +188,8 @@ def describe(controller):
         if kind not in ("Texture", "Buffer", "View", "Memory", "DescriptorStore", "SwapchainImage"):
             continue
         parents = [str(p) for p in resource.parentResources]
-        item = dict(id=key, kind=kind, name=resource.name, parents=parents,
+        item = dict(id=key, kind=kind, name=resource.name, autogenerated=getattr(resource, "autogeneratedName", False),
+                    parents=parents,
                     allocations=[p for p in parents if p in allocations])
         if key in textures:
             t = textures[key]
@@ -81,6 +197,14 @@ def describe(controller):
                         mips=t.mips, format=t.format.Name(), size=t.byteSize)
         if key in buffers:
             item.update(size=buffers[key].length)
+        if kind == "Memory":
+            for index in resource.initialisationChunks:
+                chunk = controller.GetStructuredFile().chunks[index]
+                if chunk.name == "vkAllocateMemory":
+                    size = chunk.FindChildRecursively("allocationSize")
+                    if size:
+                        item["size"] = max(0, size.AsInt())
+                        break
         inventory.append(item)
         if key in textures or key in buffers:
             for use in controller.GetUsage(resource.resourceId):
@@ -97,13 +221,185 @@ def region(descriptor):
 def access(descriptor, mode, shader, slot, space, evidence, store="", element=0):
     return dict(resource=identity(descriptor.resource), view=identity(descriptor.view), region=region(descriptor),
                 mode=mode, shader=shader, slot=slot, space=space, evidence=evidence, store=store, element=element,
-                stride=descriptor.elementByteSize)
+                stride=descriptor.elementByteSize, component=descriptor.format.compType.name)
 
 
-def pipeline(controller, event, uses, reflect):
-    controller.SetFrameEvent(event["id"], False)
+def remember_sampler(samplers, port, descriptor, name):
+    """Keep the original min/mag/mip and U/V/W ordering when the modes differ."""
+    try:
+        if len(samplers) >= 64 or len(samplers.get(port, ())) >= 3 or descriptor.object == rd.ResourceId.Null():
+            return
+
+        def modes(*items):
+            return items[0] if len(set(items)) == 1 else "/".join(items)
+
+        filtering = modes(descriptor.filter.minify.name, descriptor.filter.magnify.name, descriptor.filter.mip.name)
+        address = modes(descriptor.addressU.name, descriptor.addressV.name, descriptor.addressW.name)
+        samplers.setdefault(port, set()).add(f"{name[:64]} · {filtering} · {address}")
+    except (AttributeError, RuntimeError):
+        return
+
+
+class GraphInputs:
+    """Bounded graph summaries collected at the existing event seek."""
+
+    def __init__(self, controller):
+        self.controller = controller
+        self.layouts = {}
+        self.resources = None
+        self.remaining = 1024 * 1024
+
+    def vulkan_layout(self, event, compute):
+        from detail import vk_layout
+        c = self.controller
+        state = c.GetVulkanPipelineState()
+        pipeline_id = event["pipeline"]
+        if pipeline_id not in self.layouts:
+            if self.resources is None:
+                self.resources = {str(r.resourceId): r for r in c.GetResources()}
+            slots = []
+            vk_layout(c, compute, lambda *args: None, slots, self.resources)
+            self.layouts[pipeline_id] = slots
+        sets = (state.compute if compute else state.graphics).descriptorSets
+        bound = {i for i, s in enumerate(sets) if s.descriptorSetResourceId != rd.ResourceId.Null() or
+                 s.pushDescriptor or getattr(s, "descriptorBufferIndex", -1) >= 0}
+        return [dict(item, status="setBound" if item["space"] in bound else "declared")
+                for item in self.layouts[pipeline_id]]
+
+    def collect(self, pipe, event, compute, reflected, uses, samplers):
+        if not (pipe.IsCaptureVK() or pipe.IsCaptureD3D12()):
+            return
+        from bindings import RootPorts, root_layout, constant_source, direct_heap, KINDS
+        from detail import constant_values
+        c = self.controller
+        roots = None
+        if pipe.IsCaptureD3D12():
+            layout = root_layout(c.GetD3D12PipelineState(), lambda *args: None)
+            roots = RootPorts(layout)
+        else:
+            layout = self.vulkan_layout(event, compute)
+        stages = {key: stage for stage, key in reflected}
+        used = set()
+
+        def attach(target, stage, prefix, space, slot, element=0):
+            if roots:
+                roots.attach(target, stage, prefix, space, slot, element)
+            else:
+                used.add((space, slot))
+
+        for a in event["accesses"]:
+            if roots and a.get("evidence") == "Unbound":
+                prefix = "u" if a["store"] == "MODIFY" else "t"
+                attach(a, stages[a["shader"]], prefix, a["space"], a["slot"], a["element"])
+                continue
+            if a.get("space", -1) >= 0 and a["mode"] in ("READ", "WRITE", "MODIFY"):
+                prefix = "u" if a["evidence"].endswith("_RWResource") else "t"
+                attach(a, stages[a["shader"]], prefix, a["space"], a["slot"], a["element"])
+        blocks = []
+        for stage, key in reflected:
+            shader = pipe.GetShaderReflection(stage)
+            if not shader:
+                continue
+            for use in pipe.GetSamplers(stage, True):
+                index = use.access.index
+                if use.access.staticallyUnused or not 0 <= index < len(shader.samplers):
+                    continue
+                binding = shader.samplers[index]
+                target = {}
+                space, slot = binding.fixedBindSetOrSpace, binding.fixedBindNumber
+                attach(target, stage, "s", space, slot, use.access.arrayElement)
+                port = (target.get("groupIndex", space), target.get("portIndex", slot))
+                name = binding.name + (f"[{use.access.arrayElement}]" if binding.bindArraySize != 1 else "")
+                remember_sampler(samplers, port, use.sampler, name)
+            for use in pipe.GetConstantBlocks(stage, True):
+                index = use.access.index
+                if use.access.staticallyUnused or not 0 <= index < len(shader.constantBlocks):
+                    continue
+                block = shader.constantBlocks[index]
+                d = use.descriptor
+                source = constant_source(pipe, block, d, layout, stage)
+                space, slot = block.fixedBindSetOrSpace, block.fixedBindNumber
+                if not source:
+                    history = uses.get(str(d.resource), ())
+                    prefix = ("VS", "HS", "DS", "GS", "PS", "CS", "TS", "MS")[int(stage)]
+                    evidence = prefix + "_Constants"
+                    if evidence not in history:
+                        evidence = "All_Constants"
+                    if evidence in history and d.resource != rd.ResourceId.Null():
+                        item = access(d, "READ", key, slot, space, evidence, identity(use.access.descriptorStore),
+                                      use.access.arrayElement)
+                        attach(item, stage, "b", space, slot, use.access.arrayElement)
+                        event["accesses"].append(item)
+                    continue
+                if source not in ("PushConstants", "InlineUniform", "RootConstants") or len(blocks) >= 8:
+                    continue
+                if self.remaining <= 0 or not 0 < block.byteSize <= 65536:
+                    continue
+                if source != "PushConstants" and not d.byteSize:
+                    continue
+                offsets = {v.name: v.byteOffset for v in block.variables}
+                values = []
+
+                def field(path, kind, value):
+                    name = path.lstrip(".")
+                    if len(values) < 32:
+                        values.append(dict(name=name[:128], scalar=kind, value=value[:256], offset=offsets.get(name, -1)))
+
+                constant_values(c, pipe, shader, stage, index, block, d, "", field)
+                item = dict(shader=key, name=block.name, size=block.byteSize, fields=values, source=source)
+                if source != "PushConstants":
+                    item.update(space=space, slot=slot)
+                    attach(item, stage, "b", space, slot)
+                blocks.append(item)
+        if roots:
+            slots = roots.slots()
+            keys = dict(reflected)
+            for use, prefix, address in direct_heap(pipe):
+                a = use.access
+                d = use.descriptor
+                if a.stage not in keys or len(slots) >= 512:
+                    continue
+                port = len(slots)
+                slots.append(dict(space=65, slot=port, category="heap", address=address,
+                                  kind=KINDS[prefix], status="accessed"))
+                if prefix == "s":
+                    remember_sampler(samplers, (65, port), use.sampler, address)
+                    continue
+                if d.resource == rd.ResourceId.Null():
+                    slots[-1]["status"] = "unbound"
+                    continue
+                suffix = {"b": "_Constants", "t": "_Resource", "u": "_RWResource"}[prefix]
+                stage = ("VS", "HS", "DS", "GS", "PS", "CS", "TS", "MS")[int(a.stage)]
+                history = uses.get(str(d.resource), ())
+                evidence = stage + suffix if stage + suffix in history else "All" + suffix
+                if evidence in history:
+                    item = access(d, "MODIFY" if prefix == "u" else "READ", keys[a.stage], -1, -1,
+                                  evidence, identity(a.descriptorStore))
+                    item.update(groupIndex=65, portIndex=port, address=address)
+                    event["accesses"].append(item)
+        else:
+            slots = layout
+            for item in slots:
+                if (item["space"], item["slot"]) in used:
+                    item["status"] = "accessed"
+        if len(slots) > 64:
+            slots.sort(key=lambda s: s["status"] != "accessed")
+        for item in slots[:64]:
+            states = samplers.get((item["space"], item["slot"]))
+            if states:
+                item["sampler"] = " · ".join(sorted(states)[:3])[:512]
+        extra = dict(push=blocks, descriptors=slots[:64])
+        self.remaining -= len(json.dumps(extra))
+        if self.remaining >= 0:
+            event.update(extra)
+
+
+def pipeline(controller, event, uses, reflect, inputs):
+    measured("seek", controller.SetFrameEvent, event["id"], False)
     pipe = controller.GetPipelineState()
     accesses = event["accesses"]
+    reflected = []
+    samplers = {}
     locations = []
     if pipe.IsCaptureVK() and "Drawcall" in event["flags"]:
         current = controller.GetVulkanPipelineState().currentPass.renderpass
@@ -121,6 +417,7 @@ def pipeline(controller, event, uses, reflect):
         if not reflection:
             continue
         shader, outputs, reads, storage = reflection
+        reflected.append((stage, shader))
         event["shaders"].append(shader)
         # ResourceUsage names are API-independent even when the pipeline labels PS as FS.
         prefix = dict(Vertex="VS", Hull="HS", Domain="DS", Geometry="GS", Pixel="PS",
@@ -150,6 +447,10 @@ def pipeline(controller, event, uses, reflect):
                 if binding.staticallyUnused or not 0 <= binding.index < len(bindings):
                     continue
                 item = bindings[binding.index]
+                if mode == "READ" and pipe.IsCaptureVK() and getattr(used, "sampler", None) is not None:
+                    # In a combined image/sampler descriptor the state accompanies the image access.
+                    label = item["name"] + (f"[{binding.arrayElement}]" if item["count"] != 1 else "")
+                    remember_sampler(samplers, (item["space"], item["slot"]), used.sampler, label)
                 if descriptor.resource == rd.ResourceId.Null():
                     accesses.append(dict(resource="unbound", mode="OTHER", evidence="Unbound",
                                          shader=shader, space=item["space"], slot=item["slot"],
@@ -161,11 +462,21 @@ def pipeline(controller, event, uses, reflect):
                     evidence = "All" + suffix
                 if evidence not in history:
                     continue
-                accesses.append(access(descriptor, mode, shader, item["slot"], item["space"],
-                                       evidence, identity(binding.descriptorStore), binding.arrayElement))
+                direction = item.get("direction", mode)
+                record = access(descriptor, direction, shader, item["slot"], item["space"],
+                                evidence, identity(binding.descriptorStore), binding.arrayElement)
+                if direction == "WRITE":
+                    record["partial"] = True  # Stores do not prove full coverage.
+                accesses.append(record)
+    try:
+        inputs.collect(pipe, event, compute, reflected, uses, samplers)
+    except (AttributeError, IndexError, TypeError, RuntimeError):
+        pass  # Older bindings may lack API-specific layout state.
 
 
 def extract(controller):
+    from transfers import describe_transfer
+
     start = perf_counter_ns()
     timings = {"shaders": 0}
     shaders = {}
@@ -180,7 +491,7 @@ def extract(controller):
         seen.add(entry)
         key = entry + (pipeline,)
         if key not in registered:
-            module = shader_identity(shader)
+            module = shader_identity(shader, controller)
             encoded = json.dumps(module, sort_keys=True).encode()
             code = digest(encoded)
             if code not in shaders:
@@ -210,6 +521,9 @@ def extract(controller):
         return reflected[key]
 
     inventory, usages = describe(controller)
+    by_id = {row["id"]: row for row in inventory}
+    structured = controller.GetStructuredFile()
+    inputs = GraphInputs(controller)
     timeline = {a.eventId: a for a in actions(controller)}
     events = []
     if len(timeline) + len(usages) > 200000:
@@ -222,8 +536,12 @@ def extract(controller):
                                    "BeginPass", "EndPass", "Copy", "Resolve", "Clear", "PassBoundary")
                  if action and action.flags & getattr(rd.ActionFlags, name, 0)]
         event = dict(id=eid, flags=flags, accesses=[], shaders=[])
+        if action and flags:
+            parent = getattr(action, "parent", None)
+            if parent and parent.flags & rd.ActionFlags.PushMarker and parent.customName:
+                event["marker"] = " ".join(parent.customName.split())[:128]
         if action and any(f in flags for f in ("Drawcall", "Dispatch", "MeshDispatch")):
-            pipeline(controller, event, uses, reflect)
+            pipeline(controller, event, uses, reflect, inputs)
         handled = {(a["resource"], a["evidence"]) for a in event["accesses"]}
         for key, history in uses.items():
             for usage in sorted(history):
@@ -244,6 +562,7 @@ def extract(controller):
                     sub = action.copySourceSubresource if mode == "SOURCE" else action.copyDestinationSubresource
                     item.update(region=dict(mip=sub.mip, mips=1, layer=sub.slice, layers=1))
                 event["accesses"].append(item)
+        describe_transfer(structured, action, event, by_id)
         events.append(event)
         budget -= len(json.dumps(event, separators=(",", ":")))
         if budget < 0:
@@ -258,5 +577,5 @@ def extract(controller):
                         register(shader)
     timings["shaders"] += perf_counter_ns() - before
     timings["resources"] = perf_counter_ns() - start - timings["shaders"]
-    return dict(version=2, renderDoc=rd.GetVersionString(), shaders=shaders, resources=inventory,
+    return dict(version=10, renderDoc=rd.GetVersionString(), shaders=shaders, resources=inventory,
                 events=events, timings=timings)

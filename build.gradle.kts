@@ -297,7 +297,8 @@ tasks {
         inputs.property("slangMsbuildFixtureTests", providers.environmentVariable("SLANG_MSBUILD_FIXTURE_TESTS").orElse("0"))
         inputs.property("slangReflectionBenchmark", providers.environmentVariable("SLANG_REFLECTION_BENCHMARK").orElse("0"))
         val gpuInputs = listOf(
-            "SLANG_GPU_BENCH", "SLANG_GPU_SCALE", "SLANG_RENDERDOC_CAPTURE", "SLANG_RENDERDOC_FIXTURE",
+            "SLANG_GPU_BENCH", "SLANG_GPU_SCALE", "SLANG_GRAPH_PROFILE",
+            "SLANG_RENDERDOC_CAPTURE", "SLANG_RENDERDOC_FIXTURE",
             "SLANG_RENDERDOC_EXTENDED", "SLANG_RENDERDOC_WINDOWS_FRAMES", "SLANG_RENDERDOC_VKCUBE",
         )
         for (variable in gpuInputs) {

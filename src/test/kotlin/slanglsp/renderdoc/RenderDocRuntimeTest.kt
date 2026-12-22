@@ -36,6 +36,15 @@ internal class RenderDocRuntimeTest {
             assertEquals(api, capture.header.api)
             assertTrue(capture.analysis.events.isNotEmpty())
             assertTrue(capture.analysis.shaders.isNotEmpty())
+            if (api == "D3D12") {
+                val event = capture.analysis.events.first { it.shaders.isNotEmpty() }
+                val query = ReplayQuery(QueryKind.PIPELINE, event = event.id)
+                val report = runtime.inspectResource(
+                    captureRevision(directory.resolve("$api.rdc")), runtime.installation(), RenderDocOperation.Detail(query),
+                ) { true }
+                assertTrue(report.properties.any { it.label == "RootSignature" })
+                assertTrue(event.push.none { it.source == "PushConstants" })
+            }
         }
     }
 
@@ -71,6 +80,8 @@ internal class RenderDocRuntimeTest {
         val other = settings.copy(installation = temp.resolve("missing").toString())
         val error = runCatching { runtime.installation(other) }.exceptionOrNull()
         assertEquals(Failure.UNAVAILABLE, (error as RenderDocException).reason)
+        val source = """struct Out { float4 color : SV_Target0; }; [shader("fragment")] Out main() { return {}; }"""
+        assertTrue(slanglsp.gpu.shaderFacts(source).any { it.name == "color" })
         assertEquals("1.46", runtime.installation(settings).version)
     }
 

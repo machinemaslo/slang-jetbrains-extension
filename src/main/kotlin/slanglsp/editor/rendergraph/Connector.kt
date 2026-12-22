@@ -3,16 +3,45 @@ package slanglsp.editor.rendergraph
 import java.awt.geom.Path2D
 import java.awt.geom.Point2D
 import kotlin.math.atan2
+import slanglsp.gpu.graph.NodeId
+import slanglsp.gpu.graph.Point
 import slanglsp.gpu.graph.Route
 
 private const val HALF_GAP = 9.0
 
 private data class Sample(val point: Point2D.Double, val distance: Double)
 
+/** Split only the reserved first stub. The individual branches retain their own routes and hit targets. */
+internal class Trunk(val source: NodeId.Version, routes: List<Route>) {
+    val links = routes.map { it.edge }
+    val confidence = links.first().confidence
+    private val ports = routes.map { it.points.first() }
+    val top = ports.minOf { it.y }
+    val bottom = ports.maxOf { it.y }
+    val socket = Point(ports.first().x, (top + bottom) / 2)
+    val x = socket.x + 12
+    val path = Path2D.Double().apply {
+        moveTo(socket.x.toDouble(), socket.y.toDouble())
+        lineTo(x.toDouble(), socket.y.toDouble())
+        moveTo(x.toDouble(), top.toDouble())
+        lineTo(x.toDouble(), bottom.toDouble())
+    }
+}
+
+internal fun trunks(routes: List<Route>) = routes.filter { it.edge.from is NodeId.Version }
+    .groupBy { it.edge.from as NodeId.Version }
+    .filterValues { group -> group.size >= 3 && group.all { it.edge.confidence == group.first().edge.confidence } }
+    .mapValues { (id, group) -> Trunk(id, group) }
+
 /** Split the rounded route once, in graph coordinates, keeping the full curve for hit testing. */
-internal class Connector(route: Route) {
+internal class Connector(route: Route, val trunk: Trunk? = null, markerScale: Double = 1.0) {
     val edge = route.edge
-    val hitPath = route.curve()
+    val output = trunk?.socket ?: route.points.first()
+    val input = route.points.last()
+    val hitPath = if (trunk == null) route.curve() else {
+        val branch = route.points.first().copy(x = trunk.x)
+        route.copy(points = listOf(branch) + route.points.drop(1)).curve()
+    }
     val bounds = hitPath.bounds
     val line = Path2D.Double()
     val chevron = Path2D.Double()
@@ -33,8 +62,9 @@ internal class Connector(route: Route) {
         }
 
         val middle = points.last().distance / 2
-        val before = middle - HALF_GAP
-        val after = middle + HALF_GAP
+        val factor = minOf(markerScale, middle / (HALF_GAP * 1.6))
+        val before = middle - HALF_GAP * factor
+        val after = middle + HALF_GAP * factor
         val first = points.first().point
         line.moveTo(first.x, first.y)
         for (i in 1 until points.size) {
@@ -55,6 +85,7 @@ internal class Connector(route: Route) {
                 chevron.lineTo(-3.5, 5.0)
                 val transform = java.awt.geom.AffineTransform.getTranslateInstance(center.x, center.y)
                 transform.rotate(atan2(b.y - a.y, b.x - a.x))
+                transform.scale(factor, factor)
                 chevron.transform(transform)
             }
             if (distance < after && after <= end) {

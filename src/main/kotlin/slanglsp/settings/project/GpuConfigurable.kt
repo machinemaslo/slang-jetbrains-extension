@@ -1,6 +1,7 @@
 package slanglsp.settings.project
 
 import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer
+import com.intellij.ide.setToolTipText
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.asContextElement
@@ -12,6 +13,7 @@ import com.intellij.openapi.options.ConfigurationException
 import com.intellij.openapi.options.SearchableConfigurable
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ProjectManager
+import com.intellij.openapi.util.text.HtmlChunk
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
@@ -48,7 +50,9 @@ import slanglsp.renderdoc.CaptureAnalysis
 import slanglsp.renderdoc.CaptureLocations
 import slanglsp.renderdoc.CaptureRegistry
 import slanglsp.renderdoc.CaptureStatus
+import slanglsp.renderdoc.Failure
 import slanglsp.renderdoc.GpuPreferences
+import slanglsp.renderdoc.RenderDocException
 import slanglsp.renderdoc.RenderDocRuntime
 
 @Service(Service.Level.PROJECT)
@@ -222,13 +226,25 @@ internal class GpuConfigurable(private val project: Project) : SearchableConfigu
         val settings = options().settings()
         validation.text = "…"
         probe = tasks.scope.launch(ModalityState.current().asContextElement()) {
-            val result = try {
+            val (result, detail) = try {
                 val found = service<RenderDocRuntime>().installation(settings, refresh = true)
-                "RenderDoc ${found.version} · ${found.host.executable} · ${found.localApis.joinToString()}"
-            } catch (_: IOException) {
-                message("renderdoc.import.unavailable")
+                val host = if (found.host.standalone) "Python" else "qrenderdoc"
+                val summary = listOf("RenderDoc ${found.version}", host, found.localApis.joinToString())
+                    .filter(String::isNotEmpty).joinToString(" · ")
+                summary to found.host.executable.toString()
+            } catch (error: IOException) {
+                val summary = when ((error as? RenderDocException)?.reason) {
+                    Failure.BINDINGS -> message("renderdoc.validate.bindings")
+                    Failure.TIMEOUT -> message("renderdoc.import.timeout")
+                    Failure.EXIT, Failure.PROTOCOL, Failure.START -> message("renderdoc.validate.worker")
+                    else -> message("renderdoc.import.unavailable")
+                }
+                summary to error.message.orEmpty().take(2048)
             }
-            withContext(Dispatchers.EDT) { validation.text = result }
+            withContext(Dispatchers.EDT) {
+                validation.text = result
+                validation.setToolTipText(HtmlChunk.text(detail))
+            }
         }
     }
 

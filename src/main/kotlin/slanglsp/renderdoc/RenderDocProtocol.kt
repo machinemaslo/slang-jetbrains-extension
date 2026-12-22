@@ -18,25 +18,36 @@ internal enum class Failure {
 internal class RenderDocException(val reason: Failure, val detail: String = "", cause: Throwable? = null) :
     IOException("${reason.name}: $detail", cause)
 
-internal data class ReplayCapabilities(val version: String, val apis: Set<String>, val gpus: List<String>)
+internal data class ReplayCapabilities(
+    val version: String,
+    val apis: Set<String>,
+    val gpus: List<String>,
+    val images: Boolean,
+)
 
 /** Each operation owns both its wire name and its result type. Only this file interprets JSON. */
 internal sealed class RenderDocOperation<T>(private val name: String, val timeoutSeconds: Long) {
-    protected abstract fun result(data: JsonObject): T
+    protected abstract fun result(data: JsonObject, work: Path?): T
 
-    fun request(host: ReplayHost, path: Path?): String = JsonObject().apply {
+    fun request(host: ReplayHost, path: Path?, revision: String? = null): String = JsonObject().apply {
         addProperty("protocol", PROTOCOL)
         addProperty("standalone", host.standalone)
         addProperty("operation", name)
         addProperty("modules", host.modules?.toString())
         addProperty("path", path?.toString())
+        if (revision != null) addProperty("revision", revision)
+        if (this@RenderDocOperation is Detail) add("query", Gson().toJsonTree(query))
+        if (this@RenderDocOperation is Images) {
+            addProperty("images", IMAGE_VERSION)
+            add("items", Gson().toJsonTree(items))
+        }
         if (this@RenderDocOperation is Control) {
             addProperty("ident", ident)
             addProperty("pid", pid)
         }
     }.toString()
 
-    fun reply(bytes: ByteArray): T {
+    fun reply(bytes: ByteArray, work: Path? = null, measured: ((JsonObject) -> Unit)? = null): T {
         if (bytes.size > MAX_REPLY_BYTES) invalid("size")
         val json = try {
             JsonParser.parseString(bytes.decodeToString())
@@ -52,27 +63,101 @@ internal sealed class RenderDocOperation<T>(private val name: String, val timeou
             throw RenderDocException(reason, envelope.optional("detail").orEmpty())
         }
         val data = envelope.get("data")?.takeIf { it.isJsonObject } ?: invalid("data")
-        return result(data.asJsonObject)
+        envelope.get("timings")?.takeIf { it.isJsonObject }?.let { measured?.invoke(it.asJsonObject) }
+        return result(data.asJsonObject, work)
     }
 
     object Probe : RenderDocOperation<ReplayCapabilities>("probe", 15) {
-        override fun result(data: JsonObject): ReplayCapabilities {
+        override fun result(data: JsonObject, work: Path?): ReplayCapabilities {
             val version = data.text("version")
             if (version.isBlank()) throw RenderDocException(Failure.BINDINGS)
-            return ReplayCapabilities(version, data.strings("apis").toSet(), data.strings("gpus"))
+            return ReplayCapabilities(
+                version, data.strings("apis").toSet(), data.strings("gpus"),
+                data.has("images") && data.number("images") == IMAGE_VERSION,
+            )
         }
     }
 
     object Header : RenderDocOperation<CaptureHeader>("header", 15) {
-        override fun result(data: JsonObject) = header(data)
+        override fun result(data: JsonObject, work: Path?) = header(data)
     }
 
     class Control(val ident: Int, val pid: Long) : RenderDocOperation<Long>("control", 15) {
-        override fun result(data: JsonObject) = data.number("pid").takeIf { it > 0 } ?: invalid("pid")
+        override fun result(data: JsonObject, work: Path?) = data.number("pid").takeIf { it > 0 } ?: invalid("pid")
+    }
+
+    class Images(val items: List<ImageRequest>) : RenderDocOperation<List<Preview>>("images", 45) {
+        init {
+            require(items.size in 1..IMAGE_BATCH && items.count { it.large } <= 1)
+        }
+
+        override fun result(data: JsonObject, work: Path?): List<Preview> {
+            val statuses = data.strings("statuses")
+            if (work == null || data.number("images") != IMAGE_VERSION || statuses.size != items.size) invalid("images")
+            return statuses.mapIndexed { i, status ->
+                when (status) {
+                    "ok" -> readPreview(work.resolve("$i.rgb"), items[i].large)
+                    "range", "unsupported" -> Preview(failure = Failure.UNSUPPORTED)
+                    "unavailable" -> Preview(failure = Failure.REPLAY)
+                    else -> invalid("status")
+                }
+            }
+        }
+    }
+
+    class Detail(val query: ReplayQuery) : RenderDocOperation<ReplayData>("detail", 90) {
+        override fun result(data: JsonObject, work: Path?): ReplayData {
+            val version = if (query.kind == QueryKind.PIPELINE) 2L else 1L
+            if (work == null || data.number("version") != version) invalid("detail")
+            validateTree(data, 0)
+            val rows = data.objects("rows").map { row ->
+                ReplayRow(row.number("event"), row.strings("cells"))
+            }.toList()
+            return when (query.kind) {
+                QueryKind.PIPELINE -> {
+                    fun dimensions(key: String): Dimensions? {
+                        if (!data.has(key)) return null
+                        val values = data.get(key).takeIf { it.isJsonArray }?.asJsonArray ?: invalid(key)
+                        if (values.size() != 3) invalid(key)
+                        fun axis(i: Int) = values[i].takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }
+                            ?.asString?.toLongOrNull()?.takeIf { it in 0..0xffffffffL } ?: invalid(key)
+                        return Dimensions(axis(0), axis(1), axis(2))
+                    }
+                    val properties = data.objects("properties").map { item ->
+                        val name = item.text("group")
+                        val group = PipelineGroup.entries.firstOrNull { it.name.equals(name, true) } ?: invalid("group")
+                        PipelineProperty(group, item.text("label"), item.strings("values"))
+                    }.toList()
+                    if (properties.size > 2048) invalid("properties")
+                    ReplayData(rows, properties = properties, groups = dimensions("groups"), threads = dimensions("threads"))
+                }
+                QueryKind.TEXELS -> {
+                    fun dimension(key: String) = data.number(key).takeIf { it in 1..1024 }?.toInt() ?: invalid(key)
+                    val spec = TileSpec(
+                        dimension("width"), dimension("height"), dimension("channels"), dimension("bytes"),
+                        data.text("component"), data.flag("bgra"),
+                    )
+                    val tile = spec.read(work.resolve("tile.bin"))
+                    val prior = if (query.compare && data.flag("paired")) spec.read(work.resolve("prior.bin")) else null
+                    val digest = if (query.fingerprint) data.text("sliceDigest").also {
+                        if (it.length != 64 || it.any { c -> c !in '0'..'9' && c !in 'a'..'f' }) invalid("sliceDigest")
+                    } else null
+                    ReplayData(rows, tile, prior, sliceDigest = digest)
+                }
+                QueryKind.BUFFER -> ReplayData(
+                    rows,
+                    page = BufferPage(
+                        readBlock(work.resolve("page.bin"), query.count, 65536),
+                        if (query.compare) readBlock(work.resolve("prior.bin"), query.count, 65536) else null,
+                    ),
+                )
+                else -> ReplayData(rows, device = data.optional("device").orEmpty())
+            }
+        }
     }
 
     object Inspect : RenderDocOperation<CaptureMetadata>("inspect", 120) {
-        override fun result(data: JsonObject): CaptureMetadata {
+        override fun result(data: JsonObject, work: Path?): CaptureMetadata {
             val digest = data.text("sha256")
             if (digest.length != 64 || digest.any { it !in "0123456789abcdef" }) invalid("sha256")
             return CaptureMetadata(
@@ -119,10 +204,10 @@ private fun analysis(data: JsonObject): FrameAnalysis {
         throw RenderDocException(Failure.PROTOCOL, cause = error)
     }
     var last = -1L
-    for (event in frame.events) {
-        if (event.id <= last) invalid("event order")
-        last = event.id
-        for (access in event.accesses) {
+    for ((id, _, accesses) in frame.events) {
+        if (id <= last) invalid("event order")
+        last = id
+        for (access in accesses) {
             if (access.resource.isBlank() || (access.shader.isNotEmpty() && access.shader !in frame.shaders)) {
                 invalid("access")
             }

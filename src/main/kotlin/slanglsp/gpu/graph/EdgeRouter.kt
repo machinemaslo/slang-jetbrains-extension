@@ -48,6 +48,7 @@ internal class EdgeRouter(
     top: Int,
     lanes: Map<Int, Int>,
     private val rank: Map<NodeId, Int>,
+    graph: FrameGraph,
 ) {
     private val starts = IntArray(edges.size)
     private val ends = IntArray(edges.size)
@@ -64,7 +65,7 @@ internal class EdgeRouter(
         }
 
         // A left and right stub at the same height must belong to the same connection.
-        // Place operation ports first, then stagger conflicting resource ports by a quarter row.
+        // Move resource sockets together when one conflicts with a different operation's stub.
         val occupied = hashMapOf<Pair<Int, Int>, Int>()
         for (operation in listOf(true, false)) {
             for (out in listOf(true, false)) {
@@ -73,20 +74,39 @@ internal class EdgeRouter(
                     if ((id is NodeId.Operation) != operation) continue
                     val column = rank.getValue(id) - if (out) 0 else 1
                     val anchor = vertical.getValue(id).portY
+                    val pass = graph.nodes[id] as? FrameNode.Pass
+                    val preceding = if (out && pass != null && pass.stageRows > 0) {
+                        graph.incoming[id].orEmpty().count { pass.group(it) == null }
+                    } else 0
                     val sorted = group.sortedBy {
                         vertical.getValue(if (out) edges[it].to else edges[it].from).portY
                     }
-                    for ((j, index) in sorted.withIndex()) {
-                        val y = if (operation) {
-                            val port = anchor + j * PORT_STEP
-                            occupied[column to port] = index
-                            port
-                        } else {
-                            val port = anchor + (2 * j - sorted.lastIndex) * (PORT_STEP / 4)
-                            val other = occupied[column to port]
-                            if (other != null && other != index) port + PORT_STEP / 4 else port
+                    val bundles = sorted.groupBy { index ->
+                        val edge = edges[index]
+                        pass?.group(edge)?.anchor(edge.access.port)
+                    }
+                    for ((offset, members) in bundles) {
+                        val first = anchor - members.lastIndex * (PORT_STEP / 4)
+                        val shift = if (operation) 0 else listOf(0, 7, -7, 4, -4).firstOrNull { delta ->
+                            members.indices.all { j ->
+                                val other = occupied[column to (first + j * PORT_STEP / 2 + delta)]
+                                other == null || other == members[j]
+                            }
+                        } ?: 0
+                        for ((j, index) in members.withIndex()) {
+                            val y = if (operation) {
+                                // Keep separate hit targets, converging only at a shared set or array port.
+                                val port = if (offset == null) anchor + (preceding + j) * PORT_STEP else {
+                                    val spread = minOf(24, members.lastIndex * 6)
+                                    vertical.getValue(id).y + offset - spread / 2 + j * spread / maxOf(1, members.lastIndex)
+                                }
+                                occupied[column to port] = index
+                                port
+                            } else {
+                                first + j * PORT_STEP / 2 + shift
+                            }
+                            if (out) starts[index] = y else ends[index] = y
                         }
-                        if (out) starts[index] = y else ends[index] = y
                     }
                 }
             }
@@ -114,7 +134,8 @@ internal class EdgeRouter(
 
     fun gap(column: Int) = widths[column] ?: MIN_GAP
 
-    fun routes(boxes: Map<NodeId, Box>): List<Route> = edges.mapIndexed { i, edge ->
+    // Narrow cards extend their horizontal stub to the shared column gutter.
+    fun routes(boxes: Map<NodeId, Box>, gutters: Map<Int, Int>): List<Route> = edges.mapIndexed { i, edge ->
         val start = Point(boxes.getValue(edge.from).right, starts[i])
         val end = Point(boxes.getValue(edge.to).x, ends[i])
         val points = buildList {
@@ -125,7 +146,10 @@ internal class EdgeRouter(
                 add(Point(x, run.end))
             }
             add(start)
-            exits[i]?.let { bend(it, start.x, gap(rank.getValue(edge.from))) }
+            exits[i]?.let {
+                val column = rank.getValue(edge.from)
+                bend(it, gutters.getValue(column), gap(column))
+            }
             entries[i]?.let {
                 val width = gap(rank.getValue(edge.to) - 1)
                 bend(it, end.x - width, width)

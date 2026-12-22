@@ -4,6 +4,8 @@
 #include <dlfcn.h>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <optional>
 
 namespace {
 constexpr vk::Extent2D size{256, 256};
@@ -17,18 +19,20 @@ struct Texture {
     vk::raii::Image image;
     vk::raii::ImageView view{nullptr};
 
-    explicit Texture(const vk::raii::Device& device, uint32_t levels = 1)
+    explicit Texture(const vk::raii::Device& device, uint32_t levels = 1, vk::Format type = format,
+                     vk::ImageSubresourceRange range = color)
         : image(device, vk::ImageCreateInfo{
-            {}, vk::ImageType::e2D, format, {size.width * levels, size.height * levels, 1}, levels, levels,
+            {}, vk::ImageType::e2D, type, {size.width * levels, size.height * levels, 1}, levels, levels,
             vk::SampleCountFlagBits::e1, vk::ImageTiling::eOptimal,
-            vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled |
+            (type == vk::Format::eD32Sfloat ? vk::ImageUsageFlagBits::eDepthStencilAttachment :
+                vk::ImageUsageFlagBits::eColorAttachment) | vk::ImageUsageFlagBits::eSampled |
                 vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst})
     {
         const auto requirements = image.getMemoryRequirements();
         memory = vk::raii::DeviceMemory(device, vk::MemoryAllocateInfo{
             requirements.size, static_cast<uint32_t>(std::countr_zero(requirements.memoryTypeBits))});
         image.bindMemory(*memory, 0);
-        view = vk::raii::ImageView(device, vk::ImageViewCreateInfo{ {}, *image, vk::ImageViewType::e2D, format, {}, color });
+        view = vk::raii::ImageView(device, vk::ImageViewCreateInfo{ {}, *image, vk::ImageViewType::e2D, type, {}, range });
     }
 
     void transition(const vk::raii::CommandBuffer& cmd, bool read = false) const
@@ -118,12 +122,20 @@ int main(int argc, char**) try {
     const float priority = 1;
     const vk::DeviceQueueCreateInfo queues{{}, family, 1, &priority};
     vk::PhysicalDeviceDynamicRenderingFeatures dynamic{true};
+    vk::PhysicalDeviceInlineUniformBlockFeatures inlineFeature{true};
+    if (extended) dynamic.pNext = &inlineFeature;
     vk::DeviceCreateInfo deviceInfo{{}, queues};
     deviceInfo.pNext = &dynamic;
     vk::raii::Device device(gpu, deviceInfo);
     vk::raii::Queue queue(device, family, 0);
     Texture sky(device), emission(device), finalColor(device);
     Texture copied(device, 2);
+    const vk::ImageSubresourceRange depthRange{vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1};
+    std::optional<Texture> hdr, depth;
+    if (extended) {
+        hdr.emplace(device, 1, vk::Format::eR32G32B32A32Sfloat);
+        depth.emplace(device, 1, vk::Format::eD32Sfloat, depthRange);
+    }
     const vk::ImageSubresourceRange slice{vk::ImageAspectFlagBits::eColor, 1, 1, 1, 1};
     const vk::ImageViewCreateInfo alias{{}, *copied.image, vk::ImageViewType::e2D, format, {}, slice};
     vk::raii::ImageView firstView(device, alias), otherView(device, alias);
@@ -137,14 +149,22 @@ int main(int argc, char**) try {
     const vk::DescriptorSetLayoutBinding binding{1, type, 1, vk::ShaderStageFlagBits::eFragment};
     const vk::raii::DescriptorSetLayout empty(device, vk::DescriptorSetLayoutCreateInfo{});
     const auto storage = vk::DescriptorType::eStorageBuffer;
-    const std::array bindings{binding, vk::DescriptorSetLayoutBinding{
+    const auto inlineType = vk::DescriptorType::eInlineUniformBlock;
+    std::vector bindings{binding, vk::DescriptorSetLayoutBinding{
         2, storage, 1, vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute}};
+    if (extended) bindings.emplace_back(3, inlineType, 16, vk::ShaderStageFlagBits::eCompute);
     const vk::raii::DescriptorSetLayout input(device, vk::DescriptorSetLayoutCreateInfo{{}, bindings});
     const std::array layouts{*empty, *empty, *input};
-    const vk::raii::PipelineLayout layout(device, vk::PipelineLayoutCreateInfo{{}, layouts});
-    const std::array poolSize{vk::DescriptorPoolSize{type, 3}, vk::DescriptorPoolSize{storage, 3}};
-    vk::raii::DescriptorPool pool(device, vk::DescriptorPoolCreateInfo{
-        vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet, 3, poolSize});
+    const vk::PushConstantRange pushRange{vk::ShaderStageFlagBits::eCompute, 0, 8};
+    vk::PipelineLayoutCreateInfo layoutInfo{{}, layouts};
+    if (extended) layoutInfo.setPushConstantRanges(pushRange);
+    const vk::raii::PipelineLayout layout(device, layoutInfo);
+    std::vector poolSize{vk::DescriptorPoolSize{type, 3}, vk::DescriptorPoolSize{storage, 3}};
+    if (extended) poolSize.emplace_back(inlineType, 48);
+    vk::DescriptorPoolInlineUniformBlockCreateInfo inlinePool{3};
+    vk::DescriptorPoolCreateInfo poolInfo{vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet, 3, poolSize};
+    if (extended) poolInfo.pNext = &inlinePool;
+    vk::raii::DescriptorPool pool(device, poolInfo);
     const std::array inputs{*input, *input, *input};
     const auto sets = device.allocateDescriptorSets(vk::DescriptorSetAllocateInfo{*pool, inputs});
     const std::array views{*emission.view, *firstView, *otherView};
@@ -153,6 +173,13 @@ int main(int argc, char**) try {
         const vk::DescriptorBufferInfo range{*tiles, 0, 480};
         device.updateDescriptorSets(vk::WriteDescriptorSet{*sets[i], 1, 0, type, image}, {});
         device.updateDescriptorSets(vk::WriteDescriptorSet{*sets[i], 2, 0, storage, {}, range}, {});
+        if (extended) {
+            const std::array color{1.f, 0.f, 0.f, 1.f};
+            const vk::WriteDescriptorSetInlineUniformBlock data{sizeof(color), color.data()};
+            vk::WriteDescriptorSet write{*sets[i], 3, 0, 16, inlineType};
+            write.pNext = &data;
+            device.updateDescriptorSets(write, {});
+        }
     }
     auto resolve = pipeline(device, *layout, "resolve.frag.spv", 2);
     auto tonemap = pipeline(device, *layout, "tonemap.frag.spv", 1);
@@ -192,13 +219,19 @@ int main(int argc, char**) try {
         using Layout = vk::ImageLayout;
         cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *fill);
         cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *layout, 2, *sets[0], {});
+        const std::array settings{0.25f, 0.5f};
+        cmd.pushConstants<float>(*layout, vk::ShaderStageFlagBits::eCompute, 0, settings);
         cmd.dispatch(1, 1, 1);
         auto consume = [&](size_t index, vk::Pipeline pass) {
             const vk::MemoryBarrier barrier{Access::eColorAttachmentWrite | Access::eShaderWrite,
-                                            Access::eColorAttachmentWrite | Access::eShaderRead};
+                                            Access::eColorAttachmentWrite | Access::eColorAttachmentRead |
+                                                Access::eShaderRead};
             cmd.pipelineBarrier(Stage::eAllCommands, Stage::eAllCommands, {}, barrier, {}, {});
             cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *layout, 2, *sets[index], {});
-            draw(pass, std::array{finalColor.attachment()});
+            auto attachment = finalColor.attachment();
+            // A changed target, an identical rewrite, then an undefined prior value.
+            if (index < 2) attachment.loadOp = vk::AttachmentLoadOp::eLoad;
+            draw(pass, std::array{attachment});
         };
         consume(0, *blend);
         const auto src = Layout::eTransferSrcOptimal, dst = Layout::eTransferDstOptimal;
@@ -216,6 +249,28 @@ int main(int argc, char**) try {
         cmd.pipelineBarrier(Stage::eTransfer, Stage::eFragmentShader, {}, {}, {}, ready);
         consume(1, *blend);
         consume(2, *stripped);
+
+        hdr->transition(cmd);
+        constexpr auto depthLayout = Layout::eDepthStencilAttachmentOptimal;
+        const vk::ImageMemoryBarrier depthReady{{}, Access::eDepthStencilAttachmentWrite,
+            Layout::eUndefined, depthLayout, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, *depth->image, depthRange};
+        cmd.pipelineBarrier(Stage::eTopOfPipe, Stage::eEarlyFragmentTests | Stage::eLateFragmentTests,
+                            {}, {}, {}, depthReady);
+        auto colorTarget = hdr->attachment();
+        colorTarget.loadOp = vk::AttachmentLoadOp::eClear;
+        colorTarget.clearValue = vk::ClearColorValue{std::array{-2.f, 4.f, 0.5f, 1.f}};
+        vk::RenderingAttachmentInfo depthTarget{*depth->view, depthLayout, {}, {}, {},
+            vk::AttachmentLoadOp::eClear, vk::AttachmentStoreOp::eStore, vk::ClearDepthStencilValue{0.75f, 0}};
+        vk::RenderingInfo rendering{{}, {{0, 0}, size}, 1};
+        rendering.setColorAttachments(colorTarget).setPDepthAttachment(&depthTarget);
+        cmd.beginRendering(rendering);
+        const auto invalid = vk::ClearColorValue{std::array{std::numeric_limits<float>::quiet_NaN(),
+            std::numeric_limits<float>::infinity(), 8.f, 1.f}};
+        const std::array clears{
+            vk::ClearAttachment{vk::ImageAspectFlagBits::eColor, 0, invalid},
+            vk::ClearAttachment{vk::ImageAspectFlagBits::eDepth, 0, vk::ClearDepthStencilValue{0.25f, 0}}};
+        cmd.clearAttachments(clears, vk::ClearRect{{{32, 48}, {64, 32}}, 0, 1});
+        cmd.endRendering();
     }
     cmd.end();
     queue.submit(vk::SubmitInfo{{}, {}, *cmd}, nullptr);

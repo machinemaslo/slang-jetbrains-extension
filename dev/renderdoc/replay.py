@@ -76,6 +76,9 @@ def trace(controller, actions):
 try:
     sys.path.insert(0, str(work))
     from rd_replay import actions, capture_file, replay
+    from check_bindings import check_roots
+
+    check_roots()
 
     with capture_file(capture) as handle, replay(handle) as controller:
         result = trace(controller, actions(controller))

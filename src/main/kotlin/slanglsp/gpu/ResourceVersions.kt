@@ -118,7 +118,7 @@ internal class ResourceVersions(
     ): List<ResourceVersion> {
         val buffer = inventory[access.resource]?.kind == "Buffer"
         val latest = writes.lastOrNull() ?: return emptyList()
-        if (latest.region == access.region && latest.writer?.access?.partial != true &&
+        if (latest.region == access.region && !latest.partial &&
             access.region.precise(buffer)
         ) return listOf(latest)
         val result = mutableListOf<ResourceVersion>()
@@ -126,7 +126,7 @@ internal class ResourceVersions(
         for (version in writes.asReversed()) {
             if (remaining.none { it.overlaps(version.region, buffer) }) continue
             result.add(version)
-            if (version.writer?.access?.partial != true) {
+            if (!version.partial) {
                 remaining = remaining.flatMap { it.subtract(version.region, buffer) }
                 if (remaining.isEmpty()) break
                 if (remaining.size > 1024) return emptyList()
@@ -135,13 +135,17 @@ internal class ResourceVersions(
         return result
     }
 
+    private val ResourceVersion.partial: Boolean
+        get() = writeAccess?.partial == true &&
+            !(writeAccess.mode == AccessMode.DESTINATION && writeAccess.region.size > 0)
+
     private fun process(event: FrameEvent) {
         val source = event.accesses.singleOrNull { it.mode == AccessMode.SOURCE }
         val copied = source?.let { reaching(it).singleOrNull() }
         for (access in event.accesses) {
             if (access.mode != AccessMode.READ && access.mode != AccessMode.MODIFY) continue
             if (access.shader.isEmpty() || !access.evidence.endsWith("_Resource") &&
-                !access.evidence.endsWith("_RWResource")
+                !access.evidence.endsWith("_RWResource") && !access.evidence.endsWith("_Constants")
             ) continue
             val candidates = reaching(access)
             for (version in candidates) {

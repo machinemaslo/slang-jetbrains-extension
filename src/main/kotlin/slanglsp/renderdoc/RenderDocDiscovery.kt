@@ -27,6 +27,7 @@ internal data class RenderDocInstallation(
     val compiledApis: Set<String>,
     val localApis: Set<String>,
     val localGpus: List<String>,
+    val images: Boolean,
 )
 
 private val cliVersion = Regex("""(?im)^renderdoccmd\b[^\r\n]*?\bv(\d+\.\d+(?:\.\d+)?)""")
@@ -76,7 +77,7 @@ internal fun discoverRenderDoc(settings: RenderDocSettings): RenderDocInstallati
             if (host.standalone && version != null && !matchesCli && gui != null) continue
             return RenderDocInstallation(
                 host, probe.version, gui, cli.takeIf { matchesCli },
-                if (matchesCli) compiled else emptySet(), probe.apis, probe.gpus,
+                if (matchesCli) compiled else emptySet(), probe.apis, probe.gpus, probe.images,
             )
         } catch (error: IOException) {
             failure = error

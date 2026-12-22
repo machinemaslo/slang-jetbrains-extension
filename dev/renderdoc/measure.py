@@ -51,7 +51,7 @@ root = Path(__file__).resolve().parents[2]
 with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
     helpers = root / "src/main/resources/renderdoc"
-    for filename in ("analysis.py", "rd_replay.py"):
+    for filename in ("analysis.py", "transfers.py", "rd_replay.py", "bindings.py", "detail.py", "dxil.py"):
         shutil.copyfile(helpers / filename, work / filename)
     (work / "qrenderdoc").mkdir()
     shutil.copyfile(helpers / "UI.config", work / "qrenderdoc/UI.config")

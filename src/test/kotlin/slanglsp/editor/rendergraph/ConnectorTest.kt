@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import slanglsp.gpu.Confidence
 import slanglsp.gpu.graph.FrameEdge
 import slanglsp.gpu.graph.NodeId
 import slanglsp.gpu.graph.Point
@@ -17,6 +18,27 @@ internal class ConnectorTest {
     private val edge = FrameEdge(
         NodeId.Operation(1), NodeId.Version("image", 1, Region(), 1), ResourceAccess("image"),
     )
+
+    @Test
+    fun sharedStemKeepsBranchDirectionsAndConfidenceDistinct() {
+        val routes = (1..3).map {
+            Route(FrameEdge(edge.to, NodeId.Operation(it.toLong()), edge.access, Confidence.PROBABLE),
+                listOf(Point(0, it * 14), Point(78, it * 14)))
+        }
+        val trunk = trunks(routes).values.single()
+        assertEquals(Point(0, 28), trunk.socket)
+        for (route in routes) {
+            val branch = Connector(route, trunk, 2.2)
+            assertEquals(trunk.x, branch.bounds.x)
+            assertEquals(route.points.last(), branch.input)
+            assertTrue(branch.chevron.bounds2D.height * 0.25 >= 5)
+        }
+        val other = routes.first().copy(edge = routes.first().edge.copy(confidence = Confidence.VERIFIED))
+        assertTrue(trunks(routes.drop(1) + other).isEmpty())
+        val strokes = GraphStrokes(0.25).normal
+        assertEquals(null, strokes.forLevel(Confidence.VERIFIED).dashArray)
+        assertFalse(strokes.forLevel(Confidence.PROBABLE).dashArray.contentEquals(strokes.forLevel(null).dashArray))
+    }
 
     @Test
     fun openChevronSitsInGapAndPointsAlongRoute() {

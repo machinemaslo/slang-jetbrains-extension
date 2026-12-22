@@ -14,7 +14,9 @@ def probe(handle):
         raise Failure("BINDINGS", version)
     devices = handle.GetAvailableGPUs()
     apis = sorted({rd.GraphicsAPI(api).name for device in devices for api in device.apis})
-    return {"version": version, "apis": apis, "gpus": [device.name for device in devices]}
+    images = hasattr(rd, "CreateHeadlessWindowingData") and hasattr(rd.ReplayOutput, "DrawThumbnail")
+    return {"version": version, "apis": apis, "gpus": [device.name for device in devices],
+            "images": 1 if images else 0}
 
 
 def recorded_vulkan(controller):
