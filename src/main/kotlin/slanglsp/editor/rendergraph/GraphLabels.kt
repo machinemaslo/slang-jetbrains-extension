@@ -3,6 +3,7 @@ package slanglsp.editor.rendergraph
 import slanglsp.SlangBundle.message
 import slanglsp.gpu.RuntimeFragment
 import slanglsp.gpu.binding
+import slanglsp.gpu.colorOutput
 import slanglsp.gpu.graph.DescriptorGroup
 import slanglsp.gpu.graph.FrameEdge
 import slanglsp.gpu.graph.FrameGraph
@@ -12,9 +13,7 @@ import slanglsp.gpu.graph.OperationKind
 import slanglsp.gpu.graph.PassShader
 import slanglsp.renderdoc.AccessMode
 import slanglsp.renderdoc.GpuResource
-import slanglsp.renderdoc.PushBlock
 import slanglsp.renderdoc.ResourceAccess
-import slanglsp.renderdoc.ShaderModule
 import slanglsp.renderdoc.Signature
 
 internal fun Signature.inputName(): String = when {
@@ -50,9 +49,6 @@ internal fun ResourceAccess.bindingLabel(): String = when {
 internal val FrameEdge.operation get() = from as? NodeId.Operation ?: to as NodeId.Operation
 internal val FrameEdge.version get() = from as? NodeId.Version ?: to as NodeId.Version
 
-internal fun ShaderModule.colorOutput(access: ResourceAccess) =
-    outputs.singleOrNull { it.system == "ColorOutput" && it.slot == access.slot }
-
 /** A clear or copy has no shader layout. Use a single reader's actual view, never guess between consumers. */
 internal fun FrameGraph.bindingEdge(id: NodeId.Version): FrameEdge? {
     val writer = incoming[id]?.firstOrNull()
@@ -67,13 +63,9 @@ internal fun FrameGraph.bindingEdge(id: NodeId.Version): FrameEdge? {
 internal class GraphLabels(private val graph: FrameGraph, private val fragment: RuntimeFragment) {
     val code = GraphCode(fragment)
     fun transferLines(pass: FrameNode.Pass) = pass.transferLines(fragment.byResource)
-    fun inlineType(block: PushBlock) = fragment.pushSources[block.shader to block.name]?.type
-        ?: block.name
-
-    fun bufferType(link: FrameEdge): String? = fragment.bufferSources[link.access]?.type
 
     private fun reflected(access: ResourceAccess): String? {
-        val shader = fragment.versions.capture.analysis.shaders[access.shader] ?: return null
+        val shader = fragment.frame.shaders[access.shader] ?: return null
         if (access.evidence == "ColorTarget") {
             val name = shader.colorOutput(access)?.name ?: return null
             // Slang lowers struct members to entryPointParam_<entry>.<member>.
@@ -159,19 +151,19 @@ internal class GraphLabels(private val graph: FrameGraph, private val fragment: 
         if (block == null && node.description?.kind != "Buffer") return null
         val edge = selected ?: graph.bindingEdge(node.id)
         val access = edge?.access
-        val line = edge?.let(code::port)
-        val jump = line?.jump
-        val type = line?.typePrefix
-        val binding = access?.takeIf { block == null }?.let { fragment.versions.capture.analysis.shaders[it.shader]?.binding(it) }
-        val record = binding?.record?.takeIf(String::isNotBlank)
-        val label = type ?: when {
-            record != null -> "$record · ${message("graph.reflected")}"
-            block != null || binding != null -> "${node.type()} · ${message("graph.reflected")}"
-            else -> node.id.resource
+        val type = edge?.let(code::port)?.type
+        val binding = access?.takeIf { block == null }?.let { fragment.frame.shaders[it.shader]?.binding(it) }
+        val label = when {
+            type != null && (type.jump != null || !binding?.resourceType.isNullOrBlank()) -> type
+            block != null || binding != null -> {
+                val record = binding?.record?.takeIf(String::isNotBlank) ?: node.type()
+                CodeLine("$record · ${message("graph.reflected")}")
+            }
+            else -> CodeLine(node.id.resource)
         }
         val category = when {
             block?.source == "InlineUniform" -> message("graph.inlineShort")
-            type?.contains("StructuredBuffer") == true -> message("graph.structured")
+            type?.text?.contains("StructuredBuffer") == true -> message("graph.structured")
             access?.evidence?.endsWith("_Constants") == true -> message("graph.uniformBuffer")
             else -> node.type()
         }
@@ -205,8 +197,18 @@ internal class GraphLabels(private val graph: FrameGraph, private val fragment: 
         val fields = binding?.fields.orEmpty()
         val invalid = preview?.invalidField
         val visible = if (invalid == null) fields.take(3) else fields.sortedBy { it.name != invalid }.take(3)
-        return BindingCard(category, CodeLine(label, jump), detail, sizeLabel, location, version, preview,
-            block?.fields?.size ?: fields.size, visible.map { BindingValue(it.name, offset = it.offset.toLong(), scalar = it.scalar) })
+        val layout = visible.map { BindingValue(it.name, offset = it.offset.toLong(), scalar = it.scalar) }
+        val source = if (block != null) fragment.pushSources[block.shader to block.name] else fragment.bufferSources[access]
+        val fieldTypes = buildMap {
+            if (source == null) return@buildMap
+            for (row in if (block == null) layout else detail) {
+                val offset = source.fields[row.name] ?: continue
+                val field = code.declaration(source.path, offset)?.type ?: continue
+                put(row.name, field)
+            }
+        }
+        return BindingCard(category, label, detail, sizeLabel, location, version, preview,
+            block?.fields?.size ?: fields.size, layout, fieldTypes)
     }
 }
 
@@ -237,6 +239,7 @@ internal class BindingCard(
     val preview: BufferPreview?,
     val fieldCount: Int,
     val layout: List<BindingValue>,
+    val fieldTypes: Map<String, CodeLine>,
 ) {
     val footer = listOf(location, version).filter(String::isNotBlank).joinToString(" · ")
     val more = if (fieldCount > 3) message("graph.moreFields", fieldCount - 3) else ""

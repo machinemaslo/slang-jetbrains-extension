@@ -37,7 +37,7 @@ internal fun mismatch(
     if (access.evidence == "Unbound") return FindingKind.UNBOUND
     if (resource == null) return null
     if (access.mode == AccessMode.WRITE && access.evidence == "ColorTarget") {
-        val output = shader.outputs.singleOrNull { it.system == "ColorOutput" && it.slot == access.slot }
+        val output = shader.colorOutput(access)
         val actual = numeric(access.component) ?: return null
         val expected = numeric(output?.type.orEmpty()) ?: return null
         return if (actual != expected) FindingKind.ATTACHMENT else null
@@ -62,9 +62,10 @@ internal class PendingOutputs {
     fun visit(event: Long, access: ResourceAccess, eligible: Boolean) {
         if (access.mode == AccessMode.BARRIER) return
         val previous = pending.remove(access.resource)
-        if (!eligible || access.mode != AccessMode.WRITE || access.partial || access.evidence != "ColorTarget") return
+        if (!eligible || access.mode != AccessMode.WRITE || access.evidence != "ColorTarget") return
+        if (access.partial && !access.directColor) return
         if (access.region.mips <= 0 || access.region.layers <= 0) return
-        if (previous != null && previous.event != event && previous.access.region == access.region) {
+        if (!access.partial && previous != null && previous.event != event && previous.access.region == access.region) {
             overwritten.add(previous.copy(nextWrite = event))
         }
         pending[access.resource] = OutputObservation(event, access)

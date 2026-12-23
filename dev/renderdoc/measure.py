@@ -51,8 +51,8 @@ root = Path(__file__).resolve().parents[2]
 with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
     helpers = root / "src/main/resources/renderdoc"
-    for filename in ("analysis.py", "transfers.py", "rd_replay.py", "bindings.py", "detail.py", "dxil.py"):
-        shutil.copyfile(helpers / filename, work / filename)
+    for module in helpers.glob("*.py"):
+        shutil.copyfile(module, work / module.name)
     (work / "qrenderdoc").mkdir()
     shutil.copyfile(helpers / "UI.config", work / "qrenderdoc/UI.config")
     env = dict(os.environ, XDG_DATA_HOME=directory, QT_QPA_PLATFORM="offscreen", PLAYGROUND_MEASURE=directory,

@@ -1,6 +1,6 @@
 package slanglsp.renderdoc
 
-internal const val ANALYSIS_VERSION = 10
+internal const val ANALYSIS_VERSION = 12
 
 internal data class FrameAnalysis(
     val version: Int = ANALYSIS_VERSION,
@@ -50,6 +50,9 @@ internal data class Binding(
     val offsets: Map<String, Long> = emptyMap(),
     val resourceKind: String = "",
     val fields: List<BufferField> = emptyList(),
+    val resourceType: String = "",
+    val scalar: String = "",
+    val columns: Int = 0,
 )
 
 internal data class BufferField(
@@ -145,6 +148,8 @@ internal data class ResourceAccess(
     val area: TransferArea? = null,
     val aspect: String = "",
     val clearValue: String = "",
+    /** Unblended RGBA at surviving fragments. Does not establish spatial coverage. */
+    val directColor: Boolean = false,
 ) {
     // D3D register spaces are independent of root parameters and register classes.
     val group get() = if (groupIndex == -1) space.toInt() else groupIndex

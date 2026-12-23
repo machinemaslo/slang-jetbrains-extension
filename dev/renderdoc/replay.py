@@ -76,11 +76,12 @@ def trace(controller, actions):
 try:
     sys.path.insert(0, str(work))
     from rd_replay import actions, capture_file, replay
-    from check_bindings import check_roots
+    from check_bindings import check_color_locations, check_roots
 
     check_roots()
 
     with capture_file(capture) as handle, replay(handle) as controller:
+        check_color_locations(controller, next(a for a in actions(controller) if a.flags & rd.ActionFlags.Drawcall))
         result = trace(controller, actions(controller))
     (work / "frame.slang-gpu.tsv").write_text(result)
 except Exception:

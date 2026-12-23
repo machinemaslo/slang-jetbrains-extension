@@ -12,6 +12,32 @@ import slanglsp.renderdoc.ResourceAccess
 
 internal class LayeredLayoutTest {
     @Test
+    fun summaryShrinksTheLayoutAndKeepsConnectionsOnCardEdges() {
+        val shader = PassShader("fill", "Compute", "main", "fill.comp.slang")
+        val pass = FrameNode.Pass(FrameEvent(5), OperationKind.COMPUTE, listOf(shader))
+        val inputs = (0..8).map { FrameNode.Resource(NodeId.Version("tex$it", 0, Region(), 5), null) }
+        val output = FrameNode.Resource(NodeId.Version("tiles", 1, Region(), 5), GpuResource("tiles", "Buffer"))
+        val edges = inputs.map { FrameEdge(it.id, pass.id, ResourceAccess(it.id.resource)) } +
+            FrameEdge(pass.id, output.id, ResourceAccess("tiles", AccessMode.WRITE))
+        val graph = FrameGraph("summary", (inputs + listOf(pass, output)).associateBy { it.id }, edges)
+        val detailed = layout(graph)
+        val compact = layout(graph, compact = true)
+        assertTrue(compact.width < detailed.width && compact.height < detailed.height)
+        assertEquals(edges.toSet(), compact.routes.map { it.edge }.toSet())
+        val small = compact.boxes.getValue(pass.id)
+        val large = detailed.boxes.getValue(pass.id)
+        assertTrue(small.width < large.width && small.height < large.height)
+        for ((edge, points) in compact.routes) {
+            val from = compact.boxes.getValue(edge.from)
+            val to = compact.boxes.getValue(edge.to)
+            assertEquals(from.right, points.first().x)
+            assertEquals(to.x, points.last().x)
+            assertTrue(points.first().y in from.y..from.bottom)
+            assertTrue(points.last().y in to.y..to.bottom)
+        }
+    }
+
+    @Test
     fun compactCardsShareAGutterWithoutStretchingOrRoutingThroughNeighbors() {
         val producer = FrameNode.Pass(FrameEvent(1), OperationKind.COMPUTE, emptyList())
         val consumer = FrameNode.Pass(FrameEvent(2), OperationKind.DRAW, emptyList())
@@ -54,10 +80,10 @@ internal class LayeredLayoutTest {
         val table = (visual.nodes.getValue(pass.id) as FrameNode.Pass).groups.getValue(4)
         val scene = layout(visual)
         val box = scene.boxes.getValue(pass.id)
-        for (route in scene.routes) {
-            val point = if (route.edge.to == pass.id) route.points.last() else route.points.first()
+        for ((edge, points) in scene.routes) {
+            val point = if (edge.to == pass.id) points.last() else points.first()
             val slot = checkNotNull(table.slotAt((point.y - box.y).toDouble()))
-            assertEquals(route.edge.access.address, slots[slot].address)
+            assertEquals(edge.access.address, slots[slot].address)
         }
         assertEquals(edges.toSet(), visual.trace(pass.id))
     }
@@ -113,9 +139,9 @@ internal class LayeredLayoutTest {
         assertEquals(edges.toSet(), scene.routes.map { it.edge }.toSet())
         val group = (expanded.nodes.getValue(pass.id) as FrameNode.Pass).groups.getValue(2)
         val box = scene.boxes.getValue(pass.id)
-        for (route in scene.routes) {
-            val port = if (route.edge.to == pass.id) route.points.last() else route.points.first()
-            assertEquals(route.edge.access.slot.toInt(), group.slotAt((port.y - box.y).toDouble()))
+        for ((edge, points) in scene.routes) {
+            val port = if (edge.to == pass.id) points.last() else points.first()
+            assertEquals(edge.access.slot.toInt(), group.slotAt((port.y - box.y).toDouble()))
         }
     }
 
@@ -125,11 +151,20 @@ internal class LayeredLayoutTest {
         val passes = (1L..18L).map { FrameNode.Pass(FrameEvent(it), OperationKind.DRAW, emptyList()) }
         val bridge = FrameNode.Resource(NodeId.Version("bridge", 1, Region(), 1), null)
         val nodes = (listOf(source, passes.first(), bridge) + passes.drop(1)).associateBy { it.id }
-        val edges = passes.map { FrameEdge(source.id, it.id, ResourceAccess("image")) } +
-            FrameEdge(passes.first().id, bridge.id, ResourceAccess("bridge")) +
-            passes.drop(9).map { FrameEdge(bridge.id, it.id, ResourceAccess("bridge")) }
-        val routes = layout(FrameGraph("dense", nodes, edges)).routes
-        assertEquals(edges.size, routes.size)
+        val edges = buildList {
+            passes.mapTo(this) { FrameEdge(source.id, it.id, ResourceAccess("image")) }
+            add(FrameEdge(passes.first().id, bridge.id, ResourceAccess("bridge")))
+            passes.drop(9).mapTo(this) { FrameEdge(bridge.id, it.id, ResourceAccess("bridge")) }
+        }
+        val graph = FrameGraph("dense", nodes, edges)
+        for (compact in listOf(false, true)) {
+            val routes = layout(graph, compact = compact).routes
+            assertEquals(edges.size, routes.size)
+            assertSeparateSegments(routes)
+        }
+    }
+
+    private fun assertSeparateSegments(routes: List<Route>) {
         val segments = routes.flatMap { it.points.zipWithNext() }
         for ((i, segment) in segments.withIndex()) {
             val (a, b) = segment
@@ -151,8 +186,8 @@ internal class LayeredLayoutTest {
         val chain = listOf(pass(1), output(1), pass(2), output(2), pass(3), output(3))
         val independent = pass(4)
         val branch = pass(5)
-        val nodes = (chain + independent + branch).associateBy { it.id }
-        val edges = (chain.zipWithNext() + (chain[1] to chain[4]) + (chain[1] to branch)).map { (a, b) ->
+        val nodes = (chain + listOf(independent, branch)).associateBy { it.id }
+        val edges = (chain.zipWithNext() + listOf(chain[1] to chain[4], chain[1] to branch)).map { (a, b) ->
             FrameEdge(a.id, b.id, ResourceAccess("image"))
         }
         val graph = FrameGraph("test", nodes, edges)

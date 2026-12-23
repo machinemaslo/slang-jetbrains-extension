@@ -4,7 +4,6 @@ import com.intellij.openapi.components.service
 import com.intellij.openapi.fileEditor.FileEditor
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.FileEditorState
-import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.fileTypes.PlainTextFileType
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.UserDataHolderBase
@@ -83,20 +82,7 @@ internal class TextureEditor(project: Project, private val texture: TextureFile)
                             true
                         } else false
                     }
-                    val actions = fragment.versions.capture.analysis.events
-                    panel.picture.sourceFor = { event ->
-                        val action = actions.getOrNull(actions.binarySearchBy(event) { it.id })
-                        action?.shaders?.firstNotNullOfOrNull { key ->
-                            val offset = fragment.entryOffsets[key] ?: return@firstNotNullOfOrNull null
-                            val path = fragment.versions.matches[key]?.source ?: return@firstNotNullOfOrNull null
-                            val file = fragment.files[path]?.file ?: return@firstNotNullOfOrNull null
-                            {
-                                if (index.snapshot.fragments[texture.capture] === fragment && file.isValid) {
-                                    OpenFileDescriptor(project, file, offset).navigate(true)
-                                }
-                            }
-                        }
-                    }
+                    panel.picture.sourceFor = InspectorNavigation(project, texture.capture, fragment)::eventSource
                     panel.changed = { changes.value++ }
                     panel.select(texture.selection, texture.request)
                     if (texture.compare) panel.picture.compare()

@@ -5,7 +5,6 @@ import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
-import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogWrapper
@@ -22,10 +21,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import slanglsp.SlangBundle.message
 import slanglsp.editor.rendergraph.GraphEditors
+import slanglsp.editor.rendergraph.InspectorNavigation
+import slanglsp.editor.rendergraph.SourceJump
+import slanglsp.editor.rendergraph.entryJump
 import slanglsp.editor.rendergraph.stageName
 import slanglsp.gpu.Confidence
 import slanglsp.gpu.RuntimeFragment
 import slanglsp.gpu.RuntimeIndex
+import slanglsp.gpu.entryName
 import slanglsp.renderdoc.CaptureRegistry
 
 internal class RenderGraphAction : DumbAwareAction() {
@@ -41,7 +44,7 @@ internal class RenderGraphAction : DumbAwareAction() {
     }
 }
 
-private class Node(label: String, val jump: Long? = null, val source: String? = null) : DefaultMutableTreeNode(label)
+private class Node(label: String, val jump: Long? = null, val source: SourceJump? = null) : DefaultMutableTreeNode(label)
 
 @Service(Service.Level.PROJECT)
 internal class GraphViewer(private val project: Project, private val scope: CoroutineScope) {
@@ -49,38 +52,39 @@ internal class GraphViewer(private val project: Project, private val scope: Coro
         scope.launch(Dispatchers.Default) {
             val root = Node(path)
             val graph = fragment.versions
-            val frame = graph.capture.analysis
+            val frame = fragment.frame
             val passes = frame.events.associate { event ->
                 val type = event.flags.joinToString().ifEmpty { event.accesses.firstOrNull()?.evidence.orEmpty() }
                 val node = Node("#${event.id}  $type  ${event.pipeline}")
                 root.add(node)
                 for (id in event.shaders) {
                     val shader = frame.shaders[id] ?: continue
-                    val file = graph.matches[id]?.takeIf { it.current && it.confidence == Confidence.VERIFIED }?.source
-                    node.add(Node("${stageName(shader.stage)} · ${shader.entry}  ${file.orEmpty()}", source = file))
+                    val jump = fragment.entryJump(id)
+                    val label = jump?.label ?: "${stageName(shader.stage)} · ${shader.entryName}"
+                    node.add(Node(label, source = jump))
                 }
-                for (access in event.accesses) {
-                    val lifetime = fragment.events.getValue(access.resource)
+                for ((resource, mode, _, view) in event.accesses) {
+                    val lifetime = fragment.events.getValue(resource)
                     val range = "#${lifetime.first().id}–#${lifetime.last().id}"
-                    node.add(Node("${access.mode}  ${access.resource}  ${access.view}  [$range]"))
+                    node.add(Node("$mode  $resource  $view  [$range]"))
                 }
                 event.id to node
             }
             val probable = project.service<CaptureRegistry>().state.probable
-            for (edge in graph.connections) {
-                if (!edge.current || edge.confidence == Confidence.UNKNOWN) continue
-                if (!probable && edge.confidence != Confidence.VERIFIED) continue
-                val from = edge.version.writer?.event ?: continue
-                val to = edge.consumer.event
-                val label = "${edge.version.resource} · ${edge.confidence}"
-                val chain = listOf(from) + edge.version.copies + to
-                for ((a, b) in chain.zipWithNext()) {
-                    passes[a]?.add(Node("→ #$b  $label", jump = b))
-                    passes[b]?.add(Node("← #$a  $label", jump = a))
+            for ((_, version, consumer, confidence, current) in graph.connections) {
+                if (!current || confidence == Confidence.UNKNOWN) continue
+                if (!probable && confidence != Confidence.VERIFIED) continue
+                var from = version.writer?.event ?: continue
+                val label = "${version.resource} · $confidence"
+                for (to in version.copies + consumer.event) {
+                    passes[from]?.add(Node("→ #$to  $label", jump = to))
+                    passes[to]?.add(Node("← #$from  $label", jump = from))
+                    from = to
                 }
             }
             withContext(Dispatchers.EDT) {
                 if (project.service<RuntimeIndex>().snapshot.fragments[path] !== fragment) return@withContext
+                val navigation = InspectorNavigation(project, path, fragment)
                 object : DialogWrapper(project) {
                     init {
                         title = message("action.Slang.RenderGraph.text")
@@ -100,11 +104,9 @@ internal class GraphViewer(private val project: Project, private val scope: Coro
                                     selectionPath = target
                                     scrollPathToVisible(target)
                                 }
-                                val index = project.service<RuntimeIndex>()
-                                if (index.snapshot.fragments[path] !== fragment) return
-                                val file = index.file(node.source)?.file ?: return
+                                val descriptor = node.source?.let(navigation::descriptor) ?: return
                                 close(OK_EXIT_CODE)
-                                OpenFileDescriptor(project, file).navigate(true)
+                                descriptor.navigate(true)
                             }
                         })
                     }).apply { preferredSize = JBUI.size(800, 540) }

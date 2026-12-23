@@ -26,7 +26,7 @@ private const val PAGE_SIZE = 64
 /** One row per observed element, never one row per possible index in a bindless array. */
 internal class DescriptorPanel(
     groups: Collection<DescriptorGroup>,
-    labels: GraphLabels,
+    private val labels: GraphLabels,
     unbound: List<ResourceAccess>,
     selected: Int?,
     private val session: InspectionSession?,
@@ -34,9 +34,11 @@ internal class DescriptorPanel(
     private val source: (FrameEdge) -> (() -> Unit)?,
     private val open: (FrameEdge) -> Unit,
 ) : JPanel(BorderLayout()) {
-    private class Row(
+    private inner class Row(
         val group: String, val slot: Int, val link: FrameEdge?, val accessed: Boolean, val cells: List<String>,
-    )
+    ) {
+        val shaderType by lazy { link?.let(labels.code::port)?.type?.text }
+    }
 
     private val rows = groups.flatMap { group ->
         group.slots.flatMap { slot ->
@@ -135,7 +137,8 @@ internal class DescriptorPanel(
         val query = search.text.trim()
         val matches = rows.filter { row ->
             (!accessed.isSelected || row.accessed) &&
-                (row.group.contains(query, true) || row.cells.any { it.contains(query, ignoreCase = true) })
+                (row.group.contains(query, true) || row.cells.any { it.contains(query, ignoreCase = true) } ||
+                    row.shaderType?.contains(query, ignoreCase = true) == true)
         }
         page = number.coerceIn(0, (matches.size - 1).coerceAtLeast(0) / PAGE_SIZE)
         val start = page * PAGE_SIZE
@@ -151,6 +154,7 @@ internal class DescriptorPanel(
                     val (address, name, status, type, id) = entry.cells
                     val caption = listOf(address, name, status).filter(String::isNotBlank).joinToString(" · ")
                     val node = InspectorNode(caption, entry.link?.let { { open(it) } })
+                    entry.shaderType?.let { node.add(InspectorNode(it)) }
                     node.add(InspectorNode(type))
                     entry.link?.let { link ->
                         val resource = InspectorNode("${message("graph.resource")} · $id", { open(link) })

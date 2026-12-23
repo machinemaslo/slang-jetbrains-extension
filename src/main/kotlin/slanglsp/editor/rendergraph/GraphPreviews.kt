@@ -11,13 +11,42 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
 import slanglsp.gpu.graph.NodeId
 import slanglsp.renderdoc.Failure
 import slanglsp.renderdoc.IMAGE_BATCH
 import slanglsp.renderdoc.ImageRequest
 import slanglsp.renderdoc.Preview
 import slanglsp.renderdoc.RenderDocException
+import slanglsp.renderdoc.ReplayQuery
 import slanglsp.renderdoc.TexturePreviews
+
+/** Process a stable viewport once, even when it contains more entries than the sample cache. */
+internal class BufferSamples {
+    private val unsupported = hashSetOf<NodeId.Version>()
+
+    suspend fun load(
+        visible: List<BufferPreview>,
+        query: suspend (ReplayQuery) -> ByteArray,
+        publish: (BufferPreview, ByteArray) -> Unit,
+    ) {
+        for ((index, preview) in visible.withIndex()) {
+            if (index > 0 && index % 8 == 0) yield()
+            val id = preview.link.version
+            if (id in unsupported) continue
+            val request = preview.request ?: continue
+            try {
+                val bytes = query(request)
+                currentCoroutineContext().ensureActive()
+                publish(preview, bytes)
+            } catch (error: IOException) {
+                currentCoroutineContext().ensureActive()
+                if (error !is RenderDocException || error.reason != Failure.UNSUPPORTED) return
+                unsupported.add(id)
+            }
+        }
+    }
+}
 
 /** Runs in the editor's EDT scope. Only immutable requests and completed images cross the IO boundary. */
 internal class GraphPreviews(
@@ -29,6 +58,7 @@ internal class GraphPreviews(
 ) {
     private val viewport = MutableStateFlow(0L)
     private val selection = MutableStateFlow(0L)
+    private val samples = BufferSamples()
 
     private suspend fun displaySelection() = coroutineScope {
         val request = panel.request?.takeIf { panel.isShowing } ?: return@coroutineScope
@@ -86,16 +116,9 @@ internal class GraphPreviews(
             // Let image previews finish first. Inspector samples may arrive during the settling delay.
             if (canvas.visibleBuffers().isNotEmpty()) {
                 delay(350.milliseconds)
-                for (preview in canvas.visibleBuffers()) {
-                    val request = preview.request ?: continue
-                    try {
-                        val data = source.inspect(path, scene.graph.digest, request)
-                        currentCoroutineContext().ensureActive()
-                        data.page?.let { canvas.showBuffer(preview.link, it.bytes) }
-                    } catch (error: IOException) {
-                        if (error !is RenderDocException || error.reason != Failure.UNSUPPORTED) break
-                    }
-                }
+                samples.load(canvas.visibleBuffers(), { request ->
+                    checkNotNull(source.inspect(path, scene.graph.digest, request).page).bytes
+                }) { preview, bytes -> canvas.showBuffer(preview.link, bytes) }
             }
         }
     }

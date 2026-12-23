@@ -47,8 +47,9 @@ internal fun Graphics2D.compactCard(
             g.fitImage(image, pad, pad, available, h - 2 * pad - footer, cardSurface = colors.surface)
             if (named) {
                 g.font = heading
-                val suffix = event?.takeIf { line.stringWidth(title) + 8 + meta.stringWidth(it) <= available }
-                val label = g.clipText(title, available)
+                val captionWidth = w - 10
+                val suffix = event?.takeIf { line.stringWidth(title) + 8 + meta.stringWidth(it) <= captionWidth }
+                val label = g.clipText(title, captionWidth)
                 val length = line.stringWidth(label)
                 val left = (w - length - if (suffix == null) 0 else meta.stringWidth(suffix) + 8) / 2
                 val baseline = h - pad - line.descent
@@ -64,8 +65,8 @@ internal fun Graphics2D.compactCard(
         }
 
         val room = h - 2 * pad
-        val gap = if (overview) 4 else 8
-        val size = minOf(if (overview) 16 else if (event != null) 24 else 18, room, available)
+        val gap = if (overview || w < 100) 4 else 8
+        val size = minOf(if (overview || w < 100) 16 else if (event != null) 24 else 18, room, available)
         val space = available - size - gap
         val twoLines = !overview && room >= line.height + meta.height + 2
         val sub = if (twoLines && subtitle != title) {
@@ -74,6 +75,7 @@ internal fun Graphics2D.compactCard(
         val label = when {
             event == null || sub.isNotEmpty() -> title
             line.stringWidth("$title $event") <= space -> "$title $event"
+            !overview && line.stringWidth(title) <= space -> title
             else -> event
         }
         g.font = heading

@@ -13,6 +13,7 @@ import kotlinx.coroutines.withContext
 import slanglsp.gpu.Confidence
 import slanglsp.gpu.RuntimeFragment
 import slanglsp.gpu.RuntimeIndex
+import slanglsp.gpu.binding
 import slanglsp.renderdoc.CaptureRegistry
 
 private const val CAPTURE_DIGEST = "SHA-256 digest of an indexed capture returned by slang_gpu_render_graph."
@@ -54,7 +55,7 @@ class GpuToolset : McpToolset {
             val fragments = project.service<RuntimeIndex>().snapshot.fragments
             return Gson().toJson(fragments.map { (path, f) ->
                 mapOf("capture" to f.digest, "name" to path.substringAfterLast('/').substringAfterLast('\\'),
-                    "api" to f.versions.capture.header.api, "events" to f.versions.capture.analysis.events.size)
+                    "api" to f.versions.capture.header.api, "events" to f.frame.events.size)
             })
         }
         return query(capture) { events(after) }
@@ -96,7 +97,7 @@ class GpuToolset : McpToolset {
 
 internal class GpuQuery(private val fragment: RuntimeFragment, private val probable: Boolean) {
     private val versions = fragment.versions
-    private val frame = versions.capture.analysis
+    private val frame = fragment.frame
     private fun visible(confidence: Confidence) =
         confidence == Confidence.VERIFIED || probable && confidence == Confidence.PROBABLE
 
@@ -138,9 +139,7 @@ internal class GpuQuery(private val fragment: RuntimeFragment, private val proba
     fun layouts(resource: String) = page(fragment.events[resource].orEmpty().asSequence().flatMap { event ->
         event.accesses.asSequence().filter { it.resource == resource }.mapNotNull { access ->
             val shader = frame.shaders[access.shader] ?: return@mapNotNull null
-            val binding = shader.bindings.singleOrNull {
-                it.space == access.space && it.slot == access.slot && it.offsets.isNotEmpty()
-            } ?: return@mapNotNull null
+            val binding = shader.binding(access)?.takeIf { it.offsets.isNotEmpty() } ?: return@mapNotNull null
             mapOf("event" to event.id, "entry" to shader.entry, "binding" to binding, "range" to access.region,
                 "descriptorStride" to access.stride, "current" to versions.matches[access.shader]?.current)
         }
@@ -149,11 +148,11 @@ internal class GpuQuery(private val fragment: RuntimeFragment, private val proba
     fun downstream(event: Long): Map<String, Any> {
         // Connections are emitted in consumer order, so one forward sweep computes reachability.
         val reached = mutableMapOf(event to Confidence.VERIFIED)
-        for (edge in versions.connections) {
-            if (!edge.current || !visible(edge.confidence)) continue
-            val from = reached[edge.version.writer?.event] ?: continue
-            val id = edge.consumer.event
-            reached[id] = maxOf(reached[id] ?: Confidence.UNKNOWN, minOf(from, edge.confidence))
+        for ((_, version, consumer, confidence, current) in versions.connections) {
+            if (!current || !visible(confidence)) continue
+            val from = reached[version.writer?.event] ?: continue
+            val id = consumer.event
+            reached[id] = maxOf(reached[id] ?: Confidence.UNKNOWN, minOf(from, confidence))
         }
         reached.remove(event)
         return page(reached.asSequence().map { mapOf("event" to it.key, "confidence" to it.value) })

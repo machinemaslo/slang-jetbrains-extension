@@ -1,5 +1,7 @@
 package slanglsp.editor.rendergraph
 
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.HexFormat
 import slanglsp.gpu.graph.FrameEdge
 import slanglsp.gpu.graph.NodeId
@@ -37,13 +39,15 @@ internal class BufferPreview(val link: FrameEdge, val binding: Binding?, capacit
     fun sample(bytes: ByteArray): List<BindingValue> {
         val size = request?.count ?: return emptyList()
         if (bytes.size < size) return emptyList()
-        val record = layout
-        if (record == null) {
-            return (0 until size step 8).map { offset ->
-                BindingValue(HexFormat.ofDelimiter(" ").formatHex(bytes, offset, minOf(size, offset + 8)),
-                    offset = start + offset)
-            }
+        val record = layout ?: return (0 until size step 8).map { offset ->
+            BindingValue(HexFormat.ofDelimiter(" ").formatHex(bytes, offset, minOf(size, offset + 8)),
+                offset = start + offset)
         }
-        return record.preview(bytes, binding?.kind == "constant")
+        val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        val index = if (binding?.kind == "constant") null else 0
+        return record.fields.take(3).mapIndexed { i, field ->
+            val values = record.field(buffer, 0, i, limit = 4)
+            bindingValue(field.name, values, field.offset, field.scalar, index)
+        }
     }
 }

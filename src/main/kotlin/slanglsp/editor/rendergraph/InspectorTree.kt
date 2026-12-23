@@ -74,3 +74,31 @@ internal fun variableNodes(names: List<String>, field: (Int, String) -> Inspecto
         }
     return level(names.indices.toList(), 0)
 }
+
+internal fun BufferRecords.nodes(type: String, jump: (String) -> (() -> Unit)?): List<InspectorNode> {
+    val fields = layout.fields
+    val names = fields.map { it.name }
+    return List(count) { record ->
+        InspectorNode("[${first + record}] $type") {
+            variableNodes(names) { i, name ->
+                val f = fields[i]
+                val navigate = jump(f.name)
+                fun row(start: Int, count: Int) = components(record, i, start, count)
+                fun element(index: Int, label: String): InspectorNode {
+                    val size = f.rows * f.columns
+                    val base = index * size
+                    if (f.rows == 1 || f.columns == 1) return InspectorNode("$label = ${row(base, size)}", navigate)
+                    return InspectorNode("$label · ${f.rows}×${f.columns}") {
+                        List(f.rows) { r ->
+                            InspectorNode("[$r]  ${row(base + r * f.columns, f.columns)}", navigate)
+                        }
+                    }
+                }
+                val label = "$name · ${f.scalar} +${f.offset}"
+                if (f.elements == 1) element(0, label) else InspectorNode("$label [${f.elements}]") {
+                    List(f.elements) { element(it, "[$it]") }
+                }
+            }
+        }
+    }
+}

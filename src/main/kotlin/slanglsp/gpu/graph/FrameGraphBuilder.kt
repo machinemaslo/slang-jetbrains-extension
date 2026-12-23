@@ -3,11 +3,12 @@ package slanglsp.gpu.graph
 import slanglsp.gpu.Confidence
 import slanglsp.gpu.ResourceVersion
 import slanglsp.gpu.ResourceVersions
+import slanglsp.gpu.entryName
 import slanglsp.renderdoc.AccessMode
 import slanglsp.renderdoc.FrameEvent
 import slanglsp.renderdoc.ResourceAccess
 
-private fun FrameEvent.operation(): OperationKind? = when {
+internal fun FrameEvent.operation(): OperationKind? = when {
     "DispatchRay" in flags -> OperationKind.RAYS
     "Dispatch" in flags -> OperationKind.COMPUTE
     "Drawcall" in flags || "MeshDispatch" in flags -> OperationKind.DRAW
@@ -39,7 +40,7 @@ internal fun frameGraph(
     checkCanceled: () -> Unit = {},
 ): FrameGraph {
     val frame = versions.capture.analysis
-    val inventory = frame.resources.associateBy { it.id }
+    val inventory = versions.byResource
     val nodes = linkedMapOf<NodeId, FrameNode>()
     val edges = mutableListOf<FrameEdge>()
     val preserved = mutableListOf<FrameEdge>()
@@ -72,8 +73,7 @@ internal fun frameGraph(
         val kind = event.operation() ?: continue
         val shaders = event.shaders.mapNotNull { key ->
             val shader = frame.shaders[key] ?: return@mapNotNull null
-            val match = versions.matches[key]?.takeIf { it.current && it.confidence == Confidence.VERIFIED }
-            PassShader(key, shader.stage, shader.sourceEntry.ifBlank { shader.entry }, match?.source, shader.inputs)
+            PassShader(key, shader.stage, shader.entryName, versions.verifiedMatch(key)?.source, shader.inputs)
         }
         val pass = FrameNode.Pass(event, kind, shaders)
         // Inline data is scoped to the event, never part of resource version or allocation history.
@@ -103,8 +103,8 @@ internal fun frameGraph(
                         if (id in nodes) edges.add(FrameEdge(id, pass.id, access, confidence))
                     }
                     if (edges.size == start) {
-                        val prior = if (clears.isEmpty()) null else versions.reachingBefore(access, event.id).singleOrNull()
-                        if (probable && prior != null && prior.id() in clears) {
+                        val prior = if (!probable || clears.isEmpty()) null else versions.uniqueBefore(access, event.id)
+                        if (prior != null && prior.id() in clears) {
                             edges.add(FrameEdge(prior.id(), pass.id, access, Confidence.PROBABLE))
                         } else {
                             external(pass.id, access)
@@ -112,8 +112,10 @@ internal fun frameGraph(
                     }
                 }
                 AccessMode.SOURCE -> {
-                    val previous = composite(access, event.id) ?: versions.reachingBefore(access, event.id).singleOrNull()?.id()
-                    if (probable && previous != null && previous in nodes) {
+                    val previous = if (probable) {
+                        composite(access, event.id) ?: versions.uniqueBefore(access, event.id)?.id()
+                    } else null
+                    if (previous != null && previous in nodes) {
                         edges.add(FrameEdge(previous, pass.id, access, Confidence.PROBABLE))
                     } else {
                         external(pass.id, access)

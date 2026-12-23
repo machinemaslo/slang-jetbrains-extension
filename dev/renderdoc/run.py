@@ -45,8 +45,8 @@ with tempfile.TemporaryDirectory(dir=build) as temp:
     config = work / "qrenderdoc/UI.config"
     config.parent.mkdir()
     shutil.copyfile(helpers / "UI.config", config)
-    shutil.copyfile(helpers / "rd_replay.py", work / "rd_replay.py")
-    shutil.copyfile(helpers / "bindings.py", work / "bindings.py")
+    for helper in helpers.glob("*.py"):
+        shutil.copyfile(helper, work / helper.name)
     shutil.copyfile(root / "check_bindings.py", work / "check_bindings.py")
     env = dict(os.environ, XDG_DATA_HOME=temp, QT_QPA_PLATFORM="offscreen", PLAYGROUND_RDC=str(captures[0]))
     with (build / "replay.log").open("w") as log:
@@ -68,8 +68,6 @@ with tempfile.TemporaryDirectory(dir=build) as temp:
             "--opt-api-validation", "--opt-api-validation-unmute", "./playground", "--extended",
         ], cwd=build, check=True, timeout=60)
         extended, = work.glob("extended*.rdc")
-        for helper in helpers.glob("*.py"):
-            shutil.copyfile(helper, work / helper.name)
         env["SLANG_RENDERDOC_WORK"] = str(work)
         request = dict(protocol=1, operation="inspect", path=str(extended), standalone=False)
         (work / "request.json").write_text(json.dumps(request))

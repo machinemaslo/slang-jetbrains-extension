@@ -6,7 +6,6 @@ import slanglsp.renderdoc.CaptureMetadata
 import slanglsp.renderdoc.FrameEvent
 import slanglsp.renderdoc.Region
 import slanglsp.renderdoc.ResourceAccess
-import slanglsp.renderdoc.ShaderModule
 
 internal data class Observation(val event: Long, val access: ResourceAccess, val match: ShaderMatch)
 
@@ -29,23 +28,22 @@ internal data class RuntimeConnection(
     val current: Boolean,
 )
 
-private data class Span(val start: Long, val length: Long) {
-    val end = if (length <= 0 || length > Long.MAX_VALUE - start) Long.MAX_VALUE else start + length
-    fun overlaps(other: Span) = start < other.end && other.start < end
-    fun contains(other: Span) = start <= other.start && end >= other.end
-}
+private fun end(start: Long, length: Long) =
+    if (length <= 0 || length > Long.MAX_VALUE - start) Long.MAX_VALUE else start + length
 
-private fun Region.axes(buffer: Boolean) = if (buffer) {
-    listOf(Span(offset, size))
+private fun Region.overlaps(other: Region, buffer: Boolean) = if (buffer) {
+    offset < end(other.offset, other.size) && other.offset < end(offset, size)
 } else {
-    listOf(Span(mip, mips), Span(layer, layers))
+    mip < end(other.mip, other.mips) && other.mip < end(mip, mips) &&
+        layer < end(other.layer, other.layers) && other.layer < end(layer, layers)
 }
 
-private fun Region.overlaps(other: Region, buffer: Boolean) =
-    axes(buffer).zip(other.axes(buffer)).all { (a, b) -> a.overlaps(b) }
-
-private fun Region.covers(other: Region, buffer: Boolean) = this == other ||
-    axes(buffer).zip(other.axes(buffer)).all { (a, b) -> a.contains(b) }
+private fun Region.covers(other: Region, buffer: Boolean) = if (buffer) {
+    offset <= other.offset && end(offset, size) >= end(other.offset, other.size)
+} else {
+    mip <= other.mip && end(mip, mips) >= end(other.mip, other.mips) &&
+        layer <= other.layer && end(layer, layers) >= end(other.layer, other.layers)
+}
 
 private fun Region.precise(buffer: Boolean): Boolean {
     fun valid(start: Long, length: Long) = start >= 0 && length > 0 && length < Long.MAX_VALUE - start
@@ -84,14 +82,20 @@ internal class ResourceVersions(
 ) {
     private val frame = capture.analysis
     val matches = frame.shaders.mapValues { (id, module) -> workspace.match(id, module, configuration) }
-    private val inventory = frame.resources.associateBy { it.id }
+    val byResource = frame.resources.associateBy { it.id }
     private val aliases = frame.resources.flatMap { resource -> resource.allocations.map { it to resource.id } }
         .groupBy({ it.first }, { it.second })
     private val history = hashMapOf<String, MutableList<ResourceVersion>>()
     private val edges = mutableListOf<RuntimeConnection>()
-    val connections: List<RuntimeConnection> get() = edges
+    val connections: List<RuntimeConnection> = edges
 
     fun versions(resource: String): List<ResourceVersion> = history[resource].orEmpty()
+
+    fun verifiedMatch(key: String) = matches[key]?.takeIf { it.current && it.confidence == Confidence.VERIFIED }
+
+    fun sharesAllocation(resource: String) = byResource[resource]?.allocations.orEmpty().any { allocation ->
+        aliases[allocation].orEmpty().any { it != resource }
+    }
 
     init {
         for (event in frame.events) {
@@ -100,8 +104,7 @@ internal class ResourceVersions(
         }
     }
 
-    /** Reuse the same range and overwrite rules for transfers without consulting future writes. */
-    internal fun reachingBefore(access: ResourceAccess, event: Long): List<ResourceVersion> {
+    private fun writesBefore(access: ResourceAccess, event: Long): List<ResourceVersion> {
         val writes = versions(access.resource)
         var low = 0
         var high = writes.size
@@ -109,14 +112,21 @@ internal class ResourceVersions(
             val middle = (low + high) ushr 1
             if (writes[middle].event < event) low = middle + 1 else high = middle
         }
-        return reaching(access, writes.subList(0, low))
+        return writes.subList(0, low)
     }
+
+    fun reachingBefore(access: ResourceAccess, event: Long) = reaching(access, writesBefore(access, event))
+
+    /** A second contributor proves ambiguity, even if a long history of partial writes precedes it. */
+    fun uniqueBefore(access: ResourceAccess, event: Long) =
+        reaching(access, writesBefore(access, event), limit = 2).singleOrNull()
 
     private fun reaching(
         access: ResourceAccess,
         writes: List<ResourceVersion> = versions(access.resource),
+        limit: Int = Int.MAX_VALUE,
     ): List<ResourceVersion> {
-        val buffer = inventory[access.resource]?.kind == "Buffer"
+        val buffer = byResource[access.resource]?.kind == "Buffer"
         val latest = writes.lastOrNull() ?: return emptyList()
         if (latest.region == access.region && !latest.partial &&
             access.region.precise(buffer)
@@ -125,7 +135,14 @@ internal class ResourceVersions(
         var remaining = listOf(access.region)
         for (version in writes.asReversed()) {
             if (remaining.none { it.overlaps(version.region, buffer) }) continue
-            result.add(version)
+            // A discard cuts off older writes but supplies no values to a subsequent draw.
+            // Keep it visible when the read itself has no later write for the requested range.
+            if (version.writeAccess?.evidence != "Discard" ||
+                result.none { it.writeAccess != null && it.region.precise(buffer) && it.region.covers(access.region, buffer) }
+            ) {
+                result.add(version)
+                if (result.size == limit) break
+            }
             if (!version.partial) {
                 remaining = remaining.flatMap { it.subtract(version.region, buffer) }
                 if (remaining.isEmpty()) break
@@ -141,7 +158,7 @@ internal class ResourceVersions(
 
     private fun process(event: FrameEvent) {
         val source = event.accesses.singleOrNull { it.mode == AccessMode.SOURCE }
-        val copied = source?.let { reaching(it).singleOrNull() }
+        val copied = source?.let { reaching(it, limit = 2).singleOrNull() }
         for (access in event.accesses) {
             if (access.mode != AccessMode.READ && access.mode != AccessMode.MODIFY) continue
             if (access.shader.isEmpty() || !access.evidence.endsWith("_Resource") &&
@@ -151,12 +168,12 @@ internal class ResourceVersions(
             for (version in candidates) {
                 val writer = version.writer ?: continue
                 val consumer = observation(event, access)
-                val buffer = inventory[access.resource]?.kind == "Buffer"
+                val buffer = byResource[access.resource]?.kind == "Buffer"
                 val ambiguous = candidates.size != 1 || version.uncertain || capture.degraded ||
-                    access.resource !in inventory ||
+                    access.resource !in byResource ||
                     !access.region.precise(buffer) || !version.region.precise(buffer) ||
                     !version.region.covers(access.region, buffer) || access.mode == AccessMode.MODIFY ||
-                    access.evidence.startsWith("All_") || !supports(access, frame.shaders[access.shader])
+                    frame.shaders[access.shader]?.supports(access) != true
                 val current = writer.match.current && consumer.match.current
                 val weakest = minOf(writer.match.confidence, consumer.match.confidence)
                 val confidence = if (ambiguous || !current) minOf(weakest, Confidence.PROBABLE) else weakest
@@ -167,8 +184,10 @@ internal class ResourceVersions(
             when (access.mode) {
                 AccessMode.WRITE, AccessMode.MODIFY -> {
                     val writer = if (access.shader.isEmpty()) null else observation(event, access)
-                    val uncertain = access.mode == AccessMode.MODIFY || access.partial ||
-                        !supports(access, frame.shaders[access.shader])
+                    // A sole direct output can establish a binding link. All earlier contributors
+                    // still participate in reaching(), so overlapping draws remain ambiguous.
+                    val uncertain = access.mode == AccessMode.MODIFY || access.partial && !access.directColor ||
+                        frame.shaders[access.shader]?.supports(access) != true
                     write(event, access, writer, uncertain)
                 }
                 AccessMode.DESTINATION -> {
@@ -184,29 +203,6 @@ internal class ResourceVersions(
     private fun observation(event: FrameEvent, access: ResourceAccess) =
         Observation(event.id, access, matches[access.shader] ?: ShaderMatch())
 
-    private fun supports(access: ResourceAccess, shader: ShaderModule?): Boolean {
-        if (shader == null) return false
-        if (access.mode == AccessMode.WRITE) {
-            return shader.stage == "Pixel" && access.evidence == "ColorTarget" &&
-                shader.outputs.count { it.system == "ColorOutput" && it.slot == access.slot } == 1
-        }
-        val stage = when (shader.stage) {
-            "Pixel" -> "PS"
-            "Compute" -> "CS"
-            "Vertex" -> "VS"
-            "Hull" -> "HS"
-            "Domain" -> "DS"
-            "Geometry" -> "GS"
-            "Mesh" -> "MS"
-            "Task" -> "TS"
-            else -> return false
-        }
-        return access.evidence == "${stage}_Resource" && shader.bindings.count {
-            it.kind == "read" && it.slot == access.slot && it.space == access.space &&
-                access.element in 0 until it.count
-        } == 1
-    }
-
     private fun write(
         event: FrameEvent,
         access: ResourceAccess,
@@ -216,17 +212,20 @@ internal class ResourceVersions(
     ) {
         val resource = access.resource
         val versions = history.getOrPut(resource) { mutableListOf() }
-        val shared = inventory[resource]?.allocations.orEmpty().flatMap { aliases[it].orEmpty() }.distinct() - resource
+        val shared = sharesAllocation(resource)
         val simultaneous = versions.lastOrNull()?.event == event.id
         versions.add(ResourceVersion(
             resource, versions.size + 1, access.region, event.id, writer, copies,
-            uncertain || simultaneous || shared.isNotEmpty(), access,
+            uncertain || simultaneous || shared, access,
         ))
+        if (!shared) return
         // A shared heap does not prove overlapping allocations. Never manufacture a cross-resource producer.
-        for (alias in shared) {
-            val previous = history[alias] ?: continue
-            if (previous.lastOrNull()?.event == event.id) continue
-            previous.add(ResourceVersion(alias, previous.size + 1, Region(), event.id, null, uncertain = true))
+        for (allocation in byResource.getValue(resource).allocations) {
+            for (alias in aliases.getValue(allocation)) {
+                val previous = history[alias] ?: continue
+                if (previous.lastOrNull()?.event == event.id) continue
+                previous.add(ResourceVersion(alias, previous.size + 1, Region(), event.id, null, uncertain = true))
+            }
         }
     }
 }

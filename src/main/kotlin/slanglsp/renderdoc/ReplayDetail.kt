@@ -87,8 +87,9 @@ internal data class TileSpec(
     }
 }
 
+private val normalized = DoubleArray(256) { it / 255.0 }
 private val linear = DoubleArray(256) {
-    val v = it / 255.0
+    val v = normalized[it]
     if (v <= 0.04045) v / 12.92 else ((v + 0.055) / 1.055).pow(2.4)
 }
 
@@ -96,11 +97,21 @@ private val linear = DoubleArray(256) {
 internal class Texels(val spec: TileSpec, data: ByteArray) {
     private val raw = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
     private val max = (1L shl (spec.bytes * 8)) - 1
+    private val byteColors = when {
+        spec.bytes != 1 -> null
+        spec.component == "UNorm" -> normalized
+        spec.component == "UNormSRGB" -> linear
+        else -> null
+    }
 
     fun value(index: Int, channel: Int): Double {
         if (channel >= spec.channels) return if (channel == 3) 1.0 else 0.0
         val slot = if (spec.bgra && spec.channels >= 3 && channel < 3) 2 - channel else channel
         val pos = (index * spec.channels + slot) * spec.bytes
+        if (byteColors != null) {
+            val table = if (channel == 3) normalized else byteColors
+            return table[raw.get(pos).toInt() and 255]
+        }
         if (spec.component == "Float" || spec.component == "Depth" && spec.bytes == 4) {
             return if (spec.bytes == 2) java.lang.Float.float16ToFloat(raw.getShort(pos)).toDouble()
             else raw.getFloat(pos).toDouble()
@@ -115,7 +126,6 @@ internal class Texels(val spec: TileSpec, data: ByteArray) {
             "UInt" -> unsigned
             "SInt" -> signed.toDouble()
             "SNorm" -> maxOf(-1.0, signed.toDouble() / (max shr 1))
-            "UNormSRGB" -> if (channel == 3) unsigned / max else linear[unsigned.toInt()]
             else -> unsigned / max
         }
     }

@@ -48,6 +48,8 @@ internal data class BufferSource(
     val fields: Map<String, Int>,
 )
 
+internal data class SourceLocation(val path: String, val offset: Int)
+
 internal data class RuntimeFragment(
     val digest: String,
     val refresh: Long,
@@ -55,15 +57,17 @@ internal data class RuntimeFragment(
     val dependencies: Set<String>,
     val events: Map<String, List<FrameEvent>>,
     val files: Map<String, RuntimeFile>,
-    val entryOffsets: Map<String, Int>,
+    val entries: Map<String, SourceLocation>,
     val declarations: Map<ResourceAccess, Endpoint>,
     val bufferSources: Map<ResourceAccess, BufferSource> = emptyMap(),
     val pushSources: Map<Pair<String, String>, BufferSource> = emptyMap(),
     val reviewSources: Map<String, String> = emptyMap(),
     val outputs: List<OutputObservation> = emptyList(),
+    val pushDeclarations: Map<Pair<String, String>, SourceLocation> = emptyMap(),
 ) {
-    val byEvent = versions.capture.analysis.events.associateBy { it.id }
-    val byResource = versions.capture.analysis.resources.associateBy { it.id }
+    val frame = versions.capture.analysis
+    val byEvent = frame.events.associateBy { it.id }
+    val byResource = versions.byResource
     val producers = versions.connections.groupBy { it.consumer.event }
     val consumers = versions.connections.groupBy { it.version.writer?.event }
     val matchedCount = versions.matches.values.count { it.current && it.source != null }
@@ -90,22 +94,18 @@ internal class RuntimeSource(val file: VirtualFile, val source: ShaderSource) {
         }
     }
 
-    fun entry(shader: ShaderModule): Int? {
-        val name = shader.sourceEntry.ifBlank { shader.entry }
-        val i = tokens.indices.singleOrNull { word(it) == name && word(it + 1) == "(" } ?: return null
-        return tokens[i].start
-    }
-
     fun endpoint(shader: ShaderModule, access: ResourceAccess, output: Boolean): Endpoint? {
-        val entry = shader.sourceEntry.ifBlank { shader.entry }
+        val entry = shader.entryName
+        val binding = shader.binding(access)
+        if (binding == null && access.evidence != "ColorTarget") return null
         val kind = if (output) Kind.OUTPUT else Kind.INPUT
         val fact = facts.singleOrNull {
             it.kind == kind && it.owner == entry && it.slot.toLong() == access.slot && it.set.toLong() == access.space
         }
-        if (fact != null && (access.address.isEmpty() || shader.binding(access)?.name == fact.name)) {
+        if (fact != null && (access.address.isEmpty() || binding?.name == fact.name)) {
             return Endpoint(file.path, fact)
         }
-        val binding = shader.binding(access) ?: return null
+        if (binding == null) return null
         val id = tokens.indices.singleOrNull { i ->
             word(i) == binding.name && (word(i + 1) == ";" ||
                 word(i + 1) == ":" && word(i + 2) == "register") && (word(i - 1) == ">" ||
@@ -124,11 +124,12 @@ internal class RuntimeSource(val file: VirtualFile, val source: ShaderSource) {
         return "${word(declaration - 4)}<${word(declaration - 2)}>"
     }
 
-    fun pushType(name: String): String? {
+    fun pushDeclaration(name: String): Pair<String, SourceLocation>? {
         val index = tokens.indices.singleOrNull { i ->
-            word(i) == name && word(i - 4) == "ConstantBuffer" && word(i - 3) == "<" && word(i - 1) == ">"
+            word(i) == name && word(i - 4) == "ConstantBuffer" && word(i - 3) == "<" && word(i - 1) == ">" &&
+                word(i + 1) in setOf(";", ":")
         } ?: return null
-        return word(index - 2)
+        return tokens[index - 2].text to SourceLocation(file.path, tokens[index].start)
     }
 
     fun record(binding: Binding, name: String): Pair<Int, Map<String, Int>>? {
@@ -151,14 +152,10 @@ internal class RuntimeSource(val file: VirtualFile, val source: ShaderSource) {
     }
 }
 
-internal fun ShaderModule.binding(access: ResourceAccess): Binding? {
-    val storage = access.mode == AccessMode.MODIFY || access.store == "MODIFY" || access.evidence.endsWith("_RWResource")
-    val kind = when {
-        access.evidence.endsWith("_Constants") -> "constant"
-        storage -> "storage"
-        else -> "read"
-    }
-    return bindings.singleOrNull { it.kind == kind && it.slot == access.slot && it.space == access.space }
+// A failed source lookup is stable for the lifetime of this fragment, too.
+private inline fun <K, V> MutableMap<K, V?>.lookup(key: K, resolve: () -> V?): V? {
+    if (containsKey(key)) return get(key)
+    return resolve().also { put(key, it) }
 }
 
 private class Rows(val source: RuntimeSource) {
@@ -182,23 +179,24 @@ internal fun runtimeFragment(
     sources: Map<String, RuntimeSource>,
 ): RuntimeFragment {
     val frame = metadata.analysis
-    val inventory = frame.resources.associateBy { it.id }
-    val shared = frame.resources.flatMap { it.allocations }.groupingBy { it }.eachCount().filterValues { it > 1 }.keys
+    val inventory = graph.byResource
     val rows = hashMapOf<String, Rows>()
     val dependencies = graph.matches.values.flatMapTo(hashSetOf()) { it.revisions.keys + listOfNotNull(it.binary) }
     val events = hashMapOf<String, MutableList<FrameEvent>>()
     val entries = hashSetOf<String>()
-    val entryOffsets = hashMapOf<String, Int>()
+    val locations = hashMapOf<String, SourceLocation>()
     val declarations = hashMapOf<ResourceAccess, Endpoint>()
     val layouts = hashMapOf<Pair<String, Binding>, BufferSource?>()
     val bufferSources = hashMapOf<ResourceAccess, BufferSource>()
     val pushSources = hashMapOf<Pair<String, String>, BufferSource>()
+    val pushDeclarations = hashMapOf<Pair<String, String>, SourceLocation>()
     val seenBlocks = hashSetOf<Pair<String, String>>()
     fun locateBlock(block: PushBlock) {
         val key = block.shader to block.name
         if (!seenBlocks.add(key)) return
-        val match = graph.matches[block.shader]?.takeIf { it.current && it.confidence == Confidence.VERIFIED } ?: return
-        val type = sources[match.source]?.pushType(block.name) ?: return
+        val match = graph.verifiedMatch(block.shader) ?: return
+        val (type, declaration) = sources[match.source]?.pushDeclaration(block.name) ?: return
+        pushDeclarations[key] = declaration
         val binding = Binding(offsets = block.fields.filter { it.offset >= 0 }.associate { it.name to it.offset.toLong() })
         val record = match.revisions.keys.mapNotNull { file ->
             sources[file]?.record(binding, type)?.let { (offset, fields) -> BufferSource(file, offset, type, fields) }
@@ -216,20 +214,20 @@ internal fun runtimeFragment(
         val match = graph.matches[access.shader]?.takeIf { it.current } ?: return null
         val file = match.source ?: return null
         val shader = frame.shaders[access.shader] ?: return null
-        return endpoints.getOrPut(access to output) { sources[file]?.endpoint(shader, access, output) }
+        return endpoints.lookup(access to output) { sources[file]?.endpoint(shader, access, output) }
     }
-    for (edge in graph.connections) {
+    for ((_, version, consumer, confidence, current) in graph.connections) {
         ProgressManager.checkCanceled()
-        if (!edge.current || edge.confidence == Confidence.UNKNOWN) continue
-        val writer = edge.version.writer ?: continue
+        if (!current || confidence == Confidence.UNKNOWN) continue
+        val writer = version.writer ?: continue
         val output = endpoint(writer.access, true) ?: continue
-        val input = endpoint(edge.consumer.access, false) ?: continue
-        val resource = inventory[edge.version.resource] ?: continue
+        val input = endpoint(consumer.access, false) ?: continue
+        val resource = inventory[version.resource] ?: continue
         val detail = RuntimeDetail(
-            path, metadata.sha256, resource, writer.event, edge.consumer.event,
-            edge.version.copies, edge.version.generation,
+            path, metadata.sha256, resource, writer.event, consumer.event,
+            version.copies, version.generation,
         )
-        val verified = edge.confidence == Confidence.VERIFIED
+        val verified = confidence == Confidence.VERIFIED
         row(output.path).add(output, input, detail, verified)
         row(input.path).add(input, output, detail, verified)
     }
@@ -245,49 +243,40 @@ internal fun runtimeFragment(
         }
         for (key in event.shaders) {
             if (!entries.add(key)) continue
-            val match = graph.matches[key] ?: continue
-            if (!match.current || match.confidence != Confidence.VERIFIED) continue
+            val match = graph.verifiedMatch(key) ?: continue
             val source = sources[match.source] ?: continue
             val shader = frame.shaders[key] ?: continue
-            source.entry(shader)?.let {
-                entryOffsets[key] = it
-                row(source.file.path).used.add(it)
-            }
+            val index = source.source.entryIndex(shader) ?: continue
+            val location = SourceLocation(source.file.path, source.source.code[index].start)
+            locations[key] = location
+            row(location.path).used.add(location.offset)
         }
         val uses = event.accesses.filter { it.mode != AccessMode.BARRIER }.groupingBy { it.resource }.eachCount()
         for (access in event.accesses) {
-            val identity = graph.matches[access.shader]
-            val exact = identity?.current == true && identity.confidence == Confidence.VERIFIED
+            val match = graph.verifiedMatch(access.shader)
             val output = access.mode == AccessMode.WRITE
-            val site = if (exact) endpoint(access, output) else null
             val resource = inventory[access.resource]
             val eligible = output && access.shader.isNotBlank() && uses[access.resource] == 1 && resource?.kind == "Texture" &&
-                resource.allocations.none { it in shared }
+                !graph.sharesAllocation(access.resource)
             pending.visit(event.id, access, eligible)
-            if (site != null) {
-                declarations[access] = site
-                row(site.path)
-                val module = frame.shaders.getValue(access.shader)
-                mismatch(module, access, resource, module.binding(access))?.let {
-                    report(site, event.id, it, access.resource)
-                }
+            if (match == null) continue
+            val site = endpoint(access, output) ?: continue
+            declarations[access] = site
+            val input = row(site.path)
+            val shader = frame.shaders.getValue(access.shader)
+            val binding = shader.binding(access)
+            mismatch(shader, access, resource, binding)?.let {
+                report(site, event.id, it, access.resource)
             }
-            val match = graph.matches[access.shader] ?: continue
-            if (!match.current || match.confidence != Confidence.VERIFIED) continue
             if (access.mode != AccessMode.READ && access.mode != AccessMode.MODIFY && !output) continue
-            if (!access.evidence.endsWith("_Resource") && !access.evidence.endsWith("_RWResource") &&
-                !access.evidence.endsWith("_Constants")
-            ) continue
-            val shader = frame.shaders[access.shader] ?: continue
-            val binding = shader.binding(access) ?: continue
-            val input = site ?: continue
-            row(input.path).used.add(input.fact.offset)
-            if (inventory[access.resource]?.kind != "Buffer" || binding.offsets.isEmpty()) continue
+            if (binding == null) continue
+            input.used.add(site.fact.offset)
+            if (resource?.kind != "Buffer" || binding.offsets.isEmpty()) continue
             if (access.region.size <= 0) continue
             val stride = binding.stride.takeIf { it > 0 } ?: access.stride
             if (stride <= 0 || binding.layoutConflict(access) || binding.offsets.values.any { it !in 0 until stride }) continue
-            val record = layouts.getOrPut(access.shader to binding) {
-                val type = sources[input.path]?.bufferType(binding)
+            val record = layouts.lookup(access.shader to binding) {
+                val type = input.source.bufferType(binding)
                 val name = type?.substringAfter('<')?.removeSuffix(">")
                     ?: binding.record.substringAfterLast("::").removePrefix("struct ")
                 match.revisions.keys.mapNotNull { file ->
@@ -303,11 +292,11 @@ internal fun runtimeFragment(
             // Constant buffer ranges include alignment padding and do not describe an array of records.
             if (binding.kind == "constant") continue
             val observation = BufferObservation(
-                path, "${shader.entry}:${binding.name}", binding.offsets, stride,
+                path, "${shader.entryName}:${binding.name}", binding.offsets, stride,
                 access.region.offset, access.region.size,
             )
             target.buffers.getOrPut(record.offset) { linkedSetOf() }.add(observation)
-            row(input.path).buffers.getOrPut(input.fact.offset) { linkedSetOf() }.add(observation)
+            input.buffers.getOrPut(site.fact.offset) { linkedSetOf() }.add(observation)
         }
     }
     val outputs = pending.finish()
@@ -317,8 +306,8 @@ internal fun runtimeFragment(
     }
     return RuntimeFragment(metadata.sha256, refresh, graph, dependencies, events, rows.mapValues { (_, r) ->
         RuntimeFile(r.source.file, r.links, r.used, r.buffers, r.findings, r.source.imports)
-    }, entryOffsets, declarations, bufferSources, pushSources, graph.matches.values.mapNotNull {
+    }, locations, declarations, bufferSources, pushSources, graph.matches.values.mapNotNull {
         val file = it.comparisonPath ?: it.source ?: return@mapNotNull null
         sources[file]?.source?.text?.let { text -> file to text }
-    }.toMap() + rows.mapValues { it.value.source.source.text }, outputs)
+    }.toMap() + rows.mapValues { it.value.source.source.text }, outputs, pushDeclarations)
 }

@@ -36,10 +36,10 @@ internal class Inspections(graph: FrameGraph, versions: ResourceVersions) {
         val request = ImageRequest(
             data.id, event, before, region.mip, region.layer, access.view, access.component,
         )
-        val prior = if (!before || edge.version.generation == 0) versions.reachingBefore(access, event) else emptyList()
+        val prior = if (before && edge.version.generation == 0) versions.reachingBefore(access, event) else emptyList()
         val issue = when {
-            before && prior.any { it.writeAccess == null } -> ImageIssue.ALIAS
-            before && prior.any { it.writeAccess?.evidence == "Discard" } -> ImageIssue.DISCARD
+            prior.any { it.writeAccess == null } -> ImageIssue.ALIAS
+            prior.any { it.writeAccess?.evidence == "Discard" } -> ImageIssue.DISCARD
             access.mode == AccessMode.OTHER -> ImageIssue.UNKNOWN
             region.mip !in 0 until data.mips || region.layer !in 0 until maxOf(data.layers, data.depth) ->
                 ImageIssue.RANGE
@@ -49,7 +49,7 @@ internal class Inspections(graph: FrameGraph, versions: ResourceVersions) {
         }
         val partial = !before && (access.partial || access.mode == AccessMode.MODIFY ||
             access.area == null && (access.mode == AccessMode.DESTINATION || access.evidence == "Clear"))
-        val comparable = !before && prior.singleOrNull()?.let {
+        val comparable = !before && versions.uniqueBefore(access, event)?.let {
             it.region == region && it.writeAccess != null && it.writeAccess.evidence != "Discard"
         } == true
         edge to Inspection(data, region, request, partial, issue, comparable)

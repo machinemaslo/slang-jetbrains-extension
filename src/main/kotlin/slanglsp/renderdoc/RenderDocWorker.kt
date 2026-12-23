@@ -16,6 +16,11 @@ private val isolatedPaths = listOf(
     "HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "TMPDIR", "TEMP", "TMP",
 )
 
+private val replayModules = listOf(
+    "rd_replay", "metadata", "analysis", "shader_reflection", "graph_inputs", "transfers", "bindings", "dxil",
+    "previews", "detail", "descriptors", "pipeline_state", "texture_detail",
+)
+
 internal data class ReplayHost(val executable: Path, val standalone: Boolean, val modules: Path? = null)
 
 /** All process waits and workspace cleanup run off the EDT. */
@@ -34,14 +39,9 @@ internal object RenderDocWorker {
 
     fun command(host: ReplayHost, work: Path, persistent: Boolean): ProcessBuilder {
         val script = copyHelper("worker.py", work)
-        copyHelper("rd_replay.py", work)
-        copyHelper("metadata.py", work)
-        copyHelper("analysis.py", work)
-        copyHelper("transfers.py", work)
-        copyHelper("bindings.py", work)
-        copyHelper("dxil.py", work)
-        copyHelper("previews.py", work)
-        copyHelper("detail.py", work)
+        for (module in replayModules) {
+            copyHelper("$module.py", work)
+        }
         val flag = if (host.standalone) "-I" else "--python"
         val command = ProcessBuilder(host.executable.toString(), flag, script.toString())
         command.directory(work.toFile()).redirectErrorStream(true)

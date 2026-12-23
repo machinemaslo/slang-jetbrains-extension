@@ -20,12 +20,61 @@ import slanglsp.renderdoc.BufferField
 import slanglsp.renderdoc.Dimensions
 import slanglsp.renderdoc.FrameAnalysis
 import slanglsp.renderdoc.FrameEvent
+import slanglsp.renderdoc.Failure
 import slanglsp.renderdoc.GpuResource
+import slanglsp.renderdoc.RenderDocException
 import slanglsp.renderdoc.ResourceAccess
 import slanglsp.renderdoc.Texels
 import slanglsp.renderdoc.TileSpec
 
 internal class InspectionTest {
+    @Test
+    fun frameSummaryCountsMeshDrawsAndSeparatesRayDispatches() {
+        val frame = FrameAnalysis(events = listOf(
+            FrameEvent(1, listOf("MeshDispatch")), FrameEvent(2, listOf("Drawcall", "Indirect")),
+            FrameEvent(3, listOf("DispatchRay")), FrameEvent(4, listOf("Dispatch")),
+        ))
+        val report = FrameReport(frame, FrameGraph("capture", emptyMap(), emptyList()))
+        assertEquals(2, report.draws)
+        assertEquals(1, report.dispatches)
+        assertEquals(1, report.rays)
+    }
+
+    @Test
+    fun visibleBufferSamplesContinuePastEightAndSkipUnsupportedRequests() = runBlocking {
+        val samples = BufferSamples()
+        val previews = List(19) { index ->
+            val access = ResourceAccess("b$index", AccessMode.READ, region = Region(size = 16))
+            val version = NodeId.Version(access.resource, 0, access.region, 1)
+            BufferPreview(FrameEdge(version, NodeId.Operation(1), access), null, 16)
+        }
+        val attempts = mutableListOf<String>()
+        val published = mutableListOf<BufferPreview>()
+        suspend fun load(visible: List<BufferPreview>) {
+            samples.load(visible, { request ->
+                attempts.add(request.resource)
+                if (request.resource == "b2") throw RenderDocException(Failure.UNSUPPORTED)
+                ByteArray(request.count)
+            }) { preview, _ -> published.add(preview) }
+        }
+        load(previews)
+        load(listOf(previews[2]))
+        assertEquals(previews.map { it.link.access.resource }, attempts)
+        assertEquals(previews - previews[2], published)
+    }
+
+    @Test
+    fun reflectedBindingTypesUseTheShaderShapeAndOnlyKnownComponents() {
+        val texture = Binding(kind = "read", resourceKind = "Texture", resourceType = "Texture2D", scalar = "Float", columns = 1)
+        assertEquals("Texture2D<float>", texture.reflectedType())
+        assertEquals("Texture2D<uint4>", texture.copy(scalar = "UInt", columns = 4).reflectedType())
+        assertEquals("RWTexture2D<int>", texture.copy(kind = "storage", scalar = "SInt").reflectedType())
+        assertEquals("Texture2D", texture.copy(scalar = "Unknown").reflectedType())
+        assertEquals("Texture2D", texture.copy(columns = 0).reflectedType())
+        assertNull(texture.copy(resourceType = "Unknown").reflectedType())
+        assertNull(Binding(resourceKind = "Texture").reflectedType())
+    }
+
     @Test
     fun graphFindingsRespectWritesAndStateDifferences() {
         val region = Region(mips = 1, layers = 1)
@@ -122,6 +171,31 @@ internal class InspectionTest {
     }
 
     @Test
+    fun bufferSlicesRespectAlignmentPageLimitsAndFinalPartialPages() {
+        val region = Region(offset = 256, size = 65 * 32)
+        val version = NodeId.Version("b", 1, region, 5)
+        val link = FrameEdge(NodeId.Operation(5), version, ResourceAccess("b", AccessMode.WRITE, region = region))
+        val binding = Binding(kind = "storage", stride = 32, fields = listOf(
+            BufferField("last", 12, "UInt"), BufferField("first", 0, "SInt"),
+        ))
+        val view = BufferPreview(link, binding, 256 + region.size)
+        val initial = BufferSlice(view, 0, raw = false, compare = true)
+        val layout = checkNotNull(initial.layout)
+        assertEquals(listOf(1, 0), layout.fieldOrder)
+        assertEquals(listOf(4..11, 16..31), layout.padding)
+        assertEquals(2048, checkNotNull(initial.request).count)
+        assertTrue(initial.next)
+        val last = BufferSlice(view, 1, raw = false, compare = true)
+        assertEquals(64L, last.first)
+        assertEquals(ReplayQuery(QueryKind.BUFFER, event = 5, resource = "b", offset = 2304, count = 32, compare = true),
+            last.request)
+        assertNull(BufferSlice(view, Long.MAX_VALUE, raw = false, compare = false).request)
+        val raw = BufferSlice(view, 2, raw = true, compare = true)
+        assertEquals(last.request?.copy(compare = false), raw.request)
+        assertEquals(listOf("0x900", "01 ff"), hexRows(byteArrayOf(1, -1), 2304).single())
+    }
+
+    @Test
     fun computesTotalsOnlyWithValidReflectionAndNoOverflow() {
         val groups = Dimensions(32, 32, 1)
         assertEquals(65536L, groups.invocations(Dimensions(8, 8, 1)))
@@ -140,7 +214,7 @@ internal class InspectionTest {
         val values = ByteBuffer.allocate(1024).order(ByteOrder.LITTLE_ENDIAN).putInt(1020, -42)
         var jumped = ""
         var built = 0
-        val record = layout.records(values.array(), ByteArray(1024), 17, "Test") { name ->
+        val record = BufferRecords(layout, values.array(), ByteArray(1024), 17).nodes("Test") { name ->
             built++
             ({ jumped = name })
         }.single()
@@ -154,7 +228,7 @@ internal class InspectionTest {
         assertEquals(64, array.childCount)
         val last = array.child(63).child(1)
         assertEquals("[1]  0, 0 → -42", last.toString())
-        last.activate!!.invoke()
+        checkNotNull(last.activate).invoke()
         assertEquals(field.name, jumped)
     }
 
@@ -193,7 +267,7 @@ internal class InspectionTest {
         val wipe = renderTile(unchanged, unchanged, Mapping(mode = CompareMode.WIPE))
         assertTrue(wipe.statistics.constant)
         assertEquals(0, wipe.statistics.changed)
-        assertEquals(wipe.current.getRGB(1, 0), wipe.prior!!.getRGB(1, 0))
+        assertEquals(wipe.current.getRGB(1, 0), checkNotNull(wipe.prior).getRGB(1, 0))
     }
 
     @Test

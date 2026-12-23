@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import slanglsp.editor.rendergraph.GraphCode
 import slanglsp.editor.rendergraph.ImageIssue
 import slanglsp.editor.rendergraph.Inspections
 import slanglsp.gpu.graph.NodeId
@@ -69,6 +70,72 @@ internal class ResourceVersionsTest {
                 null, null, 0, 0, emptySet(), false, frame,
             ), workspace, "config",
         )
+    }
+
+    @Test
+    fun unresolvedDeclarationsAreCachedPerSourceAndOffset() {
+        var lookups = 0
+        val sources = object : Map<String, String> by emptyMap() {
+            override fun get(key: String): String? {
+                lookups++
+                return null
+            }
+        }
+        val runtime = RuntimeFragment(
+            "capture", 0, graph(), emptySet(), emptyMap(), emptyMap(), emptyMap(), emptyMap(), reviewSources = sources,
+        )
+        val code = GraphCode(runtime)
+        repeat(3) {
+            assertEquals(null, code.declaration("a.slang", 4))
+            assertEquals(null, code.declaration("a.slang", 8))
+            assertEquals(null, code.declaration("b.slang", 4))
+        }
+        assertEquals(3, lookups)
+    }
+
+    @Test
+    fun uniqueHistoryAgreesWithAllContributorsAcrossOverwritesAndSlices() {
+        val partial = write.copy(partial = true)
+        val other = write.copy(region = region.copy(layer = 1))
+        val versions = graph(
+            listOf(write), listOf(other), listOf(partial), listOf(partial), listOf(write),
+            listOf(write.copy(evidence = "Discard", mode = AccessMode.INVALIDATE)),
+            resources = listOf(GpuResource("a", "Texture", width = 256, height = 256, layers = 2, mips = 1)),
+        )
+        for (access in listOf(write, other, write.copy(region = region.copy(layers = 2)))) {
+            for (event in 1L..7L) {
+                assertEquals(versions.reachingBefore(access, event).singleOrNull(), versions.uniqueBefore(access, event))
+            }
+        }
+        assertEquals(listOf(4L, 3L, 1L), versions.reachingBefore(write, 5).map { it.event })
+        assertEquals(5L, versions.uniqueBefore(write, 6)?.event)
+        val cards = Inspections(frameGraph(versions), versions).cards
+        assertTrue(cards.getValue(NodeId.Version("a", 3, region, 3)).comparable)
+        assertFalse(cards.getValue(NodeId.Version("a", 4, region, 4)).comparable)
+    }
+
+    @Test
+    fun unblendedDrawsRetainEarlierWritersWithoutProvingAnOverwrite() {
+        val draw = write.copy(partial = true, directColor = true)
+        val versions = graph(listOf(draw), listOf(read), listOf(draw), listOf(read))
+        assertEquals(Confidence.VERIFIED, versions.connections.first().confidence)
+        val later = versions.connections.filter { it.consumer.event == 4L }
+        assertEquals(listOf(3L, 1L), later.map { it.version.event })
+        assertTrue(later.all { it.confidence == Confidence.PROBABLE })
+        assertEquals(null, versions.uniqueBefore(read, 4))
+
+        val discard = ResourceAccess("a", AccessMode.INVALIDATE, "Discard")
+        val reset = graph(listOf(draw), listOf(discard), listOf(draw), listOf(read))
+        assertEquals(discard, reset.uniqueBefore(read, 3)?.writeAccess)
+        assertEquals(3L, reset.uniqueBefore(read, 4)?.event)
+        assertEquals(Confidence.VERIFIED, reset.connections.single().confidence)
+
+        val pending = PendingOutputs()
+        pending.visit(1, draw, true)
+        pending.visit(2, draw, true)
+        assertEquals(listOf(OutputObservation(2, draw)), pending.finish())
+        pending.visit(3, read, false)
+        assertTrue(pending.finish().isEmpty())
     }
 
     @Test
@@ -238,7 +305,7 @@ internal class ResourceVersionsTest {
         assertEquals(Confidence.UNKNOWN, ambiguous.match(shader, "").confidence)
         val differentStage = shader.copy(stage = "Vertex")
         assertEquals(Confidence.UNKNOWN, one.match(differentStage, "").confidence)
-        val stale = ShaderWorkspace(mapOf("compute.slang" to source + " ", "copy.slang" to source), "config")
+        val stale = ShaderWorkspace(mapOf("compute.slang" to "$source ", "copy.slang" to source), "config")
         assertFalse(stale.match(compute, "config").current)
     }
 

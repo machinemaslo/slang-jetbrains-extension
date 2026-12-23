@@ -23,6 +23,21 @@ class Failure(Exception):
         self.code = code
 
 
+def color_location(locations, index):
+    """Vulkan dynamic rendering can remap an attachment index or mark it unused."""
+    location = locations[index] if index < len(locations) else index
+    return -1 if location == 0xffffffff else location
+
+
+def row(event, *cells):
+    return dict(event=event, cells=[str(value)[:4096] for value in cells])
+
+
+def require(condition):
+    if not condition:
+        raise Failure("UNSUPPORTED", "resource inspection")
+
+
 @contextmanager
 def capture_file(path=None):
     handle = rd.OpenCaptureFile()

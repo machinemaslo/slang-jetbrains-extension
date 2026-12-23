@@ -28,10 +28,13 @@ internal class ShaderSource(val path: String, val text: String) {
     val code by lazy { directiveAwareTokens(text).toList() }
     private val tokens by lazy { code.map { it.text } }
 
+    fun entryIndex(module: ShaderModule): Int? {
+        val name = module.entryName
+        return tokens.indices.singleOrNull { tokens[it] == name && tokens.getOrNull(it + 1) == "(" }
+    }
+
     fun declares(module: ShaderModule): Boolean {
-        val name = module.sourceEntry.ifBlank { module.entry }
-        val entry = tokens.indices.singleOrNull { tokens[it] == name && tokens.getOrNull(it + 1) == "(" }
-            ?: return false
+        val entry = entryIndex(module) ?: return false
         val start = (entry - 1 downTo 0).firstOrNull { tokens[it] in setOf(";", "}", "{") } ?: -1
         val attribute = (start + 1 until entry).lastOrNull { tokens[it] == "shader" }
         return attribute == null || tokens.getOrNull(attribute + 2) == "\"${stages[module.stage]}\""
@@ -59,13 +62,13 @@ internal class ShaderSource(val path: String, val text: String) {
                 }
             }
         }
-        for (fact in interfaceFacts) {
-            val matches = when (fact.kind) {
+        for ((kind, name, slot, set) in interfaceFacts) {
+            val matches = when (kind) {
                 Kind.OUTPUT -> module.outputs.any {
-                    it.slot == fact.slot.toLong() && it.name.endsWith(".${fact.name}")
+                    it.slot == slot.toLong() && it.name.endsWith(".$name")
                 }
                 Kind.INPUT -> module.bindings.any {
-                    it.slot == fact.slot.toLong() && it.space == fact.set.toLong() && it.name == fact.name
+                    it.slot == slot.toLong() && it.space == set.toLong() && it.name == name
                 }
                 else -> false
             }

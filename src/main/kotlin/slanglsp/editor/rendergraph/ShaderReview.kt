@@ -7,6 +7,7 @@ import slanglsp.SlangBundle.message
 import slanglsp.gpu.FindingKind
 import slanglsp.gpu.RuntimeFragment
 import slanglsp.gpu.binding
+import slanglsp.gpu.entryName
 import slanglsp.gpu.graph.FrameGraph
 import slanglsp.gpu.graph.NodeId
 import slanglsp.gpu.graph.frameGraph
@@ -107,15 +108,15 @@ internal fun passObservations(events: List<FrameEvent>, inventory: Map<String, G
 }
 
 internal class ShaderReviewModel(fragment: RuntimeFragment, graph: FrameGraph = frameGraph(fragment.versions)) {
-    private val frame = fragment.versions.capture.analysis
+    private val frame = fragment.frame
     val sources = frame.shaders.mapValues { (key, shader) ->
         val match = fragment.versions.matches.getValue(key)
         val path = match.comparisonPath ?: match.source
         val debug = shader.sources.getOrNull(shader.sourceIndex) ?: shader.sources.singleOrNull()
         val captured = debug?.text?.takeIf { it.isNotBlank() }
         val current = fragment.reviewSources[path]
-        val verified = key in fragment.entryOffsets && path == match.source
-        val label = listOfNotNull(stageName(shader.stage), shader.sourceEntry.ifBlank { shader.entry },
+        val verified = path != null && fragment.entries[key]?.path == path
+        val label = listOfNotNull(stageName(shader.stage), shader.entryName,
             debug?.path?.replace('\\', '/')?.substringAfterLast('/')).joinToString(" · ")
         Source(label, if (verified) current else captured, verified, captured, match.comparisonPath, current)
     }

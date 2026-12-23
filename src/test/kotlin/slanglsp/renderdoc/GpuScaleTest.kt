@@ -10,8 +10,13 @@ import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
 import org.junit.jupiter.api.io.TempDir
+import slanglsp.editor.rendergraph.Inspections
+import slanglsp.editor.rendergraph.Mapping
+import slanglsp.editor.rendergraph.renderTile
+import slanglsp.editor.rendergraph.textureStatistics
 import slanglsp.gpu.ResourceVersions
 import slanglsp.gpu.ShaderWorkspace
+import slanglsp.gpu.graph.frameGraph
 
 @EnabledIfEnvironmentVariable(named = "SLANG_GPU_SCALE", matches = "1")
 internal class GpuScaleTest {
@@ -26,7 +31,7 @@ internal class GpuScaleTest {
         println("Scale $label n=${sorted.size} median=${percentile(50)} p95=${percentile(95)} p99=${percentile(99)} ns")
     }
 
-    private fun measure(label: String, samples: Int = 101, work: () -> Any) {
+    private inline fun measure(label: String, samples: Int = 101, work: () -> Any) {
         repeat(3) { sink = work() }
         pools.forEach { it.resetPeakUsage() }
         val bytes = threads.currentThreadAllocatedBytes
@@ -35,6 +40,43 @@ internal class GpuScaleTest {
         val peak = pools.sumOf { it.peakUsage.used }
         report("$label allocatedBytes=$allocated peakPoolBytes=$peak", times)
         sink = null
+    }
+
+    @Test
+    fun textureStatistics() = runBlocking {
+        val spec = TileSpec(512, 512, 4, 1, "UNorm")
+        val bytes = ByteArray(spec.width * spec.height * spec.channels) { it.toByte() }
+        val tile = Texels(spec, bytes)
+        val prior = Texels(spec, bytes.copyOf().apply { this[0] = 1 })
+        measure("texture=render", 21) {
+            renderTile(tile, prior, Mapping(), histogram = false).statistics.also { check(it.changed == 1) }
+        }
+        measure("texture=statistics", 21) {
+            textureStatistics(tile, prior).also { check(it.changed == 1) }
+        }
+    }
+
+    @Test
+    fun repeatedTextureWrites() {
+        val image = GpuResource("image", "Texture", width = 256, height = 256, layers = 1, mips = 1)
+        val workspace = ShaderWorkspace(emptyMap(), "")
+        for (partial in listOf(false, true)) {
+            val write = ResourceAccess(
+                image.id, AccessMode.WRITE, "ColorTarget", region = Region(mips = 1, layers = 1), partial = partial,
+            )
+            for (size in listOf(500, 1_000, 2_000)) {
+                val events = List(size) { FrameEvent(it + 1L, listOf("Drawcall"), listOf(write)) }
+                val capture = CaptureMetadata(
+                    CaptureHeader("Vulkan", "", ReplaySupport.SUPPORTED), "frame", null, null, null, null, false,
+                    null, null, size.toLong(), 0, emptySet(), false, FrameAnalysis(resources = listOf(image), events = events),
+                )
+                val versions = ResourceVersions(capture, workspace, "")
+                val graph = frameGraph(versions)
+                measure("writes=$size partial=$partial", 21) {
+                    Inspections(graph, versions).also { check(it.cards.size == size) }
+                }
+            }
+        }
     }
 
     @Test

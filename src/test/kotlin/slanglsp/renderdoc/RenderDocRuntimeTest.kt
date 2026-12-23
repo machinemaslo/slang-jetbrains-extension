@@ -137,7 +137,8 @@ internal class RenderDocRuntimeTest {
         val output = frame.events.single { it.id == 8L }.accesses.single { it.slot == 1L }
         val input = frame.events.single { it.id == 14L }.accesses.single { it.mode == AccessMode.READ }
         assertEquals(output.resource, input.resource)
-        assertFalse(output.partial)
+        assertTrue(output.partial)
+        assertTrue(output.directColor)
         assertEquals("PS_Resource", input.evidence)
         assertTrue(frame.resources.any { it.id == input.resource && it.width == 256L && it.height == 256L })
         assertTrue(frame.resources.any { it.id == input.view && input.resource in it.parents })
@@ -216,7 +217,7 @@ internal class RenderDocRuntimeTest {
     fun cancellationTerminatesReplayAndRemovesItsWorkspace(@TempDir temp: Path) = runBlocking(Dispatchers.IO) {
         val start = temp.resolve("worker")
         executable(temp, """
-            echo "${'$'}${'$'}" > "$start"
+            echo "$$" > "$start"
             pwd >> "$start"
             exec sleep 60
         """.trimIndent())

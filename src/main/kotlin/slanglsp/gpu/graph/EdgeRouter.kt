@@ -49,6 +49,7 @@ internal class EdgeRouter(
     lanes: Map<Int, Int>,
     private val rank: Map<NodeId, Int>,
     graph: FrameGraph,
+    compact: Boolean,
 ) {
     private val starts = IntArray(edges.size)
     private val ends = IntArray(edges.size)
@@ -74,7 +75,7 @@ internal class EdgeRouter(
                     if ((id is NodeId.Operation) != operation) continue
                     val column = rank.getValue(id) - if (out) 0 else 1
                     val anchor = vertical.getValue(id).portY
-                    val pass = graph.nodes[id] as? FrameNode.Pass
+                    val pass = if (compact) null else graph.nodes[id] as? FrameNode.Pass
                     val preceding = if (out && pass != null && pass.stageRows > 0) {
                         graph.incoming[id].orEmpty().count { pass.group(it) == null }
                     } else 0
@@ -94,17 +95,14 @@ internal class EdgeRouter(
                             }
                         } ?: 0
                         for ((j, index) in members.withIndex()) {
-                            val y = if (operation) {
+                            val y = if (pass != null) {
                                 // Keep separate hit targets, converging only at a shared set or array port.
-                                val port = if (offset == null) anchor + (preceding + j) * PORT_STEP else {
+                                if (offset == null) anchor + (preceding + j) * PORT_STEP else {
                                     val spread = minOf(24, members.lastIndex * 6)
                                     vertical.getValue(id).y + offset - spread / 2 + j * spread / maxOf(1, members.lastIndex)
                                 }
-                                occupied[column to port] = index
-                                port
-                            } else {
-                                first + j * PORT_STEP / 2 + shift
-                            }
+                            } else first + j * PORT_STEP / 2 + shift
+                            if (operation) occupied[column to y] = index
                             if (out) starts[index] = y else ends[index] = y
                         }
                     }

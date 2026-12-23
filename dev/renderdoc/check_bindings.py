@@ -1,10 +1,42 @@
-"""Exercise the D3D12 adapter with RenderDoc's Python types, without a Windows replay device."""
+"""Exercise Vulkan attachment mappings and D3D12 register classes with RenderDoc's Python types."""
 
 import os
 from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
+
+
+def check_color_locations(controller, action):
+    """Keep the playground's two real attachments and vary the Vulkan output mapping."""
+    import renderdoc as rd
+    import graph_inputs
+    import pipeline_state
+
+    controller.SetFrameEvent(action.eventId, True)
+    targets = controller.GetPipelineState().GetOutputTargets()
+    uses = {str(target.resource): {"ColorTarget"} for target in targets}
+    renderpass = SimpleNamespace(resourceId=rd.ResourceId.Null(), dynamic=True, subpass=0)
+    state = SimpleNamespace(currentPass=SimpleNamespace(renderpass=renderpass))
+    replay = SimpleNamespace(GetVulkanPipelineState=lambda: state, GetPipelineState=controller.GetPipelineState,
+                             SetFrameEvent=controller.SetFrameEvent, GetAPIProperties=controller.GetAPIProperties)
+
+    def reflect(pipe, stage, pipeline):
+        if stage == rd.ShaderStage.Pixel:
+            return "fragment", {0, 1, 2}, [], []
+
+    for locations, slots in (([], [0, 1]), ([2, 0xffffffff], [2, -1])):
+        renderpass.colorAttachmentLocations = locations
+        event = dict(id=action.eventId, flags=["Drawcall"], accesses=[], shaders=[])
+        graph_inputs.pipeline(replay, event, uses, reflect, SimpleNamespace(collect=lambda *args: None))
+        outputs = event["accesses"]
+        assert [output["slot"] for output in outputs] == slots
+        assert outputs[0]["partial"] and outputs[0]["directColor"]
+        assert outputs[1]["mode"] == ("OTHER" if slots[1] < 0 else "WRITE")
+        rows = pipeline_state.pipeline(replay, action, {})
+        labels = [row["label"] for row in rows if row["group"] == "targets"]
+        assert labels[0] == f"SV_Target{slots[0]}"
+        assert labels[1] == ("Attachment[1] · VK_ATTACHMENT_UNUSED" if slots[1] < 0 else "SV_Target1")
 
 
 def check_roots():

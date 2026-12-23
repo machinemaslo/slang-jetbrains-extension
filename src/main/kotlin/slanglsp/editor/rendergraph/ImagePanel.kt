@@ -66,7 +66,7 @@ internal class ImagePanel(private val compact: Boolean = false) : JPanel(BorderL
                 controls.add(sample)
                 controls.add(JBLabel(message("graph.display")).apply { foreground = neutral })
             }
-            if (selection.partial) controls.add(JBLabel(message("graph.partial")))
+            if (selection.partial) controls.add(JBLabel(message("graph.partial")).apply { font = inspectorFont })
             if (selection.issue == null) request = item.copy(large = true)
             else status.text = message("graph.issue.${selection.issue}")
             if (request != null && openEditor != null) {

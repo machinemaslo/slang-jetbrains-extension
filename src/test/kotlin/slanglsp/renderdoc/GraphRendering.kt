@@ -34,6 +34,7 @@ import slanglsp.editor.rendergraph.GraphInspector
 import slanglsp.editor.rendergraph.GraphPalette
 import slanglsp.editor.rendergraph.GraphScene
 import slanglsp.editor.rendergraph.SelectionRow
+import slanglsp.editor.rendergraph.ShaderReviewModel
 import slanglsp.editor.rendergraph.readableOn
 import slanglsp.editor.rendergraph.version
 import slanglsp.gpu.graph.CARD_HEADER
@@ -119,8 +120,8 @@ private fun paintSidebar(panel: JComponent, name: String, width: Int = 320, heig
 }
 
 /** Export a graph region with the graph origin pinned to the top left. */
-internal fun renderRegion(canvas: GraphCanvas, scene: GraphScene, ids: Collection<NodeId>, name: String, zoom: Int = 100) {
-    val boxes = ids.map(scene.layout.boxes::getValue)
+internal fun renderRegion(canvas: GraphCanvas, ids: Collection<NodeId>, name: String, zoom: Int = 100) {
+    val boxes = ids.map(canvas.graphLayout.boxes::getValue)
     val scale = JBUIScale.scale(1f) * zoom / 100
     val x = boxes.minOf { it.x } - 16
     val y = boxes.minOf { it.y } - 24
@@ -144,29 +145,37 @@ internal fun renderRegion(canvas: GraphCanvas, scene: GraphScene, ids: Collectio
 private fun checkScaledPorts(scene: GraphScene, pass: Card, writer: FrameEdge, sample: ByteArray) {
     val original = JBUIScale.scale(1f)
     val output = pass.outputs.single()
-    val tiles = scene.cards.getValue(writer.version)
     val cards = listOf(pass.node.id, writer.version)
     try {
         for (ui in listOf(1f, 1.5f, 2f)) {
             JBUIScale.setUserScaleFactorForTest(ui)
             for (zoom in listOf(34, 35, 36, 69, 70, 71, 124, 125, 126)) {
                 var inspected: FrameEdge? = null
-                val canvas = GraphCanvas(scene, {}, { _, edge -> inspected = edge }, {})
+                var selected: NodeId? = null
+                val canvas = GraphCanvas(scene, {}, { id, edge ->
+                    selected = id
+                    inspected = edge
+                }, {})
                 canvas.zoomTo(zoom)
                 val scale = JBUIScale.scale(1f) * zoom / 100
-                canvas.setSize((scene.layout.width * scale).roundToInt(), (scene.layout.height * scale).roundToInt())
+                val layout = canvas.graphLayout
+                val box = layout.boxes.getValue(pass.node.id)
+                val tiles = layout.boxes.getValue(writer.version)
+                canvas.setSize((layout.width * scale).roundToInt(), (layout.height * scale).roundToInt())
                 canvas.showBuffer(writer, sample)
                 fun press(x: Int, y: Int) = canvas.dispatchEvent(MouseEvent(
                     canvas, MouseEvent.MOUSE_PRESSED, 0, 0, (x * scale).roundToInt(), (y * scale).roundToInt(),
                     1, false, MouseEvent.BUTTON1,
                 ))
-                press(pass.box.right - 20, output.y)
+                press(box.right - 20, if (zoom >= 70) output.y else box.centerY)
+                assertEquals(if (zoom >= 70) writer.version else pass.node.id, selected)
                 assertEquals(if (zoom >= 70) writer else null, inspected, "port at $ui × $zoom%")
                 var opened: String? = null
                 canvas.openSource = { opened = it.label }
-                press(tiles.box.x + 44, tiles.box.y + 44)
+                press(tiles.x + 44, tiles.y + 44)
+                assertEquals(writer.version, selected)
                 assertEquals(if (zoom >= 70) "tiles" else null, opened, "type at $ui × $zoom%")
-                renderRegion(canvas, scene, cards, "ports-${(ui * 100).toInt()}-$zoom", zoom)
+                renderRegion(canvas, cards, "ports-${(ui * 100).toInt()}-$zoom", zoom)
             }
         }
     } finally {
@@ -193,19 +202,36 @@ private fun Islands.withGraphColors(render: () -> Unit) {
 }
 
 internal fun renderGraphSamples(
-    scene: GraphScene, images: Map<ImageRequest, Preview>, buffer: FrameEdge, sample: ByteArray,
+    scene: GraphScene, images: Map<ImageRequest, Preview>, buffer: FrameEdge, sample: ByteArray, review: ShaderReviewModel,
 ) = runInEdtAndWait {
     val target = scene.graph.nodes.values.filterIsInstance<FrameNode.Pass>().single { it.kind == OperationKind.COMPUTE }
-    val box = scene.layout.boxes.getValue(target.id)
     val folder = Path.of("build", "renderdoc", "graph-samples").toAbsolutePath()
     Files.createDirectories(folder)
     val texture = scene.graph.preserved.single { scene.cards.getValue(it.from).title == "HDR color 0" }.from
-    val hdr = scene.layout.boxes.getValue(texture)
     val tiles = scene.layout.boxes.getValue(buffer.version)
     val resource = scene.graph.nodes.getValue(buffer.version) as FrameNode.Resource
     val blend = scene.cards.getValue(NodeId.Operation(24))
     val read = blend.inputs.single { it.link.version == buffer.version }
     val write = scene.cards.getValue(target.id).outputs.single()
+    Islands.DARK.withGraphColors {
+        val branch = scene.cards.keys.filter {
+            when (it) {
+                is NodeId.Operation -> it.event < 43
+                is NodeId.Version -> it.event < 43
+            }
+        }
+        for (zoom in listOf(35, 50, 69, 70, 100, 150)) {
+            val canvas = GraphCanvas(scene, {}, { _, _ -> }, {})
+            canvas.zoomTo(zoom)
+            canvas.setSize(canvas.graphLayout.width * 2, canvas.graphLayout.height * 2)
+            canvas.review = review
+            canvas.showBuffer(buffer, sample)
+            for ((id, card) in scene.inspections.cards) {
+                images[card.request]?.let { canvas.showPreview(id, it) }
+            }
+            renderRegion(canvas, branch, "shader-flow-$zoom", zoom)
+        }
+    }
     checkScaledPorts(scene, scene.cards.getValue(target.id), buffer, sample)
     val otherReader = scene.cards.values.first { card ->
         card !== blend && card.inputs.any { it.link.version == buffer.version }
@@ -215,7 +241,7 @@ internal fun renderGraphSamples(
     traceCanvas.setSize(JBUIScale.scale(scene.layout.width), JBUIScale.scale(scene.layout.height))
     traceCanvas.showBuffer(buffer, sample)
     traceCanvas.select(buffer.version, read.link)
-    renderRegion(traceCanvas, scene, listOf(target.id, buffer.version, blend.node.id), "traced-read")
+    renderRegion(traceCanvas, listOf(target.id, buffer.version, blend.node.id), "traced-read")
     val traceColors = GraphPalette(traceCanvas.background, traceCanvas.foreground)
     fun rowPixel(card: Card, y: Int): Int {
         val image = ImageUtil.createImage(
@@ -249,6 +275,8 @@ internal fun renderGraphSamples(
                 canvas.locateHistory(target.id)
                 canvas.locateHistory(null)
                 canvas.zoomTo(zoom)
+                val box = canvas.graphLayout.boxes.getValue(target.id)
+                val hdr = canvas.graphLayout.boxes.getValue(texture)
                 val image = ImageUtil.createImage(
                     ScaleContext.createIdentity(), canvas.width.toDouble(), canvas.height.toDouble(),
                     BufferedImage.TYPE_INT_RGB, PaintUtil.RoundingMode.ROUND,
@@ -289,7 +317,7 @@ internal fun renderGraphSamples(
                 val glyph = pixels.count { it == accent }
                 assertTrue(glyph >= 12, "$theme at $zoom%: only $glyph compute icon pixels")
                 val plain = Color(palette.card).rgb
-                if (zoom == 100 && palette != Islands.HIGH_CONTRAST) {
+                if (zoom >= 100 && palette != Islands.HIGH_CONTRAST) {
                     val scheme = EditorColorsManager.getInstance().globalScheme
                     val ink = checkNotNull(scheme.getAttributes(SyntaxColors.TYPE_NAME)?.foregroundColor)
                         .readableOn(colors.normal.surface, colors.normal.secondary)
@@ -298,7 +326,7 @@ internal fun renderGraphSamples(
                     }
                     val settings = scene.cards.getValue(target.id).inputs.single { it.name == "settings" }
                     assertTrue(hasType(box.x + 98, settings.y, 190), "$theme: ConstantBuffer<FillSettings>")
-                    assertTrue(hasType(tiles.x + 14, tiles.y + CARD_HEADER + 10, 48), "$theme: Tile")
+                    assertTrue(hasType(tiles.x + 80, tiles.y + CARD_HEADER + 10, 108), "$theme: RWStructuredBuffer<Tile>")
                 }
                 if (zoom >= 70) {
                     val middle = pixel(box.x + box.width / 2, box.y + CARD_HEADER / 2)
@@ -319,8 +347,8 @@ internal fun renderGraphSamples(
                 }
                 if (zoom == 50 || zoom == 100) {
                     // Sample empty space inside the card so text, icons and outlines cannot affect the check.
-                    val x = left + width - 10
-                    val y = top + (box.height * scale).toInt() - 10
+                    val x = left + width - 5
+                    val y = top + (box.height * scale).toInt() - 6
                     val idle = image.getRGB(x, y)
                     assertEquals(Color(palette.card).rgb, idle)
                     canvas.dispatchEvent(MouseEvent(canvas, MouseEvent.MOUSE_MOVED, 0, 0, x, top + 10, 0, false))
