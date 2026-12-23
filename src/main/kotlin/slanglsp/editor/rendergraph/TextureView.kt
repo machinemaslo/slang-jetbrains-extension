@@ -101,14 +101,14 @@ internal class TextureView(private val compact: Boolean = false) : JPanel(Border
     private val surface = JPanel(CardLayout())
     private val toolbar = JPanel(BorderLayout())
     private val controls = JPanel(WrapLayout(FlowLayout.LEADING, JBUI.scale(5), JBUI.scale(2)))
-    private val back = ActionLink(message("graph.backToImage")) { showHistory() }
-    private val historyButton = ActionLink(message("graph.pixelHistory")) { showHistory() }
+    private val back = inspectorLink(message("graph.backToImage")) { showHistory() }
+    private val historyButton = inspectorLink(message("graph.pixelHistory")) { showHistory() }
     private val histogram = object : JPanel() {
         override fun paintComponent(g: Graphics) {
             super.paintComponent(g)
             val bins = rendered?.statistics?.bins ?: return
             val peak = max(1, bins.max())
-            g.color = focusColor
+            g.color = chartColor.readableOn(background, foreground, 3.0)
             bins.forEachIndexed { i, count ->
                 val size = (count.toDouble() / peak * height).roundToInt()
                 g.fillRect(i * width / bins.size, height - size, max(1, width / bins.size), size)
@@ -138,7 +138,7 @@ internal class TextureView(private val compact: Boolean = false) : JPanel(Border
                     draw(tile.current, query.x, query.y, width, height)
                     if (tile.prior != null) {
                         val split = this.width * wipe.value / 100
-                        graphics.color = focusColor
+                        graphics.color = markerColor
                         graphics.drawLine(split, 0, split, this.height)
                         graphics.clipRect(0, 0, split, this.height)
                         draw(tile.prior, query.x, query.y, width, height)
@@ -149,7 +149,7 @@ internal class TextureView(private val compact: Boolean = false) : JPanel(Border
             }
             val selected = pixel
             if (pinned && selected != null) {
-                g.color = focusColor
+                g.color = markerColor
                 val x = (t.left + (selected.first + 0.5) * t.scale).roundToInt()
                 val y = (t.top + (selected.second + 0.5) * t.scale).roundToInt()
                 g.drawOval(x - 6, y - 6, 12, 12)

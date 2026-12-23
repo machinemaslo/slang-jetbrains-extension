@@ -6,12 +6,14 @@ import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.actionSystem.DefaultActionGroup
+import com.intellij.openapi.actionSystem.RightAlignedToolbarAction
 import com.intellij.openapi.actionSystem.ex.ComboBoxAction
 import com.intellij.openapi.actionSystem.toolbarLayout.ToolbarLayoutStrategy
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.DumbAwareToggleAction
 import com.intellij.openapi.ui.popup.JBPopupFactory
+import com.intellij.ui.JBColor
 import com.intellij.ui.components.JBLabel
 import com.intellij.util.ui.JBUI
 import java.awt.Component
@@ -66,7 +68,6 @@ internal class GraphToolbar(
         ) { canvas()?.moveIssue(step) }
         add(issue(-1))
         add(issue(1))
-        addSeparator()
         add(toggle(message("graph.thumbnails"), AllIcons.Actions.ViewAsImage, { thumbnails }) {
             thumbnails = it
             canvas()?.thumbnails = it
@@ -74,16 +75,16 @@ internal class GraphToolbar(
         add(toggle(message("graph.details"), AllIcons.Actions.PreviewDetails, { editors.inspectorVisible }) {
             editors.setInspectorVisible(it)
         })
-        addSeparator()
-        add(button(message("graph.events"), AllIcons.Actions.ShowAsTree, { hasEvents }) { events() })
-        add(button(message("gpu.project"), AllIcons.Actions.ProjectDirectory, { true }) { editors.show() })
-        add(button(message("graph.legend"), AllIcons.General.ContextHelp, { true }) { event ->
-            val anchor = event.inputEvent?.component as? JComponent
-            val popup = JBPopupFactory.getInstance().createComponentPopupBuilder(legend(), null)
-                .setTitle(message("graph.legend"))
-                .createPopup()
-            if (anchor?.isShowing == true) popup.showUnderneathOf(anchor)
-            else popup.showInBestPositionFor(event.dataContext)
+        add(MoreActions().apply {
+            add(button(message("graph.events"), AllIcons.Actions.ShowAsTree, { hasEvents }) { events() })
+            add(button(message("gpu.project"), AllIcons.Actions.ProjectDirectory, { true }) { editors.show() })
+            addSeparator()
+            add(button(message("graph.legend"), AllIcons.General.ContextHelp, { true }) { event ->
+                JBPopupFactory.getInstance().createComponentPopupBuilder(legend(), null)
+                    .setTitle(message("graph.legend"))
+                    .createPopup()
+                    .showInBestPositionFor(event.dataContext)
+            })
         })
     }
 
@@ -125,11 +126,17 @@ internal class GraphToolbar(
     }
 
     private fun toggle(title: String, icon: Icon, selected: () -> Boolean, change: (Boolean) -> Unit) =
-        object : DumbAwareToggleAction(title, title, icon) {
+        object : DumbAwareToggleAction(title, title, icon), RightAlignedToolbarAction {
             override fun getActionUpdateThread() = ActionUpdateThread.EDT
             override fun isSelected(e: AnActionEvent) = selected()
             override fun setSelected(e: AnActionEvent, state: Boolean) = change(state)
         }
+}
+
+private class MoreActions : DefaultActionGroup(message("graph.moreActions"), true), DumbAware, RightAlignedToolbarAction {
+    init {
+        templatePresentation.icon = AllIcons.Actions.More
+    }
 }
 
 private class Choice(
@@ -175,7 +182,8 @@ private class LineIcon(private val level: Confidence?, private val preserved: Bo
             line.translate(x, y)
             line.scale(iconWidth / 32.0, iconHeight / 12.0)
             line.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-            line.color = if (preserved) CardSymbol.CLEAR.accent else neutral
+            val palette = GraphPalette(c?.background ?: JBColor.PanelBackground, c?.foreground ?: JBColor.foreground())
+            line.color = if (preserved) palette.preserved else palette.connection
             line.stroke = if (preserved) GraphStrokes(1.0).preserved else EdgeStrokes(1.4f).forLevel(level)
             line.drawLine(1, 6, 31, 6)
         } finally {

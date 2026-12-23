@@ -2,6 +2,9 @@ package slanglsp.renderdoc
 
 import com.intellij.codeInsight.daemon.LineMarkerInfo
 import com.intellij.ide.trustedProjects.TrustedProjects
+import com.intellij.openapi.actionSystem.ActionToolbar
+import com.intellij.openapi.actionSystem.DefaultActionGroup
+import com.intellij.openapi.actionSystem.Separator
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.command.WriteCommandAction
@@ -39,6 +42,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
 import org.junit.jupiter.api.io.TempDir
+import slanglsp.SlangBundle.message
 import slanglsp.editor.NativeServerSupport
 import slanglsp.editor.inspections.unused.observedUses
 import slanglsp.editor.navigation.SymbolDeclarationHandler
@@ -64,6 +68,7 @@ import slanglsp.editor.rendergraph.GraphViewport
 import slanglsp.editor.rendergraph.DescriptorPanel
 import slanglsp.editor.rendergraph.InspectionSession
 import slanglsp.editor.rendergraph.InspectorTree
+import slanglsp.editor.rendergraph.InspectorView
 import slanglsp.editor.rendergraph.PassPanel
 import slanglsp.editor.rendergraph.TextureFile
 import slanglsp.editor.rendergraph.Thumbnail
@@ -151,7 +156,6 @@ internal class CaptureDiscoveryTest {
                     result + project.service<TexturePreviews>().load(path, fragment.digest, batch)
                 }
             }
-            renderGraphSamples(scene, images)
             fun center(request: ImageRequest): java.awt.Color {
                 val image = checkNotNull(images.getValue(request).image)
                 return java.awt.Color(image.getRGB(image.width / 2, image.height / 2))
@@ -269,6 +273,7 @@ internal class CaptureDiscoveryTest {
             assertEquals(dispatch.event.id, sampleQuery.event)
             assertFalse(sampleQuery.before)
             val sample = checkNotNull(inspect(sampleQuery).page).bytes
+            renderGraphSamples(scene, images, preview.link, sample)
             assertEquals(listOf("[0].scale = 0.25", "[0].tint = 1, 0, 0, 1", "[0].weight = 0.5"),
                 preview.sample(sample).map { it.text })
             assertEquals(java.awt.Color.RED, preview.sample(sample)[1].color)
@@ -453,7 +458,9 @@ internal class CaptureDiscoveryTest {
                 inspector.setSize(260, 640)
                 inspector.doLayout()
                 val views = inspector.views
-                assertTrue(com.intellij.util.ui.UIUtil.findComponentsOfType(views, javax.swing.JComboBox::class.java).isEmpty())
+                assertEquals(InspectorView.FIELDS, views.selector.selectedItem)
+                assertEquals(2, views.selector.itemCount)
+                assertEquals(InspectorView.CONNECTIONS, views.selector.getItemAt(1))
                 assertTrue(com.intellij.util.ui.UIUtil.findComponentsOfType(views, javax.swing.JTable::class.java).isEmpty())
                 views.doLayout()
                 assertTrue(views.width in 1..260)
@@ -482,6 +489,20 @@ internal class CaptureDiscoveryTest {
                 checkNotNull(controls.getActionForKeyStroke(javax.swing.KeyStroke.getKeyStroke("F4")))
                     .actionPerformed(java.awt.event.ActionEvent(controls, 0, ""))
                 assertEquals("tiles", declaration)
+                val fill = scene.cards.getValue(dispatch.id)
+                assertEquals("RWStructuredBuffer<Tile>", fill.outputs.single().type)
+                assertEquals("ConstantBuffer<FillSettings>", fill.inputs.single { it.name == "settings" }.type)
+                val stageY = fill.box.y + dispatch.stageCenter(0)
+                assertEquals(null, fill.stageAt(stageY - 12.0))
+                controls.dispatchEvent(java.awt.event.MouseEvent(
+                    controls, java.awt.event.MouseEvent.MOUSE_PRESSED, 0, 0,
+                    ((fill.box.x + 50) * scale).toInt(), (stageY * scale).toInt(),
+                    1, false, java.awt.event.MouseEvent.BUTTON1,
+                ))
+                assertEquals("main", declaration)
+                val stage = stageName(dispatch.shaders.single().stage)
+                val accessibleName = controls.accessibleContext.accessibleName
+                assertTrue(accessibleName.contains(stage) && accessibleName.contains("fill.comp"), accessibleName)
             }
             assertTrue(bufferAccess.partial)
             assertEquals(3, storage.size)
@@ -526,8 +547,14 @@ internal class CaptureDiscoveryTest {
             assertTrue(graphics.properties.any { it.group == PipelineGroup.BLEND })
             val inspectorScope = CoroutineScope(Dispatchers.EDT)
             lateinit var active: GraphInspector
+            lateinit var overviewCanvas: GraphCanvas
             lateinit var framePanel: FramePanel
-            fun awaitPanel(name: String, panel: javax.swing.JComponent = active, ready: () -> Boolean) = runBlocking {
+            fun awaitPanel(
+                name: String,
+                panel: javax.swing.JComponent = active,
+                height: Int = 480,
+                ready: () -> Boolean,
+            ) = runBlocking {
                 withTimeout(10.seconds) {
                     var displayed = false
                     while (!displayed) {
@@ -535,7 +562,7 @@ internal class CaptureDiscoveryTest {
                         runInEdtAndWait {
                             displayed = ready()
                             if (displayed) {
-                                renderSidebar(panel, name)
+                                renderSidebar(panel, name, height = height)
                                 if (panel === active) renderSidebar(panel, "$name-narrow", 260, 640)
                             }
                         }
@@ -547,8 +574,10 @@ internal class CaptureDiscoveryTest {
                 runInEdtAndWait {
                     active = GraphInspector(project, path, fragment, scene)
                     active.review = ShaderReviewModel(fragment)
-                    framePanel = active.attach(InspectionSession(inspectorScope, project.service<TexturePreviews>(), path, fragment.digest),
-                        GraphCanvas(scene, {}, { _, _ -> }, {}))
+                    overviewCanvas = GraphCanvas(scene, {}, { _, _ -> }, {})
+                    framePanel = active.attach(
+                        InspectionSession(inspectorScope, project.service<TexturePreviews>(), path, fragment.digest), overviewCanvas,
+                    )
                     framePanel.setSize(320, 480)
                     framePanel.addNotify()
                     active.setSize(320, 480)
@@ -594,7 +623,7 @@ internal class CaptureDiscoveryTest {
                     renderSidebar(framePanel, "frame-analysis")
                     com.intellij.util.ui.UIUtil.findComponentsOfType(framePanel,
                         com.intellij.ui.components.ActionLink::class.java).single {
-                        it.text == slanglsp.SlangBundle.message("graph.scan")
+                        it.text == message("graph.scan")
                     }.doClick(0)
                 }
                 awaitPanel("frame-matches", framePanel) { matchingEvents != null }
@@ -663,43 +692,80 @@ internal class CaptureDiscoveryTest {
                     assertEquals(count + 1, visits.size)
                     val scan = com.intellij.util.ui.UIUtil.findComponentsOfType(framePanel,
                         com.intellij.ui.components.ActionLink::class.java).single {
-                        it.text == slanglsp.SlangBundle.message("graph.scan")
+                        it.text == message("graph.scan")
                     }
                     scan.doClick(0)
                     framePanel.removeNotify()
                     assertEquals("", framePanel.status.text)
                 }
-                awaitPanel("draw-inspector") {
+                awaitPanel("draw-inspector", height = 640) {
                     panels().single().let { panel ->
                         panel.status.text.isEmpty() &&
                             com.intellij.util.ui.UIUtil.findComponentsOfType(panel, Thumbnail::class.java)
                                 .count { it.preview?.image != null } >= 2 &&
                             com.intellij.util.ui.UIUtil.findComponentsOfType(panel, com.intellij.ui.components.ActionLink::class.java)
-                                .any { it.text == slanglsp.SlangBundle.message("graph.stateDetails") }
+                                .any { it.text == message("graph.stateDetails") }
                     }
                 }
                 runInEdtAndWait {
                     val manager = FileEditorManager.getInstance(project)
                     com.intellij.util.ui.UIUtil.findComponentsOfType(active, com.intellij.ui.components.ActionLink::class.java)
-                        .single { it.text == slanglsp.SlangBundle.message("graph.compareImages") }.doClick(0)
+                        .single { it.text == message("graph.compareImages") }.doClick(0)
                     val comparison = manager.openFiles.filterIsInstance<TextureFile>().single()
                     assertTrue(comparison.compare && comparison.selection.comparable)
                     assertEquals(output.copy(large = true), comparison.request)
                     manager.closeFile(comparison)
                     active.select(dispatch.id, null)
+                    assertEquals(InspectorView.OVERVIEW, active.views.selector.selectedItem)
+                    val available = (0 until active.views.selector.itemCount).map(active.views.selector::getItemAt)
+                    assertEquals(listOf(InspectorView.OVERVIEW, InspectorView.BINDINGS,
+                        InspectorView.CONNECTIONS, InspectorView.HISTORY), available)
+                    overviewCanvas.showBuffer(preview.link, sample)
+                    assertTrue(overviewCanvas.sampleFor(diagram.outgoing.getValue(written).first()).isEmpty())
                 }
-                awaitPanel("compute-inspector") {
-                    com.intellij.util.ui.UIUtil.findComponentsOfType(active, javax.swing.JTextArea::class.java)
-                        .any { it.text == pipeline.groups.toString() }
+                val dispatchLabel = message("graph.dispatchSummary", pipeline.groups.toString())
+                awaitPanel("compute-inspector", height = 640) {
+                    com.intellij.util.ui.UIUtil.findComponentsOfType(active, com.intellij.ui.components.ActionLink::class.java)
+                        .any { it.text == dispatchLabel }
                 }
-                runInEdtAndWait { active.select(written, null) }
+                runInEdtAndWait {
+                    assertInspectorTypography(active, scene.cards.getValue(dispatch.id).title)
+                    overviewCanvas.setSize(scene.layout.width, scene.layout.height)
+                    renderRegion(overviewCanvas, scene, cards.map { it.node.id } + dispatch.id, "dispatch")
+                    val overview = panels().single()
+                    val fields = com.intellij.util.ui.UIUtil.findComponentsOfType(overview, javax.swing.JTextArea::class.java)
+                    val values = fields.map { it.accessibleContext.accessibleName }
+                    val visible = fields.map { it.text }
+                    assertTrue(visible.containsAll(listOf("scale", "weight", "[0].scale", "[0].weight", "0.25", "0.5")),
+                        visible.toString())
+                    assertTrue(listOf("scale = 0.25", "weight = 0.5", "[0].scale = 0.25", "[0].weight = 0.5")
+                        .all { it in values }, values.toString())
+                    val links = com.intellij.util.ui.UIUtil.findComponentsOfType(overview, com.intellij.ui.components.ActionLink::class.java)
+                    assertTrue(links.any { it.text == "Blend #24" })
+                    for (title in listOf(dispatchLabel, message("graph.stateDetails"))) {
+                        val toggle = links.single { it.text == title }
+                        toggle.doClick(0)
+                        assertEquals(2, toggle.parent.componentCount)
+                        toggle.doClick(0)
+                        assertEquals(1, toggle.parent.componentCount)
+                    }
+                    active.views.selector.selectedItem = InspectorView.BINDINGS
+                    assertFalse(overview.isShowing)
+                    active.views.display(InspectorView.OVERVIEW)
+                    assertTrue(panels().single() === overview)
+                    active.select(written, null)
+                    assertEquals(InspectorView.DATA, active.views.selector.selectedItem)
+                }
                 awaitPanel("buffer-fields") {
                     com.intellij.util.ui.UIUtil.findComponentsOfType(active, com.intellij.ui.components.ActionLink::class.java)
                         .any { it.text == "float4 tint;" }
                 }
                 runInEdtAndWait {
-                    com.intellij.util.ui.UIUtil.findComponentsOfType(active, com.intellij.ui.components.JBCheckBox::class.java)
-                        .single { it.text == slanglsp.SlangBundle.message("graph.records") }.doClick(0)
+                    val records = com.intellij.util.ui.UIUtil.findComponentsOfType(
+                        active, com.intellij.ui.components.JBCheckBox::class.java,
+                    ).single { it.text == message("graph.records") }
+                    assertFalse(records.font.isBold)
+                    records.doClick(0)
                 }
                 awaitPanel("buffer-tree") {
                     com.intellij.util.ui.UIUtil.findComponentsOfType(active, InspectorTree::class.java)
@@ -730,7 +796,7 @@ internal class CaptureDiscoveryTest {
                             image.display(images.getValue(output))
                         }
                     }
-                    active.views.display(slanglsp.SlangBundle.message("graph.history"))
+                    active.views.display(InspectorView.HISTORY)
                     val events = com.intellij.util.ui.UIUtil.findComponentsOfType(active, EventHistory::class.java).single()
                     assertTrue(events.events.model.size > 0)
                     renderSidebar(active, "resource-history")
@@ -929,6 +995,15 @@ internal class CaptureDiscoveryTest {
                                 }
                                 loaded = surface.previews.size == 3
                                 if (loaded) {
+                                    val toolbar = editorTab.component.components.filterIsInstance<ActionToolbar>().single()
+                                    val actions = (toolbar.actionGroup as DefaultActionGroup).childActionsOrStubs
+                                    val more = actions.last() as DefaultActionGroup
+                                    assertTrue(more.isPopup)
+                                    assertEquals(message("graph.moreActions"), more.templateText)
+                                    val secondary = more.childActionsOrStubs.filterNot { it is Separator }.map { it.templateText }
+                                    val expected = listOf(message("graph.events"), message("gpu.project"), message("graph.legend"))
+                                    assertEquals(expected, secondary)
+                                    assertTrue(actions.none { it.templateText in secondary })
                                     assertTrue(surface.previews.getValue(emission).image === images.getValue(thumbnail).image)
                                     surface.zoom(0.35)
                                     assertTrue(emission in surface.visibleTextures())
@@ -954,9 +1029,8 @@ internal class CaptureDiscoveryTest {
                                     inspector.doLayout()
                                     val views = inspector.views
                                     views.doLayout()
-                                    assertTrue(com.intellij.util.ui.UIUtil.findComponentsOfType(
-                                        views, javax.swing.JComboBox::class.java,
-                                    ).isEmpty())
+                                    assertEquals(InspectorView.IMAGE, views.selector.selectedItem)
+                                    assertEquals(message("graph.inspectorView"), views.selector.accessibleContext.accessibleName)
                                     assertTrue(views.width in 1..260)
                                     assertTrue(javax.swing.SwingUtilities.isDescendingFrom(inspector.image, views))
                                     val frame = project.service<GraphEditors>().frameHost
@@ -1025,8 +1099,9 @@ internal class CaptureDiscoveryTest {
                 assertEquals(listOf(target.text.indexOf("gDirectTexture")), sourceJumps)
                 inspector.image.display(images.getValue(selectedImage))
                 renderSidebar(inspector, "connection-narrow", 260, 640)
+                assertConnectionSelection(inspector)
                 inspector.select(emission, null)
-                inspector.views.display(slanglsp.SlangBundle.message("graph.connections"))
+                inspector.views.display(InspectorView.CONNECTIONS)
                 assertFalse(javax.swing.SwingUtilities.isDescendingFrom(inspector.image, inspector.views))
                 val toggle = com.intellij.util.ui.UIUtil.findComponentsOfType(
                     inspector, com.intellij.ui.components.ActionLink::class.java,
@@ -1266,12 +1341,44 @@ internal class CaptureDiscoveryTest {
             assertTrue(review.notes.any { it.shader != null })
             val changedGraph = frameGraph(updated.versions)
             val changedScene = GraphScene(changedGraph, layout(changedGraph), updated)
+            runInEdtAndWait {
+                val comparison = changed.comparison(project)
+                assertEquals(listOf(message("graph.capturedSource"), source.virtualFile.path), comparison.contentTitles)
+                assertEquals(listOf(changed.captured, changed.current), comparison.contents.map {
+                    (it as com.intellij.diff.contents.DocumentContent).document.text
+                })
+                val details = GraphInspector(project, path, updated, changedScene)
+                details.review = review
+                val surface = GraphCanvas(changedScene, {}, details::select, details::navigate)
+                surface.review = review
+                surface.focusNote = details::refreshEvidence
+                val note = review.notes.first { it.shader != null }
+                val card = changedScene.cards.getValue(note.target)
+                val (_, stageY) = card.findingRows(note).single()
+                val scale = com.intellij.ui.scale.JBUIScale.scale(1f)
+                val event = java.awt.event.MouseEvent(surface, java.awt.event.MouseEvent.MOUSE_PRESSED, 0, 0,
+                    ((card.box.x + 110) * scale).toInt(), (stageY * scale).toInt(), 1, false, java.awt.event.MouseEvent.BUTTON1)
+                assertEquals(note.description, surface.getToolTipText(event))
+                surface.setSize(520, 360)
+                surface.dispatchEvent(event)
+                assertTrue(surface.accessibleContext.accessibleName.contains(note.description))
+                assertEquals(InspectorView.CONNECTIONS, details.views.selector.selectedItem)
+                assertTrue(com.intellij.util.ui.UIUtil.findComponentsOfType(details, javax.swing.JTextArea::class.java)
+                    .any { it.text == message("graph.capturedValues") })
+                assertTrue(com.intellij.util.ui.UIUtil.findComponentsOfType(details, com.intellij.ui.components.ActionLink::class.java)
+                    .any { it.text == message("graph.compareShader") })
+                renderSidebar(surface, "changed-shader", 520, 360)
+                renderSidebar(details, "changed-shader-inspector", 260, 640)
+            }
             for (note in review.notes.filter { it.shader != null }) {
                 assertEquals(1, changedScene.cards.getValue(note.target).findingRows(note).size)
             }
             val fallback = changedScene.cards.getValue(NodeId.Operation(8)).outputs
+            assertEquals("Resolve", changedScene.cards.getValue(NodeId.Operation(8)).title)
+            assertEquals(setOf("sky", "directEmission"), fallback.map { it.name }.toSet())
+            assertTrue(fallback.all { message("graph.reflected") in it.type })
             assertTrue(fallback.all { it.code?.jump == null })
-            assertTrue(fallback.any { it.code?.text?.contains(slanglsp.SlangBundle.message("graph.reflected")) == true })
+            assertTrue(fallback.any { it.code?.text?.contains(message("graph.reflected")) == true })
             registry.remove(path)
             assertTrue(Files.exists(capture))
             assertTrue(registry.state.captures.isEmpty())

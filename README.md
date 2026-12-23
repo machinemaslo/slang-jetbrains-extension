@@ -64,29 +64,46 @@ Manage captures, installation detection, replay limits and the cache in **Settin
 GPU Analysis**. The **Frame** tab follows the active graph.
 At every zoom level, **Thumbnails** loads visible texture versions on demand. Select a pass,
 resource or arrow to inspect it, or use **Inspector** in the graph toolbar to reopen
-the sidebar. Selecting a texture shows the contents after
+the sidebar. The toolbar’s **More Actions** menu opens the event tree, project
+captures, and the **Connections and Findings** legend. Selecting a texture shows the contents after
 the producing event, or before the consuming event for an external input or selected read
-connection. **Connections** and **Event history** remain available without image replay.
+connection. Use the selector below the inspector title to switch views for the same
+selection. **Connections** and **Event history** remain available without image replay.
 
 ### Reviewing shader changes
 
-The default **Shaders** view puts Slang declarations directly on the passes. Inputs
-connect on the left and outputs on the right. Hover a declaration or resource to
-trace its connections. Click a verified declaration or stage to open its source.
+In **Shaders**, each variable sits beside its socket, with inputs on the left and
+outputs on the right. Hover a variable to see the full declaration when available
+and trace its connections. Click a verified variable or stage to open its source.
 With a pass selected, use Alt+Up/Down to move between its ports and Enter to
 open the corresponding declaration. Press F4 on a binding to open its source.
 
-At 25% zoom the graph keeps short binding names where they fit. At 50% it adds
-byte sizes. At 150% it shows field offsets, scalar types and entry signatures.
+In the [dark graph](dev/renderdoc/screenshots/shaders-dark.png), look for blue
+triangles for draws, violet grids for compute and pink rays for ray tracing.
+High Contrast keeps the same icons and removes the header gradients.
+
+Below 35% zoom, the [compact graph](dev/renderdoc/screenshots/compact-graph.png)
+shows short names and event numbers. From 35%, the graph
+adds operation details, buffer sizes and texture labels where space permits.
+At 70%, shader stages, variables and sockets appear. Verified types use the
+editor’s Slang syntax colors. Above 125%, cards show
+field offsets, scalar types, entry signatures and full declarations where they fit.
+
+Select a resource to highlight its writer and readers. Hover a particular read
+to follow just that branch back to the writer. Moving away restores the selection.
+Thicker lines and larger sockets mark direct connections; thinner lines show the
+rest of the dependency chain. Texture previews and color swatches keep their colors.
 Solid, dashed and dotted lines keep their meanings at every zoom. A shared
 branch groups consumers of the same version with the same confidence.
 
 ![Resolve output and the shader that reads it](dev/renderdoc/screenshots/shader-declarations.png)
 
-Buffer, push constant and inline uniform cards show the binding name, type and
-byte size in the same positions. Click a verified type to open the binding declaration.
-Small constant blocks show up to three captured fields. Sampler summaries show
-filtering and addressing modes when recorded. A structured buffer’s record count
+Texture cards show dimensions and format below the preview. Constant blocks
+show up to three captured fields, with values beside the field names. Buffer
+cards show the bound range and reflected fields until a sample is available.
+For example, `tiles[0]` identifies the first sampled record. Click a verified
+type to open the binding declaration. Sampler summaries show filtering and
+addressing modes when recorded. A structured buffer’s record count
 describes the bound range; the shader may have written only some of those records.
 At 100% and above, **Thumbnails** also loads a sample when the view settles:
 one reflected record or constant block (at most 64 KiB), or up to 16 raw bytes.
@@ -96,18 +113,27 @@ layout. **Before #…** identifies the event sampled for those values.
 
 ![Bindings beside the Fill compute shader](dev/renderdoc/screenshots/bindings.png)
 
+Select a pass to review its **Overview**. For example, follow `settings.scale` and
+`material.color` through `Fill` into `tiles[0]`, then select `Blend #24` under **Used by**.
+Select the arrow into `Blend` to [trace that read back to `Fill`](dev/renderdoc/screenshots/traced-read.png).
+The overview shows up to three fields per constant block or available buffer sample.
+Select the resource to inspect the full data. For descriptor locations, choose **Bindings**.
+
 When a capture includes shader source and the matching project file has changed,
-**Compare with Project** opens the IDE diff with the capture on the left and the indexed
+select **Source differs** on the affected stage. If several stages changed, choose
+one in the inspector. **Compare with Project** opens the IDE diff with the capture on the left and the indexed
 project snapshot on the right, including unsaved edits. Check the file path in the diff:
 the comparison can use a unique filename match even when the code no longer matches.
 The recorded graph describes the captured build. Recapture to verify the edited shader.
+
+![Changed fragment shader and its captured outputs](dev/renderdoc/screenshots/changed-shader.png)
 
 Click a finding on the graph or press **F2** or **Shift+F2** to visit changed shaders,
 repeated reads of the same texture view at different bindings, and outputs written
 again before an observed read. The inspector explains the finding and links to the
 other event when available. A pass can have several findings. The number in
 parentheses counts the additional ones. Use **F2** to visit them individually.
-**Connections and findings** identifies the icons for correctness, shader changes,
+**Connections and Findings** identifies the icons for correctness, shader changes,
 potentially redundant work, resource usage and frame structure. Row markers identify
 the affected bindings and stages. Rewrite markers link successive writes.
 
@@ -155,17 +181,19 @@ a write when prior contents are defined.
 
 Click a buffer to reopen the inspector. Double-click the card or press Enter to
 return to its data. Click the record heading to open the struct or a verified field
-to open its declaration. **Browse Records** shows the paged tree.
+to open its declaration. **Browse Records** shows the [paged tree](dev/renderdoc/screenshots/buffer-tree.png).
 **Connections** links to matched shader entry points. On a written buffer, enable
 the before/after comparison to see changed values as `old → new`. Replay bytes can
 include uninitialized records; a store does not establish that every record was written.
 
-Select a pass to see reflected stage inputs such as `SV_Position`, resource reads and
-Slang imports from matched source files. Draws show shader links, inputs and render targets.
+Select a pass and choose **Connections** to see reflected stage inputs such as
+`SV_Position`, resource reads and Slang imports from matched source files.
+The draw **Overview** shows shader links, inputs and render targets.
 Where a prior write is known, **Compare Before and After** opens a texture editor
 with a draggable divider. Replay checks whether the prior contents were defined.
-Compute passes show dispatch dimensions and, when available, reflected group sizes and
-total threads. In **Pipeline Details**, expand **Pipeline layout**
+When the inspector loads a compute pass, its card shows the recorded group counts.
+Expand **Dispatch** in **Overview** for reflected group sizes and total threads
+when available. In **Pipeline Details**, expand **Pipeline layout**
 for Vulkan set layouts, push constant ranges or Direct3D 12 root signatures, **Bound descriptors** for resources
 at that event, or **Constant values** for reflected fields and raw bytes. A layout slot
 can exist without a bound resource, and binding alone does not establish a shader access.
@@ -178,7 +206,7 @@ to navigate to its declaration. Debuggable stages link to available source.
 
 The graph view selector controls how much pipeline information is visible:
 
-- **Shaders** (default) shows declarations and groups dense bindings.
+- **Shaders** (default) shows variables and types and groups dense bindings.
 - **Resource Flow** shows passes and resources directly.
 - **Shader Inputs** groups Vulkan sets or D3D12 root parameters inside each pass.
   Inline uniform blocks appear inside their bindings. Push constants and root constants

@@ -32,6 +32,8 @@ internal class ConnectorTest {
             assertEquals(trunk.x, branch.bounds.x)
             assertEquals(route.points.last(), branch.input)
             assertTrue(branch.chevron.bounds2D.height * 0.25 >= 5)
+            assertEquals(0.0, branch.distanceSquared(55.0, branch.input.y.toDouble()))
+            assertEquals(196.0, branch.distanceSquared(55.0, branch.input.y + 14.0))
         }
         val other = routes.first().copy(edge = routes.first().edge.copy(confidence = Confidence.VERIFIED))
         assertTrue(trunks(routes.drop(1) + other).isEmpty())
@@ -44,6 +46,7 @@ internal class ConnectorTest {
     fun openChevronSitsInGapAndPointsAlongRoute() {
         val straight = Connector(Route(edge, listOf(Point(0, 0), Point(80, 0))))
         val upward = Connector(Route(edge, listOf(Point(0, 100), Point(40, 100), Point(40, 0), Point(80, 0))))
+        assertEquals(9.0, upward.distanceSquared(37.0, 50.0))
         for (connector in listOf(straight, upward)) {
             val marker = connector.chevron.bounds2D
             assertEquals(40.0, marker.centerX, 0.01)

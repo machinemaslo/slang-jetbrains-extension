@@ -88,19 +88,17 @@ internal class CaptureBrowser(private val project: Project) : JPanel(BorderLayou
         }
     }
 
-    init {
-        list.accessibleContext.accessibleName = message("gpu.project")
-        list.selectionMode = ListSelectionModel.SINGLE_SELECTION
-        list.emptyText.text = message("graph.empty")
+    private fun captureRenderer(): ListCellRenderer<CaptureRow> {
         val colors = DefaultListCellRenderer()
-        val group = inspectorHeading("").apply {
+        val group = JBLabel().apply {
+            font = JBFont.medium().asBold()
             border = JBUI.Borders.empty(10, 12, 4, 12)
             foreground = neutral
         }
         val icon = JBLabel()
-        val title = JBLabel()
-        val subtitle = JBLabel().apply { font = JBFont.small() }
-        val row = JPanel(BorderLayout(JBUI.scale(8), 0)).apply {
+        val title = JBLabel().apply { font = inspectorFont }
+        val subtitle = JBLabel().apply { font = secondaryFont }
+        val row = SelectionRow(gap = 8, inset = 4).apply {
             border = JBUI.Borders.empty(6, 12)
             add(icon, BorderLayout.WEST)
             add(JPanel(BorderLayout(0, JBUI.scale(2))).apply {
@@ -113,13 +111,14 @@ internal class CaptureBrowser(private val project: Project) : JPanel(BorderLayou
             add(group, BorderLayout.NORTH)
             add(row)
         }
-        list.cellRenderer = ListCellRenderer { source, item, index, selected, focused ->
+        return ListCellRenderer { source, item, index, selected, focused ->
             val style = colors.getListCellRendererComponent(source, "", index, selected, focused)
             cell.background = source.background
             group.isVisible = index == 0 || index > 0 && source.model.getElementAt(index - 1).imported != item.imported
             group.text = message(if (item.imported) "gpu.project" else "gpu.DISCOVERED")
             icon.icon = if (item.imported) AllIcons.Actions.ViewAsImage else AllIcons.FileTypes.Any_type
             row.background = style.background
+            row.selected = selected
             title.foreground = style.foreground
             title.text = item.label
             subtitle.foreground = if (selected) style.foreground else neutral
@@ -127,6 +126,13 @@ internal class CaptureBrowser(private val project: Project) : JPanel(BorderLayou
             cell.accessibleContext.accessibleName = "${item.label} ${item.detail}"
             cell
         }
+    }
+
+    init {
+        list.accessibleContext.accessibleName = message("gpu.project")
+        list.selectionMode = ListSelectionModel.SINGLE_SELECTION
+        list.emptyText.text = message("graph.empty")
+        list.cellRenderer = captureRenderer()
         ListSpeedSearch.installOn(list)
         list.registerKeyboardAction(
             { list.selectedValue?.let(::open) }, KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0), WHEN_FOCUSED,

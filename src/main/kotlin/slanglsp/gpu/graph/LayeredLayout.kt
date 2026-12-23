@@ -21,6 +21,10 @@ internal const val PORT_STEP = 28
 
 private data class CardSize(val width: Int, val above: Int, val below: Int)
 
+/** Reserve the same field positions before and after a buffer sample arrives. */
+internal const val FIELD_STEP = 22
+internal fun FrameNode.Resource.fieldCenter(index: Int) = (if (push != null) 66 else 108) + index * FIELD_STEP
+
 private fun FrameGraph.measure(id: NodeId): CardSize {
     val node = nodes.getValue(id)
     if (node is FrameNode.Resource) {
@@ -28,8 +32,8 @@ private fun FrameGraph.measure(id: NodeId): CardSize {
         val count = maxOf(incoming[id].orEmpty().size, outgoing[id].orEmpty().size)
         val ports = 14 + count * (PORT_STEP / 4)
         val (width, height) = when {
-            node.push != null -> 284 to (92 + node.push.fields.size.coerceIn(1, 3) * 20)
-            data?.kind == "Buffer" -> 284 to 172
+            node.push != null -> 284 to node.fieldCenter(node.push.fields.size.coerceIn(1, 3) - 1) + 40
+            data?.kind == "Buffer" -> 284 to node.fieldCenter(2) + 40
             data != null && data.width > 0 -> {
                 val preview = (268L * data.height / data.width).coerceIn(104, 212).toInt()
                 292 to (CARD_HEADER + 40 + preview)

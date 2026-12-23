@@ -1,7 +1,5 @@
 package slanglsp.editor.rendergraph
 
-import com.intellij.ui.components.ActionLink
-import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.WrapLayout
@@ -27,7 +25,7 @@ internal class ImagePanel(private val compact: Boolean = false) : JPanel(BorderL
     private val status = JBLabel("", SwingConstants.CENTER)
     private val sample = JSpinner()
     private val sampleTitle = JBLabel(message("graph.sample"))
-    private val retry = ActionLink(message("graph.retry")) {
+    private val retry = inspectorLink(message("graph.retry")) {
         status.text = ""
         changed()
     }
@@ -57,7 +55,7 @@ internal class ImagePanel(private val compact: Boolean = false) : JPanel(BorderL
             val item = initial ?: selection.request
             val event = if (item.before) message("graph.before", item.event.toString())
             else message("graph.after", item.event.toString())
-            controls.add(JBLabel(event))
+            controls.add(JBLabel(event).apply { font = inspectorFont })
             if (!compact) addSubresources(selection, item)
             else if (item.mip != 0L || item.layer != 0L) controls.add(JBLabel(message("graph.slice", item.mip, item.layer)))
             sampleTitle.isVisible = false
@@ -72,7 +70,7 @@ internal class ImagePanel(private val compact: Boolean = false) : JPanel(BorderL
             if (selection.issue == null) request = item.copy(large = true)
             else status.text = message("graph.issue.${selection.issue}")
             if (request != null && openEditor != null) {
-                controls.add(ActionLink(message("graph.openTexture")) {
+                controls.add(inspectorLink(message("graph.openTexture")) {
                     request?.let { openEditor?.invoke(selection, it) }
                 })
             }
@@ -119,7 +117,7 @@ internal class ImagePanel(private val compact: Boolean = false) : JPanel(BorderL
             }
         }
         if (selection.issue == null && data.format.startsWith("D") && "S8" in data.format) {
-            controls.add(JBCheckBox(message("graph.stencil"), initial.stencil).apply {
+            controls.add(inspectorCheckBox(message("graph.stencil"), initial.stencil).apply {
                 addActionListener { request?.let { update(it.copy(stencil = isSelected)) } }
             })
         }

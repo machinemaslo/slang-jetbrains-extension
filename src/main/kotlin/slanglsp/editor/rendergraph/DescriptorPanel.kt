@@ -2,10 +2,7 @@ package slanglsp.editor.rendergraph
 
 import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.SearchTextField
-import com.intellij.ui.components.ActionLink
-import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
-import com.intellij.ui.components.JBScrollPane
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.WrapLayout
 import java.awt.BorderLayout
@@ -67,7 +64,7 @@ internal class DescriptorPanel(
         }
     }
     private val search = SearchTextField(false)
-    private val accessed = JBCheckBox(message("graph.accessedOnly"))
+    private val accessed = inspectorCheckBox(message("graph.accessedOnly"))
     val tree = InspectorTree(message("graph.bindings"))
     private val requests = mutableMapOf<InspectorNode, ImageRequest>()
     private val preview = Thumbnail().apply {
@@ -76,10 +73,10 @@ internal class DescriptorPanel(
     }
     private var loading: Job? = null
     private var current: ImageRequest? = null
-    private val range = JBLabel()
+    private val range = JBLabel().apply { font = inspectorFont }
     private var page = 0
-    private val previous = ActionLink(message("graph.previous")) { display(page - 1) }
-    private val next = ActionLink(message("graph.next")) { display(page + 1) }
+    private val previous = inspectorLink(message("graph.previous")) { display(page - 1) }
+    private val next = inspectorLink(message("graph.next")) { display(page + 1) }
 
     init {
         search.textEditor.emptyText.text = message("graph.searchBindings")
@@ -96,7 +93,7 @@ internal class DescriptorPanel(
                 add(next)
             }, BorderLayout.SOUTH)
         }, BorderLayout.NORTH)
-        add(JBScrollPane(tree).apply {
+        add(inspectorScroll(tree).apply {
             viewport.addChangeListener { refreshPreview() }
         }, BorderLayout.CENTER)
         add(preview, BorderLayout.SOUTH)

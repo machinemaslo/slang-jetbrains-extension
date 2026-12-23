@@ -1,9 +1,7 @@
 package slanglsp.editor.rendergraph
 
-import com.intellij.ui.components.ActionLink
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBList
-import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.dsl.listCellRenderer.textListCellRenderer
 import com.intellij.util.ui.JBUI
 import java.awt.BorderLayout
@@ -48,7 +46,7 @@ internal class EventHistory(private val locate: (Long) -> Boolean) : JPanel(Bord
             details.removeAll()
             events.selectedValue?.let { row ->
                 row.details.forEach { (key, value) -> details.add(inspectorProperty(key, value)) }
-                row.source?.let { open -> details.add(ActionLink(message("graph.open")) { open() }) }
+                row.source?.let { open -> details.add(inspectorLink(message("graph.open"), navigate = open)) }
             }
             details.revalidate()
             details.repaint()
@@ -61,7 +59,7 @@ internal class EventHistory(private val locate: (Long) -> Boolean) : JPanel(Bord
                 if (index >= 0 && events.getCellBounds(index, index).contains(e.point)) activate()
             }
         })
-        add(JBScrollPane(events))
+        add(inspectorScroll(events))
         add(JPanel(BorderLayout()).apply {
             add(details)
             add(notice, BorderLayout.SOUTH)

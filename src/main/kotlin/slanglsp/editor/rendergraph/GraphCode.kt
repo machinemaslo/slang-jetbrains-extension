@@ -2,7 +2,6 @@ package slanglsp.editor.rendergraph
 
 import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.colors.TextAttributesKey
-import com.intellij.ui.ColorUtil
 import java.awt.Color
 import java.awt.Graphics2D
 import slanglsp.SlangBundle.message
@@ -13,7 +12,12 @@ import slanglsp.highlighting.SlangSyntaxHighlighter
 import slanglsp.language.directiveAwareTokens
 
 /** Tokenize once per scene. Resolve colors at paint time so scheme changes take effect immediately. */
-internal class CodeLine(val text: String, val jump: SourceJump? = null, val typePrefix: String? = null) {
+internal class CodeLine(
+    val text: String,
+    val jump: SourceJump? = null,
+    val typePrefix: String? = null,
+    val portType: String = typePrefix.orEmpty(),
+) {
     private val spans = buildList {
         val lexer = SlangSyntaxHighlighter.highlightingLexer
         lexer.start(text)
@@ -26,6 +30,7 @@ internal class CodeLine(val text: String, val jump: SourceJump? = null, val type
 
     fun paint(g: Graphics2D, left: Int, baseline: Int, width: Int, foreground: Color, surface: Color, right: Boolean) {
         val scheme = EditorColorsManager.getInstance().globalScheme
+        val textColor = foreground.readableOn(surface, foreground)
         val measured = g.fontMetrics
         val clipped = g.clipText(text, width)
         var x = left + if (right) width - measured.stringWidth(clipped) else 0
@@ -34,17 +39,13 @@ internal class CodeLine(val text: String, val jump: SourceJump? = null, val type
             if (remaining <= 0) break
             val part = token.take(remaining)
             val tint = key?.let { scheme.getAttributes(it)?.foregroundColor }
-            g.color = when {
-                tint == null -> foreground
-                ColorUtil.calculateContrastRatio(tint, surface) >= 3.0 -> tint
-                else -> ColorUtil.mix(tint, foreground, 0.6)
-            }
+            g.color = tint?.readableOn(surface, textColor) ?: textColor
             g.drawString(part, x, baseline)
             x += measured.stringWidth(part)
             remaining -= part.length
         }
         if (clipped != text) {
-            g.color = foreground
+            g.color = textColor
             g.drawString("...", x, baseline)
         }
     }
@@ -67,7 +68,9 @@ internal class GraphCode(private val fragment: RuntimeFragment) {
         if (stop - code[start].start !in 1..512) return@getOrPut null
         val text = source.substring(code[start].start, stop).trim().replace(whitespace, " ")
         val prefix = source.substring(code[start].start, offset).trim().replace(whitespace, " ")
-        CodeLine(text, SourceJump(path, offset, code[index].text), prefix.ifBlank { null })
+        val suffix = source.substring(code[index].end, stop).trimStart()
+        val array = if (suffix.startsWith('[')) suffix.substringBefore(':').removeSuffix(";").replace(whitespace, "") else ""
+        CodeLine(text, SourceJump(path, offset, code[index].text), prefix.ifBlank { null }, prefix + array)
     }
 
     fun entry(key: String): CodeLine? {
@@ -94,24 +97,28 @@ internal class GraphCode(private val fragment: RuntimeFragment) {
             if (name != null) return declaration(path, code[name].start)
         }
         val shader = fragment.versions.capture.analysis.shaders[access.shader] ?: return null
-        val binding = shader.binding(access)
-        val label = when {
-            binding != null -> listOf(binding.resourceKind, binding.name).filter { it.isNotBlank() }.joinToString(" ")
-            access.evidence == "ColorTarget" -> {
-                val output = shader.outputs.singleOrNull { it.system == "ColorOutput" && it.slot == access.slot }
-                val signature = entry(access.shader)
-                if (signature != null && output != null) {
-                    val semantic = returnTarget.find(signature.text)?.groupValues?.get(1)
-                    if (semantic != null && (semantic.toLongOrNull() ?: 0L) == output.slot) return signature
-                }
-                val type = output?.type?.takeIf { it.isNotBlank() }?.let {
-                    if (output.components > 1) "$it${output.components}" else it
-                }
-                listOfNotNull(type, output?.name, access.bindingLabel()).filter(String::isNotBlank).joinToString(" ")
+        val reflected = message("graph.reflected")
+        if (access.evidence == "ColorTarget") {
+            val output = shader.colorOutput(access)
+            val signature = entry(access.shader)
+            if (signature != null && output != null) {
+                val semantic = returnTarget.find(signature.text)?.groupValues?.get(1)
+                if (semantic != null && (semantic.toLongOrNull() ?: 0L) == output.slot) return signature
             }
-            else -> ""
+            val type = output?.type?.takeIf { it.isNotBlank() }?.let {
+                if (output.components > 1) "$it${output.components}" else it
+            }
+            val target = access.bindingLabel()
+            val label = listOfNotNull(type, output?.name, target).filter(String::isNotBlank).joinToString(" ")
+            if (label.isEmpty()) return null
+            val summary = listOfNotNull(type, target, reflected).filter(String::isNotBlank).joinToString(" · ")
+            return CodeLine("$label  ·  $reflected", portType = summary)
         }
-        return label.takeIf { it.isNotEmpty() }?.let { CodeLine("$it  ·  ${message("graph.reflected")}") }
+        val binding = shader.binding(access) ?: return null
+        val label = listOf(binding.resourceKind, binding.name).filter(String::isNotBlank).joinToString(" ")
+        if (label.isEmpty()) return null
+        val summary = listOf(binding.resourceKind, reflected).filter(String::isNotBlank).joinToString(" · ")
+        return CodeLine("$label  ·  $reflected", portType = summary)
     }
 }
 

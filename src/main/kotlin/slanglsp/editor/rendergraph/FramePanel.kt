@@ -1,7 +1,6 @@
 package slanglsp.editor.rendergraph
 
 import com.intellij.openapi.ui.ComboBox
-import com.intellij.ui.components.ActionLink
 import com.intellij.ui.components.JBLabel
 import com.intellij.util.ui.JBUI
 import java.awt.Graphics
@@ -29,9 +28,11 @@ internal data class Interval(val resource: GpuResource, val first: Long, val las
 /** Counts identities rather than versions. Intervals are observations, not allocator lifetimes. */
 internal class FrameMemory(frame: FrameAnalysis) {
     private val bounds = buildMap<String, LongRange> {
-        for (event in frame.events) for (access in event.accesses) {
-            if (access.mode == AccessMode.BARRIER) continue
-            put(access.resource, (get(access.resource)?.first ?: event.id)..event.id)
+        for ((id, _, accesses) in frame.events) {
+            for ((resource, mode) in accesses) {
+                if (mode == AccessMode.BARRIER) continue
+                put(resource, (get(resource)?.first ?: id)..id)
+            }
         }
     }
     val intervals = frame.resources.distinctBy { it.id }.mapNotNull { data ->
@@ -61,9 +62,9 @@ internal class FramePanel(
     private val tree by lazy { InspectorTree(message("graph.frame")) }
     private val counters = ComboBox<String>()
     private var available = emptyList<ReplayRow>()
-    private val measure = ActionLink(message("graph.measure")) { measure() }
-    private val scanButton = ActionLink(message("graph.scan")) { scan() }
-    private val counterButton = ActionLink(message("graph.counters")) { enumerate() }
+    private val measure = inspectorLink(message("graph.measure")) { measure() }
+    private val scanButton = inspectorLink(message("graph.scan")) { scan() }
+    private val counterButton = inspectorLink(message("graph.counters")) { enumerate() }
     private var memory: FrameMemory? = null
     private var versions = emptyMap<String, List<NodeId.Version>>()
     private var initialized = false
@@ -110,8 +111,8 @@ internal class FramePanel(
             initialized = true
             showContent(inspectorProperties {
                 border = JBUI.Borders.empty(12)
-                add(inspectorProperty(message("graph.scan"), message("graph.scanHint")))
-                add(inspectorProperty(message("graph.counters"), message("graph.counterHint")))
+                add(inspectorNote(message("graph.scan"), message("graph.scanHint")))
+                add(inspectorNote(message("graph.counters"), message("graph.counterHint")))
             })
             return
         }
@@ -139,9 +140,11 @@ internal class FramePanel(
         showContent(inspectorProperties {
             border = JBUI.Borders.empty(12)
             add(inspectorHeading(message("graph.frame")))
-            add(inspectorProperty(message("graph.eventTree"), frame.events.size.toString()))
-            add(inspectorProperty(message("graph.DRAW"), frame.events.count { "Drawcall" in it.flags }.toString()))
-            add(inspectorProperty(message("graph.COMPUTE"), frame.events.count { "Dispatch" in it.flags }.toString()))
+            add(inspectorMetrics(listOf(
+                message("graph.eventTree") to frame.events.size.toString(),
+                message("graph.DRAW") to frame.events.count { "Drawcall" in it.flags }.toString(),
+                message("graph.COMPUTE") to frame.events.count { "Dispatch" in it.flags }.toString(),
+            )))
             add(inspectorHeading(message("graph.memory")))
             add(inspectorProperty(message("graph.resources"), data.intervals.size.toString()))
             add(inspectorProperty(message("graph.bytes"), message("graph.totals", data.logical,
@@ -223,7 +226,7 @@ internal class FramePanel(
                     val span = interval ?: return
                     val x = ((width - 4) * span.first.toDouble() / memory.end).toInt()
                     val end = ((width - 4) * span.last.toDouble() / memory.end).toInt()
-                    g.color = focusColor
+                    g.color = chartColor.readableOn(background, foreground, 3.0)
                     g.fillRoundRect(x, height / 4, maxOf(4, end - x), height / 2, 4, 4)
                 }
             }
@@ -239,7 +242,7 @@ internal class FramePanel(
     }
 
     private fun scanTextures() = runTask {
-        showContent(inspectorProperty(message("graph.scan"), message("graph.scanHint")))
+        showContent(inspectorNote(message("graph.scan"), message("graph.scanHint")))
         var skipped = 0
         var completed = 0
         val targets = inspections.cards
@@ -309,8 +312,8 @@ internal class FramePanel(
         status.text = ""
         showContent(inspectorProperties {
             border = JBUI.Borders.empty(12)
-            add(inspectorProperty(message("graph.scan"), message("graph.scanResult", completed, skipped, matches.size)))
-            if (matches.isNotEmpty()) add(ActionLink(message("graph.nextIssue")) { canvas.showIssue(matches.first()) })
+            add(inspectorNote(message("graph.scan"), message("graph.scanResult", completed, skipped, matches.size)))
+            if (matches.isNotEmpty()) add(inspectorLink(message("graph.nextIssue")) { canvas.showIssue(matches.first()) })
         })
     }
 

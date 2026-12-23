@@ -1,7 +1,5 @@
 package slanglsp.editor.rendergraph
 
-import com.intellij.ui.components.ActionLink
-import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.util.ui.JBFont
 import com.intellij.util.ui.JBUI
@@ -73,9 +71,8 @@ internal class BufferLayout(val stride: Int, val fields: List<BufferField>) {
     fun preview(bytes: ByteArray, constant: Boolean): List<BindingValue> {
         val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
         return fields.take(3).mapIndexed { i, field ->
-            val name = if (constant) field.name else "[0].${field.name}"
             val values = positions[i].indices.joinToString(", ", limit = 4) { value(buffer, 0, i, it) }
-            bindingValue(name, values, field.offset, field.scalar)
+            bindingValue(field.name, values, field.offset, field.scalar, if (constant) null else 0)
         }
     }
 
@@ -166,14 +163,20 @@ internal class BufferPanel(
     private val layout = view.layout
     private val source = fragment.bufferSources[access]
     private val record = source?.type?.substringAfter('<')?.removeSuffix(">") ?: binding?.record.orEmpty()
-    private val raw = JBCheckBox(message("graph.hex"), layout == null)
-    private val compare = JBCheckBox(message("graph.compare", link.operation.event.toString()))
+    private val raw = inspectorCheckBox(message("graph.hex"), layout == null)
+    private val compare = inspectorCheckBox(message("graph.compare", link.operation.event.toString()))
     private var page = 0L
-    private val previous = ActionLink(message("graph.previous")) { page--; load() }
-    private val next = ActionLink(message("graph.next")) { page++; load() }
+    private val previous = inspectorLink(message("graph.previous")) {
+        page--
+        load()
+    }
+    private val next = inspectorLink(message("graph.next")) {
+        page++
+        load()
+    }
     private val range = JBLabel()
     private val variables = InspectorTree(message("graph.buffer"))
-    private val records = JBCheckBox(message("graph.records"))
+    private val records = inspectorCheckBox(message("graph.records"))
 
     init {
         raw.isEnabled = layout != null

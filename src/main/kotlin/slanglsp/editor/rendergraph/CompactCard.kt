@@ -1,7 +1,6 @@
 package slanglsp.editor.rendergraph
 
 import java.awt.Color
-import java.awt.Font
 import java.awt.Graphics2D
 import java.awt.image.BufferedImage
 import kotlin.math.roundToInt
@@ -16,9 +15,10 @@ internal fun Graphics2D.compactCard(
     subtitle: String,
     event: String?,
     image: BufferedImage?,
-    foreground: Color,
-    secondary: Color,
-    binding: Boolean = false,
+    colors: CardColors,
+    detail: Detail,
+    fonts: GraphFonts,
+    header: Color,
 ) {
     val g = create() as Graphics2D
     try {
@@ -28,74 +28,72 @@ internal fun Graphics2D.compactCard(
         val h = (box.height * zoom).roundToInt()
         val shortest = minOf(w, h)
         if (shortest < 4) return
-        val pad = (shortest / 10).coerceIn(2, 8)
+        val overview = detail == Detail.OVERVIEW
+        val pad = (shortest / 10).coerceIn(2, if (overview) 4 else 8)
         val available = w - 2 * pad
-        val body = g.font
-        val heading = body.deriveFont(Font.BOLD, body.size2D + if (w >= 145 && h >= 72) 2f else 0f)
-        val small = body.deriveFont(body.size2D - 1f)
+        val foreground = if (header === colors.surface) colors.foreground else colors.foreground.readableOn(header, colors.foreground, 7.0)
+        val secondary = colors.secondary.readableOn(header, foreground)
+        val heading = when {
+            overview -> fonts.small
+            event != null -> fonts.title
+            else -> fonts.regular
+        }
+        val small = fonts.small
         val line = g.getFontMetrics(heading)
         val meta = g.getFontMetrics(small)
-        fun centered(value: String, font: Font, top: Int, color: Color) {
-            g.font = font
-            g.color = color
-            val clipped = g.clipText(value, available)
-            g.drawString(clipped, (w - g.fontMetrics.stringWidth(clipped)) / 2, top + g.fontMetrics.ascent)
-        }
-
         if (image != null) {
-            val named = h >= 80 && available >= line.stringWidth("MMMMMM")
-            val footer = if (named) line.height + 4 else 0
-            g.fitImage(image, pad, pad, available, h - 2 * pad - footer)
-            if (named) centered(title, heading, h - pad - line.height, foreground)
-            return
-        }
-
-        val gap = 4
-        if (binding && h >= line.height + 2 && line.stringWidth(title) <= available) {
-            val showSize = h >= line.height + meta.height + 2 * pad && meta.stringWidth(subtitle) <= available
-            val textWidth = maxOf(line.stringWidth(title), if (showSize) meta.stringWidth(subtitle) else 0)
-            val size = minOf(22, h - 2 * pad, available - textWidth - 6)
-            val iconWidth = if (size >= 14) size + 6 else 0
-            val left = (w - textWidth - iconWidth) / 2
-            if (iconWidth > 0) symbol.paint(g, left.toDouble(), (h - size) / 2.0, size.toDouble())
-            val top = (h - line.height - if (showSize) meta.height else 0) / 2
-            g.font = heading
-            g.color = foreground
-            g.drawString(title, left + iconWidth, top + line.ascent)
-            if (showSize) {
-                g.font = small
-                g.color = secondary
-                g.drawString(subtitle, left + iconWidth, top + line.height + meta.ascent)
+            val named = !overview && h - pad * 2 >= line.height + 40
+            val footer = if (named) line.height + 5 else 0
+            g.fitImage(image, pad, pad, available, h - 2 * pad - footer, cardSurface = colors.surface)
+            if (named) {
+                g.font = heading
+                val suffix = event?.takeIf { line.stringWidth(title) + 8 + meta.stringWidth(it) <= available }
+                val label = g.clipText(title, available)
+                val length = line.stringWidth(label)
+                val left = (w - length - if (suffix == null) 0 else meta.stringWidth(suffix) + 8) / 2
+                val baseline = h - pad - line.descent
+                g.color = foreground
+                g.drawString(label, left, baseline)
+                if (suffix != null) {
+                    g.font = small
+                    g.color = secondary
+                    g.drawString(suffix, left + length + 8, baseline)
+                }
             }
             return
         }
-        val twoLines = h >= 2 * pad + line.height + meta.height + gap + 20 &&
-            subtitle.isNotBlank() && subtitle != title && meta.stringWidth(subtitle) <= available
-        val label = if (!twoLines && event != null) "$title $event" else title
-        val labelWidth = line.stringWidth(label)
-        val labelHeight = line.height + if (twoLines) meta.height else 0
+
         val room = h - 2 * pad
-        val stackedSize = minOf(36, available, room - labelHeight - gap)
-        if (stackedSize >= 18 && available >= minOf(labelWidth, line.stringWidth("MMMMMM"))) {
-            val size = minOf(stackedSize, maxOf(24, h / 3))
-            val top = (h - size - gap - labelHeight) / 2
-            symbol.paint(g, (w - size) / 2.0, top.toDouble(), size.toDouble())
-            centered(label, heading, top + size + gap, foreground)
-            if (twoLines) centered(subtitle, small, top + size + gap + line.height, secondary)
+        val gap = if (overview) 4 else 8
+        val size = minOf(if (overview) 16 else if (event != null) 24 else 18, room, available)
+        val space = available - size - gap
+        val twoLines = !overview && room >= line.height + meta.height + 2
+        val sub = if (twoLines && subtitle != title) {
+            subtitle.takeIf { meta.stringWidth(it) <= space } ?: event.orEmpty()
+        } else ""
+        val label = when {
+            event == null || sub.isNotEmpty() -> title
+            line.stringWidth("$title $event") <= space -> "$title $event"
+            else -> event
+        }
+        g.font = heading
+        val clipped = if (space >= line.stringWidth(label) || space >= line.stringWidth("MM...")) {
+            g.clipText(label, space)
+        } else ""
+        if (clipped.isEmpty() || room < line.height || meta.stringWidth(sub) > space) {
+            symbol.paint(g, (w - size) / 2.0, (h - size) / 2.0, size.toDouble(), header)
             return
         }
-
-        // Short resources and passes can fit one readable row before falling back to a glyph.
-        val size = minOf(22, room)
-        if (size >= 14 && room >= line.height && labelWidth + size + 6 <= available) {
-            val left = (w - labelWidth - size - 6) / 2
-            symbol.paint(g, left.toDouble(), (h - size) / 2.0, size.toDouble())
-            g.font = heading
-            g.color = foreground
-            g.drawString(label, left + size + 6, (h - line.height) / 2 + line.ascent)
-        } else {
-            val icon = minOf(36, shortest - 2 * pad).toDouble()
-            symbol.paint(g, (w - icon) / 2, (h - icon) / 2, icon)
+        val textWidth = maxOf(line.stringWidth(clipped), meta.stringWidth(sub))
+        val left = (w - textWidth - size - gap) / 2
+        val top = (h - line.height - if (sub.isEmpty()) 0 else meta.height + 2) / 2
+        symbol.paint(g, left.toDouble(), (h - size) / 2.0, size.toDouble(), header)
+        g.color = foreground
+        g.drawString(clipped, left + size + gap, top + line.ascent)
+        if (sub.isNotEmpty()) {
+            g.font = small
+            g.color = secondary
+            g.drawString(sub, left + size + gap, top + line.height + 2 + meta.ascent)
         }
     } finally {
         g.dispose()

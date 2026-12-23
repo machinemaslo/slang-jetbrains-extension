@@ -1,7 +1,6 @@
 package slanglsp.editor.rendergraph
 
 import com.intellij.diff.DiffContentFactory
-import com.intellij.diff.DiffManager
 import com.intellij.diff.requests.SimpleDiffRequest
 import com.intellij.openapi.project.Project
 import slanglsp.SlangBundle.message
@@ -89,8 +88,8 @@ internal fun passObservations(events: List<FrameEvent>, inventory: Map<String, G
                     src, related = NodeId.Operation(prior.first)))
             }
         }
-        for (access in event.accesses) {
-            if (access.mode !in setOf(AccessMode.READ, AccessMode.SOURCE, AccessMode.BARRIER)) copies.remove(access.resource)
+        for ((resource, mode) in event.accesses) {
+            if (mode !in setOf(AccessMode.READ, AccessMode.SOURCE, AccessMode.BARRIER)) copies.remove(resource)
         }
         if (copy) copies[dst.resource] = event.id to dst
         if (event.shaders.isEmpty()) continue
@@ -131,13 +130,15 @@ internal class ShaderReviewModel(fragment: RuntimeFragment, graph: FrameGraph = 
     ) {
         val changed = captured != null && path != null && current != null && captured != current
 
-        fun compare(project: Project) {
-            if (!changed) return
+        override fun toString() = label
+
+        fun comparison(project: Project): SimpleDiffRequest {
+            check(changed)
             val factory = DiffContentFactory.getInstance()
-            DiffManager.getInstance().showDiff(project, SimpleDiffRequest(label,
+            return SimpleDiffRequest(label,
                 factory.create(project, checkNotNull(captured), SlangFileType),
                 factory.create(project, checkNotNull(current), SlangFileType),
-                message("graph.capturedSource"), path))
+                message("graph.capturedSource"), path)
         }
     }
 
@@ -172,17 +173,16 @@ internal class ShaderReviewModel(fragment: RuntimeFragment, graph: FrameGraph = 
                     category = ReviewCategory.CORRECTNESS, field = field?.key))
             }
         }
-        for (finding in fragment.outputs) {
-            val access = finding.access
+        for ((eventId, access, nextWrite) in fragment.outputs) {
             val label = fragment.declarations[access]?.fact?.name ?: access.bindingLabel().ifBlank { access.resource }
-            val reason = finding.nextWrite?.let { message("graph.rewritten", it.toString()) } ?: message("gpu.unconsumed")
+            val reason = nextWrite?.let { message("graph.rewritten", it.toString()) } ?: message("gpu.unconsumed")
             fun output(event: Long) = graph.outgoing[NodeId.Operation(event)].orEmpty().singleOrNull {
                 it.access.resource == access.resource && it.access.region == access.region
             }?.version
-            val rewritten = finding.nextWrite != null
-            add(ReviewNote(finding.event, "$label · $reason", access, version = output(finding.event),
-                related = finding.nextWrite?.let { output(it) ?: NodeId.Operation(it) }, rewrite = rewritten,
-                caption = finding.nextWrite?.let { message("graph.rewriteCaption", it.toString()) } ?: reason,
+            val rewritten = nextWrite != null
+            add(ReviewNote(eventId, "$label · $reason", access, version = output(eventId),
+                related = nextWrite?.let { output(it) ?: NodeId.Operation(it) }, rewrite = rewritten,
+                caption = nextWrite?.let { message("graph.rewriteCaption", it.toString()) } ?: reason,
                 category = if (rewritten) ReviewCategory.REDUNDANCY else ReviewCategory.USAGE))
         }
     }

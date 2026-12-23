@@ -1,467 +1,447 @@
-I reviewed the graph rendering, layout, resource tracking, inspector, and the actual Vulkan capture. There are several inconsistencies beyond the ones you mentioned.
+I agree with the general direction of the proposal, but **I would change its priorities considerably.**
 
-The biggest underlying problem is that **the graph has separate presentation rules for different kinds of GPU data**, even when developers interact with them in essentially the same way.
+Having reviewed the uncommitted implementation, rendered graph samples, inspector screenshots and actual Slang shaders, I think the biggest opportunity is to make the graph easier to reason about as a developer.
 
-I would address these before implementing the remaining phases of the guide.
+The visual redesign should support that goal.
 
-## 1. Unify all binding cards
+## 1. What the developer actually needs
 
-Here is the current graph at 100% zoom:
+Imagine an AI modifies your `fill.comp.slang` and `blend.frag.slang` shaders.
 
-![Current binding presentation](build/renderdoc/graph-samples/light-100.png)
+You open the graph to answer five questions:
 
-The three bindings around `Fill` demonstrate the problem particularly well.
+1. **What changed?**
+2. What data enters this shader?
+3. What does it produce?
+4. Which subsequent shaders depend on that output?
+5. Does the resulting data look correct?
 
-| Property | Push constants | Inline uniform | Structured buffer |
-|---|---|---|---|
-| Header | `FillSettings` | `Material` | `tiles` |
-| Variable | Body | Body | Header |
-| Type | Header | Header | Body |
-| Size | Beside variable | Beside variable | Separate line |
-| Syntax highlighting | No | No | No |
-| Captured values | Hidden | Hidden | Hidden |
-| Card dimensions | 260 × 68 | 260 × 68 | 252 × 92 |
-
-Meanwhile, the declarations inside the `Fill` operation are syntax-highlighted correctly.
-
-The implementation explicitly separates these rendering paths in [GraphStyle.kt](src/main/kotlin/slanglsp/editor/rendergraph/GraphStyle.kt#L352), and their dimensions are independently hardcoded in [LayeredLayout.kt](src/main/kotlin/slanglsp/gpu/graph/LayeredLayout.kt#L29).
-
-### Proposed design
-
-Use a common visual structure for all bindings, preserving their different GPU semantics.
+Your existing test fixture is an excellent example:
 
 ```text
-┌─────────────────────────────────────┐
-│ ◇ settings           Push constants │
-├─────────────────────────────────────┤
-│ ConstantBuffer<FillSettings>        │
-│                                     │
-│ scale    = 0.25                     │
-│ weight   = 0.5                      │
-├─────────────────────────────────────┤
-│ 8 B                             #19 │
-└─────────────────────────────────────┘
-
-┌─────────────────────────────────────┐
-│ ◇ material           Inline uniform │
-├─────────────────────────────────────┤
-│ ConstantBuffer<Material>            │
-│                                     │
-│ color    = ■ (1, 0, 0, 1)           │
-├─────────────────────────────────────┤
-│ 16 B                Set 2 · Bind 3 │
-└─────────────────────────────────────┘
-
-┌─────────────────────────────────────┐
-│ ▤ tiles           Structured buffer │
-├─────────────────────────────────────┤
-│ RWStructuredBuffer<Tile>            │
-│                                     │
-│ 10 records × 48 B                   │
-├─────────────────────────────────────┤
-│ 480 B                        v1 #19 │
-└─────────────────────────────────────┘
+settings ──┐
+           ├── Fill ── tiles ──┐
+material ──┘                   ├── Blend ── Color output
+                       light ──┘
 ```
 
-All three should have:
-
-- Variable name as the primary title.
-- Binding category in the upper-right corner.
-- Actual syntax-highlighted Slang type.
-- Captured values or structural information in the body.
-- Size consistently positioned in the bottom-left corner.
-- Binding location, event or version in the bottom-right corner.
-- Identical padding, typography, separators and minimum width.
-
-Push constants would retain their distinct identity because they have no descriptor binding. The same applies to D3D12 root constants.
-
-**The existing `CodeLine` syntax renderer can already support much of this.** It currently gets used for operation ports and entry signatures, while resource cards use ordinary text.
-
-## 2. Show captured data directly on the graph
-
-The capture already contains:
+The actual shader logic is:
 
 ```slang
-float scale  = 0.25;
-float weight = 0.5;
-float4 color = float4(1, 0, 0, 1);
+tiles[0].scale = settings.scale;
+tiles[0].tint = material.color;
+tiles[0].weight = settings.weight;
 ```
 
-Yet the graph displays only `settings · 8 B` and `material · 16 B`.
+Followed by:
 
-This is a missed opportunity. These values explain what the compute shader actually received.
+```slang
+return light.Load(...) * tile.weight + tile.tint * tile.scale;
+```
 
-I'd introduce the following rules:
+A developer should be able to understand this relationship within seconds, inspect the captured values and jump directly into the relevant code.
 
-| Resource | Graph preview |
-|---|---|
-| Push constants | Captured fields and values |
-| Inline uniform block | Captured fields and color swatches |
-| Constant buffer | Available fields and values |
-| Structured buffer | Record count, stride, cached sample record |
-| Raw buffer | Size and available byte preview |
-| Texture | Image, dimensions and format |
-| Sampler | Filtering and addressing modes when known |
+That should drive the design.
 
-For large structures, show the first few fields and an understated `+5 fields` indication.
+## 2. Assessment of the proposed redesign
 
-Small captured constants are already available in memory. Buffer previews should reuse cached inspection data or load lazily, preserving the existing replay performance guarantees.
-
-## 3. Clear operations are missing essential context
-
-This is more substantial than a visual inconsistency.
-
-![Current clear operations](build/renderdoc/graph-samples/light-25.png)
-
-The two clear operations at the bottom appear completely disconnected. They look like independent operations that happen to produce similar textures.
-
-I inspected the actual `extended.rdc` capture through RenderDoc and confirmed the following:
-
-| | Event #43 | Event #44 |
+| Proposal | Verdict | My recommendation |
 |---|---|---|
-| API command | `vkCmdBeginRendering` | `vkCmdClearAttachments` |
-| Origin | Attachment load operation | Explicit clear command |
-| Area | 256 × 256 | 64 × 32 |
-| Offset | (0, 0) | (32, 48) |
-| Color value | (-2, 4, 0.5, 1) | (NaN, Inf, 8, 1) |
-| Depth value | 0.75 | 0.25 |
+| Operation gradients | Adopt | Visible but restrained |
+| Larger operation icons | Adopt | 22–24 px |
+| Restructured header | Adopt | Keep it reasonably compact |
+| Dispatch dimensions | Conditional | Only when available |
+| Distinct resource layouts | Strongly adopt | One of the highest priorities |
+| More expressive palette | Adopt | Preserve diagnostic color hierarchy |
+| Blue selection outline | Adopt | Emphasize the selected data flow |
+| Compact zoom redesign | Strongly adopt | Prioritize names over decoration |
+| More whitespace | Conditional | Avoid unnecessarily expanding the graph |
+| Inspector redesign | Missing | Should be a primary workstream |
+| Shader change review | Missing | Essential for your use case |
 
-**Both operations modify the same two textures.**
+## 3. What is currently wrong with the graph
 
-The second clear only replaces 2,048 of 65,536 pixels. The rest retain the previous contents.
+Here is the latest generated version of your compute example:
 
-The graph currently loses that relationship.
+![Current compute graph](build/renderdoc/graph-samples/bindings.png)
 
-### Why this happens
+There are several problems:
 
-- [analysis.py](src/main/resources/renderdoc/analysis.py#L514) records clears as `INVALIDATE` without extracting clear values, rectangles or attachment context.
-- [ResourceVersions.kt](src/main/kotlin/slanglsp/gpu/ResourceVersions.kt#L174) creates an uncertain version without a shader writer.
-- [FrameGraphBuilder.kt](src/main/kotlin/slanglsp/gpu/graph/FrameGraphBuilder.kt#L97) produces new output cards without connecting the previous contents to a partial clear.
-- Multi-target clears lose even the destination information shown by single-target transfers.
+- Operations and resources have almost identical visual weight.
+- The purple type declarations attract more attention than the variable names.
+- `Fill` is barely distinguishable from ordinary metadata.
+- Important captured values compete with byte sizes, bindings and layout information.
+- The relationship between input values and output values requires considerable visual scanning.
 
-### Proposed design
+The information is already there. Its presentation needs a stronger hierarchy.
+
+### My proposed operation card
 
 ```text
-┌──────────────────────────────┐
-│ Clear attachments        #43 │
-│ Begin rendering              │
-│ Full area · 256 × 256        │
+╭──────────────────────────────────────────╮
+│                                          │
+│  ▦  Fill                            #19  │
+│     Compute · 1 × 1 × 1 groups           │
+│     fill.comp.slang                      │
+│                                          │
+├──────────────────────────────────────────┤
+○  settings       ConstantBuffer<FillSettings>
+○  material       ConstantBuffer<Material> │
+│                                          │
+│         RWStructuredBuffer<Tile>  tiles  ●
+╰──────────────────────────────────────────╯
+```
+
+The important difference from the other proposal is **variable names take precedence over types**.
+
+For ordinary viewing:
+
+- Variable names use primary foreground.
+- Types use quieter syntax highlighting.
+- Inputs align with left sockets.
+- Outputs align with right sockets.
+- Source filenames remain navigable.
+- Event IDs remain visible but secondary.
+
+At higher zoom, show the complete, syntactically accurate Slang declaration.
+
+This also solves an existing problem in [GraphCode.kt](src/main/kotlin/slanglsp/editor/rendergraph/GraphCode.kt): long declarations are clipped from the end, potentially losing the variable name that identifies the connection.
+
+### About dispatch dimensions
+
+Currently, dispatch information is obtained through pipeline replay in [PassPanel.kt](src/main/kotlin/slanglsp/editor/rendergraph/PassPanel.kt), rather than being part of the ordinary frame event.
+
+I would display it when already available. I would avoid introducing additional replay requests just to populate operation headers.
+
+## 4. Resource cards should show actual data
+
+This is where I agree most strongly with the proposal.
+
+### Constants
+
+```text
+╭────────────────────────────╮
+│ ◇ settings                 │
+│   Push constants           │
+│                            │
+│   scale             0.25   │
+│   weight            0.5    │
+╰────────────────────────────╯
+```
+
+```text
+╭────────────────────────────╮
+│ ◇ material                 │
+│   Inline uniform           │
+│                            │
+│   color      🟥 1, 0, 0, 1 │
+╰────────────────────────────╯
+```
+
+The developer can immediately see what enters the shader.
+
+Byte size, offsets and descriptor binding details remain accessible through selection or expanded zoom.
+
+### Buffers
+
+```text
+╭──────────────────────────────╮
+│ ▤ tiles                      │
+│   Tile · 10 records          │
 │                              │
-│ Color 0   (-2, 4, 0.5, 1)   ├───► HDR Color
-│ Depth     0.75               ├───► Depth
-└──────────────────────────────┘
-                                      │
-                                      ▼
-                           ┌──────────────────────────────┐
-                           │ Clear rectangle          #44 │
-                           │ 64 × 32 at (32, 48)          │
-                           │ 3.125% of attachment         │
-                           │                              │
-                           │ Color 0   (NaN, Inf, 8, 1)  ├──► HDR Color
-                           │ Depth     0.25               ├──► Depth
-                           └──────────────────────────────┘
+│   [0]                        │
+│   scale               0.25   │
+│   tint       🟥 1, 0, 0, 1   │
+│   weight              0.5    │
+│                              │
+│   After #19            480 B │
+╰──────────────────────────────╯
 ```
 
-The texture preview should outline the affected rectangle when the clear is selected.
+Show the sampled record explicitly. This matters because the binding contains ten records, while your example shader writes only the first one.
 
-Distinguish:
+I would keep offsets out of the default card. They're useful when debugging memory layout, but distracting when reviewing shader logic.
 
-- Render-pass load clears.
-- Explicit full-resource clears.
-- Partial attachment clears.
-- Discards.
-- Initialization from outside the captured interval.
-
-A full clear starts a new content history. A partial clear inherits untouched contents from an earlier version. Show that relationship separately from a shader-read dependency.
-
-When the capture provides an API command or debug marker, show it. Source navigation should remain available only when an actual source mapping exists.
-
-## 4. Copy operations have misleading dimensions
-
-Another concrete inconsistency exists in the same capture.
-
-Event #27 copies a **256 × 256** image into mip 1, layer 1 of a **512 × 512** texture.
-
-The operation currently shows:
+### Textures
 
 ```text
-Copy #27
-512 × 512
-RGBA8 UNORM
+╭──────────────────────────────╮
+│ ▧ directEmission             │
+│                              │
+│ ┌──────────────────────────┐ │
+│ │                          │ │
+│ │     Captured texture     │ │
+│ │                          │ │
+│ └──────────────────────────┘ │
+│ 256 × 256 · RGBA8 UNORM      │
+│ Resolve #8                v3 │
+╰──────────────────────────────╯
 ```
 
-The resulting texture correctly shows `256 × 256`.
+Here I would follow the other proposal almost entirely.
 
-This makes it look as though the copy performed a resize.
+Keep the image prominent, preserve its aspect ratio and leave its displayed colors untouched by selection, hover or dimming.
 
-The graph is displaying the destination allocation dimensions instead of the copied region.
+## 5. Gradients and color
 
-I verified that RenderDoc exposes the actual copy extent in the capture.
+I would introduce gradients. The current neutral design makes the graph feel somewhat flat, especially in dark mode.
 
-It should display:
+However, I would begin with slightly lower values:
+
+| Property | Recommendation |
+|---|---|
+| Dark maximum accent | 14–18% |
+| Light maximum accent | 10–14% |
+| Horizontal reach | 65–75% |
+| Vertical reach | 80–100 px |
+| Origin | Upper-left |
+| Resources | Neutral |
+| High contrast | Disabled |
+
+The proposed 22% dark gradient is worth testing visually. My contrast calculation using the current palette puts muted text at approximately **3.85:1** against the strongest compute gradient, below the project's 4.5:1 target.
+
+The implementation should account for the actual composited background.
+
+I would accept the proposed category palette. Your existing [CardIcon.kt](src/main/kotlin/slanglsp/editor/rendergraph/CardIcon.kt) already uses very similar colors, so changing the palette alone will have limited impact.
+
+More importantly, establish a clear color hierarchy:
+
+| Meaning | Treatment |
+|---|---|
+| Operation identity | Gradient and icon |
+| Resource identity | Icon |
+| Selected data flow | Blue outline, sockets and connections |
+| Changed shader | Modified-source glyph |
+| Potential inefficiency | Warning badge |
+| Correctness problem | Error badge |
+| Captured values | Actual captured colors |
+
+A developer should never confuse a purple compute pass with a highlighted modification or a diagnostic.
+
+## 6. The inspector needs a more substantial redesign
+
+This is the most significant omission in the other GPT's proposal.
+
+The inspector currently looks like this:
+
+| Compute | Draw | Buffer |
+|---|---|---|
+| ![Compute](dev/renderdoc/screenshots/compute-inspector.png) | ![Draw](dev/renderdoc/screenshots/draw-inspector.png) | ![Buffer](dev/renderdoc/screenshots/buffer-fields.png) |
+
+The current inspector has several competing navigation mechanisms, excessive links and inconsistent information ordering.
+
+For example, the compute inspector presents three dispatch metrics before showing the shader and its inputs.
+
+For your workflow, I would reverse that priority.
+
+### Proposed operation inspector
 
 ```text
-Copy                         #27
-256 × 256 · RGBA8 UNORM
+Fill                              #19
+Compute
 
-Mip 0 · Layer 0
-       ↓
-Mip 1 · Layer 1
+fill.comp.slang ↗
+
+──────────────────────────────────
+Overview                         ▾
+──────────────────────────────────
+
+Inputs
+
+◇ settings
+  scale                     0.25
+  weight                    0.5
+
+◇ material
+  color             🟥 1, 0, 0, 1
+
+Outputs
+
+▤ tiles
+  Tile · 10 records
+  [0].scale                 0.25
+  [0].tint          🟥 1, 0, 0, 1
+  [0].weight                0.5
+
+Used by
+
+△ Blend                         #24
+
+──────────────────────────────────
+
+▸ Dispatch             1 × 1 × 1
+▸ Pipeline details
 ```
 
-Apply the same principle to resolves, blits, buffer copies and partial writes. Always distinguish resource capacity from the region involved in the operation.
+The view selector would provide:
 
-## 5. Resource names are inconsistent and sometimes meaningless
+- Overview
+- Bindings
+- Connections
+- Event History
 
-The graph currently mixes:
+Only applicable destinations should appear.
 
-- Shader variable names.
-- Structure names.
-- Debug resource names.
-- Generic labels.
-- Output semantics.
+**The overview should explain the selected operation without requiring the developer to navigate through three other panels.**
 
-For example:
+Reuse already available captured values. Avoid triggering expensive replay for every visible property.
+
+### Proposed texture inspector
 
 ```text
 directEmission
-sky
-tiles
-FillSettings
-Material
-Color output 0
-Texture
-Texture
+Texture · 256 × 256 · RGBA8 UNORM
+
+Image                            ▾
+
+┌────────────────────────────────┐
+│                                │
+│        Texture preview         │
+│                                │
+└────────────────────────────────┘
+
+Before #14              Open in Editor
+
+Written by
+  Resolve                         #8
+  directEmission · SV_Target1
+
+Read by
+  Tonemap                        #14
+  gDirectTexture
+
+▸ Resource details
+▸ Subresource
 ```
 
-The last two represent completely different resources: an HDR color attachment and a depth attachment.
+An important detail from your existing fixture is that a texture is written as `directEmission` and read as `gDirectTexture`.
 
-### Proposed naming hierarchy
+Showing those names together is extremely useful when reviewing unfamiliar or AI-generated shaders.
 
-1. Meaningful captured debug name.
-2. Verified shader variable name.
-3. Reflected variable name.
-4. Semantic resource role.
-5. Resource type and short identifying suffix.
+The existing [GraphInspector.kt](src/main/kotlin/slanglsp/editor/rendergraph/GraphInspector.kt) already contains most of the data needed for this.
 
-Examples:
+## 7. Make shader change review a first-class experience
 
-| Current | Improved |
-|---|---|
-| `FillSettings` | `settings` |
-| `Material` | `material` |
-| `Texture` | `HDR Color 0` |
-| `Texture` | `Depth` |
-| `Color output 0` | `Color 0` with its producing pass |
-| `Draw` | `Draw #39` with recorded stage information |
+This is where your plugin could become particularly useful.
 
-Preserve the distinction between the resource's identity and the names different shaders use for it. A texture can be written as `directEmission` and sampled as `light`; both names are useful.
+You already have source comparison, findings, source navigation and captured resource relationships implemented in [ShaderReview.kt](src/main/kotlin/slanglsp/editor/rendergraph/ShaderReview.kt).
 
-## 6. Resource versions should be visually connected
+I would make those capabilities considerably more discoverable.
 
-Currently, successive versions of the same texture are scattered across the graph.
-
-![Current resource versions](dev/renderdoc/screenshots/matched-outputs.png)
-
-Here, multiple `Color output 0` cards represent successive writes to the same underlying resource:
+When a shader differs from its captured source:
 
 ```text
-#14 → #24 → #33 → #39
+╭──────────────────────────────────────────╮
+│ ▦  Fill                        </>  #19  │
+│    Compute                               │
+│    fill.comp.slang                       │
+│                                          │
+│    Source differs                        │
+├──────────────────────────────────────────┤
+○  settings                                │
+○  material                                │
+│                                  tiles  ●
+╰──────────────────────────────────────────╯
 ```
 
-Their relationship becomes partially visible when selecting one, through dashed outlines and inspector links.
-
-I would make this discoverable directly on the graph:
-
-- Consistent identity across versions.
-- Subtle version-history connections.
-- Previous and next write indicators on selection.
-- Clear differentiation between preserved, overwritten and discarded contents.
-- Matching-output indicators connecting the relevant versions.
-- Optional highlighting of the complete resource lifetime.
-
-The distinction between **data dependency** and **resource history** is important. A later write does not necessarily consume an earlier write.
-
-## 7. The graph layout wastes substantial space
-
-At 50% zoom the problem becomes especially noticeable:
-
-![Graph layout at 50 percent](build/renderdoc/graph-samples/light-50.png)
-
-`FillSettings` is positioned alongside `Resolve`, despite being exclusively consumed by `Fill`.
-
-This creates a long vertical connection that crosses the much shorter `Material` connection.
-
-The layout currently assigns shared rows across entire connected components. Row heights are determined by the tallest card occupying each row, frequently a texture preview.
-
-### Improvements
-
-- Position private bindings immediately beside their consuming shader.
-- Stack `settings` and `material` directly beside `Fill`.
-- Vertically align each binding with its corresponding declaration.
-- Allow small cards to occupy unused space beside larger textures.
-- Reserve long routes for genuine cross-pass dependencies.
-- Keep successive versions of the same resource near each other.
-
-The result should resemble:
+Its inspector should immediately show:
 
 ```text
-settings ─────► ┌────────────────────────────┐
-                │ Fill                   #19 │
-material ─────► │                            │
-                │ ConstantBuffer<...>        │
-                │ ConstantBuffer<...>        │
-                │ RWStructuredBuffer<Tile>   ├──► tiles
-                └────────────────────────────┘
+Fill                              #19
+Compute
+
+</> Source differs from capture
+
+Compare with Project ↗
+
+Captured values describe the
+previously captured shader.
 ```
 
-The largest readability improvement here would come from **local positioning of bindings**, especially for compute shaders.
+That distinction is critical.
 
-## 8. Connections lose their meaning when zooming out
+If an AI edits a shader, the existing capture still represents the previously executed build. The developer can inspect its source differences and understand the recorded dependencies, but verifying the new output requires another capture.
 
-Currently:
+I would also add a toolbar action:
 
-- Solid line means verified.
-- Dashed line means probable.
-- Dotted line means recorded access.
+**Review Shader Changes**
 
-Below 35% zoom, [GraphCanvas.kt](src/main/kotlin/slanglsp/editor/rendergraph/GraphCanvas.kt#L631) draws all connections as solid lines.
+It would:
 
-Below 70%, direction chevrons disappear.
+- Locate passes whose captured source differs from the project.
+- Keep their direct inputs and outputs visible.
+- Highlight downstream consumers.
+- Reduce unrelated graph decoration.
+- Allow stepping between changed shaders.
+- Provide immediate access to the existing IDE diff.
 
-Consequently, a probable connection can become visually indistinguishable from a verified connection simply by zooming out.
+This would be my highest-priority functional addition after the visual redesign.
 
-I would preserve:
+## 8. Semantic zoom
 
-- Direction at every readable zoom.
-- Confidence through line patterns.
-- Highlighted producer and consumer paths.
-- Separate visual treatment for version-history relationships.
+Your current implementation already has useful semantic zoom thresholds. I would retain them and change what receives emphasis.
 
-For resources with many consumers, use a shared outgoing trunk that branches towards each consumer. The `tiles` card currently has several extremely closely spaced output sockets.
-
-## 9. Semantic zoom needs refinement
-
-The current zoom behavior removes too much information abruptly.
-
-| Zoom | Current problem | Proposed behavior |
-|---|---|---|
-| 25% | Several bindings become anonymous icons | Preserve short names where possible |
-| 50% | Binding category and size disappear | Show name and compact size |
-| 75% | Long labels become truncated | Use short category labels |
-| 100% | Captured binding values remain hidden | Show representative values |
-| 150%+ | Cards mostly become larger | Reveal fields, layouts and additional context |
-
-At 75%, for example, `Inline Uniform Block` is already truncated to `Inline Uniform Bl...`.
-
-At 25%, push constants and inline uniforms become identical amber diamonds.
-
-Zoom should progressively reveal more useful information. Enlarging the same sparse card wastes the additional screen space.
-
-## 10. The inspector should share the graph's presentation
-
-Compare the existing buffer and push constant inspectors:
-
-| Structured buffer | Push constants |
+| Zoom | Primary information |
 |---|---|
-| ![Buffer](dev/renderdoc/screenshots/buffer-fields.png) | ![Push constants](build/renderdoc/graph-samples/push-constants.png) |
+| 25% | Operation identity, short names, texture previews, findings |
+| 50% | Names, operation type, event ID, resource identity |
+| 75% | Variable names, abbreviated types, captured values |
+| 100% | Shader source, complete types, structured values |
+| 150%+ | Full signatures, offsets, binding and layout details |
 
-There are already some shared field-rendering components, but several inconsistencies remain:
+At 25%, the developer is understanding the frame.
 
-- Field declarations are entirely blue links instead of syntax-highlighted code.
-- The buffer type appears multiple times.
-- `Tile` becomes `Tile_std430` without explaining the reflected layout name.
-- Byte sizes, ranges and stride use different presentation conventions.
-- Padding occupies individual rows with the same prominence as actual fields.
-- The buffer inspector dedicates significant space to secondary controls.
-- A color swatch appears as a tall vertical strip instead of a compact square beside its value.
+At 75–100%, the developer is reviewing shader logic.
 
-I would use a shared declaration renderer across both graph and inspector:
+At 150%, the developer is debugging implementation details.
 
-```slang
-struct Tile
-{
-    float  scale;     // 0.25
-    float4 tint;      // (1, 0, 0, 1)
-    float  weight;    // 0.5
-};
+Increasing zoom should progressively reveal information without unexpectedly changing the graph's layout.
+
+## 9. Selection and connections
+
+I agree with almost everything in the proposed selection redesign.
+
+I would additionally distinguish three interactions:
+
+| Interaction | Behavior |
+|---|---|
+| Hover operation | Emphasize immediate inputs and outputs |
+| Select operation | Keep its neighborhood highlighted and populate inspector |
+| Hover or select variable | Trace that specific resource connection |
+
+The third interaction is particularly valuable.
+
+If I hover `tiles`, I want to immediately see:
+
+```text
+Fill #19 ─── tiles ─── Blend #24
 ```
 
-Offsets should be aligned in a separate gutter, padding should be visually subdued, and source navigation should be indicated on hover.
+The corresponding variable rows, sockets and path should become prominent together.
 
-Use the configured editor typeface for technical content and native JetBrains typography for explanatory text, following the [JetBrains typography](https://plugins.jetbrains.com/docs/intellij/typography.html) and [layout guidelines](https://plugins.jetbrains.com/docs/intellij/layout.html).
+Preserve the existing distinctions between verified, probable and recorded connections. Their meaning is important when reasoning about the reliability of the graph.
 
-## 11. Findings need stronger visual differentiation
+## 10. My recommended implementation order
 
-Currently, almost every observation uses the same blue `i` marker:
-
-- Matching outputs.
-- Repeated bindings.
-- Overwritten outputs.
-- Unconsumed outputs.
-- Changed shaders.
-- Resolution changes.
-
-These observations represent very different debugging tasks.
-
-I would create distinct visual categories:
-
-| Category | Examples |
+| Priority | Work |
 |---|---|
-| Correctness | NaN, infinity, incompatible resource, unbound descriptor |
-| Redundant work | Matching output, unnecessary-looking rewrite |
-| Resource usage | Repeated binding, unconsumed output |
-| Shader changes | Changed project source |
-| Structural information | Resolution change, copy chain, partial clear |
+| **P0** | Variable-first hierarchy and readable operation cards |
+| **P0** | Inspector overview and consistent navigation |
+| **P0** | Visible shader differences and source comparison |
+| **P1** | Distinct resource layouts and captured values |
+| **P1** | Connection tracing and selection |
+| **P1** | Semantic zoom improvements |
+| **P2** | Gradients, palette refinement and visual polish |
+| **P2** | Dedicated shader change review mode |
 
-Use a small category-specific icon alongside a concise explanation. Keep color supplementary.
-
-Findings should also attach as precisely as possible:
-
-- Repeated binding → affected declaration rows.
-- Invalid texels → affected texture and pixel location.
-- Overwrite → connection between resource versions.
-- Shader change → affected shader stage.
-- Layout mismatch → affected buffer field.
-
-Currently, many findings are attached to the whole pass, requiring the developer to work out which declaration is responsible.
-
-## 12. Some graph interactions are inconsistent
-
-| Interaction | Current behavior | Recommendation |
-|---|---|---|
-| Click texture | Opens inspector | Keep |
-| Click buffer | Selects it, without necessarily reopening inspector | Open inspector |
-| Click constants | Selects them | Open inspector |
-| Click shader declaration | Opens source | Keep |
-| Double-click texture | Opens texture editor | Keep |
-| Double-click buffer | Can open source or a chooser | Open structured buffer inspection consistently |
-| Hover shader declaration | Shows available values or image | Extend to corresponding resource card |
-| Hover constant card | Mostly metadata | Show captured fields |
-| Select clear | Generic connections | Show clear command, targets, values and coverage |
-
-The same category of object should behave predictably wherever it appears.
+I would keep the surrounding toolbar, dropdowns, inspector controls and menus Islands-native, following JetBrains' [typography](https://plugins.jetbrains.com/docs/intellij/typography.html), [layout](https://plugins.jetbrains.com/docs/intellij/layout.html) and [theme color](https://plugins.jetbrains.com/docs/intellij/platform-theme-colors.html) guidance.
 
 ---
 
-## Recommended implementation order
+**My overall recommendation:** pursue the more expressive visual design, with a much stronger emphasis on developer comprehension.
 
-I would introduce a dedicated consistency and readability phase before shader change impact visualization.
+The graph should explain **what flows where**. The inspector should explain **what the selected operation does and what data it received or produced**. The IDE editor and diff should explain **how the shader implements it and what changed**.
 
-| Priority | Work | Impact |
-|---|---|---|
-| **1** | Shared binding card and syntax renderer | Very high |
-| **2** | Clear provenance, partial updates and copy regions | Very high |
-| **3** | Resource naming and version relationships | Very high |
-| **4** | Compact layout and binding alignment | Very high |
-| **5** | Captured values directly on cards | High |
-| **6** | Semantic zoom and connection readability | High |
-| **7** | Shared inspector presentation | High |
-| **8** | Finding categories and precise attachment | High |
-| **9** | Consistent mouse and keyboard interactions | Medium |
+That separation would give you a powerful shader review tool without turning the plugin into another full RenderDoc interface.
 
-The architectural change I recommend is introducing a shared presentation model between the capture analysis and the UI. Currently, `GraphLabels`, `GraphStyle`, `GraphCode`, `GraphInspector`, `BufferPanel` and `DescriptorPanel` independently decide how to describe substantially similar information. This is the main reason these inconsistencies keep appearing.
-
-The graph should ultimately let a developer understand **what data entered a shader, what values it contained, what the shader produced, and exactly how that data changed afterward**, with minimal interaction.
-
-I reviewed the implementation, existing offscreen renders, and actual RenderDoc structured command data. No repository files were changed during this analysis.
+I reviewed the current code and existing offscreen renders across light, dark and high-contrast palettes, including multiple zoom levels and narrow inspectors. I haven't run a live IDE session or modified your uncommitted changes. This is a design assessment.

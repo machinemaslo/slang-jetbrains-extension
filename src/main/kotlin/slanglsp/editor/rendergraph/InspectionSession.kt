@@ -1,8 +1,6 @@
 package slanglsp.editor.rendergraph
 
-import com.intellij.ui.components.ActionLink
 import com.intellij.ui.components.JBLabel
-import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.table.JBTable
 import com.intellij.util.ui.JBFont
 import com.intellij.util.ui.JBUI
@@ -93,11 +91,15 @@ internal class ReportTable : JBTable() {
 /** Every operation belongs to the current editor snapshot and the visible tab. */
 internal open class ReportPanel(private val session: InspectionSession) : JPanel(BorderLayout()) {
     val table by lazy { ReportTable() }
-    val scroll = JBScrollPane()
+    val scroll = inspectorScroll()
     val actions = JPanel(WrapLayout(FlowLayout.LEADING, JBUI.scale(8), JBUI.scale(3)))
-    val status = JBLabel()
+    val status = JBLabel().apply {
+        font = secondaryFont
+        foreground = neutral
+        border = JBUI.Borders.empty(0, 12)
+    }
     private var job: Job? = null
-    private val cancel = ActionLink(message("graph.cancel")) { stop() }
+    private val cancel = inspectorLink(message("graph.cancel")) { stop() }
     var onShow: () -> Unit = {}
 
     init {

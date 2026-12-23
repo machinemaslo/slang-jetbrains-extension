@@ -73,7 +73,7 @@ internal fun frameGraph(
         val shaders = event.shaders.mapNotNull { key ->
             val shader = frame.shaders[key] ?: return@mapNotNull null
             val match = versions.matches[key]?.takeIf { it.current && it.confidence == Confidence.VERIFIED }
-            PassShader(shader.stage, shader.sourceEntry.ifBlank { shader.entry }, match?.source, shader.inputs)
+            PassShader(key, shader.stage, shader.sourceEntry.ifBlank { shader.entry }, match?.source, shader.inputs)
         }
         val pass = FrameNode.Pass(event, kind, shaders)
         // Inline data is scoped to the event, never part of resource version or allocation history.
@@ -96,11 +96,11 @@ internal fun frameGraph(
                         continue
                     }
                     val start = edges.size
-                    for (edge in inputs[event.id to access].orEmpty()) {
-                        if (!edge.current || edge.confidence == Confidence.UNKNOWN) continue
-                        if (!probable && edge.confidence == Confidence.PROBABLE) continue
-                        val id = edge.version.id()
-                        if (id in nodes) edges.add(FrameEdge(id, pass.id, access, edge.confidence))
+                    for ((_, version, _, confidence, current) in inputs[event.id to access].orEmpty()) {
+                        if (!current || confidence == Confidence.UNKNOWN) continue
+                        if (!probable && confidence == Confidence.PROBABLE) continue
+                        val id = version.id()
+                        if (id in nodes) edges.add(FrameEdge(id, pass.id, access, confidence))
                     }
                     if (edges.size == start) {
                         val prior = if (clears.isEmpty()) null else versions.reachingBefore(access, event.id).singleOrNull()

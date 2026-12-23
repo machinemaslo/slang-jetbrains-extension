@@ -2,8 +2,9 @@ package slanglsp.editor.rendergraph
 
 import com.intellij.ide.setToolTipText
 import com.intellij.openapi.util.text.HtmlChunk
-import com.intellij.ui.components.ActionLink
 import com.intellij.ui.components.JBLabel
+import com.intellij.ui.components.panels.VerticalLayout
+import com.intellij.ui.JBColor
 import com.intellij.util.ui.JBUI
 import java.awt.BorderLayout
 import java.awt.Graphics
@@ -11,12 +12,14 @@ import java.awt.GridLayout
 import java.awt.event.HierarchyEvent
 import java.io.IOException
 import javax.swing.JPanel
+import javax.swing.SwingConstants
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import slanglsp.SlangBundle.message
 import slanglsp.gpu.graph.FrameEdge
+import slanglsp.renderdoc.Dimensions
 import slanglsp.renderdoc.IMAGE_BATCH
 import slanglsp.renderdoc.ImageRequest
 import slanglsp.renderdoc.Preview
@@ -28,16 +31,15 @@ internal class PassPanel(
     private val source: InspectionSession,
     private val event: Long,
     private val expanded: MutableSet<String>,
+    private val onDispatch: (Dimensions) -> Unit,
 ) : ReportPanel(source) {
-    val overview = inspectorProperties { border = JBUI.Borders.empty(8, 12) }
-    private val dispatch = inspectorProperties {}
-    private val properties = inspectorProperties {}
+    val overview = inspectorProperties { border = JBUI.Borders.empty(4, 12, 12, 12) }
+    private val samples = mutableMapOf<FrameEdge, JPanel>()
     private val targets = linkedMapOf<Thumbnail, ImageRequest>()
     private var thumbnails: Job? = null
     private var loaded = false
 
     init {
-        overview.add(dispatch)
         showContent(overview)
         scroll.viewport.addChangeListener { refreshImages() }
         addHierarchyListener {
@@ -52,7 +54,18 @@ internal class PassPanel(
         }
     }
 
-    fun resource(link: FrameEdge, inspection: Inspection?, label: String, reveal: () -> Unit) {
+    fun section(title: String? = null): JPanel = JPanel(VerticalLayout(JBUI.scale(6))).apply {
+        if (title != null) {
+            border = JBUI.Borders.emptyTop(8)
+            add(inspectorHeading(title))
+        }
+        overview.add(this)
+    }
+
+    fun resource(
+        group: JPanel, link: FrameEdge, inspection: Inspection?, label: String, symbol: CardSymbol,
+        values: List<BindingValue>, reveal: () -> Unit,
+    ) {
         val request = inspection?.takeIf { it.issue == null }?.request
         val row = JPanel(BorderLayout(JBUI.scale(8), 0))
         if (request != null) {
@@ -61,21 +74,52 @@ internal class PassPanel(
             picture.accessibleContext.accessibleName = label
             targets[picture] = request
             row.add(picture, BorderLayout.WEST)
+        } else {
+            row.add(JBLabel(symbol).apply { verticalAlignment = SwingConstants.TOP }, BorderLayout.WEST)
         }
-        row.add(JPanel(BorderLayout()).apply {
-            add(inspectorLink(label, link.access.resource, reveal), BorderLayout.NORTH)
-            val info = listOfNotNull(link.access.bindingLabel(), inspection?.resource?.compactFormat())
-                .filter(String::isNotBlank).joinToString(" · ")
-            if (info.isNotBlank()) add(explanation(info))
+        row.add(JPanel(VerticalLayout(JBUI.scale(4))).apply {
+            add(inspectorLink(label, link.access.resource, reveal).apply {
+                foreground = JBColor.foreground()
+            })
+            if (symbol == CardSymbol.BUFFER || values.isNotEmpty()) {
+                val fields = JPanel(VerticalLayout(JBUI.scale(4)))
+                samples[link] = fields
+                add(fields)
+                showValues(link, values)
+            }
         })
-        overview.add(row)
+        group.add(row)
     }
 
-    fun target(inspection: Inspection, label: String, reveal: () -> Unit) {
+    fun showValues(link: FrameEdge, values: List<BindingValue>) {
+        val fields = samples[link] ?: return
+        fields.removeAll()
+        val face = graphCodeFont(inspectorFont.size2D)
+        for (value in values.take(3)) {
+            val row = JPanel(GridLayout(1, 0, JBUI.scale(8), 0))
+            if (value.value != null) {
+                val label = value.record?.let { "[$it].${value.name}" } ?: value.name
+                row.add(explanation(label).apply { font = face })
+            }
+            row.add(JPanel(BorderLayout(JBUI.scale(6), 0)).apply {
+                value.color?.let { add(valueSwatch(it, value.text), BorderLayout.WEST) }
+                add(explanation(value.value ?: value.name).apply {
+                    foreground = JBColor.foreground()
+                    font = face
+                    accessibleContext.accessibleName = value.text
+                })
+            })
+            fields.add(row)
+        }
+        fields.revalidate()
+        fields.repaint()
+    }
+
+    fun target(group: JPanel, inspection: Inspection, label: String, reveal: () -> Unit) {
         val request = inspection.request
         val data = inspection.resource
         val extent = "${inspection.width} × ${inspection.height}"
-        overview.add(inspectorLink("$label · $extent", data.format, reveal))
+        group.add(inspectorLink("$label · $extent", data.format, reveal))
         val pair = JPanel(GridLayout(1, 0, JBUI.scale(8), 0))
         fun image(before: Boolean) {
             val title = message(if (before) "graph.before" else "graph.after", event.toString())
@@ -86,13 +130,16 @@ internal class PassPanel(
             targets[picture] = request.copy(before = before)
             pair.add(JPanel(BorderLayout()).apply {
                 add(picture)
-                add(JBLabel(title, javax.swing.SwingConstants.CENTER).apply { foreground = neutral }, BorderLayout.SOUTH)
+                add(JBLabel(title, SwingConstants.CENTER).apply {
+                    font = secondaryFont
+                    foreground = neutral
+                }, BorderLayout.SOUTH)
             })
         }
         if (inspection.comparable) image(true)
         image(false)
-        overview.add(pair)
-        if (inspection.comparable) overview.add(explanation(message("graph.priorReplay", event.toString())))
+        group.add(pair)
+        if (inspection.comparable) group.add(explanation(message("graph.priorReplay", event.toString())))
     }
 
     private fun refreshImages() {
@@ -123,30 +170,31 @@ internal class PassPanel(
         loaded = true
         status.text = if (data.properties.isEmpty() && data.groups == null) message("graph.noPipelineData") else ""
         data.groups?.let { groups ->
-            dispatch.add(inspectorProperty(message("graph.dispatchGroups"), groups.toString()))
+            onDispatch(groups)
             val threads = data.threads?.takeIf { it.x > 0 && it.y > 0 && it.z > 0 }
-            threads?.let { dispatch.add(inspectorProperty(message("graph.threadGroup"), it.toString())) }
-            groups.invocations(threads)?.let { dispatch.add(inspectorProperty(message("graph.threadTotal"), it.toString())) }
+            overview.add(inspectorSection(message("graph.dispatchSummary", groups.toString()), expanded, "dispatch") {
+                inspectorMetrics(buildList {
+                    add(message("graph.dispatchGroups") to groups.toString())
+                    threads?.let { add(message("graph.threadGroup") to it.toString()) }
+                    groups.invocations(threads)?.let { add(message("graph.threadTotal") to it.toString()) }
+                })
+            })
         }
-        for ((group, items) in data.properties.groupBy { it.group }) {
-            val title = message("graph.pipeline.${group.name.lowercase()}")
-            properties.add(inspectorSection(title, expanded) {
+        if (data.properties.isNotEmpty()) {
+            overview.add(inspectorSection(message("graph.stateDetails"), expanded) {
                 inspectorProperties {
-                    for ((_, label, values) in items) {
-                        add(inspectorProperty(label, values.joinToString(" · ")))
+                    for ((group, items) in data.properties.groupBy { it.group }) {
+                        val title = message("graph.pipeline.${group.name.lowercase()}")
+                        add(inspectorSection(title, expanded) {
+                            inspectorProperties {
+                                for ((_, label, values) in items) {
+                                    add(inspectorProperty(label, values.joinToString(" · ")))
+                                }
+                            }
+                        })
                     }
                 }
             })
-        }
-        if (properties.componentCount > 0) {
-            val details = ActionLink(message("graph.stateDetails"))
-            details.addActionListener {
-                overview.remove(details)
-                overview.add(properties)
-                overview.revalidate()
-                overview.repaint()
-            }
-            overview.add(details)
         }
         overview.revalidate()
         overview.repaint()

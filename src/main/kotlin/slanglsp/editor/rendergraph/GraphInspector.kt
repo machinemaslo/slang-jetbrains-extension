@@ -1,19 +1,19 @@
 package slanglsp.editor.rendergraph
 
+import com.intellij.diff.DiffManager
 import com.intellij.ide.setToolTipText
 import com.intellij.openapi.components.service
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.util.text.HtmlChunk
 import com.intellij.ui.components.ActionLink
 import com.intellij.ui.components.JBLabel
-import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.JBColor
 import com.intellij.ui.components.panels.VerticalLayout
 import com.intellij.util.ui.JBFont
 import com.intellij.util.ui.JBUI
 import java.awt.BorderLayout
-import java.awt.Font
 import java.awt.Point
 import javax.swing.JPanel
 import javax.swing.JComponent
@@ -48,7 +48,7 @@ internal class GraphInspector(
     private val inspections = scene.inspections
     var review: ShaderReviewModel? = null
     val views = InspectorViews()
-    private val header = JPanel(BorderLayout()).apply { border = JBUI.Borders.empty(8, 12) }
+    private val header = JPanel(BorderLayout(JBUI.scale(8), JBUI.scale(4))).apply { border = JBUI.Borders.empty(12) }
     val image = ImagePanel(compact = true)
     private val preserved = graph.preserved.groupBy { it.to }
     private val previousPass = graph.nodes.values.filterIsInstance<FrameNode.Pass>()
@@ -59,17 +59,18 @@ internal class GraphInspector(
     private val evidence = JPanel(VerticalLayout(JBUI.scale(4)))
     private var selected: NodeId? = null
     private var session: InspectionSession? = null
-    private var bufferPreview: (FrameEdge, ByteArray) -> Unit = { _, _ -> }
+    private var canvas: GraphCanvas? = null
+    private var passPanel: PassPanel? = null
 
     fun attach(session: InspectionSession, canvas: GraphCanvas): FramePanel {
         this.session = session
-        bufferPreview = canvas::showBuffer
+        this.canvas = canvas
+        canvas.sampleChanged = { edge, values -> passPanel?.showValues(edge, values) }
         image.openEditor = { selection, request ->
             TextureFile(capture, fragment.digest, selection, request).open(project)
         }
         image.picture.session = session
         image.picture.clearHistory = { canvas.locateHistory(null) }
-        visible = canvas::containsCard
         image.picture.sourceFor = ::eventSource
         image.picture.locate = { event ->
             val id = NodeId.Operation(event)
@@ -80,56 +81,87 @@ internal class GraphInspector(
         return FramePanel(session, fragment, graph, inspections, labels.names, canvas, ::eventSource)
     }
 
-    private fun pipeline(session: InspectionSession, node: FrameNode.Pass) =
-        PassPanel(session, node.event.id, expanded).apply {
-            for (key in node.event.shaders) {
-                val shader = fragment.versions.capture.analysis.shaders[key] ?: continue
+    private fun passOverview(session: InspectionSession, node: FrameNode.Pass) =
+        PassPanel(session, node.event.id, expanded) { groups ->
+            if (node.kind == OperationKind.COMPUTE) canvas?.showDispatch(node.id, groups)
+        }.apply {
+            passPanel = this
+            val singleCompute = node.kind == OperationKind.COMPUTE && node.shaders.size == 1
+            val sources = section()
+            for ((key, stage, entryName) in node.shaders) {
                 val jump = entry(key)
-                val label = "${stageName(shader.stage)} · ${jump?.path?.substringAfterLast('/') ?: shader.entry}"
-                overview.add(if (jump == null) JBLabel(label) else sourceLink(label, jump))
+                val changed = review?.sources?.get(key)?.takeIf { it.changed }
+                val file = (jump?.path ?: changed?.path)?.substringAfterLast('/')?.substringAfterLast('\\') ?: entryName
+                val label = if (singleCompute) file else "${stageName(stage)} · $file"
+                val source = if (jump == null) JBLabel(label) else sourceLink(label, jump)
+                source.font = graphCodeFont(inspectorFont.size2D)
+                sources.add(source)
             }
+            val inputs = graph.incoming[node.id].orEmpty()
             val outputs = graph.outgoing[node.id].orEmpty()
-            val primary = outputs.firstOrNull { it.access.evidence == "ColorTarget" } ?: outputs.firstOrNull()
-            val output = primary?.let { inspections.edges[it] }
-            if (primary != null && output != null && output.issue == null) {
-                target(output, labels.names.getValue(primary.version)) { reveal(primary.version) }
-                if (output.comparable) overview.add(ActionLink(message("graph.compareImages")) {
-                    if (project.service<RuntimeIndex>().snapshot.fragments[capture] === fragment) {
-                        TextureFile(capture, fragment.digest, output, output.request.copy(large = true), compare = true)
-                            .open(project)
+            fun resources(title: String, links: List<FrameEdge>, primary: FrameEdge? = null) {
+                if (links.isEmpty()) return
+                val group = section(title)
+                val ordered = listOfNotNull(primary).asSequence() + links.asSequence().filterNot { it === primary }
+                for (link in ordered.take(4)) {
+                    val name = labels.names.getValue(link.version)
+                    val variable = labels.port(link)
+                    val label = if (name == variable) name else "$variable · $name"
+                    val inspection = inspections.edges[link]
+                    if (link === primary && inspection != null && inspection.issue == null) {
+                        target(group, inspection, label) { reveal(link.version) }
+                        if (inspection.comparable) group.add(inspectorLink(message("graph.compareImages")) {
+                            if (project.service<RuntimeIndex>().snapshot.fragments[capture] === fragment) {
+                                TextureFile(capture, fragment.digest, inspection, inspection.request.copy(large = true),
+                                    compare = true).open(project)
+                            }
+                        })
+                    } else {
+                        val resource = graph.nodes.getValue(link.version) as FrameNode.Resource
+                        val values = resource.push?.fields?.take(3)?.map {
+                            bindingValue(it.name, it.value, it.offset, it.scalar)
+                        } ?: canvas?.sampleFor(link).orEmpty()
+                        resource(group, link, inspection, label, resource.symbol(), values) { reveal(link.version) }
                     }
+                }
+                if (links.size > 4) group.add(inspectorLink(message("graph.moreConnections", links.size - 4)) {
+                    if (!views.supports(InspectorView.CONNECTIONS)) select(node.id, null)
+                    views.display(InspectorView.CONNECTIONS)
+                })
+            }
+            resources(message("graph.inputs"), inputs)
+            val primary = outputs.firstOrNull { it.access.evidence == "ColorTarget" } ?: outputs.firstOrNull()
+            resources(message("graph.outputs"), outputs, primary)
+            val readers = outputs.flatMap { graph.outgoing[it.version].orEmpty() }.distinctBy { it.operation }
+            if (readers.isNotEmpty()) {
+                val group = section(message("graph.usedBy"))
+                fun consumer(reader: FrameEdge): ActionLink {
+                    val event = reader.operation
+                    val name = "${labels.names.getValue(event)} #${event.event}"
+                    return inspectorLink(name, labels.tooltip(reader)) { reveal(event) }.apply {
+                        icon = graph.nodes.getValue(event).symbol()
+                        iconTextGap = JBUI.scale(8)
+                    }
+                }
+                for (reader in readers.take(3)) group.add(consumer(reader))
+                if (readers.size > 3) group.add(inspectorSection(message("graph.moreConsumers", readers.size - 3),
+                    expanded, "consumers") {
+                    inspectorProperties { for (reader in readers.drop(3)) add(consumer(reader)) }
                 })
             }
             val previous = previousPass[node.id]
             if (previous != null && previous.pipeline.isNotBlank() && node.event.pipeline.isNotBlank() &&
                 previous.pipeline != node.event.pipeline
             ) {
-                overview.add(ActionLink(message("graph.pipelineChange", previous.id.toString())) {
+                overview.add(inspectorLink(message("graph.pipelineChange", previous.id.toString())) {
                     reveal(NodeId.Operation(previous.id))
                 })
             }
-            fun resources(title: String, links: List<FrameEdge>) {
-                if (links.isEmpty()) return
-                overview.add(inspectorHeading(title))
-                for (link in links.take(4)) {
-                    resource(link, inspections.edges[link], labels.names.getValue(link.version)) {
-                        reveal(link.version)
-                    }
-                }
-                if (links.size > 4) overview.add(ActionLink(message("graph.moreStages", links.size - 4)) {
-                    views.display(message("graph.connections"))
-                })
-            }
-            resources(message("graph.resourceInputs"), graph.incoming[node.id].orEmpty())
-            resources(message("graph.outputs"), outputs.filterNot { it == primary && output != null && output.issue == null })
-            if (node.event.descriptors.isNotEmpty()) overview.add(ActionLink(message("graph.bindings")) {
-                views.display(message("graph.bindings"))
-            })
         }
     var reveal: (NodeId) -> Unit = {}
-    private var visible: (NodeId) -> Boolean = graph.nodes::containsKey
-    private val body = JPanel(VerticalLayout(JBUI.scale(8))).apply { border = JBUI.Borders.empty(12, 16) }
-    private val scroll = JBScrollPane(body)
+    private fun visible(id: NodeId) = canvas?.containsCard(id) ?: graph.nodes.containsKey(id)
+    private val body = JPanel(VerticalLayout(JBUI.scale(8))).apply { border = JBUI.Borders.empty(12) }
+    private val scroll = inspectorScroll(body)
     private val expanded = mutableSetOf<String>()
 
     init {
@@ -173,22 +205,30 @@ internal class GraphInspector(
 
     fun selectGroup(group: DescriptorGroup, slot: Int?) {
         selected = group.pass
+        passPanel = null
         views.reset()
         image.select(null)
         body.removeAll()
         val pass = graph.nodes.getValue(group.pass) as FrameNode.Pass
-        views.addView(message("graph.bindings"), bindings(pass, listOf(group), slot))
-        session?.let { views.addView(message("graph.pipeline"), pipeline(it, pass)) }
-        views.present()
+        views.addView(InspectorView.BINDINGS, bindings(pass, listOf(group), slot))
+        session?.let { views.addView(InspectorView.OVERVIEW) { passOverview(it, pass) } }
+        views.present(InspectorView.BINDINGS)
         header.removeAll()
-        header.add(ActionLink(group.label()) { reveal(group.pass) }, BorderLayout.CENTER)
-        header.add(JBLabel("#${group.pass.event}  ·  ${labels.names.getValue(group.pass)}"), BorderLayout.SOUTH)
+        header.add(ActionLink(group.label()) { reveal(group.pass) }.apply {
+            font = JBFont.regular().headingFont()
+        }, BorderLayout.CENTER)
+        header.add(inspectorProperties {
+            add(explanation("#${group.pass.event}  ·  ${labels.names.getValue(group.pass)}"))
+            add(evidence)
+        }, BorderLayout.SOUTH)
+        refreshEvidence()
         revalidate()
         repaint()
     }
 
     fun select(id: NodeId?, edge: FrameEdge?) {
         selected = id
+        passPanel = null
         views.reset()
         header.removeAll()
         body.removeAll()
@@ -196,7 +236,7 @@ internal class GraphInspector(
         image.picture.historyVisible = {}
         image.select(selection)
         if (selection != null && id is NodeId.Version) {
-            views.addView(message("graph.image"), JPanel(BorderLayout()).apply {
+            views.addView(InspectorView.IMAGE, JPanel(BorderLayout()).apply {
                 add(image)
                 val flow = textureFlow(id, edge)
                 add(flow, BorderLayout.SOUTH)
@@ -218,12 +258,14 @@ internal class GraphInspector(
                     add(fieldValue(line, name, scalar, value, offset, ::open))
                 }
             }
-            views.addView((graph.nodes[id] as FrameNode.Resource).type(), JBScrollPane(fields))
+            views.addView(InspectorView.FIELDS, inspectorScroll(fields))
         }
         if (buffer != null && active != null) {
-            views.addView(message("graph.buffer")) { BufferPanel(active, fragment, buffer, labels.code, ::open, bufferPreview) }
+            views.addView(InspectorView.DATA) {
+                BufferPanel(active, fragment, buffer, labels.code, ::open, checkNotNull(canvas)::showBuffer)
+            }
         }
-        views.addView(message("graph.connections"), scroll)
+        views.addView(InspectorView.CONNECTIONS, scroll)
         if (id == null) {
             body.add(JBLabel(message("graph.select")).apply { foreground = neutral })
         } else {
@@ -242,9 +284,9 @@ internal class GraphInspector(
                 site != null -> sourceLink(title, SourceJump(site.path, site.fact.offset, site.path))
                 else -> JBLabel(title)
             }
-            header.add(heading.apply {
-                font = JBFont.h3().asBold()
-            }, BorderLayout.CENTER)
+            header.add(JBLabel(node.symbol()), BorderLayout.WEST)
+            heading.font = JBFont.regular().headingFont()
+            header.add(heading, BorderLayout.CENTER)
             val summary = when (node) {
                 is FrameNode.Resource -> {
                     val data = node.description
@@ -254,13 +296,21 @@ internal class GraphInspector(
                         binding?.footer,
                         selection?.let { "${it.width} × ${it.height}" },
                         data?.compactFormat()?.ifBlank { null },
-                        data?.takeIf { binding == null && it.size > 0 }?.let { "${message("graph.size")}: ${it.size} B" },
+                        data?.takeIf { binding == null && selection == null && it.size > 0 }
+                            ?.let { "${message("graph.size")}: ${it.size} B" },
                         if (binding == null && node.id.generation > 0) "v${node.id.generation}" else null,
                     ).joinToString("  ·  ")
                 }
-                is FrameNode.Pass -> "#${node.event.id}  ·  ${message("graph.${node.kind}")}"
+                is FrameNode.Pass -> {
+                    header.add(JBLabel("#${node.event.id}").apply {
+                        font = graphCodeFont(secondaryFont.size2D)
+                        foreground = neutral
+                    }, BorderLayout.EAST)
+                    message("graph.${node.kind}")
+                }
             }
             header.add(inspectorProperties {
+                if (node is FrameNode.Pass) border = JBUI.Borders.emptyLeft(24)
                 if (binding != null) add(declarationLabel(binding.type, ::open))
                 add(explanation(summary))
                 if (edge != null) add(explanation(confidenceLabel(level)))
@@ -275,7 +325,7 @@ internal class GraphInspector(
                 if (stages.isNotEmpty()) {
                     section(message("graph.stageInputs")) {
                         inspectorProperties {
-                            for ((stage, _, _, signatures) in stages) {
+                            for ((_, stage, _, _, signatures) in stages) {
                                 for (input in signatures) {
                                     val type = input.type + if (input.components > 1) input.components.toString() else ""
                                     add(inspectorProperty(stageName(stage), "${input.inputName()} · $type"))
@@ -323,19 +373,14 @@ internal class GraphInspector(
                     }
                 }
             }
-            val pass = if (push != null) graph.nodes[outputs.single().to] as? FrameNode.Pass else node as? FrameNode.Pass
             if (node is FrameNode.Pass && node.event.descriptors.isNotEmpty()) {
                 val groups = graph.descriptorGroups(node, GraphView(GraphMode.FULL))
-                views.addView(message("graph.bindings")) { bindings(node, groups.values, null) }
-                body.add(ActionLink(message("graph.bindings")) { views.display(message("graph.bindings")) })
+                views.addView(InspectorView.BINDINGS) { bindings(node, groups.values, null) }
             }
-            if (pass != null && active != null) {
-                views.addView(message("graph.pipeline")) { pipeline(active, pass) }
-                if (pass.shaders.isNotEmpty()) {
-                    body.add(ActionLink(message("graph.inspectPipeline")) { views.display(message("graph.pipeline")) })
-                }
+            if (node is FrameNode.Pass && active != null && !node.transfer) {
+                views.addView(InspectorView.OVERVIEW) { passOverview(active, node) }
             }
-            if (push == null) views.addView(message("graph.history")) { history(id, edge) }
+            if (push == null) views.addView(InspectorView.HISTORY) { history(id, edge) }
             if (push == null && (inputs.isNotEmpty() || outputs.isNotEmpty())) section(message("graph.subresources")) {
                 JPanel(VerticalLayout(JBUI.scale(4))).apply {
                     val data = (node as? FrameNode.Resource)?.description
@@ -359,12 +404,11 @@ internal class GraphInspector(
             }
         }
         views.present(when {
-            push != null -> null
-            selection != null && id is NodeId.Version -> message("graph.image")
-            active != null && (graph.nodes[id] as? FrameNode.Pass)?.kind in setOf(OperationKind.DRAW, OperationKind.COMPUTE) ->
-                message("graph.pipeline")
-            buffer != null -> message("graph.buffer")
-            else -> message("graph.connections")
+            push != null -> InspectorView.FIELDS
+            selection != null && id is NodeId.Version -> InspectorView.IMAGE
+            buffer != null -> InspectorView.DATA
+            id is NodeId.Operation && active != null -> InspectorView.OVERVIEW
+            else -> InspectorView.CONNECTIONS
         })
         scroll.viewport.viewPosition = Point()
         revalidate()
@@ -375,15 +419,27 @@ internal class GraphInspector(
         evidence.removeAll()
         val model = review ?: return
         val notes = model.byNode[selected].orEmpty()
-        val note = first?.takeIf { it in notes } ?: notes.firstOrNull()
-        if (note != null) {
-            evidence.add(JPanel(BorderLayout(JBUI.scale(6), 0)).apply {
-                add(JBLabel(note.category).apply {
-                    setToolTipText(HtmlChunk.text(message(note.category.key)))
-                    verticalAlignment = javax.swing.SwingConstants.TOP
-                }, BorderLayout.WEST)
-                add(explanation(note.description).apply { foreground = JBColor.foreground() })
+        val changes = notes.mapNotNull { model.sources[it.shader]?.takeIf { shader -> shader.changed } }.distinct()
+        if (changes.isNotEmpty()) {
+            val focused = model.sources[first?.shader]?.takeIf { it in changes } ?: changes.first()
+            val selector = if (changes.size == 1) null else ComboBox(changes.toTypedArray()).apply {
+                accessibleContext.accessibleName = message("graph.shaderChange")
+                selectedItem = focused
+            }
+            val title = if (selector == null) message("graph.changedShader", focused.label) else message("graph.sourceDiffers")
+            evidence.add(finding(ReviewCategory.SHADER, title))
+            if (selector != null) evidence.add(selector)
+            evidence.add(inspectorLink(message("graph.compareShader")) {
+                val shader = selector?.selectedItem as? ShaderReviewModel.Source ?: focused
+                if (project.service<RuntimeIndex>().snapshot.fragments[capture] === fragment) {
+                    DiffManager.getInstance().showDiff(project, shader.comparison(project))
+                }
             })
+            evidence.add(explanation(message("graph.capturedValues")).apply { font = secondaryFont })
+        }
+        val note = first?.takeIf { it in notes && it.shader == null } ?: notes.firstOrNull { it.shader == null }
+        if (note != null) {
+            evidence.add(finding(note.category, note.description))
             if (first == note) note.pixel?.let(image.picture::pinPixel)
             val other = note.related
             if (other != null) {
@@ -391,16 +447,20 @@ internal class GraphInspector(
                     is NodeId.Operation -> other.event
                     is NodeId.Version -> other.event
                 }
-                evidence.add(ActionLink(message("graph.related", event.toString())) { reveal(other) })
+                evidence.add(inspectorLink(message("graph.related", event.toString())) { reveal(other) })
             }
-            val shader = model.sources[note.shader ?: notes.firstOrNull { it.shader != null }?.shader]
-            if (shader?.changed == true) evidence.add(ActionLink(message("graph.compareShader")) {
-                if (project.service<RuntimeIndex>().snapshot.fragments[capture] === fragment) shader.compare(project)
-            })
         }
-        evidence.isVisible = note != null
+        evidence.isVisible = note != null || changes.isNotEmpty()
         evidence.revalidate()
         evidence.repaint()
+    }
+
+    private fun finding(category: ReviewCategory, description: String) = JPanel(BorderLayout(JBUI.scale(6), 0)).apply {
+        add(JBLabel(category).apply {
+            setToolTipText(HtmlChunk.text(message(category.key)))
+            verticalAlignment = javax.swing.SwingConstants.TOP
+        }, BorderLayout.WEST)
+        add(explanation(description).apply { foreground = JBColor.foreground() })
     }
 
     private fun textureFlow(id: NodeId.Version, edge: FrameEdge?) = inspectorProperties {
@@ -414,15 +474,17 @@ internal class GraphInspector(
         }
         val links = graph.incoming[id].orEmpty() + graph.outgoing[id].orEmpty().sortedByDescending { it == edge }
         for (link in links.distinctBy { it.operation }.take(3)) {
-            val name = "${labels.names.getValue(link.operation)} #${link.operation.event}"
+            val port = labels.port(link)
+            val suffix = if (port == labels.names[id]) "" else " · $port"
+            val name = "${labels.names.getValue(link.operation)} #${link.operation.event}$suffix"
             val key = if (link.to == id) "graph.producedBy" else "graph.consumedBy"
-            add(inspectorLink(message(key, name), labels.tooltip(link)) { reveal(link.operation) })
+            add(connectionLink(message(key, name), labels.tooltip(link), link == edge) { reveal(link.operation) })
         }
         graph.previous[id]?.let { other ->
-            add(ActionLink(message("graph.previousVersion", other.event.toString())) { reveal(other) })
+            add(inspectorLink(message("graph.previousVersion", other.event.toString())) { reveal(other) })
         }
         graph.next[id]?.let { other ->
-            add(ActionLink(message("graph.nextVersion", other.event.toString())) { reveal(other) })
+            add(inspectorLink(message("graph.nextVersion", other.event.toString())) { reveal(other) })
         }
     }
 
@@ -437,21 +499,18 @@ internal class GraphInspector(
                 val binding = link.access.bindingLabel()
                 val description = listOfNotNull(site?.fact?.name, binding.ifBlank { null }).joinToString("  ·  ")
                 val target = if (resource) op else link.version
-                add(ActionLink(label) { reveal(target) }.apply {
-                    if (link == selected) font = font.deriveFont(Font.BOLD)
-                    setToolTipText(HtmlChunk.text(labels.tooltip(link)))
-                })
+                add(connectionLink(label, labels.tooltip(link), link == selected) { reveal(target) })
                 if ((graph.nodes[op] as? FrameNode.Pass)?.transfer == true) {
                     if (link.access.clearValue.isNotBlank()) add(explanation(link.access.clearValue))
                     link.access.transferRange()?.let { add(explanation(it)) }
                     preserved[op]?.firstOrNull { it.access == link.access }?.let { prior ->
-                        add(ActionLink(message("graph.retained", prior.version.event.toString())) { reveal(prior.version) })
+                        add(inspectorLink(message("graph.retained", prior.version.event.toString())) { reveal(prior.version) })
                     }
                 }
                 if (site != null) {
                     add(sourceLink(description, SourceJump(site.path, site.fact.offset, site.path)))
                 } else if (description.isNotBlank()) {
-                    add(JBLabel(description).apply { foreground = neutral })
+                    add(explanation(description).apply { font = secondaryFont })
                 }
                 if (resource && fragment.byResource[link.access.resource]?.kind == "Buffer") {
                     entry(link.access.shader)?.let { jump ->
@@ -466,7 +525,7 @@ internal class GraphInspector(
     private fun sourceLink(text: String, jump: SourceJump) = inspectorLink(text, jump.path) { open(jump) }
 
     private fun section(title: String, create: () -> JComponent) {
-        body.add(inspectorSection(title, expanded, create))
+        body.add(inspectorSection(title, expanded, create = create))
     }
 
     fun navigate(id: NodeId) {
@@ -478,7 +537,7 @@ internal class GraphInspector(
         }
         if (node is FrameNode.Resource) {
             if (selected != id) select(id, null)
-            if (node.description?.kind == "Buffer") views.display(message("graph.buffer"))
+            if (node.description?.kind == "Buffer") views.display(InspectorView.DATA)
             return
         }
         if (node is FrameNode.Pass) node.event.shaders.asReversed().firstNotNullOfOrNull(::entry)?.let(::open)

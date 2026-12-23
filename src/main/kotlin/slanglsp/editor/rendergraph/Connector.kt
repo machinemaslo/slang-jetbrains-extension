@@ -1,5 +1,7 @@
 package slanglsp.editor.rendergraph
 
+import java.awt.Rectangle
+import java.awt.geom.Line2D
 import java.awt.geom.Path2D
 import java.awt.geom.Point2D
 import kotlin.math.atan2
@@ -42,9 +44,26 @@ internal class Connector(route: Route, val trunk: Trunk? = null, markerScale: Do
         val branch = route.points.first().copy(x = trunk.x)
         route.copy(points = listOf(branch) + route.points.drop(1)).curve()
     }
-    val bounds = hitPath.bounds
+    val bounds: Rectangle = hitPath.bounds
     val line = Path2D.Double()
     val chevron = Path2D.Double()
+
+    /** Several branches can fit inside one pointer tolerance at overview zoom. */
+    fun distanceSquared(x: Double, y: Double): Double {
+        val iterator = hitPath.getPathIterator(null, 0.25)
+        val position = DoubleArray(2)
+        iterator.currentSegment(position)
+        iterator.next()
+        var best = Double.POSITIVE_INFINITY
+        while (!iterator.isDone) {
+            val startX = position[0]
+            val startY = position[1]
+            iterator.currentSegment(position)
+            best = minOf(best, Line2D.ptSegDistSq(startX, startY, position[0], position[1], x, y))
+            iterator.next()
+        }
+        return best
+    }
 
     init {
         val points = mutableListOf<Sample>()
@@ -92,7 +111,7 @@ internal class Connector(route: Route, val trunk: Trunk? = null, markerScale: Do
                 val cut = at(after)
                 line.moveTo(cut.x, cut.y)
             }
-            if (end < before || end > after) line.lineTo(b.x, b.y)
+            if (end !in before..after) line.lineTo(b.x, b.y)
         }
     }
 }

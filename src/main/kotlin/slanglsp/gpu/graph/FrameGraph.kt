@@ -17,8 +17,11 @@ internal sealed interface NodeId {
 internal enum class OperationKind { DRAW, COMPUTE, RAYS, COPY, RESOLVE, CLEAR, OTHER }
 
 internal const val CARD_HEADER = 32
+internal const val STAGE_STEP = 22
+private const val SHADER_HEADER = 48
 
 internal data class PassShader(
+    val key: String,
     val stage: String,
     val entry: String,
     val source: String?,
@@ -38,11 +41,13 @@ internal sealed interface FrameNode {
         val transfer get() = kind == OperationKind.COPY || kind == OperationKind.RESOLVE || kind == OperationKind.CLEAR
         val stageRows = minOf(3, shaders.size)
         val samplers = event.descriptors.filter { it.sampler.isNotBlank() }.take(3)
-        val headerHeight = CARD_HEADER + when {
-            stageRows > 0 -> 16 + (stageRows + samplers.size) * 22
-            transfer -> 56
-            else -> 0
+        val headerHeight = when {
+            stageRows > 0 -> SHADER_HEADER + 16 + (stageRows + samplers.size) * STAGE_STEP
+            transfer -> CARD_HEADER + 56
+            else -> CARD_HEADER
         }
+
+        fun stageCenter(index: Int) = SHADER_HEADER + 8 + STAGE_STEP / 2 + index * STAGE_STEP
 
         fun group(edge: FrameEdge) = groups[edge.access.group]?.takeIf { edge.access.port in it.slotNumbers }
     }
