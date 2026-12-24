@@ -1,12 +1,15 @@
-package slanglsp.gpu
+package slanglsp.gpu.runtime
 
+import slanglsp.analysis.sourceDigest
 import com.intellij.testFramework.LightVirtualFile
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import slanglsp.editor.rendergraph.GraphCode
 import slanglsp.editor.rendergraph.eventJump
+import slanglsp.gpu.connections.shaderFacts
 import slanglsp.mcp.GpuQuery
 import slanglsp.renderdoc.AccessMode
 import slanglsp.renderdoc.Binding
@@ -20,6 +23,8 @@ import slanglsp.renderdoc.ReplaySupport
 import slanglsp.renderdoc.ResourceAccess
 import slanglsp.renderdoc.ShaderModule
 
+@Tag("gpu")
+@Tag("platform")
 internal class ShaderResolutionTest {
     private val input = Binding("read", "input", 1, 2, count = 2, offsets = mapOf("a" to 0L))
     private val storage = Binding("storage", "output", 1, 2, offsets = mapOf("b" to 4L))
@@ -28,6 +33,31 @@ internal class ShaderResolutionTest {
     private val read = ResourceAccess(
         "buffer", AccessMode.READ, "PS_Resource", shader = "p", slot = 2, space = 1, groupIndex = 5, portIndex = 0,
     )
+
+    @Test
+    fun sourceAndReflectionResolveTheSameDeclarationAndRejectConflicts() {
+        val text = """
+            [[vk::binding(2, 1)]] Texture2D<float4> input;
+            [shader("fragment")] float4 shade() : SV_Target { return input.Load(int3(0)); }
+        """.trimIndent()
+        val module = shader.copy(entry = "shade", bindings = listOf(input.copy(count = 1)))
+        fun endpoint(code: String): RuntimeSource {
+            val file = LightVirtualFile("test.slang", code)
+            return RuntimeSource(file, ShaderSource(file.path, code))
+        }
+        val current = endpoint(text)
+        assertEquals(shaderFacts(text).single(), current.endpoint(module, read)?.fact)
+        assertTrue(current.source.reflects(module))
+        for (invalid in listOf(
+            text.replace("2, 1", "3, 1"),
+            "$text\n[[vk::binding(2, 1)]] Texture2D<float4> other;",
+            "$text\n[[vk::binding(3, 1)]] Texture2D<float4> input;",
+        )) {
+            val candidate = endpoint(invalid)
+            assertFalse(candidate.source.reflects(module))
+            assertEquals(null, candidate.endpoint(module, read))
+        }
+    }
 
     @Test
     fun layoutQueriesUseTheReflectedRegisterClassEvenForReadOnlyStorage() {

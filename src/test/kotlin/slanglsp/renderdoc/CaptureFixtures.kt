@@ -19,9 +19,9 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import slanglsp.editor.NativeServerSupport
 import slanglsp.editor.rendergraph.GraphModel
 import slanglsp.editor.rendergraph.GraphScene
-import slanglsp.gpu.Confidence
-import slanglsp.gpu.RuntimeFragment
-import slanglsp.gpu.RuntimeIndex
+import slanglsp.gpu.model.Confidence
+import slanglsp.gpu.runtime.RuntimeFragment
+import slanglsp.gpu.runtime.RuntimeIndex
 import slanglsp.gpu.graph.FrameNode
 import slanglsp.gpu.graph.NodeId
 import slanglsp.gpu.graph.OperationKind

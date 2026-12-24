@@ -12,7 +12,7 @@ import com.intellij.util.ui.JBUI
 import java.awt.BorderLayout
 import javax.swing.JPanel
 import slanglsp.SlangBundle.message
-import slanglsp.gpu.BufferSource
+import slanglsp.gpu.runtime.BufferSource
 import slanglsp.gpu.graph.DescriptorGroup
 import slanglsp.gpu.graph.FrameEdge
 import slanglsp.gpu.graph.FrameNode

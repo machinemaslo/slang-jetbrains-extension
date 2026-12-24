@@ -35,7 +35,7 @@ import slanglsp.SlangBundle.message
 import slanglsp.analysis.ProjectTrust
 import slanglsp.editor.actions.renderdoc.CaptureImportTasks
 import slanglsp.editor.actions.renderdoc.CaptureLaunch
-import slanglsp.gpu.RuntimeIndex
+import slanglsp.gpu.runtime.RuntimeIndex
 import slanglsp.renderdoc.CaptureRegistry
 import slanglsp.renderdoc.CaptureStatus
 import slanglsp.settings.project.GpuConfigurable

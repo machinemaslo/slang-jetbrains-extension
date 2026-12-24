@@ -15,7 +15,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import slanglsp.SlangBundle.message
 import slanglsp.editor.actions.renderdoc.GraphViewer
-import slanglsp.gpu.RuntimeIndex
+import slanglsp.gpu.runtime.RuntimeIndex
 import slanglsp.gpu.graph.DescriptorKey
 import slanglsp.gpu.graph.GraphMode
 import slanglsp.gpu.graph.GraphView

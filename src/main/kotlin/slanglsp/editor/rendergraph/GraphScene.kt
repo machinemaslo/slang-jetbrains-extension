@@ -1,6 +1,6 @@
 package slanglsp.editor.rendergraph
 
-import slanglsp.gpu.RuntimeFragment
+import slanglsp.gpu.runtime.RuntimeFragment
 import slanglsp.gpu.graph.FrameGraph
 import slanglsp.gpu.graph.FrameNode
 import slanglsp.gpu.graph.GraphView

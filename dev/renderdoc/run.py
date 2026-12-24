@@ -1,14 +1,20 @@
 """Build, capture and replay the Linux Vulkan playground without changing user settings."""
 
+import argparse
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 
 
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--extended", action="store_true")
+mode = parser.add_mutually_exclusive_group()
+mode.add_argument("--validate", action="store_true", help="Compare the trace to the checked-in fixture (default)")
+mode.add_argument("--regenerate", action="store_true", help="Replace the checked-in trace")
+args = parser.parse_args()
 root = Path(__file__).resolve().parent
 helpers = root.parents[1] / "src/main/resources/renderdoc"
 build = root.parents[1] / "build/renderdoc"
@@ -59,10 +65,15 @@ with tempfile.TemporaryDirectory(dir=build) as temp:
         raise SystemExit("RenderDoc did not export a trace. Check the qrenderdoc replay log.")
     print(trace.read_text())
     captures[0].replace(build / "frame.rdc")
-    trace.replace(root.parent / "playground/renderdoc" / trace.name)
+    expected = root.parent / "playground/renderdoc" / trace.name
+    exported = trace.replace(build / trace.name)
+    if args.regenerate:
+        shutil.copyfile(exported, expected)
+    elif exported.read_bytes() != expected.read_bytes():
+        raise SystemExit(f"Export differs from {expected}; inspect {exported}")
     print(f"Open in RenderDoc: {build / 'frame.rdc'}")
 
-    if "--extended" in sys.argv:
+    if args.extended:
         subprocess.run([
             "renderdoccmd", "capture", "-w", "-c", work / "extended",
             "--opt-api-validation", "--opt-api-validation-unmute", "./playground", "--extended",

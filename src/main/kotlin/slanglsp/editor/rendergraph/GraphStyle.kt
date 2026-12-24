@@ -17,7 +17,7 @@ import java.awt.geom.Rectangle2D
 import java.awt.geom.RoundRectangle2D
 import java.awt.image.BufferedImage
 import javax.swing.SwingUtilities
-import slanglsp.gpu.Confidence
+import slanglsp.gpu.model.Confidence
 import slanglsp.gpu.graph.Route
 import slanglsp.renderdoc.TransferArea
 

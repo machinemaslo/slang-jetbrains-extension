@@ -4,9 +4,9 @@ import com.intellij.diff.DiffManager
 import com.intellij.openapi.components.service
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.project.Project
-import slanglsp.gpu.RuntimeFragment
-import slanglsp.gpu.RuntimeIndex
-import slanglsp.gpu.entryName
+import slanglsp.gpu.runtime.RuntimeFragment
+import slanglsp.gpu.runtime.RuntimeIndex
+import slanglsp.gpu.runtime.entryName
 import slanglsp.gpu.graph.FrameEdge
 import slanglsp.gpu.graph.NodeId
 

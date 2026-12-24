@@ -5,8 +5,9 @@ import java.awt.geom.PathIterator
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import slanglsp.gpu.Confidence
+import slanglsp.gpu.model.Confidence
 import slanglsp.gpu.graph.FrameEdge
 import slanglsp.gpu.graph.NodeId
 import slanglsp.gpu.graph.Point
@@ -14,6 +15,8 @@ import slanglsp.gpu.graph.Route
 import slanglsp.renderdoc.Region
 import slanglsp.renderdoc.ResourceAccess
 
+@Tag("gpu")
+@Tag("platform")
 internal class ConnectorTest {
     private val edge = FrameEdge(
         NodeId.Operation(1), NodeId.Version("image", 1, Region(), 1), ResourceAccess("image"),

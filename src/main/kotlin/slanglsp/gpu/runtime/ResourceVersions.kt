@@ -1,13 +1,14 @@
-package slanglsp.gpu
+package slanglsp.gpu.runtime
 
 import com.intellij.openapi.progress.ProgressManager
+import slanglsp.gpu.model.Confidence
 import slanglsp.renderdoc.AccessMode
 import slanglsp.renderdoc.CaptureMetadata
 import slanglsp.renderdoc.FrameEvent
 import slanglsp.renderdoc.Region
 import slanglsp.renderdoc.ResourceAccess
 
-internal data class Observation(val event: Long, val access: ResourceAccess, val match: ShaderMatch)
+internal data class Observation(val event: Long, val access: ResourceAccess, val match: ShaderMatch, val ordinal: Int)
 
 internal data class ResourceVersion(
     val resource: String,
@@ -18,6 +19,7 @@ internal data class ResourceVersion(
     val copies: List<Long> = emptyList(),
     val uncertain: Boolean = false,
     val writeAccess: ResourceAccess? = null,
+    val transferIndices: List<Pair<Int, Int>> = emptyList(),
 )
 
 internal data class RuntimeConnection(
@@ -81,7 +83,7 @@ internal class ResourceVersions(
     configuration: String,
 ) {
     private val frame = capture.analysis
-    val matches = frame.shaders.mapValues { (id, module) -> workspace.match(id, module, configuration) }
+    val matches = frame.shaders.mapValues { (_, module) -> workspace.match(module, configuration) }
     val byResource = frame.resources.associateBy { it.id }
     private val aliases = frame.resources.flatMap { resource -> resource.allocations.map { it to resource.id } }
         .groupBy({ it.first }, { it.second })
@@ -159,7 +161,7 @@ internal class ResourceVersions(
     private fun process(event: FrameEvent) {
         val source = event.accesses.singleOrNull { it.mode == AccessMode.SOURCE }
         val copied = source?.let { reaching(it, limit = 2).singleOrNull() }
-        for (access in event.accesses) {
+        for ((ordinal, access) in event.accesses.withIndex()) {
             if (access.mode != AccessMode.READ && access.mode != AccessMode.MODIFY) continue
             if (access.shader.isEmpty() || !access.evidence.endsWith("_Resource") &&
                 !access.evidence.endsWith("_RWResource") && !access.evidence.endsWith("_Constants")
@@ -167,7 +169,7 @@ internal class ResourceVersions(
             val candidates = reaching(access)
             for (version in candidates) {
                 val writer = version.writer ?: continue
-                val consumer = observation(event, access)
+                val consumer = observation(event, access, ordinal)
                 val buffer = byResource[access.resource]?.kind == "Buffer"
                 val ambiguous = candidates.size != 1 || version.uncertain || capture.degraded ||
                     access.resource !in byResource ||
@@ -180,10 +182,10 @@ internal class ResourceVersions(
                 edges.add(RuntimeConnection(capture.sha256, version, consumer, confidence, current))
             }
         }
-        for (access in event.accesses) {
+        for ((ordinal, access) in event.accesses.withIndex()) {
             when (access.mode) {
                 AccessMode.WRITE, AccessMode.MODIFY -> {
-                    val writer = if (access.shader.isEmpty()) null else observation(event, access)
+                    val writer = if (access.shader.isEmpty()) null else observation(event, access, ordinal)
                     // A sole direct output can establish a binding link. All earlier contributors
                     // still participate in reaching(), so overlapping draws remain ambiguous.
                     val uncertain = access.mode == AccessMode.MODIFY || access.partial && !access.directColor ||
@@ -192,7 +194,9 @@ internal class ResourceVersions(
                 }
                 AccessMode.DESTINATION -> {
                     // Copy descriptions may omit rectangles or buffer offsets. Retain the chain as partial evidence.
-                    write(event, access, copied?.writer, true, copied?.copies.orEmpty() + event.id)
+                    val pair = event.accesses.indexOfFirst { it === source } to ordinal
+                    write(event, access, copied?.writer, true, copied?.copies.orEmpty() + event.id,
+                        copied?.transferIndices.orEmpty() + pair)
                 }
                 AccessMode.INVALIDATE -> write(event, access, null, true)
                 else -> Unit
@@ -200,8 +204,8 @@ internal class ResourceVersions(
         }
     }
 
-    private fun observation(event: FrameEvent, access: ResourceAccess) =
-        Observation(event.id, access, matches[access.shader] ?: ShaderMatch())
+    private fun observation(event: FrameEvent, access: ResourceAccess, ordinal: Int) =
+        Observation(event.id, access, matches[access.shader] ?: ShaderMatch(), ordinal)
 
     private fun write(
         event: FrameEvent,
@@ -209,6 +213,7 @@ internal class ResourceVersions(
         writer: Observation?,
         uncertain: Boolean,
         copies: List<Long> = emptyList(),
+        transferIndices: List<Pair<Int, Int>> = emptyList(),
     ) {
         val resource = access.resource
         val versions = history.getOrPut(resource) { mutableListOf() }
@@ -216,7 +221,7 @@ internal class ResourceVersions(
         val simultaneous = versions.lastOrNull()?.event == event.id
         versions.add(ResourceVersion(
             resource, versions.size + 1, access.region, event.id, writer, copies,
-            uncertain || simultaneous || shared, access,
+            uncertain || simultaneous || shared, access, transferIndices,
         ))
         if (!shared) return
         // A shared heap does not prove overlapping allocations. Never manufacture a cross-resource producer.

@@ -1,6 +1,6 @@
 package slanglsp.gpu.graph
 
-import slanglsp.gpu.Confidence
+import slanglsp.gpu.model.Confidence
 import slanglsp.renderdoc.FrameEvent
 import slanglsp.renderdoc.GpuResource
 import slanglsp.renderdoc.PushBlock

@@ -7,6 +7,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.system.measureNanoTime
 import kotlinx.coroutines.runBlocking
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
 import org.junit.jupiter.api.io.TempDir
@@ -14,11 +15,13 @@ import slanglsp.editor.rendergraph.Inspections
 import slanglsp.editor.rendergraph.Mapping
 import slanglsp.editor.rendergraph.renderTile
 import slanglsp.editor.rendergraph.textureStatistics
-import slanglsp.gpu.ResourceVersions
-import slanglsp.gpu.ShaderWorkspace
+import slanglsp.gpu.runtime.ResourceVersions
+import slanglsp.gpu.runtime.ShaderWorkspace
 import slanglsp.gpu.graph.frameGraph
 
 @EnabledIfEnvironmentVariable(named = "SLANG_GPU_SCALE", matches = "1")
+@Tag("gpu")
+@Tag("benchmark")
 internal class GpuScaleTest {
     private val threads = ManagementFactory.getThreadMXBean() as ThreadMXBean
     private val pools = ManagementFactory.getMemoryPoolMXBeans().filter { it.type == MemoryType.HEAP }

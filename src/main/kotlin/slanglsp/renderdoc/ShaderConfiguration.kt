@@ -6,7 +6,7 @@ import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.Project
 import com.intellij.psi.search.FilenameIndex
 import com.intellij.psi.search.GlobalSearchScope
-import slanglsp.gpu.sourceDigest
+import slanglsp.analysis.sourceDigest
 import slanglsp.settings.project.ProjectSettings
 
 private val buildInputs = listOf("slangconfig.json", "compile_commands.json", "CMakeLists.txt", "CMakePresets.json")

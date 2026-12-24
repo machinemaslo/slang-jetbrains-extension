@@ -1,6 +1,6 @@
 package slanglsp.gpu.graph
 
-import slanglsp.gpu.Confidence
+import slanglsp.gpu.model.Confidence
 
 internal data class Box(val x: Int, val y: Int, val width: Int, val height: Int, val portY: Int) {
     val right get() = x + width

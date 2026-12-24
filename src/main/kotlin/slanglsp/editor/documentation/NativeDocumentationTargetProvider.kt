@@ -1,5 +1,6 @@
 package slanglsp.editor.documentation
 
+import slanglsp.gpu.connections.query.ResourceLinks
 import com.intellij.model.Pointer
 import com.intellij.openapi.application.readAction
 import com.intellij.openapi.components.service
@@ -16,7 +17,6 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
 import slanglsp.editor.navigation.gpu.possibleEndpoint
 import slanglsp.editor.navigation.gpu.resourceDocumentation
-import slanglsp.gpu.RuntimeIndex
 import slanglsp.language.SlangLanguage
 import slanglsp.language.SlangLexer
 import slanglsp.language.adjacentCodeToken
@@ -41,7 +41,7 @@ internal class NativeDocumentationTargetProvider : DocumentationTargetProvider {
             return null
         }
 
-        val buffers = file.project.service<RuntimeIndex>().file(file.virtualFile?.path)?.buffers
+        val buffers = file.project.service<ResourceLinks>().observations(file.virtualFile?.path)?.buffers
         return Target(
             file, offset, leaf.text, shaderInterfaceDeclaration(leaf),
             possibleEndpoint(leaf) || buffers?.containsKey(leaf.textOffset) == true,

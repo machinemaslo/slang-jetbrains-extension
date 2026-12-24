@@ -14,6 +14,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
 import org.junit.jupiter.api.io.TempDir
@@ -36,6 +37,8 @@ import slanglsp.settings.project.GpuConfigurable
 
 @EnabledIfEnvironmentVariable(named = "SLANG_RENDERDOC_CAPTURE", matches = ".+")
 @EnabledIfEnvironmentVariable(named = "SLANG_RENDERDOC_FIXTURE", matches = ".+")
+@Tag("gpu")
+@Tag("renderdoc")
 internal class CaptureEditorTest {
     @Test
     fun toolWindowRetainsEditorSelectionAndPreviewCache(@TempDir temp: Path) = withDiscoveredCapture(temp) {

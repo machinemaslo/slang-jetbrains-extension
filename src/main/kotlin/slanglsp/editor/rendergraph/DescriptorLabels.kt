@@ -1,7 +1,7 @@
 package slanglsp.editor.rendergraph
 
 import slanglsp.SlangBundle.message
-import slanglsp.gpu.Confidence
+import slanglsp.gpu.model.Confidence
 import slanglsp.renderdoc.DescriptorSlot
 
 internal fun DescriptorSlot.stateLabel() = when (status) {

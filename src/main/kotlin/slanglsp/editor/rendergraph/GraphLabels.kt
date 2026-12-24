@@ -1,9 +1,9 @@
 package slanglsp.editor.rendergraph
 
 import slanglsp.SlangBundle.message
-import slanglsp.gpu.RuntimeFragment
-import slanglsp.gpu.binding
-import slanglsp.gpu.colorOutput
+import slanglsp.gpu.runtime.RuntimeFragment
+import slanglsp.gpu.runtime.binding
+import slanglsp.gpu.runtime.colorOutput
 import slanglsp.gpu.graph.DescriptorGroup
 import slanglsp.gpu.graph.FrameEdge
 import slanglsp.gpu.graph.FrameGraph

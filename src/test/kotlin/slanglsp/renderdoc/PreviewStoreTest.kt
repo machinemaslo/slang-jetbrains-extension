@@ -17,9 +17,12 @@ import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 
+@Tag("gpu")
+@Tag("platform")
 internal class PreviewStoreTest {
     private val digest = "a".repeat(64)
     private val item = ImageRequest("target", 10, false, 1, 2)

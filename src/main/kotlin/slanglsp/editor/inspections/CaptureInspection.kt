@@ -1,5 +1,6 @@
 package slanglsp.editor.inspections
 
+import slanglsp.gpu.connections.query.ResourceLinks
 import com.intellij.codeInspection.InspectionManager
 import com.intellij.codeInspection.LocalInspectionTool
 import com.intellij.codeInspection.ProblemDescriptor
@@ -8,8 +9,7 @@ import com.intellij.codeInspection.ProblemsHolder
 import com.intellij.openapi.components.service
 import com.intellij.psi.PsiFile
 import slanglsp.SlangBundle.message
-import slanglsp.gpu.FindingKind
-import slanglsp.gpu.RuntimeIndex
+import slanglsp.gpu.runtime.FindingKind
 
 internal abstract class CaptureInspection(private val kind: FindingKind) : LocalInspectionTool() {
     override fun getShortName() = "SlangGpu" + kind.name.lowercase().replaceFirstChar { it.uppercase() }
@@ -21,7 +21,7 @@ internal abstract class CaptureInspection(private val kind: FindingKind) : Local
         manager: InspectionManager,
         isOnTheFly: Boolean,
     ): Array<ProblemDescriptor>? {
-        val rows = file.project.service<RuntimeIndex>().file(file.virtualFile?.path)?.findings ?: return null
+        val rows = file.project.service<ResourceLinks>().observations(file.virtualFile?.path)?.findings ?: return null
         val holder = ProblemsHolder(manager, file, isOnTheFly)
         for ((offset, observations) in rows) {
             val first = observations.firstOrNull { it.kind == kind } ?: continue

@@ -1,8 +1,11 @@
-package slanglsp.gpu
+package slanglsp.gpu.runtime
 
+import slanglsp.analysis.sourceDigest
+import slanglsp.gpu.model.Confidence
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import slanglsp.editor.rendergraph.GraphCode
 import slanglsp.editor.rendergraph.ImageIssue
@@ -24,6 +27,8 @@ import slanglsp.renderdoc.ShaderModule
 import slanglsp.renderdoc.Signature
 import slanglsp.renderdoc.TransferArea
 
+@Tag("gpu")
+@Tag("platform")
 internal class ResourceVersionsTest {
     @Test
     fun registerReflectionRequiresTheCorrectClassAndSpace() {
@@ -216,8 +221,8 @@ internal class ResourceVersionsTest {
         assertEquals(Confidence.PROBABLE, result.connections.last().confidence)
         val permutation = compute.copy(options = listOf("-DSHADOWS=1"), binary = "changed")
         val missing = permutation.copy(sources = emptyList())
-        assertEquals(Confidence.UNKNOWN, workspace.match("permutation", missing, "config").confidence)
-        assertEquals(Confidence.VERIFIED, workspace.match("original", compute, "config").confidence)
+        assertEquals(Confidence.UNKNOWN, workspace.match(missing, "config").confidence)
+        assertEquals(Confidence.VERIFIED, workspace.match(compute, "config").confidence)
     }
 
     @Test

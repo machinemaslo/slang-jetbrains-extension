@@ -1,34 +1,34 @@
-package slanglsp.gpu
+package slanglsp.gpu.runtime
 
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.vfs.VirtualFile
+import slanglsp.gpu.model.Address
+import slanglsp.gpu.model.CaptureAccess
+import slanglsp.gpu.model.CaptureReference
+import slanglsp.gpu.model.Confidence
+import slanglsp.gpu.model.Endpoint
+import slanglsp.gpu.model.Evidence
+import slanglsp.gpu.model.Link
+import slanglsp.gpu.model.Origin
+import slanglsp.gpu.model.Reason
+import slanglsp.gpu.model.SourceLocation
 import slanglsp.renderdoc.AccessMode
 import slanglsp.renderdoc.Binding
 import slanglsp.renderdoc.CaptureMetadata
 import slanglsp.renderdoc.FrameEvent
-import slanglsp.renderdoc.GpuResource
 import slanglsp.renderdoc.PushBlock
 import slanglsp.renderdoc.ResourceAccess
 import slanglsp.renderdoc.ShaderModule
 
-internal data class RuntimeDetail(
-    val capture: String,
-    val digest: String,
-    val resource: GpuResource,
-    val write: Long,
-    val read: Long,
-    val copies: List<Long>,
-    val generation: Int,
-)
-
 internal data class BufferObservation(
-    val capture: String,
+    val reference: CaptureReference,
     val consumer: String,
     val offsets: Map<String, Long>,
     val stride: Long,
     val offset: Long,
     val bytes: Long,
 ) {
+    val capture get() = reference.capture
     val count: Long? get() = if (stride > 0 && bytes > 0 && bytes % stride == 0L) bytes / stride else null
 }
 
@@ -48,8 +48,6 @@ internal data class BufferSource(
     val fields: Map<String, Int>,
 )
 
-internal data class SourceLocation(val path: String, val offset: Int)
-
 internal data class RuntimeFragment(
     val digest: String,
     val refresh: Long,
@@ -64,6 +62,7 @@ internal data class RuntimeFragment(
     val reviewSources: Map<String, String> = emptyMap(),
     val outputs: List<OutputObservation> = emptyList(),
     val pushDeclarations: Map<Pair<String, String>, SourceLocation> = emptyMap(),
+    val candidates: Map<String, Long> = emptyMap(),
 ) {
     val frame = versions.capture.analysis
     val byEvent = frame.events.associateBy { it.id }
@@ -94,42 +93,43 @@ internal class RuntimeSource(val file: VirtualFile, val source: ShaderSource) {
         }
     }
 
-    fun endpoint(shader: ShaderModule, access: ResourceAccess, output: Boolean): Endpoint? {
+    fun endpoint(shader: ShaderModule, access: ResourceAccess): Endpoint? {
         val entry = shader.entryName
         val binding = shader.binding(access)
         if (binding == null && access.evidence != "ColorTarget") return null
-        val kind = if (output) Kind.OUTPUT else Kind.INPUT
-        val fact = facts.singleOrNull {
-            it.kind == kind && it.owner == entry && it.slot.toLong() == access.slot && it.set.toLong() == access.space
-        }
-        if (fact != null && (access.address.isEmpty() || binding?.name == fact.name)) {
-            return Endpoint(file.path, fact)
+        val address = shader.address(access) ?: return null
+        val fact = facts.singleOrNull { it.entry == entry && it.address == address }
+        if (fact != null && (binding == null || binding.name == fact.name)) {
+            return Endpoint(source.path, fact, source.root)
         }
         if (binding == null) return null
-        val id = tokens.indices.singleOrNull { i ->
-            word(i) == binding.name && (word(i + 1) == ";" ||
-                word(i + 1) == ":" && word(i + 2) == "register") && (word(i - 1) == ">" ||
-                word(i - 1)?.let { it.contains("Buffer") || it.contains("Texture") } == true)
-        } ?: return null
-        return Endpoint(file.path, Fact(
-            kind, binding.name, binding.slot.toInt(), binding.space.toInt(), entry, tokens[id].start, source.digest,
-        ))
+        val declaration = source.declarations.unique(binding.name) ?: return null
+        if (declaration.address != null && declaration.address != address) return null
+        val stage = if (shader.stage == "Pixel") "fragment" else shader.stage.lowercase()
+        return Endpoint(source.path, declaration.fact(entry, stage, address, source.digest), source.root)
     }
 
     fun bufferType(binding: Binding): String? {
-        val declaration = tokens.indices.singleOrNull { i ->
-            word(i) == binding.name && word(i - 1) == ">" && word(i - 3) == "<" &&
-                word(i - 4) in setOf("StructuredBuffer", "RWStructuredBuffer", "ConstantBuffer")
-        } ?: return null
-        return "${word(declaration - 4)}<${word(declaration - 2)}>"
+        val declaration = source.declarations.unique(binding.name) ?: return null
+        if (declaration.type !in setOf("StructuredBuffer", "RWStructuredBuffer", "ConstantBuffer")) return null
+        return "${declaration.type}<${declaration.argument ?: return null}>"
     }
 
-    fun pushDeclaration(name: String): Pair<String, SourceLocation>? {
-        val index = tokens.indices.singleOrNull { i ->
-            word(i) == name && word(i - 4) == "ConstantBuffer" && word(i - 3) == "<" && word(i - 1) == ">" &&
-                word(i + 1) in setOf(";", ":")
-        } ?: return null
-        return tokens[index - 2].text to SourceLocation(file.path, tokens[index].start)
+    fun constantDeclaration(block: PushBlock): Pair<String, SourceLocation>? {
+        val declaration = source.declarations.unique(block.name) ?: return null
+        if (declaration.type != "ConstantBuffer") return null
+        val address = declaration.address
+        when (block.source) {
+            "PushConstants" -> if (address != Address.PushConstants) return null
+            "InlineUniform" -> if (address !is Address.Vulkan ||
+                address.set.toLong() != block.space || address.binding.toLong() != block.slot
+            ) return null
+            "RootConstants" -> if (address !is Address.Register || address.kind != 'b' ||
+                address.space.toLong() != block.space || address.index.toLong() != block.slot
+            ) return null
+            else -> return null
+        }
+        return (declaration.argument ?: return null) to SourceLocation(file.path, declaration.offset)
     }
 
     fun record(binding: Binding, name: String): Pair<Int, Map<String, Int>>? {
@@ -164,10 +164,9 @@ private class Rows(val source: RuntimeSource) {
     val buffers = hashMapOf<Int, MutableSet<BufferObservation>>()
     val findings = hashMapOf<Int, MutableSet<Finding>>()
 
-    fun add(from: Endpoint, to: Endpoint, detail: RuntimeDetail, verified: Boolean) {
-        val link = Link(from.fact, to, detail.resource.id, verified, detail)
-        links.getOrPut(from.fact.offset) { linkedSetOf() }.add(link)
-        if (verified) used.add(from.fact.offset)
+    fun add(link: Link) {
+        links.getOrPut(link.source.offset) { linkedSetOf() }.add(link)
+        if (link.verified) used.add(link.source.offset)
     }
 }
 
@@ -177,6 +176,7 @@ internal fun runtimeFragment(
     metadata: CaptureMetadata,
     graph: ResourceVersions,
     sources: Map<String, RuntimeSource>,
+    candidates: Map<String, Long> = emptyMap(),
 ): RuntimeFragment {
     val frame = metadata.analysis
     val inventory = graph.byResource
@@ -195,7 +195,7 @@ internal fun runtimeFragment(
         val key = block.shader to block.name
         if (!seenBlocks.add(key)) return
         val match = graph.verifiedMatch(block.shader) ?: return
-        val (type, declaration) = sources[match.source]?.pushDeclaration(block.name) ?: return
+        val (type, declaration) = sources[match.source]?.constantDeclaration(block) ?: return
         pushDeclarations[key] = declaration
         val binding = Binding(offsets = block.fields.filter { it.offset >= 0 }.associate { it.name to it.offset.toLong() })
         val record = match.revisions.keys.mapNotNull { file ->
@@ -205,31 +205,56 @@ internal fun runtimeFragment(
     }
     fun row(file: String): Rows = rows.getOrPut(file) { Rows(sources.getValue(file)) }
     val pending = PendingOutputs()
-    fun report(endpoint: Endpoint, event: Long, kind: FindingKind, resource: String) {
-        row(endpoint.path).findings.getOrPut(endpoint.fact.offset) { linkedSetOf() }
-            .add(Finding(kind, path, event, resource))
+    val byEvent = frame.events.associateBy { it.id }
+    fun accessAt(event: Long, ordinal: Int): CaptureAccess {
+        val access = byEvent.getValue(event).accesses[ordinal]
+        val shader = frame.shaders[access.shader]
+        val region = access.region
+        return CaptureAccess(event, ordinal, access.resource, shader?.stage.orEmpty(), shader?.address(access),
+            access.view, region.mip, region.mips, region.layer, region.layers, region.offset, region.size, access.aspect)
     }
-    val endpoints = hashMapOf<Pair<ResourceAccess, Boolean>, Endpoint?>()
-    fun endpoint(access: ResourceAccess, output: Boolean): Endpoint? {
+    fun reference(event: Long, ordinal: Int, route: ResourceVersion? = null): CaptureReference {
+        val access = byEvent.getValue(event).accesses[ordinal]
+        val version = route ?: graph.versions(access.resource).singleOrNull { it.event == event && it.writeAccess === access }
+            ?: graph.uniqueBefore(access, event)
+        val transfers = if (version?.writer == null) emptyList() else version.copies.mapIndexed { i, copy ->
+            val (source, destination) = version.transferIndices[i]
+            accessAt(copy, source) to accessAt(copy, destination)
+        }
+        return CaptureReference(
+            path, metadata.sha256, refresh, accessAt(event, ordinal), version?.generation,
+            version?.writer?.let { accessAt(it.event, it.ordinal) }, transfers,
+        )
+    }
+    fun report(endpoint: Endpoint, reference: CaptureReference, kind: FindingKind) {
+        row(endpoint.path).findings.getOrPut(endpoint.fact.offset) { linkedSetOf() }
+            .add(Finding(kind, reference))
+    }
+    val endpoints = hashMapOf<ResourceAccess, Endpoint?>()
+    fun endpoint(access: ResourceAccess): Endpoint? {
         val match = graph.matches[access.shader]?.takeIf { it.current } ?: return null
         val file = match.source ?: return null
         val shader = frame.shaders[access.shader] ?: return null
-        return endpoints.lookup(access to output) { sources[file]?.endpoint(shader, access, output) }
+        return endpoints.lookup(access) { sources[file]?.endpoint(shader, access) }
     }
     for ((_, version, consumer, confidence, current) in graph.connections) {
         ProgressManager.checkCanceled()
         if (!current || confidence == Confidence.UNKNOWN) continue
         val writer = version.writer ?: continue
-        val output = endpoint(writer.access, true) ?: continue
-        val input = endpoint(consumer.access, false) ?: continue
+        val output = endpoint(writer.access) ?: continue
+        val input = endpoint(consumer.access) ?: continue
         val resource = inventory[version.resource] ?: continue
-        val detail = RuntimeDetail(
-            path, metadata.sha256, resource, writer.event, consumer.event,
-            version.copies, version.generation,
-        )
-        val verified = confidence == Confidence.VERIFIED
-        row(output.path).add(output, input, detail, verified)
-        row(input.path).add(input, output, detail, verified)
+        val detail = reference(consumer.event, consumer.ordinal, version)
+        val reason = when {
+            confidence == Confidence.VERIFIED -> Reason.DIRECT
+            minOf(writer.match.confidence, consumer.match.confidence) != Confidence.VERIFIED -> Reason.CANDIDATE_SOURCE
+            version.copies.isNotEmpty() -> Reason.COPY
+            else -> Reason.UNCERTAIN_ACCESS
+        }
+        val evidence = Evidence(Origin.CAPTURE, confidence, reason, path, capture = detail)
+        val link = Link(output, input, resource.id, evidence, outgoing = true)
+        row(output.path).add(link)
+        row(input.path).add(link.copy(outgoing = false))
     }
     for (event in frame.events) {
         ProgressManager.checkCanceled()
@@ -252,7 +277,7 @@ internal fun runtimeFragment(
             row(location.path).used.add(location.offset)
         }
         val uses = event.accesses.filter { it.mode != AccessMode.BARRIER }.groupingBy { it.resource }.eachCount()
-        for (access in event.accesses) {
+        for ((ordinal, access) in event.accesses.withIndex()) {
             val match = graph.verifiedMatch(access.shader)
             val output = access.mode == AccessMode.WRITE
             val resource = inventory[access.resource]
@@ -260,13 +285,13 @@ internal fun runtimeFragment(
                 !graph.sharesAllocation(access.resource)
             pending.visit(event.id, access, eligible)
             if (match == null) continue
-            val site = endpoint(access, output) ?: continue
+            val site = endpoint(access) ?: continue
             declarations[access] = site
             val input = row(site.path)
             val shader = frame.shaders.getValue(access.shader)
             val binding = shader.binding(access)
             mismatch(shader, access, resource, binding)?.let {
-                report(site, event.id, it, access.resource)
+                report(site, reference(event.id, ordinal), it)
             }
             if (access.mode != AccessMode.READ && access.mode != AccessMode.MODIFY && !output) continue
             if (binding == null) continue
@@ -292,7 +317,7 @@ internal fun runtimeFragment(
             // Constant buffer ranges include alignment padding and do not describe an array of records.
             if (binding.kind == "constant") continue
             val observation = BufferObservation(
-                path, "${shader.entryName}:${binding.name}", binding.offsets, stride,
+                reference(event.id, ordinal), "${shader.entryName}:${binding.name}", binding.offsets, stride,
                 access.region.offset, access.region.size,
             )
             target.buffers.getOrPut(record.offset) { linkedSetOf() }.add(observation)
@@ -302,12 +327,13 @@ internal fun runtimeFragment(
     val outputs = pending.finish()
     for (observation in outputs) {
         val site = declarations[observation.access] ?: continue
-        report(site, observation.event, observation.kind, observation.access.resource)
+        val ordinal = byEvent.getValue(observation.event).accesses.indexOfFirst { it === observation.access }
+        report(site, reference(observation.event, ordinal), observation.kind)
     }
     return RuntimeFragment(metadata.sha256, refresh, graph, dependencies, events, rows.mapValues { (_, r) ->
         RuntimeFile(r.source.file, r.links, r.used, r.buffers, r.findings, r.source.imports)
     }, locations, declarations, bufferSources, pushSources, graph.matches.values.mapNotNull {
         val file = it.comparisonPath ?: it.source ?: return@mapNotNull null
         sources[file]?.source?.text?.let { text -> file to text }
-    }.toMap() + rows.mapValues { it.value.source.source.text }, outputs, pushDeclarations)
+    }.toMap() + rows.mapValues { it.value.source.source.text }, outputs, pushDeclarations, candidates)
 }

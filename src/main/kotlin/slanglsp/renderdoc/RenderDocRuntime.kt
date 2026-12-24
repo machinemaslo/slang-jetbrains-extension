@@ -8,14 +8,21 @@ import java.io.IOException
 import java.nio.file.Path
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.jetbrains.annotations.TestOnly
 
 /** Lazy, application-wide native replay boundary. Only pass captures selected or trusted by the user. */
 @Service(Service.Level.APP)
 internal class RenderDocRuntime : Disposable {
+    private val requests = AtomicLong()
+
+    @get:TestOnly
+    val requestCount get() = requests.get()
+
     private val log = Logger.getInstance(RenderDocRuntime::class.java)
     private val discovery = Mutex()
     private val replay = Mutex()
@@ -103,6 +110,7 @@ internal class RenderDocRuntime : Disposable {
         owner: Any = this,
         authorized: () -> Boolean,
     ): T = replay.withLock {
+        requests.incrementAndGet()
         if (operation is RenderDocOperation.Images && !installation.images) throw RenderDocException(Failure.UNSUPPORTED)
         runInterruptible(Dispatchers.IO) {
             try {
@@ -137,6 +145,7 @@ internal class RenderDocRuntime : Disposable {
         canonical: Boolean = false,
         timeout: Long = operation.timeoutSeconds,
     ): T {
+        requests.incrementAndGet()
         val host = installation(settings).host
         return replay.withLock {
             runInterruptible(Dispatchers.IO) {

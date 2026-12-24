@@ -23,6 +23,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
 import org.junit.jupiter.api.condition.EnabledOnOs
@@ -32,6 +33,8 @@ import slanglsp.editor.NativeServerSupport
 import slanglsp.editor.actions.renderdoc.CaptureDropHandler
 import slanglsp.editor.actions.renderdoc.CaptureLaunch
 
+@Tag("gpu")
+@Tag("renderdoc")
 internal class CaptureImportActionTest {
     @Test
     @EnabledOnOs(OS.LINUX)

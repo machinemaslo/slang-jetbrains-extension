@@ -6,7 +6,7 @@ import com.intellij.util.ui.JBUI
 import javax.swing.JComponent
 import javax.swing.JPanel
 import slanglsp.SlangBundle.message
-import slanglsp.gpu.entryName
+import slanglsp.gpu.runtime.entryName
 import slanglsp.gpu.graph.FrameEdge
 import slanglsp.gpu.graph.FrameNode
 

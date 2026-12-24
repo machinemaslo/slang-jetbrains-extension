@@ -4,8 +4,11 @@ import java.awt.Rectangle
 import java.awt.geom.Rectangle2D
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 
+@Tag("gpu")
+@Tag("platform")
 internal class SpatialIndexTest {
     @Test
     fun clippingKeepsStraightPathsAtTheBoundaryAndPreservesDrawingOrder() {

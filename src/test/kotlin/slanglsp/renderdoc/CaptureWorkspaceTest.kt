@@ -1,28 +1,33 @@
 package slanglsp.renderdoc
 
 import com.intellij.codeInsight.daemon.LineMarkerInfo
+import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.components.service
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.ex.FileEditorProviderManager
 import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.testFramework.LightVirtualFile
 import com.intellij.testFramework.runInEdtAndWait
 import com.intellij.util.xmlb.XmlSerializer
 import java.nio.file.Files
 import java.nio.file.Path
-import kotlin.system.measureNanoTime
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
+import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
 import org.junit.jupiter.api.io.TempDir
 import slanglsp.SlangBundle.message
+import slanglsp.compiler.Compiler
+import slanglsp.editor.NativeServerSupport
 import slanglsp.editor.inspections.unused.observedUses
 import slanglsp.editor.navigation.SymbolDeclarationHandler
 import slanglsp.editor.navigation.gpu.ResourceMarkers
@@ -38,21 +43,23 @@ import slanglsp.editor.rendergraph.GraphModel
 import slanglsp.editor.rendergraph.GraphScene
 import slanglsp.editor.rendergraph.InspectorView
 import slanglsp.editor.rendergraph.ShaderReviewModel
-import slanglsp.gpu.CaptureGraph
-import slanglsp.gpu.Confidence
-import slanglsp.gpu.ResourceLinks
-import slanglsp.gpu.RuntimeIndex
+import slanglsp.gpu.connections.query.ResourceLinks
 import slanglsp.gpu.graph.NodeId
 import slanglsp.gpu.graph.frameGraph
+import slanglsp.gpu.model.Confidence
+import slanglsp.gpu.model.Origin
+import slanglsp.gpu.runtime.CaptureGraph
+import slanglsp.gpu.runtime.RuntimeIndex
 import slanglsp.mcp.GpuQuery
 
 @EnabledIfEnvironmentVariable(named = "SLANG_RENDERDOC_CAPTURE", matches = ".+")
 @EnabledIfEnvironmentVariable(named = "SLANG_RENDERDOC_FIXTURE", matches = ".+")
+@Tag("gpu")
+@Tag("renderdoc")
 internal class CaptureWorkspaceTest {
     @Test
     fun trustedCapturePublishesLinksAndQueryResults(@TempDir temp: Path) = withDiscoveredCapture(temp) {
         val locations = service<CaptureLocations>()
-        val index = project.service<RuntimeIndex>()
         val root = temp.toRealPath()
         val saved = XmlSerializer.serialize(locations.state)
         val restored = CaptureLocations()
@@ -87,28 +94,6 @@ internal class CaptureWorkspaceTest {
             val markers = mutableListOf<LineMarkerInfo<*>>()
             ResourceMarkers().collectSlowLineMarkers(listOf(output), markers)
             assertTrue(checkNotNull(markers.single().lineMarkerTooltip).contains("new.rdc"))
-            if (System.getenv("SLANG_GPU_BENCH") == "1") {
-                val links = project.service<ResourceLinks>()
-                val offset = input.textOffset
-                val key = target.virtualFile.path
-                fun measure(label: String, expected: Int = 1, query: () -> Int) {
-                    var hits = 0
-                    val threads = java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean
-                    val bytes = threads.currentThreadAllocatedBytes
-                    val times = LongArray(101) {
-                        measureNanoTime { repeat(1000) { hits += query() } } / 1000
-                    }.sorted()
-                    val allocated = (threads.currentThreadAllocatedBytes - bytes) / 101000
-                    assertEquals(101000 * expected, hits)
-                    println("GPU runtime $label median=${times[50]} p95=${times[95]} p99=${times[99]} ns bytes=$allocated")
-                }
-                val snapshot = index.snapshot
-                measure("reference") { snapshot.files.getValue(key).links.size }
-                measure("lookup") { index.snapshot.files[key]?.links?.get(offset)?.size ?: 0 }
-                measure("IDE") { links.targets(target)[offset]?.size ?: 0 }
-                measure("reverse") { snapshot.dependencies.getValue(key).size }
-                measure("invalidate", 2) { snapshot.affected(snapshot.dependencies.getValue(key)).size }
-            }
         }
     }
 
@@ -205,8 +190,130 @@ internal class CaptureWorkspaceTest {
     }
 
     @Test
+    fun unrelatedShaderLeavesLiveEvidenceAvailable(@TempDir temp: Path) = withDiscoveredCapture(temp) {
+        val index = project.service<RuntimeIndex>()
+        val inventory = project.service<CaptureGraph>().inventory
+        val before = index.snapshot
+        val file = checkNotNull(index.file(target.virtualFile.path))
+        val scans = inventory.discoveries
+        val extractions = inventory.extractions
+        runInEdtAndWait {
+            WriteCommandAction.runWriteCommandAction(project) {
+                source.virtualFile.parent.createChildData(this, "unrelated.slang")
+                    .setBinaryContent("float unrelated() { return 1; }".toByteArray())
+                assertSame(file, index.file(target.virtualFile.path))
+                assertSame(before, index.snapshot)
+            }
+        }
+        checkNotNull(NativeServerSupport.awaitResult { index.snapshot.takeIf { index.settled } })
+        assertSame(before, index.snapshot)
+        assertEquals(scans, inventory.discoveries)
+        assertEquals(extractions + 1, inventory.extractions)
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "SLANG_RENDERDOC_EXTENDED", matches = ".+")
+    fun editingOnlyTheExtendedFramePreservesTheBasicCapture(@TempDir temp: Path) = withDiscoveredCapture(temp) {
+        val index = project.service<RuntimeIndex>()
+        val directory = Path.of(System.getenv("SLANG_RENDERDOC_FIXTURE"))
+        val text = Files.readString(directory.resolve("fill.comp.slang"))
+        lateinit var fill: VirtualFile
+        runInEdtAndWait {
+            WriteCommandAction.runWriteCommandAction(project) {
+                fill = source.virtualFile.parent.createChildData(this, "fill.comp.slang")
+                fill.setBinaryContent(text.toByteArray())
+            }
+        }
+        val extended = capture.resolveSibling("extended.rdc")
+        Files.copy(Path.of(System.getenv("SLANG_RENDERDOC_EXTENDED")), extended)
+        val other = project.awaitCapture(extended.toString())
+        assertTrue(fill.path in other.dependencies)
+        val original = checkNotNull(index.snapshot.fragments[path])
+        runInEdtAndWait {
+            WriteCommandAction.runWriteCommandAction(project) {
+                fill.setBinaryContent(" $text".toByteArray())
+                assertSame(original, index.snapshot.fragments[path])
+                assertFalse(extended.toString() in index.snapshot.fragments)
+                assertSame(original.files[target.virtualFile.path], index.file(target.virtualFile.path))
+            }
+        }
+        val updated = project.awaitCapture(extended.toString())
+        assertTrue(updated !== other)
+        assertSame(original, index.snapshot.fragments[path])
+    }
+
+    @Test
+    fun competingFileInvalidatesBothDirectionsWithoutRediscovery(@TempDir temp: Path) = withDiscoveredCapture(temp) {
+        val index = project.service<RuntimeIndex>()
+        val inventory = project.service<CaptureGraph>().inventory
+        val scans = inventory.discoveries
+        val extractions = inventory.extractions
+        lateinit var duplicate: VirtualFile
+        runInEdtAndWait {
+            WriteCommandAction.runWriteCommandAction(project) {
+                val file = source.virtualFile
+                duplicate = file.copy(this, file.parent.parent, file.name)
+            }
+        }
+        assertTrue(index.file(target.virtualFile.path)?.links.isNullOrEmpty())
+        val ambiguous = project.awaitCapture(path)
+        assertTrue(ambiguous.files.values.all { it.links.isEmpty() })
+        assertEquals(extractions + 1, inventory.extractions)
+        runInEdtAndWait {
+            WriteCommandAction.runWriteCommandAction(project) { duplicate.delete(this) }
+        }
+        val restored = project.awaitCapture(path)
+        assertTrue(restored.files.getValue(source.virtualFile.path).links.isNotEmpty())
+        assertEquals(scans, inventory.discoveries)
+        assertEquals(extractions + 1, inventory.extractions)
+    }
+
+    @Test
+    fun traceSurvivesCaptureRemoval(@TempDir temp: Path) = withDiscoveredCapture(temp) {
+        val trace = Files.readAllBytes(Path.of(System.getenv("SLANG_RENDERDOC_FIXTURE"), "frame.slang-gpu.tsv"))
+        val service = project.service<ResourceLinks>()
+        runInEdtAndWait {
+            WriteCommandAction.runWriteCommandAction(project) {
+                source.virtualFile.parent.createChildData(this, "frame.slang-gpu.tsv").setBinaryContent(trace)
+            }
+        }
+        val row = checkNotNull(NativeServerSupport.awaitResult {
+            runReadActionBlocking {
+                service.targets(source).values.singleOrNull()?.singleOrNull()?.takeIf { link ->
+                    link.runtime != null && link.corroboration.any { it.origin == Origin.TRACE }
+                }
+            }
+        })
+        assertTrue(row.verified)
+        project.service<CaptureRegistry>().remove(path)
+        runReadActionBlocking {
+            assertEquals(Origin.TRACE, service.targets(target).values.single().single().evidence.origin)
+            assertEquals(Origin.TRACE, service.targets(source).values.single().single().evidence.origin)
+        }
+    }
+
+    @Test
+    fun lostProjectTrustHidesObservations(@TempDir temp: Path) = withDiscoveredCapture(temp) {
+        val index = project.service<RuntimeIndex>()
+        val service = project.service<ResourceLinks>()
+        runReadActionBlocking { assertTrue(service.targets(source).isNotEmpty()) }
+        runInEdtAndWait { TrustedProjects.setProjectTrusted(project, false) }
+        assertTrue(index.snapshot.fragments.isEmpty())
+        runReadActionBlocking {
+            assertTrue(service.targets(source).isEmpty())
+            assertTrue(observedUses(target).isEmpty())
+        }
+    }
+
+    @Test
     fun unsavedShaderInvalidatesNavigationAndShowsCapturedSource(@TempDir temp: Path) = withDiscoveredCapture(temp) {
         val index = project.service<RuntimeIndex>()
+        val inventory = project.service<CaptureGraph>().inventory
+        val discoveries = inventory.discoveries
+        val extractions = inventory.extractions
+        val replay = service<RenderDocRuntime>()
+        val requests = replay.requestCount
+        val compilerStarts = Compiler.processStarts
         runInEdtAndWait {
             val inspector = GraphInspector(project, path, scene.model)
             val writer = inspector.rows(emission, null).firstNotNullOf { it.jump }
@@ -216,10 +323,14 @@ internal class CaptureWorkspaceTest {
             assertTrue(index.file(target.virtualFile.path)?.links.isNullOrEmpty())
             assertEquals(null, inspector.navigation.descriptor(writer))
         }
-        val stale = runBlocking { checkNotNull(project.service<CaptureGraph>().resolve(path)) }.connections.single()
+        val updated = project.awaitCapture(path)
+        assertEquals(discoveries, inventory.discoveries)
+        assertEquals(extractions + 1, inventory.extractions)
+        assertEquals(requests, replay.requestCount)
+        assertEquals(compilerStarts, Compiler.processStarts)
+        val stale = updated.versions.connections.single()
         assertFalse(stale.current)
         assertNotEquals(Confidence.VERIFIED, stale.confidence)
-        val updated = runBlocking { project.service<CaptureGraph>().build(setOf(path)).getValue(path) }
         val review = ShaderReviewModel(updated)
         val changed = review.sources.values.first { it.path == source.virtualFile.path }
         assertTrue(changed.changed)

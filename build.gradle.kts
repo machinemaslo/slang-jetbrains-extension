@@ -1,4 +1,5 @@
 import java.util.Properties
+import javax.xml.parsers.DocumentBuilderFactory
 import org.jetbrains.intellij.platform.gradle.tasks.PrepareSandboxTask
 import org.jetbrains.intellij.platform.gradle.tasks.VerifyPluginTask
 
@@ -261,6 +262,116 @@ if (windowsHost) {
     )
 }
 
+val testSources = sourceSets.named("test")
+
+fun Test.configureSuite() {
+    useJUnitPlatform {
+        excludeEngines("junit-vintage")
+    }
+    inputs.dir("src/main/kotlin/slanglsp").withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.dir("src/main/resources/messages").withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.dir("dev/playground/renderdoc").withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.file("dev/renderdoc/main.cpp").withPathSensitivity(PathSensitivity.RELATIVE)
+    testLogging {
+        events("passed", "skipped", "failed")
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+        showStandardStreams = true
+    }
+}
+
+fun Test.configureIdeSuite() {
+    configureSuite()
+    systemProperty("junit.jupiter.testclass.order.default", $$"org.junit.jupiter.api.ClassOrderer$ClassName")
+    val loggingConfig = layout.projectDirectory.file("src/test/resources/test-log.properties")
+    systemProperty("idea.log.config.properties.file", loggingConfig.asFile.absolutePath)
+    inputs.file(loggingConfig).withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.dir("src/main/resources/renderdoc").withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.property("captureDirectories", providers.environmentVariable("SLANG_RENDERDOC_CAPTURE_DIRS").orElse(""))
+}
+
+val fastTest = tasks.register<Test>("fastTest") {
+    group = "verification"
+    testClassesDirs = testSources.get().output.classesDirs
+    classpath = testSources.get().runtimeClasspath + testSources.get().compileClasspath
+    configureSuite()
+    useJUnitPlatform { includeTags("fast") }
+}
+
+tasks.register("fastCheck") {
+    group = "verification"
+    dependsOn(fastTest)
+}
+
+val replayPreflight = tasks.register<Exec>("replayPreflight") {
+    commandLine(if (windowsHost) "python" else "python3", "dev/renderdoc/validate.py")
+    inputs.dir("dev/renderdoc").withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.dir("src/main/resources/renderdoc").withPathSensitivity(PathSensitivity.RELATIVE)
+}
+
+fun registerGpuSuite(suite: String, tags: String) {
+    intellijPlatformTesting.testIde.register(suite) {
+        prepareSandboxTask { sandboxSuffix.set("_$suite") }
+        task.configure {
+            group = "verification"
+            testClassesDirs = testSources.get().output.classesDirs
+            // Retain the IDE loader and sandbox plugin jars supplied by TestIdeTask.
+            classpath += testSources.get().runtimeClasspath - sourceSets.main.get().runtimeClasspath
+            classpath += testSources.get().compileClasspath - sourceSets.main.get().compileClasspath - sourceSets.main.get().output
+            configureIdeSuite()
+            useJUnitPlatform { includeTags(tags) }
+            if (suite == "gpuTest") return@configure
+
+            outputs.upToDateWhen { false }
+            outputs.doNotCacheIf("Live replay and timings must be fresh") { true }
+            for (variable in listOf(
+                "SLANG_GPU_SOURCE", "SLANG_GRAPH_PROFILE", "SLANG_RENDERDOC_CAPTURE", "SLANG_RENDERDOC_FIXTURE",
+                "SLANG_RENDERDOC_EXTENDED", "SLANG_RENDERDOC_WINDOWS_FRAMES", "SLANG_RENDERDOC_VKCUBE",
+            )) {
+                val value = providers.environmentVariable(variable)
+                inputs.property(variable, value.orElse(""))
+                if (variable != "SLANG_GRAPH_PROFILE" && !value.orNull.isNullOrBlank()) {
+                    inputs.files(value).withPathSensitivity(PathSensitivity.RELATIVE)
+                }
+            }
+            if (suite == "renderDocTest") {
+                dependsOn(replayPreflight)
+                val results = reports.junitXml.outputLocation
+                doLast {
+                    val reader = DocumentBuilderFactory.newDefaultInstance().apply {
+                        setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+                    }.newDocumentBuilder()
+                    val passed = mutableSetOf<String>()
+                    for (file in results.get().asFile.listFiles().orEmpty()) {
+                        if (file.extension != "xml") continue
+                        val cases = reader.parse(file).getElementsByTagName("testcase")
+                        for (i in 0 until cases.length) {
+                            val case = cases.item(i) as org.w3c.dom.Element
+                            if (case.getElementsByTagName("skipped").length == 0 &&
+                                case.getElementsByTagName("failure").length == 0 &&
+                                case.getElementsByTagName("error").length == 0
+                            ) passed.add(case.getAttribute("name").substringBefore('('))
+                        }
+                    }
+                    for (method in listOf("readsStandalonePlaygroundCapture", "outputKeepsDirectAndCopiedReadsAtTheSameDeclaration")) {
+                        check(method in passed) { "Required replay case did not pass: $method" }
+                    }
+                    for (method in listOf("launchesAndRequestsOneFrame", "nativeWindowsFrames")) {
+                        logger.lifecycle("Optional replay: $method ${if (method in passed) "passed" else "skipped"}")
+                    }
+                }
+            } else {
+                environment("SLANG_GPU_BENCH", "1")
+                environment("SLANG_GPU_SCALE", "1")
+                maxHeapSize = "3g"
+            }
+        }
+    }
+}
+
+registerGpuSuite("gpuTest", "gpu & (fast | platform)")
+registerGpuSuite("renderDocTest", "renderdoc")
+registerGpuSuite("benchmarkGpu", "benchmark & gpu")
+
 tasks {
     withType<JavaCompile> {
         options.release.set(25)
@@ -269,20 +380,16 @@ tasks {
 
     test {
         dependsOn(installTestDependencies)
+        configureIdeSuite()
         useJUnitPlatform {
-            excludeEngines("junit-vintage")
+            excludeTags("renderdoc", "benchmark")
         }
         if (mcpSmokeTest) {
             filter {
                 mcpSmokeTests.forEach { includeTestsMatching("slanglsp.mcp.$it") }
             }
         }
-        systemProperty("junit.jupiter.testclass.order.default", $$"org.junit.jupiter.api.ClassOrderer$ClassName")
         systemProperty("slang.test.mcp", mcpSmokeTest)
-        systemProperty(
-            "idea.log.config.properties.file",
-            layout.projectDirectory.file("src/test/resources/test-log.properties").asFile.absolutePath)
-        inputs.file("src/test/resources/test-log.properties").withPropertyName("testLoggingConfig")
         systemProperty("slang.test.executable", testSlangd.asFile.absolutePath)
         systemProperty("slang.test.clangFormat", testClangFormat.asFile.absolutePath)
         systemProperty("slang.test.vcpkgRoot", vcpkgRoot)
@@ -296,26 +403,18 @@ tasks {
         inputs.dir(layout.projectDirectory.dir("dev/playground-msbuild")).withPropertyName("msbuildReflectionFixture")
         inputs.property("slangMsbuildFixtureTests", providers.environmentVariable("SLANG_MSBUILD_FIXTURE_TESTS").orElse("0"))
         inputs.property("slangReflectionBenchmark", providers.environmentVariable("SLANG_REFLECTION_BENCHMARK").orElse("0"))
-        val gpuInputs = listOf(
-            "SLANG_GPU_BENCH", "SLANG_GPU_SCALE", "SLANG_GRAPH_PROFILE",
-            "SLANG_RENDERDOC_CAPTURE", "SLANG_RENDERDOC_FIXTURE",
-            "SLANG_RENDERDOC_EXTENDED", "SLANG_RENDERDOC_WINDOWS_FRAMES", "SLANG_RENDERDOC_VKCUBE",
-        )
-        for (variable in gpuInputs) {
+        for (variable in listOf("SLANG_PACKING_BENCH", "SLANG_PACKING_EXHAUSTIVE")) {
             inputs.property(variable, providers.environmentVariable(variable).orElse(""))
-        }
-        if (providers.environmentVariable("SLANG_GPU_SCALE").orNull == "1") {
-            maxHeapSize = "3g"
-        }
-        testLogging {
-            events("passed", "skipped", "failed")
-            exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
-            showStandardStreams = true
         }
     }
 
     check {
-        dependsOn(verifyPlugin)
+        dependsOn(test, verifyPluginProjectConfiguration, verifyPluginStructure)
+    }
+
+    register("releaseCheck") {
+        group = "verification"
+        dependsOn(check, buildPlugin, verifyPlugin)
     }
 }
 

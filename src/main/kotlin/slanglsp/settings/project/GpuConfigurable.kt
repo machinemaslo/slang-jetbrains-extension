@@ -45,7 +45,7 @@ import slanglsp.SlangBundle.message
 import slanglsp.analysis.ProjectTrust
 import slanglsp.discovery.ExecutableFinder
 import slanglsp.editor.actions.renderdoc.CaptureImportTasks
-import slanglsp.gpu.RuntimeIndex
+import slanglsp.gpu.runtime.RuntimeIndex
 import slanglsp.renderdoc.CaptureAnalysis
 import slanglsp.renderdoc.CaptureLocations
 import slanglsp.renderdoc.CaptureRegistry

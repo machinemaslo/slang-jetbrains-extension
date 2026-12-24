@@ -18,6 +18,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
 import slanglsp.editor.rendergraph.DescriptorPanel
@@ -31,7 +32,7 @@ import slanglsp.editor.rendergraph.ShaderReviewModel
 import slanglsp.editor.rendergraph.operation
 import slanglsp.editor.rendergraph.stageName
 import slanglsp.editor.rendergraph.version
-import slanglsp.gpu.binding
+import slanglsp.gpu.runtime.binding
 import slanglsp.gpu.graph.FrameEdge
 import slanglsp.gpu.graph.FrameNode
 import slanglsp.gpu.graph.GraphMode
@@ -40,6 +41,8 @@ import slanglsp.gpu.graph.NodeId
 
 @EnabledIfEnvironmentVariable(named = "SLANG_RENDERDOC_EXTENDED", matches = ".+")
 @EnabledIfEnvironmentVariable(named = "SLANG_RENDERDOC_FIXTURE", matches = ".+")
+@Tag("gpu")
+@Tag("renderdoc")
 internal class CaptureBindingsTest {
     @Test
     fun constantAndBufferCardsShowReflectedTypesAndSamples() = withExtendedCapture {

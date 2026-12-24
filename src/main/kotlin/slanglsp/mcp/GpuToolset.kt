@@ -10,10 +10,10 @@ import com.intellij.openapi.components.service
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
-import slanglsp.gpu.Confidence
-import slanglsp.gpu.RuntimeFragment
-import slanglsp.gpu.RuntimeIndex
-import slanglsp.gpu.binding
+import slanglsp.gpu.model.Confidence
+import slanglsp.gpu.runtime.RuntimeFragment
+import slanglsp.gpu.runtime.RuntimeIndex
+import slanglsp.gpu.runtime.binding
 import slanglsp.renderdoc.CaptureRegistry
 
 private const val CAPTURE_DIGEST = "SHA-256 digest of an indexed capture returned by slang_gpu_render_graph."

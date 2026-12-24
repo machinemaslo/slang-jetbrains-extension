@@ -6,8 +6,15 @@ import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
+import java.util.HexFormat
 
 internal fun sha256(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)
+
+/** Trace hashes are over the supplied UTF-8 text. Only capture matching normalizes debug sources. */
+internal fun sourceDigest(text: CharSequence): String =
+    HexFormat.of().formatHex(utf8Sha256(text, rejectMalformed = false))
+
+internal fun captureText(text: String): String = text.removePrefix("\uFEFF").replace("\r\n", "\n")
 
 /** Hash editor text without making a file-sized String or UTF-8 array. */
 internal fun utf8Sha256(

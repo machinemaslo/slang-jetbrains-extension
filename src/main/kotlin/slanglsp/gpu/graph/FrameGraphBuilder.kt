@@ -1,9 +1,9 @@
 package slanglsp.gpu.graph
 
-import slanglsp.gpu.Confidence
-import slanglsp.gpu.ResourceVersion
-import slanglsp.gpu.ResourceVersions
-import slanglsp.gpu.entryName
+import slanglsp.gpu.model.Confidence
+import slanglsp.gpu.runtime.ResourceVersion
+import slanglsp.gpu.runtime.ResourceVersions
+import slanglsp.gpu.runtime.entryName
 import slanglsp.renderdoc.AccessMode
 import slanglsp.renderdoc.FrameEvent
 import slanglsp.renderdoc.ResourceAccess

@@ -1,5 +1,6 @@
 package slanglsp.editor.inspections.packing
 
+import slanglsp.gpu.connections.query.ResourceLinks
 import com.intellij.codeInsight.daemon.HighlightDisplayKey
 import com.intellij.codeInsight.intention.HighPriorityAction
 import com.intellij.codeInspection.BatchQuickFix
@@ -43,7 +44,6 @@ import slanglsp.editor.inspections.InspectionSuppressions
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator.Input
 import slanglsp.editor.navigation.gpu.bufferDetails
-import slanglsp.gpu.RuntimeIndex
 
 class StructPackingInspection : LocalInspectionTool(), ExternalAnnotatorBatchInspection {
     @JvmField
@@ -153,7 +153,7 @@ internal class StructPackingAnnotator : ExternalAnnotator<Input, StructPackingAn
         if (!input.source.isCurrent()) return null
         val plans = snapshot.plans(input.text, file, padding, hints && !input.batchOnly)
         // Runtime evidence decorates a plan; it must never change plan equality or fix eligibility.
-        val buffers = project.service<RuntimeIndex>().file(input.file.virtualFile?.path)?.buffers.orEmpty()
+        val buffers = project.service<ResourceLinks>().observations(input.file.virtualFile?.path)?.buffers.orEmpty()
         val observed = if (buffers.isEmpty()) emptyList() else records.filter { it.name.start in buffers }
         val offsets = observed.associate { record ->
             val names = record.members.map { field ->

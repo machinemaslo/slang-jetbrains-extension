@@ -21,7 +21,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import slanglsp.SlangBundle.message
-import slanglsp.gpu.RuntimeIndex
+import slanglsp.gpu.runtime.RuntimeIndex
 import slanglsp.renderdoc.Failure
 import slanglsp.renderdoc.ImageRequest
 import slanglsp.renderdoc.Preview

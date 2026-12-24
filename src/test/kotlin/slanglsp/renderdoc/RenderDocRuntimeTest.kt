@@ -18,13 +18,16 @@ import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
 import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 
+@Tag("gpu")
 internal class RenderDocRuntimeTest {
+    @Tag("renderdoc")
     @Test
     @EnabledOnOs(OS.WINDOWS)
     @EnabledIfEnvironmentVariable(named = "SLANG_RENDERDOC_WINDOWS_FRAMES", matches = ".+")
@@ -48,6 +51,7 @@ internal class RenderDocRuntimeTest {
         }
     }
 
+    @Tag("platform")
     @Test
     @EnabledOnOs(OS.MAC)
     fun unavailableReplayDoesNotDisableShaderFacts(@TempDir temp: Path) = runBlocking {
@@ -56,9 +60,10 @@ internal class RenderDocRuntimeTest {
         }.exceptionOrNull()
         assertEquals(Failure.UNAVAILABLE, (failure as RenderDocException).reason)
         val text = """struct Out { float4 color : SV_Target0; }; [shader("fragment")] Out main() { return {}; }"""
-        assertTrue(slanglsp.gpu.shaderFacts(text).any { it.name == "color" })
+        assertTrue(slanglsp.gpu.connections.shaderFacts(text).any { it.name == "color" })
     }
 
+    @Tag("platform")
     @Test
     @EnabledOnOs(OS.LINUX)
     fun cachesMissingBindingsUntilRefreshOrSettingsChange(@TempDir temp: Path) = runBlocking(Dispatchers.IO) {
@@ -81,10 +86,11 @@ internal class RenderDocRuntimeTest {
         val error = runCatching { runtime.installation(other) }.exceptionOrNull()
         assertEquals(Failure.UNAVAILABLE, (error as RenderDocException).reason)
         val source = """struct Out { float4 color : SV_Target0; }; [shader("fragment")] Out main() { return {}; }"""
-        assertTrue(slanglsp.gpu.shaderFacts(source).any { it.name == "color" })
+        assertTrue(slanglsp.gpu.connections.shaderFacts(source).any { it.name == "color" })
         assertEquals("1.46", runtime.installation(settings).version)
     }
 
+    @Tag("fast")
     @Test
     fun rejectsMalformedWorkerResponses() {
         val replies = listOf(
@@ -101,6 +107,7 @@ internal class RenderDocRuntimeTest {
         }
     }
 
+    @Tag("renderdoc")
     @Test
     @EnabledIfEnvironmentVariable(named = "SLANG_RENDERDOC_CAPTURE", matches = ".+")
     fun readsStandalonePlaygroundCapture(@TempDir temp: Path) = runBlocking(Dispatchers.IO) {
@@ -145,9 +152,9 @@ internal class RenderDocRuntimeTest {
         assertTrue(frame.resources.any { it.id == input.store && it.kind == "DescriptorStore" })
     }
 
+    @Tag("platform")
     @Test
     @EnabledOnOs(OS.LINUX)
-    @EnabledIfEnvironmentVariable(named = "SLANG_RENDERDOC_CAPTURE", matches = ".+")
     fun standalonePythonPreflightsUnsupportedCaptureWithoutReplay(@TempDir temp: Path) = runBlocking(Dispatchers.IO) {
         // Exercise the standalone interpreter lifecycle on distributions with only embedded bindings.
         val module = temp.resolve("renderdoc.py")
@@ -187,6 +194,7 @@ internal class RenderDocRuntimeTest {
         assertEquals("shutdown", Files.readString(temp.resolve("renderdoc.log")))
     }
 
+    @Tag("platform")
     @Test
     @EnabledOnOs(OS.LINUX)
     fun installationChangeInvalidatesProbeAndRejectsOtherProtocols(@TempDir temp: Path) {
@@ -212,6 +220,7 @@ internal class RenderDocRuntimeTest {
         assertEquals(Failure.UNAVAILABLE, unavailable.reason)
     }
 
+    @Tag("platform")
     @Test
     @EnabledOnOs(OS.LINUX)
     fun cancellationTerminatesReplayAndRemovesItsWorkspace(@TempDir temp: Path) = runBlocking(Dispatchers.IO) {
@@ -234,6 +243,7 @@ internal class RenderDocRuntimeTest {
         assertFalse(Files.exists(Path.of(directory)))
     }
 
+    @Tag("platform")
     @Test
     @EnabledOnOs(OS.LINUX)
     fun boundsHungProcesses() {

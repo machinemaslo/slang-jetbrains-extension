@@ -7,7 +7,7 @@ import java.awt.BorderLayout
 import javax.swing.JComponent
 import javax.swing.JPanel
 import slanglsp.SlangBundle.message
-import slanglsp.gpu.BufferSource
+import slanglsp.gpu.runtime.BufferSource
 import slanglsp.gpu.graph.DescriptorGroup
 import slanglsp.gpu.graph.FrameEdge
 import slanglsp.gpu.graph.FrameNode

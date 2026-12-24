@@ -10,9 +10,9 @@ import renderdoc as rd
 
 
 capture = Path(os.environ["PLAYGROUND_RDC"])
-work = capture.parent
+work = Path(os.environ.get("PLAYGROUND_WORK", capture.parent))
 build = work.parent
-root = build.parents[1] / "dev/playground/renderdoc"
+root = Path(os.environ.get("PLAYGROUND_SOURCES", build.parents[1] / "dev/playground/renderdoc"))
 stage = rd.ShaderStage.Pixel
 
 
@@ -25,7 +25,8 @@ def interface(controller, event, shader):
     controller.SetFrameEvent(event, True)
     state = controller.GetPipelineState()
     reflection = state.GetShaderReflection(stage)
-    require(reflection.rawBytes == (build / f"{shader}.spv").read_bytes(), "SPIR-V mismatch")
+    if "PLAYGROUND_WORK" not in os.environ:
+        require(reflection.rawBytes == (build / f"{shader}.spv").read_bytes(), "SPIR-V mismatch")
     source = root / f"{shader}.slang"
     text = source.read_text(encoding="utf-8-sig")
     embedded = [file for file in reflection.debugInfo.files if Path(file.filename).name == source.name]
@@ -83,6 +84,9 @@ try:
     with capture_file(capture) as handle, replay(handle) as controller:
         check_color_locations(controller, next(a for a in actions(controller) if a.flags & rd.ActionFlags.Drawcall))
         result = trace(controller, actions(controller))
+    if "PLAYGROUND_EXTENDED" in os.environ:
+        with capture_file(Path(os.environ["PLAYGROUND_EXTENDED"])) as handle, replay(handle) as controller:
+            require(any(a.flags & rd.ActionFlags.Dispatch for a in actions(controller)), "Missing compute dispatch")
     (work / "frame.slang-gpu.tsv").write_text(result)
 except Exception:
     (work / "failure.txt").write_text(traceback.format_exc())

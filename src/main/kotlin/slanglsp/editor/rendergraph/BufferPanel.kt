@@ -6,7 +6,7 @@ import com.intellij.util.ui.JBUI
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import slanglsp.SlangBundle.message
-import slanglsp.gpu.RuntimeFragment
+import slanglsp.gpu.runtime.RuntimeFragment
 import slanglsp.gpu.graph.FrameEdge
 import slanglsp.gpu.graph.NodeId
 

@@ -4,16 +4,55 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
+  schedule:
+    - cron: '17 3 * * 1'
   workflow_dispatch:
+    inputs:
+      publish_draft:
+        description: "Optional: publish the existing draft for this tag after validation on main"
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  quality:
+    uses: ./.github/workflows/qodana_code_quality.yml
+    permissions:
+      contents: read
+      pull-requests: write
+      checks: write
+    secrets:
+      QODANA_TOKEN: ${{ secrets.QODANA_TOKEN }}
+
+  fast:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@v6
+      - run: ./gradlew fastCheck --stacktrace
+      - run: python3 dev/check_tasks.py
+      - name: Test candidate and draft publication gates
+        run: |
+          python3 -m pip install --target "$RUNNER_TEMP/workflow-test" PyYAML==6.0.3
+          PYTHONPATH="$RUNNER_TEMP/workflow-test" python3 dev/check_workflow.py
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: fast-${{ github.sha }}
+          path: build/test-results/fastTest/
+
+  # Retain full PR coverage until merge queue protection is enforced.
   test:
     name: Test (${{ matrix.os }})
     strategy:
@@ -82,11 +121,11 @@ jobs:
         shell: bash
         env:
           SLANG_REFLECTION_CONTRACT_TESTS: ${{ runner.os == 'Linux' && '1' || '0' }}
-        run: ./gradlew :buildSrc:test test buildPlugin --stacktrace --console=plain
+        run: ./gradlew :buildSrc:test check buildPlugin --stacktrace --console=plain
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: tests-${{ matrix.os }}
+          name: tests-${{ matrix.os }}-${{ github.sha }}
           path: |
             build/reports/tests/
             build/test-results/
@@ -113,13 +152,13 @@ jobs:
           (steps.msbuild-tests.outcome == 'success' || steps.msbuild-tests.outcome == 'failure' ||
           steps.mcp-tests.outcome == 'success' || steps.mcp-tests.outcome == 'failure')
         with:
-          name: integration-tests-${{ matrix.os }}
+          name: integration-tests-${{ matrix.os }}-${{ github.sha }}
           path: |
             build/reports/tests/
             build/test-results/
       - uses: actions/upload-artifact@v7
         with:
-          name: plugin-distribution-${{ matrix.os }}
+          name: plugin-distribution-${{ matrix.os }}-${{ github.sha }}
           path: build/distributions/*.zip
           if-no-files-found: error
 
@@ -138,5 +177,118 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: plugin-verifier-IDEA
+          name: plugin-verifier-IDEA-${{ github.sha }}
           path: build/reports/pluginVerifier
+          if-no-files-found: error
+
+  benchmark:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@v6
+      - run: ./gradlew benchmarkGpu --stacktrace
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: benchmarks-${{ github.sha }}
+          path: build/test-results/benchmarkGpu/
+
+  replay:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.publish_draft != ''))
+    runs-on: [self-hosted, linux, gpu]
+    environment: trusted-replay
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@v6
+      - run: python3 dev/renderdoc/run.py --validate --extended
+      - run: ./gradlew renderDocTest --stacktrace
+        env:
+          SLANG_RENDERDOC_CAPTURE: ${{ github.workspace }}/build/renderdoc/frame.rdc
+          SLANG_RENDERDOC_EXTENDED: ${{ github.workspace }}/build/renderdoc/extended.rdc
+          SLANG_RENDERDOC_FIXTURE: ${{ github.workspace }}/dev/playground/renderdoc
+      - uses: actions/upload-artifact@v7
+        with:
+          name: replay-${{ github.sha }}
+          path: build/test-results/renderDocTest/*.xml
+          if-no-files-found: error
+
+  candidate:
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    needs: [fast, test, verify, quality, benchmark, replay]
+    steps:
+      - name: Require checks for ${{ github.sha }}
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          PUBLISH_DRAFT: ${{ inputs.publish_draft }}
+        run: |
+          required='["fast","test","verify","quality"]'
+          case "$GITHUB_EVENT_NAME" in
+            schedule) required='["fast","test","verify","quality","benchmark","replay"]' ;;
+            workflow_dispatch)
+              if [[ -n "$PUBLISH_DRAFT" ]]; then
+                [[ "$GITHUB_REF" == refs/heads/main ]] || exit 1
+                required='["fast","test","verify","quality","replay"]'
+              fi ;;
+          esac
+          jq -e --argjson required "$required" '. as $jobs | all($required[]; $jobs[.].result == "success")' <<<"$RESULTS"
+      - name: Require reports and packages for this run and revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH_DRAFT: ${{ inputs.publish_draft }}
+        run: |
+          artifacts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+            --jq '.artifacts[] | select(.expired == false and .size_in_bytes > 0) | .name')
+          required=(fast plugin-verifier-IDEA qodana integration-tests-ubuntu-latest integration-tests-windows-latest)
+          for os in ubuntu-latest windows-latest macos-latest; do
+            required+=("tests-$os" "plugin-distribution-$os")
+          done
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            required+=(benchmarks replay)
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && -n "$PUBLISH_DRAFT" ]]; then
+            required+=(replay)
+          fi
+          for name in "${required[@]}"; do
+            if ! grep -Fxq "$name-$GITHUB_SHA" <<<"$artifacts"; then
+              echo "::error::Missing artifact $name-$GITHUB_SHA"
+              exit 1
+            fi
+          done
+
+  publish:
+    needs: candidate
+    if: >-
+      ${{ !cancelled() && needs.candidate.result == 'success' &&
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_draft != '' }}
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Publish only the validated revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.publish_draft }}
+        run: |
+          [[ "$TAG" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || exit 1
+          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,tagName)
+          jq -e --arg tag "$TAG" '.isDraft and .tagName == $tag' <<<"$draft"
+          revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
+          [[ "$revision" == "$GITHUB_SHA" ]] || exit 1
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false

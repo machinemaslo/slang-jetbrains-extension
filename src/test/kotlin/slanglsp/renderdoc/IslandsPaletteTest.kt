@@ -15,6 +15,7 @@ import javax.imageio.ImageIO
 import javax.swing.UIManager
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import slanglsp.editor.rendergraph.CardSymbol
 import slanglsp.editor.rendergraph.Detail
@@ -64,6 +65,8 @@ internal enum class Islands(
     }
 }
 
+@Tag("gpu")
+@Tag("platform")
 internal class IslandsPaletteTest {
     @Test
     fun fractionalPreviewOriginsKeepRoundedCornersCleanAndMarkedPixelsVisible() = runInEdtAndWait {

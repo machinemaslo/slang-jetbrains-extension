@@ -13,6 +13,7 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import slanglsp.gpu.graph.NodeId
 import slanglsp.renderdoc.Failure
@@ -27,6 +28,8 @@ import slanglsp.renderdoc.ReplayRow
 import slanglsp.renderdoc.Texels
 import slanglsp.renderdoc.TileSpec
 
+@Tag("gpu")
+@Tag("platform")
 internal class TextureInspectionTest {
     private val image = ImageRequest("out", 8, false, 0, 0)
     private val inspection = Inspection(

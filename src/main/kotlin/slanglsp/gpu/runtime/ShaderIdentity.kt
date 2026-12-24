@@ -1,10 +1,14 @@
-package slanglsp.gpu
+package slanglsp.gpu.runtime
 
+import slanglsp.analysis.captureText
+import slanglsp.analysis.sourceDigest
+import slanglsp.gpu.connections.ShaderDeclarations
+import slanglsp.gpu.connections.shaderFacts
+import slanglsp.gpu.model.Address
+import slanglsp.gpu.model.Confidence
 import slanglsp.language.directiveAwareTokens
 import slanglsp.renderdoc.DebugSource
 import slanglsp.renderdoc.ShaderModule
-
-internal enum class Confidence { UNKNOWN, PROBABLE, VERIFIED }
 
 internal data class ShaderMatch(
     val source: String? = null,
@@ -15,6 +19,7 @@ internal data class ShaderMatch(
     val configuration: String = "",
     // Keep the path match for comparison even if edits removed the entry or changed its interface.
     val comparisonPath: String? = null,
+    val competitors: Set<String> = emptySet(),
 )
 
 private val dependency = Regex("""(?m)^\s*(?:#\s*include\b|(?:public\s+)?import\b|__include\b)""")
@@ -23,8 +28,8 @@ private val stages = mapOf(
     "Domain" to "domain", "Geometry" to "geometry", "Mesh" to "mesh", "Task" to "amplification",
 )
 
-internal class ShaderSource(val path: String, val text: String) {
-    val digest = sourceDigest(text.removePrefix("\uFEFF").replace("\r\n", "\n"))
+internal class ShaderSource(val path: String, val text: String, val root: String = "") {
+    val digest = sourceDigest(captureText(text))
     val code by lazy { directiveAwareTokens(text).toList() }
     private val tokens by lazy { code.map { it.text } }
 
@@ -40,45 +45,19 @@ internal class ShaderSource(val path: String, val text: String) {
         return attribute == null || tokens.getOrNull(attribute + 2) == "\"${stages[module.stage]}\""
     }
 
-    val interfaceFacts by lazy { shaderFacts(text) }
+    val declarations by lazy { ShaderDeclarations(code) }
+    val interfaceFacts by lazy { shaderFacts(text, code, declarations) }
 
     fun reflects(module: ShaderModule): Boolean {
-        if (module.encoding in setOf("DXIL", "DXBC")) {
-            return module.bindings.any { binding ->
-                val prefix = when (binding.kind) {
-                    "read" -> "t"
-                    "storage" -> "u"
-                    "constant" -> "b"
-                    "sampler" -> "s"
-                    else -> return@any false
-                }
-                tokens.indices.any { i ->
-                    tokens[i] == binding.name && tokens.getOrNull(i + 1) == ":" &&
-                        tokens.getOrNull(i + 2) == "register" && tokens.getOrNull(i + 3) == "(" &&
-                        tokens.getOrNull(i + 4) == "$prefix${binding.slot}" &&
-                        (binding.space == 0L && tokens.getOrNull(i + 5) == ")" ||
-                            tokens.getOrNull(i + 5) == "," && tokens.getOrNull(i + 6) == "space${binding.space}" &&
-                            tokens.getOrNull(i + 7) == ")")
-                }
-            }
+        for (binding in module.bindings) {
+            val address = module.declaredAddress(binding) ?: continue
+            if (declarations.unique(binding.name)?.address == address) return true
         }
-        for ((kind, name, slot, set) in interfaceFacts) {
-            val matches = when (kind) {
-                Kind.OUTPUT -> module.outputs.any {
-                    it.slot == slot.toLong() && it.name.endsWith(".$name")
-                }
-                Kind.INPUT -> module.bindings.any {
-                    it.slot == slot.toLong() && it.space == set.toLong() && it.name == name
-                }
-                else -> false
-            }
-            if (matches) return true
-        }
-        return module.bindings.any { binding ->
-            tokens.indices.any { i ->
-                i + 6 < tokens.size && tokens[i] == "binding" && tokens.getOrNull(i + 2) == binding.slot.toString() &&
-                    tokens.getOrNull(i + 4) == binding.space.toString() &&
-                    tokens.subList(i + 6, minOf(i + 22, tokens.size)).takeWhile { it != ";" }.any { it == binding.name }
+        if (module.encoding == "DXIL" || module.encoding == "DXBC") return false
+        return interfaceFacts.any { fact ->
+            val address = fact.address as? Address.Color ?: return@any false
+            module.outputs.any {
+                it.slot == address.location.toLong() && it.name.endsWith(".${fact.name}")
             }
         }
     }
@@ -97,18 +76,14 @@ internal class ShaderWorkspace(
     private val byName = files.groupBy { it.path.substringAfterLast('/') }
     private val byBinary = binaries.entries.groupBy({ it.value }, { it.key })
 
-    private val matched = hashMapOf<Pair<String, String>, ShaderMatch>()
-
-    fun match(id: String, module: ShaderModule, recordedConfiguration: String): ShaderMatch =
-        matched.getOrPut(id to recordedConfiguration) { match(module, recordedConfiguration) }
-
-    private fun resolve(debug: DebugSource): ShaderSource? {
+    private fun resolve(debug: DebugSource, competitors: MutableSet<String>): ShaderSource? {
         val exact = byDigest[debug.digest].orEmpty()
         val recorded = debug.path.replace('\\', '/')
         // A stale local source cannot be replaced by an unrelated copy of its previous contents.
         byPath[recorded]?.let { return it }
         val candidates = exact.ifEmpty { byName[recorded.substringAfterLast('/')].orEmpty() }
         if (candidates.size <= 1) return candidates.singleOrNull()
+        candidates.mapTo(competitors) { it.path }
         val suffix = recorded.split('/').asReversed()
         val scores = candidates.groupBy { source ->
             source.path.split('/').asReversed().zip(suffix).takeWhile { it.first == it.second }.size
@@ -117,16 +92,23 @@ internal class ShaderWorkspace(
     }
 
     fun match(module: ShaderModule, recordedConfiguration: String): ShaderMatch {
-        val artifact = byBinary[module.binary]?.singleOrNull()?.takeIf { module.binary.isNotBlank() }
-        val mapped = module.sources.map { resolve(it) }
+        val competitors = hashSetOf<String>()
+        val binaries = byBinary[module.binary].orEmpty().takeIf { module.binary.isNotBlank() }.orEmpty()
+        if (binaries.size > 1) competitors.addAll(binaries)
+        val artifact = binaries.singleOrNull()
+        val mapped = module.sources.map { resolve(it, competitors) }
         val base = module.sources.getOrNull(module.sourceIndex)
-        val primary = if (base != null) resolve(base) else mapped.filterNotNull().singleOrNull { it.declares(module) }
+        val primary = if (base != null) mapped[module.sourceIndex] else mapped.filterNotNull().singleOrNull { it.declares(module) }
         val exact = primary != null && primary.declares(module) &&
             (base?.digest ?: module.sources.singleOrNull { it.digest == primary.digest }?.digest) == primary.digest
         val source = when {
             exact -> primary
             primary != null && primary.declares(module) && primary.reflects(module) -> primary
-            else -> files.singleOrNull { it.declares(module) && it.reflects(module) }
+            else -> {
+                val reflected = files.asSequence().filter { it.declares(module) && it.reflects(module) }.take(2).toList()
+                if (reflected.size > 1) reflected.mapTo(competitors) { it.path }
+                reflected.singleOrNull()
+            }
         }
         val confidence = when {
             exact -> Confidence.VERIFIED
@@ -152,6 +134,6 @@ internal class ShaderWorkspace(
             source != null -> module.sources.isEmpty() || complete
             else -> artifact != null && (module.sources.isEmpty() || complete)
         }
-        return ShaderMatch(source?.path, artifact, confidence, current, inputs, configuration, primary?.path)
+        return ShaderMatch(source?.path, artifact, confidence, current, inputs, configuration, primary?.path, competitors)
     }
 }

@@ -2,6 +2,7 @@ package slanglsp.gpu.graph
 
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import slanglsp.renderdoc.AccessMode
 import slanglsp.renderdoc.DescriptorSlot
@@ -10,6 +11,8 @@ import slanglsp.renderdoc.GpuResource
 import slanglsp.renderdoc.Region
 import slanglsp.renderdoc.ResourceAccess
 
+@Tag("gpu")
+@Tag("platform")
 internal class LayeredLayoutTest {
     @Test
     fun summaryShrinksTheLayoutAndKeepsConnectionsOnCardEdges() {

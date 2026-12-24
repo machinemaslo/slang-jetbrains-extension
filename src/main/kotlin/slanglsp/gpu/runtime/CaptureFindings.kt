@@ -1,5 +1,6 @@
-package slanglsp.gpu
+package slanglsp.gpu.runtime
 
+import slanglsp.gpu.model.CaptureReference
 import slanglsp.renderdoc.AccessMode
 import slanglsp.renderdoc.Binding
 import slanglsp.renderdoc.GpuResource
@@ -8,7 +9,11 @@ import slanglsp.renderdoc.ShaderModule
 
 internal enum class FindingKind { ATTACHMENT, DESCRIPTOR, UNBOUND, OVERWRITE, UNCONSUMED, LAYOUT }
 
-internal data class Finding(val kind: FindingKind, val capture: String, val event: Long, val resource: String)
+internal data class Finding(val kind: FindingKind, val reference: CaptureReference) {
+    val capture get() = reference.capture
+    val event get() = reference.access.event
+    val resource get() = reference.access.resource
+}
 
 internal fun Binding.invalidOffset() = offsets.entries.firstOrNull { stride > 0 && it.value !in 0 until stride }
 

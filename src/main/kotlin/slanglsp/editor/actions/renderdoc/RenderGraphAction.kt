@@ -25,10 +25,10 @@ import slanglsp.editor.rendergraph.InspectorNavigation
 import slanglsp.editor.rendergraph.SourceJump
 import slanglsp.editor.rendergraph.entryJump
 import slanglsp.editor.rendergraph.stageName
-import slanglsp.gpu.Confidence
-import slanglsp.gpu.RuntimeFragment
-import slanglsp.gpu.RuntimeIndex
-import slanglsp.gpu.entryName
+import slanglsp.gpu.model.Confidence
+import slanglsp.gpu.runtime.RuntimeFragment
+import slanglsp.gpu.runtime.RuntimeIndex
+import slanglsp.gpu.runtime.entryName
 import slanglsp.renderdoc.CaptureRegistry
 
 internal class RenderGraphAction : DumbAwareAction() {

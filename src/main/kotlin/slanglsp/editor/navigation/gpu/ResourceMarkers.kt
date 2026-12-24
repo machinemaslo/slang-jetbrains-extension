@@ -4,19 +4,19 @@ import com.intellij.codeInsight.daemon.RelatedItemLineMarkerInfo
 import com.intellij.codeInsight.daemon.RelatedItemLineMarkerProvider
 import com.intellij.codeInsight.navigation.NavigationGutterIconBuilder
 import com.intellij.icons.AllIcons
+import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.components.service
+import com.intellij.openapi.util.NotNullLazyValue
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
 import com.intellij.psi.PsiManager
 import slanglsp.SlangBundle
-import slanglsp.gpu.BufferObservation
-import slanglsp.gpu.Kind
-import slanglsp.gpu.Link
-import slanglsp.gpu.ResourceLinks
-import slanglsp.gpu.RuntimeIndex
-import slanglsp.language.adjacentCodeToken
+import slanglsp.gpu.connections.query.ResourceLinks
+import slanglsp.gpu.model.Address
+import slanglsp.gpu.model.Link
+import slanglsp.gpu.runtime.BufferObservation
 import slanglsp.language.isSlangIdentifierToken
 
 internal class ResourceMarkers : RelatedItemLineMarkerProvider() {
@@ -34,19 +34,22 @@ internal class ResourceMarkers : RelatedItemLineMarkerProvider() {
         for (element in elements) {
             val matches = links[element.textOffset] ?: continue
             if (element.firstChild != null) continue
-            val resolved = matches.mapNotNull { link ->
-                resolve(element, link)?.let { it to link }
+            val targets = NotNullLazyValue.lazy<Collection<PsiElement>> {
+                runReadActionBlocking {
+                    if (!element.isValid) return@runReadActionBlocking emptyList()
+                    val current = service.targets(file)[element.textOffset].orEmpty()
+                    matches.filter { it in current }.mapNotNull { resolve(element, it) }.distinct()
+                }
             }
-            if (resolved.isEmpty()) continue
-            val icon = if (resolved.all { it.second.verified }) {
+            val icon = if (matches.all { it.verified }) {
                 AllIcons.Gutter.ImplementedMethod
             } else {
                 AllIcons.Actions.Help
             }
             result.add(
                 NavigationGutterIconBuilder.create(icon)
-                    .setTargets(resolved.map { it.first }.distinct())
-                    .setTooltipText(resolved.joinToString("\n") { it.second.label() })
+                    .setTargets(targets)
+                    .setTooltipText(matches.byDestination().joinToString("\n") { it.label(service) })
                     .setPopupTitle(name)
                     .createLineMarkerInfo(element),
             )
@@ -54,35 +57,47 @@ internal class ResourceMarkers : RelatedItemLineMarkerProvider() {
     }
 }
 
-private fun Link.label(): String {
-    val output = if (source.kind == Kind.OUTPUT) source else target.fact
-    val input = if (source.kind == Kind.INPUT) source else target.fact
+private fun Set<Link>.byDestination() = groupBy { it.target.key }.values.flatten()
+
+private fun Address.label(): String = when (this) {
+    is Address.Color -> "SV_Target$location"
+    is Address.Vulkan -> SlangBundle.message("gpu.binding", set, binding)
+    is Address.Register -> "register($kind$index, space$space)"
+    Address.PushConstants -> "[[vk::push_constant]]"
+}
+
+private fun Link.label(service: ResourceLinks): String {
+    val output = producer.fact.address
+    val input = consumer.fact.address
+    val runtime = runtime
     val level = SlangBundle.message(when {
         !verified -> "gpu.probable"
         runtime != null -> "gpu.captured"
         else -> "gpu.verified"
     })
     if (runtime != null) {
-        val resource = runtime.resource
+        val resource = service.resource(runtime) ?: return ""
         val description = if (resource.kind == "Buffer") {
             SlangBundle.message("gpu.bytes", resource.size)
         } else {
             "${resource.format} ${resource.width} × ${resource.height} × ${resource.depth}"
         }
-        val events = (listOf(runtime.write) + runtime.copies + runtime.read).joinToString(" → ")
+        val events = buildList {
+            runtime.writer?.let { add(it.event) }
+            addAll(runtime.copies)
+            add(runtime.read)
+        }.joinToString(" → ")
         val capture = runtime.capture.substringAfterLast('/').substringAfterLast('\\')
-        val producer = if (output.set < 0) "SV_Target${output.slot}" else {
-            SlangBundle.message("gpu.binding", output.set, output.slot)
-        }
         return StringUtil.escapeXmlEntities(SlangBundle.message(
-            "gpu.runtime", level, capture, runtime.digest.take(8), producer, resource.id, runtime.generation,
-            SlangBundle.message("gpu.binding", input.set, input.slot),
+            "gpu.runtime", level, capture, runtime.digest.take(8), output.label(), resource.id, runtime.generation,
+            input.label(),
             "${target.path.substringAfterLast('/')}:${target.fact.name}", description, events,
         ))
     }
+    if (output !is Address.Color || input !is Address.Vulkan) return ""
     return SlangBundle.message(
-        "gpu.mapping", level, output.slot.toString(), StringUtil.escapeXmlEntities(view),
-        input.set.toString(), input.slot.toString(),
+        "gpu.mapping", level, output.location.toString(), StringUtil.escapeXmlEntities(view),
+        input.set.toString(), input.binding.toString(),
         StringUtil.escapeXmlEntities("${target.path.substringAfterLast('/')}:${target.fact.name}"),
     )
 }
@@ -100,26 +115,24 @@ private fun resolve(source: PsiElement, link: Link): PsiElement? {
 
 internal fun verifiedTargets(source: PsiElement, producer: Boolean): List<PsiElement> {
     if (!source.isValid) return emptyList()
-    val next = source.adjacentCodeToken() ?: return emptyList()
-    if (!next.textMatches(if (producer) ";" else ":")) return emptyList()
     val links = source.project.service<ResourceLinks>().targets(source.containingFile)[source.textOffset]
-    return links.orEmpty().mapNotNull { link ->
-        if (link.verified && (link.target.fact.kind == Kind.OUTPUT) == producer) resolve(source, link) else null
-    }.distinct()
+    return links.orEmpty().asSequence().filter { it.verified && it.outgoing != producer }
+        .distinctBy { it.target.key }.mapNotNull { resolve(source, it) }.toList()
 }
 
 internal fun possibleEndpoint(element: PsiElement): Boolean {
     if (!element.node.elementType.isSlangIdentifierToken()) return false
-    val next = element.adjacentCodeToken() ?: return false
-    return next.textMatches(":") || next.textMatches(";")
+    return element.project.service<ResourceLinks>().declaration(element.containingFile, element.textOffset) != null
 }
 
 internal fun resourceDocumentation(file: PsiFile, offset: Int): String {
     if (!file.isValid) return ""
     val element = file.findElementAt(offset) ?: return ""
-    val links = file.project.service<ResourceLinks>().targets(file)[element.textOffset].orEmpty()
-    return links.joinToString("") { "<p>${it.label()}</p>" } +
-        bufferDetails(file, element.textOffset).joinToString("") { "<p>${StringUtil.escapeXmlEntities(it)}</p>" }
+    val service = file.project.service<ResourceLinks>()
+    val declaration = service.declaration(file, element.textOffset)?.fact?.offset ?: element.textOffset
+    val links = service.targets(file)[declaration].orEmpty()
+    return links.byDestination().joinToString("") { "<p>${it.label(service)}</p>" } +
+        bufferDetails(file, declaration).joinToString("") { "<p>${StringUtil.escapeXmlEntities(it)}</p>" }
 }
 
 internal fun bufferDetails(
@@ -128,7 +141,7 @@ internal fun bufferDetails(
     savings: (BufferObservation) -> Long? = { null },
 ): List<String> {
     val path = file.virtualFile?.path ?: return emptyList()
-    val rows = file.project.service<RuntimeIndex>().file(path)?.buffers?.get(offset) ?: return emptyList()
+    val rows = file.project.service<ResourceLinks>().observations(path)?.buffers?.get(offset) ?: return emptyList()
     return rows.map { row -> bufferDetail(row, savings(row)) }.distinct()
 }
 

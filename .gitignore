@@ -1,5 +1,5 @@
 build/
-/dev/playground/renderdoc/frame.slang-gpu.tsv
+*.rdc
 /vcpkg_installed/
 !**/src/main/**/build/
 !**/src/test/**/build/

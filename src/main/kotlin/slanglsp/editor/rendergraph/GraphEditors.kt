@@ -21,7 +21,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import slanglsp.SlangBundle.message
-import slanglsp.gpu.RuntimeIndex
+import slanglsp.gpu.runtime.RuntimeIndex
 
 private const val INSPECTOR_ID = "Slang Graph Inspector"
 private const val INSPECTOR_VISIBLE = "slang.renderGraph.inspectorVisible"
@@ -58,7 +58,7 @@ internal class GraphEditors(private val project: Project, private val scope: Cor
         }
         val browser = CaptureBrowser(project)
         captures = tab(browser, message("graph.captures")).apply {
-            setPreferredFocusableComponent(browser.list)
+            preferredFocusableComponent = browser.list
             setDisposer {
                 browser.job.cancel()
                 captures = null
@@ -103,7 +103,7 @@ internal class GraphEditors(private val project: Project, private val scope: Cor
     }
 
     private fun selectDetails(window: ToolWindow) {
-        detailsTab?.let { window.contentManager.setSelectedContent(it) }
+        detailsTab?.let(window.contentManager::setSelectedContent)
     }
 
     fun setInspectorVisible(visible: Boolean) {

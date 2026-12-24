@@ -26,7 +26,7 @@ import javax.swing.JComponent
 import javax.swing.JPanel
 import kotlinx.coroutines.flow.MutableStateFlow
 import slanglsp.SlangBundle.message
-import slanglsp.gpu.Confidence
+import slanglsp.gpu.model.Confidence
 import slanglsp.gpu.graph.GraphMode
 import slanglsp.gpu.graph.GraphView
 

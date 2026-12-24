@@ -5,7 +5,7 @@ import java.nio.ByteOrder
 import java.util.HexFormat
 import slanglsp.gpu.graph.FrameEdge
 import slanglsp.gpu.graph.NodeId
-import slanglsp.gpu.invalidOffset
+import slanglsp.gpu.runtime.invalidOffset
 import slanglsp.renderdoc.AccessMode
 import slanglsp.renderdoc.Binding
 import slanglsp.renderdoc.QueryKind

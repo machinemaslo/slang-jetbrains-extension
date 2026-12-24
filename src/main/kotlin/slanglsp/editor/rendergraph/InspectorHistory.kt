@@ -1,8 +1,8 @@
 package slanglsp.editor.rendergraph
 
 import slanglsp.SlangBundle.message
-import slanglsp.gpu.RuntimeFragment
-import slanglsp.gpu.entryName
+import slanglsp.gpu.runtime.RuntimeFragment
+import slanglsp.gpu.runtime.entryName
 import slanglsp.gpu.graph.FrameEdge
 import slanglsp.gpu.graph.FrameGraph
 import slanglsp.gpu.graph.FrameNode

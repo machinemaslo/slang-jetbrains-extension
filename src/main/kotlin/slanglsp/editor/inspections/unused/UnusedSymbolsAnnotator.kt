@@ -1,5 +1,6 @@
 package slanglsp.editor.inspections.unused
 
+import slanglsp.gpu.connections.query.ResourceLinks
 import com.intellij.codeHighlighting.HighlightDisplayLevel
 import com.intellij.codeInsight.daemon.HighlightDisplayKey
 import com.intellij.codeInsight.intention.EmptyIntentionAction
@@ -45,7 +46,6 @@ import slanglsp.editor.navigation.UsageCandidates
 import slanglsp.editor.navigation.UsageSearch
 import slanglsp.language.generics.GenericDocuments
 import slanglsp.language.generics.GenericTokens
-import slanglsp.gpu.RuntimeIndex
 import slanglsp.settings.project.ProjectSettings
 
 /** Network and index work runs outside the read action; stale results are never applied. */
@@ -489,7 +489,7 @@ private val namedFieldKeywords = setOf("var", "let", "property")
 internal fun isPaddingName(name: String): Boolean = paddingName.matches(name)
 
 internal fun observedUses(file: PsiFile): Set<Int> =
-    file.project.service<RuntimeIndex>().protectedOffsets(file.virtualFile?.path)
+    file.project.service<ResourceLinks>().protectedOffsets(file.virtualFile?.path)
 
 internal data class UnusedRevision(
     val file: PsiFile,

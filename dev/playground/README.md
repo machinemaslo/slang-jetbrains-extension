@@ -6,7 +6,7 @@
 
 From the plugin repository root, run `python3 dev/renderdoc/run.py` and then `./gradlew runPlugin`.
 The first command builds the Vulkan example, captures one offscreen frame, replays both draws
-and writes `renderdoc/frame.slang-gpu.tsv` beside the shaders in the project template.
+and compares the exported trace with `renderdoc/frame.slang-gpu.tsv` in the project template.
 `runPlugin` copies them into the IDE playground. Use `runPluginCLion` for CLion.
 
 In `renderdoc/tonemap.frag.slang`, use Go to Declaration on the **declaration** of `gDirectTexture`.
@@ -21,8 +21,16 @@ It captures automatically and exits. Only the Python runner also exports the plu
 Requirements: a Vulkan 1.3 GPU, Vulkan headers (including Vulkan-Hpp), loader and validation layers,
 RenderDoc with `qrenderdoc`, `renderdoccmd` and `renderdoc_app.h`, CMake, Ninja, a C++20 compiler,
 Python 3 and `slangc` on PATH or in the repository's Linux vcpkg installation.
-Run the integration test after capture with:
+Run `./gradlew gpuTest --tests '*ResourceNavigationTest.navigateCapturedPlayground'` to test the
+checked-in trace. For live replay, generate both captures and validate the exported trace:
 
 ```sh
-SLANG_RENDERDOC_FIXTURE="$PWD/dev/playground/renderdoc" ./gradlew test --tests '*ResourceGraphTest.navigateCapturedPlayground'
+python3 dev/renderdoc/run.py --validate --extended
+SLANG_RENDERDOC_CAPTURE="$PWD/build/renderdoc/frame.rdc" \
+SLANG_RENDERDOC_EXTENDED="$PWD/build/renderdoc/extended.rdc" \
+SLANG_RENDERDOC_FIXTURE="$PWD/dev/playground/renderdoc" ./gradlew renderDocTest
 ```
+
+Use `--regenerate` instead of `--validate` only to intentionally replace the tracked TSV.
+The same environment enables capture benchmarks in `benchmarkGpu`; set `SLANG_GRAPH_PROFILE=1`
+for graph profiling or `SLANG_GPU_SOURCE` to measure a local source tree.

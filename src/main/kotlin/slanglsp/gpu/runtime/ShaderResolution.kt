@@ -1,11 +1,41 @@
-package slanglsp.gpu
+package slanglsp.gpu.runtime
 
+import slanglsp.gpu.model.Address
 import slanglsp.renderdoc.AccessMode
 import slanglsp.renderdoc.Binding
 import slanglsp.renderdoc.ResourceAccess
 import slanglsp.renderdoc.ShaderModule
 
 internal val ShaderModule.entryName get() = sourceEntry.ifBlank { entry }
+
+internal fun ShaderModule.address(access: ResourceAccess): Address? {
+    if (access.slot !in 0..Int.MAX_VALUE.toLong()) return null
+    val slot = access.slot.toInt()
+    if (access.evidence == "ColorTarget") return Address.Color(slot, 0)
+    if (access.space !in 0..Int.MAX_VALUE.toLong()) return null
+    val space = access.space.toInt()
+    val element = access.element.takeIf { it in 0..Int.MAX_VALUE.toLong() }?.toInt()
+    if (encoding != "DXIL" && encoding != "DXBC") return Address.Vulkan(space, slot, element)
+    val kind = binding(access)?.registerClass() ?: return null
+    return Address.Register(kind, space, slot, element)
+}
+
+private fun Binding.registerClass(): Char? =
+    when (kind) {
+        "read" -> 't'
+        "storage" -> 'u'
+        "constant" -> 'b'
+        "sampler" -> 's'
+        else -> null
+    }
+
+internal fun ShaderModule.declaredAddress(binding: Binding): Address? {
+    if (binding.space !in 0..Int.MAX_VALUE.toLong() || binding.slot !in 0..Int.MAX_VALUE.toLong()) return null
+    val space = binding.space.toInt()
+    val slot = binding.slot.toInt()
+    if (encoding != "DXIL" && encoding != "DXBC") return Address.Vulkan(space, slot, 0)
+    return Address.Register(binding.registerClass() ?: return null, space, slot, 0)
+}
 
 internal fun ShaderModule.colorOutput(access: ResourceAccess) =
     outputs.singleOrNull { it.system == "ColorOutput" && it.slot == access.slot }

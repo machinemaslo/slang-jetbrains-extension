@@ -19,9 +19,12 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 
+@Tag("gpu")
+@Tag("platform")
 internal class CaptureImportsTest {
     @Test
     fun sessionOnlyCacheEvictsAndClearsWithoutDeletingCaptures(@TempDir temp: Path) = runBlocking(Dispatchers.IO) {

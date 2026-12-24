@@ -1,9 +1,11 @@
-package slanglsp.gpu
+package slanglsp.gpu.runtime
 
+import slanglsp.analysis.sourceDigest
 import com.intellij.testFramework.LightVirtualFile
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import slanglsp.renderdoc.AccessMode
 import slanglsp.renderdoc.Binding
@@ -18,6 +20,8 @@ import slanglsp.renderdoc.ReplaySupport
 import slanglsp.renderdoc.ResourceAccess
 import slanglsp.renderdoc.ShaderModule
 
+@Tag("gpu")
+@Tag("platform")
 internal class RuntimeBufferTest {
     private val source = """
         struct Tile { float scale; float4 tint; float weight; };
@@ -34,7 +38,7 @@ internal class RuntimeBufferTest {
         region = Region(offset = 96, size = 480), stride = 48,
     )
 
-    private fun fragment(access: ResourceAccess, current: Boolean = true): RuntimeFragment {
+    private fun fragment(access: ResourceAccess, current: Boolean = true, copies: Int = 1): RuntimeFragment {
         val file = LightVirtualFile("tiles.slang", source)
         val shader = ShaderModule(
             stage = "Compute", entry = "dispatch", sources = listOf(DebugSource(file.path, sourceDigest(source))),
@@ -42,7 +46,7 @@ internal class RuntimeBufferTest {
         )
         val frame = FrameAnalysis(
             shaders = mapOf("shader" to shader), resources = listOf(GpuResource("buffer", "Buffer", size = 960)),
-            events = listOf(FrameEvent(5, accesses = listOf(access), shaders = listOf("shader"))),
+            events = listOf(FrameEvent(5, accesses = List(copies) { access }, shaders = listOf("shader"))),
         )
         val capture = CaptureMetadata(
             CaptureHeader("Vulkan", "", ReplaySupport.SUPPORTED), "capture", null, null, null, null, false,
@@ -53,6 +57,15 @@ internal class RuntimeBufferTest {
         return runtimeFragment(
             "frame.rdc", 0, capture, versions, mapOf(file.path to RuntimeSource(file, ShaderSource(file.path, source))),
         )
+    }
+
+    @Test
+    fun identicalAccessesKeepEventLocalOrdinalsForLayoutsAndFindings() {
+        val observations = fragment(read, copies = 2).files.values.single().buffers.getValue(source.indexOf("Tile"))
+        assertEquals(setOf(0, 1), observations.map { it.reference.access.ordinal }.toSet())
+        assertTrue(observations.all { it.reference.access.offset == 96L && it.reference.access.size == 480L })
+        val invalid = fragment(read.copy(stride = 64), copies = 2).files.values.single()
+        assertEquals(setOf(0, 1), invalid.findings.values.single().map { it.reference.access.ordinal }.toSet())
     }
 
     @Test

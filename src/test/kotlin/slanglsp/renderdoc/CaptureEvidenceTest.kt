@@ -6,14 +6,13 @@ import com.intellij.openapi.components.service
 import com.intellij.psi.PsiManager
 import com.intellij.testFramework.runInEdtAndWait
 import java.nio.file.Files
-import java.nio.file.Path
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
-import org.junit.jupiter.api.io.TempDir
 import slanglsp.SlangBundle.message
 import slanglsp.editor.navigation.gpu.ResourceMarkers
 import slanglsp.editor.navigation.gpu.verifiedTargets
@@ -21,16 +20,18 @@ import slanglsp.editor.rendergraph.EventHistory
 import slanglsp.editor.rendergraph.FrameMemory
 import slanglsp.editor.rendergraph.bufferLayout
 import slanglsp.editor.rendergraph.pixelEntries
-import slanglsp.gpu.Confidence
-import slanglsp.gpu.ResourceLinks
-import slanglsp.gpu.binding
+import slanglsp.gpu.connections.query.ResourceLinks
 import slanglsp.gpu.graph.NodeId
 import slanglsp.gpu.graph.OperationKind
 import slanglsp.gpu.graph.layout
+import slanglsp.gpu.model.Confidence
+import slanglsp.gpu.runtime.binding
 import slanglsp.mcp.GpuQuery
 
 @EnabledIfEnvironmentVariable(named = "SLANG_RENDERDOC_EXTENDED", matches = ".+")
 @EnabledIfEnvironmentVariable(named = "SLANG_RENDERDOC_FIXTURE", matches = ".+")
+@Tag("gpu")
+@Tag("renderdoc")
 internal class CaptureEvidenceTest {
     @Test
     fun outputKeepsDirectAndCopiedReadsAtTheSameDeclaration() = withExtendedCapture {
@@ -45,6 +46,17 @@ internal class CaptureEvidenceTest {
             val copied = links.filterNot { it.verified }
             assertEquals(listOf(33L, 39L), copied.map { checkNotNull(it.runtime).read }.sorted())
             assertTrue(copied.all { it.target.fact.name == "light" && it.runtime?.copies == listOf(27L) })
+            for (link in copied) {
+                val reference = checkNotNull(link.runtime)
+                val (sourceAccess, destination) = reference.transfers.single()
+                assertEquals(reference.writer?.resource, sourceAccess.resource)
+                assertNotEquals(sourceAccess.resource, destination.resource)
+                assertEquals(destination.resource, reference.access.resource)
+                assertEquals(1L, reference.access.mip)
+                assertEquals(1L, reference.access.layer)
+                val reverse = fragment.files.getValue(link.target.path).links.getValue(link.target.fact.offset)
+                assertTrue(reverse.any { it.runtime == reference && !it.outgoing })
+            }
             assertEquals(2, verifiedTargets(output, producer = false).size)
             val markers = mutableListOf<LineMarkerInfo<*>>()
             ResourceMarkers().collectSlowLineMarkers(listOf(output), markers)
@@ -53,10 +65,18 @@ internal class CaptureEvidenceTest {
                 assertTrue(route in tooltip, tooltip)
             }
         }
+        val registry = project.service<CaptureRegistry>()
+        registry.preferences(discover = false, automatic = false, probable = false)
+        project.awaitCapture(path)
+        runReadActionBlocking {
+            val file = checkNotNull(PsiManager.getInstance(project).findFile(source.file))
+            val links = project.service<ResourceLinks>().targets(file).getValue(file.text.indexOf("directEmission"))
+            assertEquals(listOf(14L, 24L), links.map { checkNotNull(it.runtime).read }.sorted())
+        }
     }
 
     @Test
-    fun extendedGraphKeepsStorageAndCopyEvidenceConservative(@TempDir temp: Path) = withExtendedCapture {
+    fun extendedGraphKeepsStorageAndCopyEvidenceConservative() = withExtendedCapture {
         assertEquals(5, passes.count { it.kind == OperationKind.DRAW })
         assertEquals(1, passes.count { it.kind == OperationKind.COMPUTE })
         val transfer = passes.single { it.kind == OperationKind.COPY }
@@ -72,9 +92,6 @@ internal class CaptureEvidenceTest {
         assertEquals("float4 · ${message("graph.reflected")}", stripped.outputs.single().type)
         val blend = scene.cards.getValue(NodeId.Operation(33))
         assertEquals("Texture2D<float4>", blend.inputs.single { it.name == "light" }.type)
-        if (System.getenv("SLANG_GRAPH_PROFILE") == "1") {
-            profileGraph(project, path, graph.capture, scene, temp)
-        }
         val copyLinks = scene.paths.filter { it.edge.from == transfer.id || it.edge.to == transfer.id }
         assertEquals(2, copyLinks.size)
         for (link in copyLinks) {

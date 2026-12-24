@@ -189,7 +189,7 @@
         <projectViewNodeDecorator implementation="slanglsp.projectview.FilePresentationDecorator"/>
         <fileBasedIndex implementation="slanglsp.editor.typing.GenericDeclarationsIndex"/>
         <fileBasedIndex implementation="slanglsp.editor.completion.ModuleExportFileIndex"/>
-        <fileBasedIndex implementation="slanglsp.gpu.ResourceIndex"/>
+        <fileBasedIndex implementation="slanglsp.gpu.connections.index.ResourceIndex"/>
         <lang.formatter language="Slang" implementationClass="slanglsp.formatting.native.NativeFormattingModelBuilder"/>
 
         <!-- Per-file .clang-format overrides require this experimental platform extension. -->
@@ -252,7 +252,7 @@
                 implementationClass="slanglsp.editor.initializers.InitializerInlayHints"
                 group="PARAMETERS_GROUP" isEnabledByDefault="true" bundle="messages.SlangBundle"
                 nameKey="inlay.initializer.fields" descriptionKey="inlay.initializer.fields.description"/>
-        <postStartupActivity implementation="slanglsp.renderdoc.CaptureStartup"/>
+        <postStartupActivity implementation="slanglsp.gpu.runtime.CaptureStartup"/>
         <postStartupActivity implementation="slanglsp.editor.inlay.PushToHintStartup"/>
         <postStartupActivity implementation="slanglsp.editor.inspections.unused.UnusedInspectionMigration"/>
         <postStartupActivity implementation="slanglsp.discovery.managed.ManagedSlangUpdateStartup"/>

@@ -6,11 +6,12 @@ import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import slanglsp.gpu.graph.FrameEdge
 import slanglsp.gpu.graph.FrameGraph
 import slanglsp.gpu.graph.NodeId
-import slanglsp.gpu.layoutConflict
+import slanglsp.gpu.runtime.layoutConflict
 import slanglsp.renderdoc.QueryKind
 import slanglsp.renderdoc.ReplayQuery
 import slanglsp.renderdoc.Binding
@@ -27,6 +28,8 @@ import slanglsp.renderdoc.ResourceAccess
 import slanglsp.renderdoc.Texels
 import slanglsp.renderdoc.TileSpec
 
+@Tag("gpu")
+@Tag("platform")
 internal class InspectionTest {
     @Test
     fun frameSummaryCountsMeshDrawsAndSeparatesRayDispatches() {

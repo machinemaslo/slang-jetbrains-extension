@@ -71,9 +71,16 @@ for dependencies or pipeline state, or a `resource` ID for resource and layout q
 | Run CLion | `./gradlew runPluginCLion` |
 | Run Rider (Windows) | `.\gradlew.bat runPluginRider` |
 | Preview UI | `./gradlew previewUi` |
-| Run tests | `./gradlew test` |
+| Check shader algorithms, architecture and translations | `./gradlew fastCheck` |
+| Test GPU features with IDE fixtures | `./gradlew gpuTest` |
+| Run ordinary tests and plugin structure checks | `./gradlew check` |
+| Run [live capture checks](dev/playground/README.md) | `./gradlew renderDocTest` |
+| Measure GPU analysis and graph performance | `./gradlew benchmarkGpu` |
+| Build and verify compatibility with the pinned IDE | `./gradlew releaseCheck` |
 
-Tests require a bootstrapped vcpkg checkout (`VCPKG_ROOT`), CMake, Ninja, and native build tools. On Windows, use `.\gradlew.bat` instead of `./gradlew`.
+`fastCheck` and `gpuTest` run without native tools or RenderDoc. Use `./gradlew fastTest --tests '*ResourceGraphTest'` to focus on source and trace relationships. Ordinary `test`, `check` and `releaseCheck` require a bootstrapped vcpkg checkout (`VCPKG_ROOT`), CMake, Ninja, and native build tools. On Windows, use `.\gradlew.bat` instead of `./gradlew`.
+
+See [GPU test selection and CI](dev/validation.md) for conditional coverage, reports and task graph checks.
 
 Requires JDK 25 or newer. Generated ZIP is in `build/distributions/`. 
 

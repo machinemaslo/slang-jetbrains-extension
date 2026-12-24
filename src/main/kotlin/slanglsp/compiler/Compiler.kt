@@ -17,6 +17,8 @@ import java.io.UncheckedIOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Path
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.atomic.AtomicLong
+import org.jetbrains.annotations.TestOnly
 import slanglsp.SlangBundle
 import slanglsp.analysis.AnalysisTiming
 import slanglsp.analysis.captureWithStreamingStdout
@@ -47,6 +49,10 @@ internal class Compiler private constructor(
 
     companion object {
         private const val STDIN_CHUNK_CHARS = 8 * 1024
+        private val starts = AtomicLong()
+
+        @get:TestOnly
+        val processStarts get() = starts.get()
 
         fun forProject(
             project: Project,
@@ -114,6 +120,7 @@ internal class Compiler private constructor(
         ): ProcessOutput {
             ProgressManager.checkCanceled()
             val handler = AnalysisTiming.start("compiler process startup", command.exePath).use {
+                starts.incrementAndGet()
                 OSProcessHandler(command)
             }
             val runner = if (onStdout == null) {

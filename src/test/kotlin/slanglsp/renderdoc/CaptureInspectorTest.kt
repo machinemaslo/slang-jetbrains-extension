@@ -17,6 +17,7 @@ import kotlinx.coroutines.cancel
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
 import slanglsp.SlangBundle.message
@@ -37,6 +38,8 @@ import slanglsp.gpu.graph.NodeId
 
 @EnabledIfEnvironmentVariable(named = "SLANG_RENDERDOC_EXTENDED", matches = ".+")
 @EnabledIfEnvironmentVariable(named = "SLANG_RENDERDOC_FIXTURE", matches = ".+")
+@Tag("gpu")
+@Tag("renderdoc")
 internal class CaptureInspectorTest {
     @Test
     fun textureWipeAndResetUseTheDisplayedFrame() = withExtendedCapture {

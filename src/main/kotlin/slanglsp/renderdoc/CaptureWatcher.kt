@@ -9,7 +9,6 @@ import com.intellij.openapi.components.State
 import com.intellij.openapi.components.Storage
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.startup.ProjectActivity
 import com.intellij.openapi.util.SystemInfo
 import com.intellij.util.EnvironmentUtil
 import java.io.File
@@ -40,7 +39,6 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import slanglsp.analysis.ProjectTrust
 import slanglsp.discovery.ExecutableFinder
-import slanglsp.gpu.RuntimeIndex
 
 /** Automatic replay permissions must never come from files checked into a project. */
 @Service(Service.Level.APP)
@@ -87,15 +85,6 @@ private fun configuredLocations(): Set<Path> {
     return result
 }
 
-internal class CaptureStartup : ProjectActivity {
-    override suspend fun execute(project: Project) {
-        if (ProjectTrust.isTrusted(project)) {
-            project.service<RuntimeIndex>()
-            project.service<CaptureWatcher>().start()
-        }
-    }
-}
-
 @Service(Service.Level.PROJECT)
 internal class CaptureWatcher(private val project: Project, private val scope: CoroutineScope) {
     private val started = AtomicBoolean()
@@ -114,7 +103,11 @@ internal class CaptureWatcher(private val project: Project, private val scope: C
                 val state = registry.state
                 val trusted = if (state.automatic) service<CaptureLocations>().trusted(project) else emptySet()
                 val previous = registry.state.captures.keys.mapNotNull { ExecutableFinder.absolutePath(it)?.parent }
-                val roots = if (state.discover) defaults + previous + trusted else previous.toSet() + trusted
+                val roots = buildSet {
+                    if (state.discover) addAll(defaults)
+                    addAll(previous)
+                    addAll(trusted)
+                }
                 Triple(roots, trusted, state.discover)
             }.distinctUntilChanged().collectLatest { (roots, trusted, discover) ->
                 watchCaptures(roots, registry.state.captures.keys) { path, revision ->

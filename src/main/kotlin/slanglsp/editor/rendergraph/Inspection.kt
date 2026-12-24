@@ -1,6 +1,6 @@
 package slanglsp.editor.rendergraph
 
-import slanglsp.gpu.ResourceVersions
+import slanglsp.gpu.runtime.ResourceVersions
 import slanglsp.gpu.graph.FrameEdge
 import slanglsp.gpu.graph.FrameGraph
 import slanglsp.gpu.graph.FrameNode
