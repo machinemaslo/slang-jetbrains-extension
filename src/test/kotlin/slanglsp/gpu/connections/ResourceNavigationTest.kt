@@ -5,8 +5,9 @@ import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.command.undo.UndoManager
 import com.intellij.openapi.components.service
+import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.fileEditor.FileDocumentManager
-import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.fileEditor.impl.text.TextEditorProvider
 import com.intellij.openapi.roots.ModuleRootModificationUtil
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiFile
@@ -81,7 +82,6 @@ internal class ResourceNavigationTest : ResourceFixture() {
             val scans = index.scans
             val extractions = index.extractions
             runInEdtAndWait {
-                FileEditorManager.getInstance(fixture.project).openFile(source.virtualFile, false)
                 val manager = PsiDocumentManager.getInstance(fixture.project)
                 val document = checkNotNull(manager.getDocument(source))
                 WriteCommandAction.runWriteCommandAction(fixture.project) { document.insertString(0, " ") }
@@ -94,8 +94,14 @@ internal class ResourceNavigationTest : ResourceFixture() {
             assertEquals(1, index.snapshot.graph.joins)
             assertTrue(links().isEmpty())
             runInEdtAndWait {
-                val editor = FileEditorManager.getInstance(fixture.project).getSelectedEditor(source.virtualFile)
-                UndoManager.getInstance(fixture.project).undo(editor)
+                // A standalone editor supplies document-local undo without starting the LSP client.
+                val factory = EditorFactory.getInstance()
+                val editor = factory.createEditor(source.fileDocument, fixture.project)
+                try {
+                    UndoManager.getInstance(fixture.project).undo(TextEditorProvider.getInstance().getTextEditor(editor))
+                } finally {
+                    factory.releaseEditor(editor)
+                }
                 FileDocumentManager.getInstance().saveAllDocuments()
             }
             assertEquals(listOf("glow"), NativeServerSupport.awaitResult { links().takeIf { it.isNotEmpty() } })
