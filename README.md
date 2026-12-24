@@ -82,6 +82,10 @@ for dependencies or pipeline state, or a `resource` ID for resource and layout q
 
 See [GPU test selection and CI](dev/validation.md) for conditional coverage, reports and task graph checks.
 
+Maintainers: after merging a version bump, run **Release New Version** from IntelliJ on the
+Linux GPU machine. It requests a GitHub release and Marketplace submission using the validated
+ZIP. [Approve the release in GitHub Actions](dev/validation.md#releasing-the-plugin) to publish.
+
 Requires JDK 25 or newer. Generated ZIP is in `build/distributions/`. 
 
 ## Feedback

@@ -27,7 +27,32 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tree: ${{ steps.plan.outputs.tree }}
+      systems: ${{ steps.plan.outputs.systems }}
+      run: ${{ steps.plan.outputs.run }}
+      artifact: ${{ steps.plan.outputs.artifact }}
+      waived: ${{ steps.plan.outputs.waived }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SKIP_MACOS: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'skip-macos') }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          MARKETPLACE: ${{ inputs.marketplace }}
+        run: python3 -B dev/ci_plan.py
+
   quality:
+    needs: plan
+    if: needs.plan.outputs.run == ''
     uses: ./.github/workflows/qodana_code_quality.yml
     permissions:
       contents: read
@@ -35,6 +60,8 @@ jobs:
       checks: write
 
   fast:
+    needs: plan
+    if: needs.plan.outputs.run == ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -56,13 +83,13 @@ jobs:
           path: build/test-results/fastTest/
 
   test:
+    needs: plan
+    if: needs.plan.outputs.systems != '[]'
     name: Test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: >-
-          ${{ fromJSON(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'skip-macos')
-          && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","macos-latest"]') }}
+        os: ${{ fromJSON(needs.plan.outputs.systems) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
@@ -167,6 +194,8 @@ jobs:
           if-no-files-found: error
 
   verify:
+    needs: plan
+    if: needs.plan.outputs.run == ''
     name: Verify minimum IntelliJ IDEA SDK
     runs-on: ubuntu-latest
     steps:
@@ -209,6 +238,7 @@ jobs:
           path: build/test-results/benchmarkGpu/
 
   replay:
+    needs: plan
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != ''))
@@ -252,41 +282,44 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: read
-    needs: [fast, test, verify, quality, benchmark, replay]
+    needs: [plan, fast, test, verify, quality, benchmark, replay]
     steps:
       - name: Require checks for ${{ github.sha }}
         env:
           RESULTS: ${{ toJSON(needs) }}
           RELEASE_TAG: ${{ inputs.release_tag }}
-          MARKETPLACE: ${{ inputs.marketplace }}
+          SOURCE_RUN: ${{ needs.plan.outputs.run }}
+          SYSTEMS: ${{ needs.plan.outputs.systems }}
         run: |
-          required='["fast","test","verify","quality"]'
-          case "$GITHUB_EVENT_NAME" in
-            schedule) required='["fast","test","verify","quality","benchmark","replay"]' ;;
-            workflow_dispatch)
-              if [[ -n "$RELEASE_TAG" ]]; then
-                [[ "$GITHUB_REF" == refs/heads/main ]] || exit 1
-                [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
-                required='["fast","test","verify","quality","replay"]'
-              elif [[ "$MARKETPLACE" == true ]]; then
-                exit 1
-              fi ;;
-          esac
-          jq -e --argjson required "$required" '. as $jobs | all($required[]; $jobs[.].result == "success")' <<<"$RESULTS"
+          required=(plan)
+          if [[ -z "$SOURCE_RUN" ]]; then required+=(fast verify quality test); fi
+          if [[ -n "$SOURCE_RUN" && "$SYSTEMS" != '[]' ]]; then required+=(test); fi
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then required+=(benchmark replay); fi
+          if [[ -n "$RELEASE_TAG" ]]; then
+            [[ "$GITHUB_REF" == refs/heads/main && -n "$SOURCE_RUN" && "$SYSTEMS" == '[]' ]]
+            required+=(replay)
+          fi
+          for job in "${required[@]}"; do
+            jq -e --arg job "$job" '.[$job].result == "success"' <<<"$RESULTS"
+          done
       - name: Require reports and packages for this run and revision
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
-          SKIP_MACOS: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'skip-macos') }}
+          SOURCE_RUN: ${{ needs.plan.outputs.run }}
+          SYSTEMS: ${{ needs.plan.outputs.systems }}
+          SKIP_MACOS: ${{ needs.plan.outputs.waived }}
         run: |
           artifacts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
             --jq '.artifacts[] | select(.expired == false and .size_in_bytes > 0) | .name')
-          required=(fast plugin-verifier-IDEA verified-plugin qodana integration-tests-ubuntu-latest integration-tests-windows-latest)
-          for os in ubuntu-latest windows-latest macos-latest; do
-            if [[ "$os" == macos-latest && "$GITHUB_EVENT_NAME" == pull_request && "$SKIP_MACOS" == true ]]; then
-              echo "::warning::macOS coverage waived for this PR by the skip-macos label"
-              continue
-            fi
+          required=()
+          if [[ -z "$SOURCE_RUN" ]]; then
+            required+=(fast plugin-verifier-IDEA verified-plugin qodana integration-tests-ubuntu-latest integration-tests-windows-latest)
+          fi
+          if [[ "$SKIP_MACOS" == true ]]; then
+            echo "::warning::macOS coverage waived for this PR by the skip-macos label"
+          fi
+          for os in $(jq -r '.[]' <<<"$SYSTEMS"); do
             required+=("tests-$os" "plugin-distribution-$os")
           done
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
@@ -300,9 +333,24 @@ jobs:
               exit 1
             fi
           done
+      - name: Fetch the verified distribution
+        if: inputs.release_tag == '' && github.event_name != 'schedule'
+        uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.plan.outputs.run || github.run_id }}
+          name: ${{ needs.plan.outputs.artifact || format('verified-plugin-{0}', github.sha) }}
+          path: validated
+      - name: Record validation for these exact files
+        if: inputs.release_tag == '' && github.event_name != 'schedule'
+        uses: actions/upload-artifact@v7
+        with:
+          name: validated-${{ needs.plan.outputs.waived == 'true' && 'no-macos-' || '' }}${{ needs.plan.outputs.tree }}
+          path: validated/*.zip
+          if-no-files-found: error
 
   publish:
-    needs: candidate
+    needs: [plan, candidate]
     if: >-
       ${{ !cancelled() && needs.candidate.result == 'success' &&
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_tag != '' }}
@@ -311,13 +359,16 @@ jobs:
     environment: release
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: verified-plugin-${{ github.sha }}
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.plan.outputs.run }}
+          name: ${{ needs.plan.outputs.artifact }}
           path: verified
       - name: Require Marketplace credentials before creating a protected tag
         if: inputs.marketplace
@@ -329,6 +380,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.release_tag }}
         run: |
+          python3 dev/release.py --check "$TAG"
           python3 dev/prepare_release.py "$TAG" verified
           [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" == "$GITHUB_SHA" ]]
           gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"
