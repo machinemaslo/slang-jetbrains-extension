@@ -77,6 +77,12 @@ report for the candidate SHA. PRs retain the full OS matrix and verifier. Before
 required checks, verify the `candidate` status on a PR and a merge group, including a failed job.
 Keep mergeable heads up to date if the repository has no merge queue.
 
+When GitHub cannot allocate a macOS runner, a maintainer can apply `skip-macos` to one PR
+(`gh pr edit NUMBER --add-label skip-macos`). Adding or removing a label starts a new run.
+The waiver persists on subsequent commits to that PR until removed. Use it only for runner
+outages. Linux and Windows remain mandatory. Merge groups, pushes to `main`, scheduled runs
+and manual runs including releases always require all three platforms.
+
 ## Releasing the plugin
 
 Merging a PR only starts validation. Keep `trusted-replay` and `release` restricted to `main`,

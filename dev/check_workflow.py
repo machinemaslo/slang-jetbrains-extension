@@ -18,6 +18,10 @@ publish = jobs["publish"]
 assert publish["needs"] == "candidate" and "needs.candidate.result == 'success'" in publish["if"]
 assert "refs/heads/main" in jobs["replay"]["if"] and "refs/heads/main" in publish["if"]
 assert set(candidate["needs"]) == {"fast", "test", "verify", "quality", "benchmark", "replay"}
+matrix = jobs["test"]["strategy"]["matrix"]["os"]
+condition = candidate["steps"][1]["env"]["SKIP_MACOS"].removeprefix("${{ ").removesuffix(" }}")
+assert condition in matrix and "github.event_name == 'pull_request'" in condition and "'skip-macos'" in condition
+assert """&& '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","macos-latest"]'""" in matrix
 
 
 def run(script, **env):
@@ -27,7 +31,7 @@ def run(script, **env):
     )
 
 
-def check(event, tag="", extra=()):
+def check(event, tag="", extra=(), skip_macos=False):
     required = ("fast", "test", "verify", "quality", *extra)
     results = {job: {"result": "success" if job in required else "skipped"} for job in candidate["needs"]}
 
@@ -47,6 +51,8 @@ def check(event, tag="", extra=()):
     artifacts = ["fast", "plugin-verifier-IDEA", "verified-plugin", "qodana", "integration-tests-ubuntu-latest",
                  "integration-tests-windows-latest"]
     for os_name in ("ubuntu-latest", "windows-latest", "macos-latest"):
+        if os_name == "macos-latest" and skip_macos and event == "pull_request":
+            continue
         artifacts.extend((f"tests-{os_name}", f"plugin-distribution-{os_name}"))
     if "replay" in extra:
         artifacts.append("replay")
@@ -57,7 +63,8 @@ def check(event, tag="", extra=()):
         names = "\n".join(f"{name}-{'def' if name == stale else 'abc'}" for name in artifacts)
         cli = 'gh() { [[ "$3" == repos/example/plugin/actions/runs/42/artifacts ]] && echo "$ARTIFACTS"; }\n'
         return run(cli + candidate["steps"][1]["run"], GITHUB_REPOSITORY="example/plugin", GITHUB_RUN_ID="42",
-                   GITHUB_EVENT_NAME=event, RELEASE_TAG=tag, ARTIFACTS=names, GITHUB_SHA="abc").returncode == 0
+                   GITHUB_EVENT_NAME=event, RELEASE_TAG=tag, SKIP_MACOS=str(skip_macos).lower(),
+                   ARTIFACTS=names, GITHUB_SHA="abc").returncode == 0
 
     assert reports_pass(), event
     for name in artifacts:
@@ -67,7 +74,8 @@ def check(event, tag="", extra=()):
 for trigger in ("pull_request", "merge_group", "push", "workflow_dispatch"):
     check(trigger)
 check("schedule", extra=("benchmark", "replay"))
-check("workflow_dispatch", tag="v0.1.3", extra=("replay",))
+check("pull_request", skip_macos=True)
+check("workflow_dispatch", tag="v0.1.3", extra=("replay",), skip_macos=True)
 
 report = {"sha": "abc", "time": int(time.time()), "failed": [],
           "passed": ["readsStandalonePlaygroundCapture(Path)", "editingOnlyTheExtendedFramePreservesTheBasicCapture(Path)"]}

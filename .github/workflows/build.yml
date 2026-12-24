@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   merge_group:
   schedule:
     - cron: '17 3 * * 1'
@@ -54,13 +55,14 @@ jobs:
           name: fast-${{ github.sha }}
           path: build/test-results/fastTest/
 
-  # Retain full PR coverage until merge queue protection is enforced.
   test:
     name: Test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: >-
+          ${{ fromJSON(github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'skip-macos')
+          && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
@@ -275,11 +277,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
+          SKIP_MACOS: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'skip-macos') }}
         run: |
           artifacts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
             --jq '.artifacts[] | select(.expired == false and .size_in_bytes > 0) | .name')
           required=(fast plugin-verifier-IDEA verified-plugin qodana integration-tests-ubuntu-latest integration-tests-windows-latest)
           for os in ubuntu-latest windows-latest macos-latest; do
+            if [[ "$os" == macos-latest && "$GITHUB_EVENT_NAME" == pull_request && "$SKIP_MACOS" == true ]]; then
+              echo "::warning::macOS coverage waived for this PR by the skip-macos label"
+              continue
+            fi
             required+=("tests-$os" "plugin-distribution-$os")
           done
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
