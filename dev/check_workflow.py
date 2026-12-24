@@ -1,10 +1,15 @@
 """Exercise the actual Bash gates in build.yml with local job results and a fake GitHub CLI."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
+import tempfile
+import time
+from zipfile import ZipFile
 
 import yaml
+from renderdoc.release import validate
 
 
 jobs = yaml.safe_load(Path(".github/workflows/build.yml").read_text())["jobs"]
@@ -28,7 +33,7 @@ def check(event, tag="", extra=()):
 
     def passes(rows, ref="refs/heads/main"):
         result = run(candidate["steps"][0]["run"], RESULTS=json.dumps(rows),
-                     GITHUB_EVENT_NAME=event, GITHUB_REF=ref, PUBLISH_DRAFT=tag)
+                     GITHUB_EVENT_NAME=event, GITHUB_REF=ref, RELEASE_TAG=tag)
         return result.returncode == 0
 
     assert passes(results), event
@@ -39,7 +44,7 @@ def check(event, tag="", extra=()):
     if tag:
         assert not passes(results, "refs/heads/feature")
 
-    artifacts = ["fast", "plugin-verifier-IDEA", "qodana", "integration-tests-ubuntu-latest",
+    artifacts = ["fast", "plugin-verifier-IDEA", "verified-plugin", "qodana", "integration-tests-ubuntu-latest",
                  "integration-tests-windows-latest"]
     for os_name in ("ubuntu-latest", "windows-latest", "macos-latest"):
         artifacts.extend((f"tests-{os_name}", f"plugin-distribution-{os_name}"))
@@ -52,7 +57,7 @@ def check(event, tag="", extra=()):
         names = "\n".join(f"{name}-{'def' if name == stale else 'abc'}" for name in artifacts)
         cli = 'gh() { [[ "$3" == repos/example/plugin/actions/runs/42/artifacts ]] && echo "$ARTIFACTS"; }\n'
         return run(cli + candidate["steps"][1]["run"], GITHUB_REPOSITORY="example/plugin", GITHUB_RUN_ID="42",
-                   GITHUB_EVENT_NAME=event, PUBLISH_DRAFT=tag, ARTIFACTS=names, GITHUB_SHA="abc").returncode == 0
+                   GITHUB_EVENT_NAME=event, RELEASE_TAG=tag, ARTIFACTS=names, GITHUB_SHA="abc").returncode == 0
 
     assert reports_pass(), event
     for name in artifacts:
@@ -62,26 +67,53 @@ def check(event, tag="", extra=()):
 for trigger in ("pull_request", "merge_group", "push", "workflow_dispatch"):
     check(trigger)
 check("schedule", extra=("benchmark", "replay"))
-check("workflow_dispatch", tag="v1", extra=("replay",))
+check("workflow_dispatch", tag="v0.1.3", extra=("replay",))
 
-fake_cli = """
-gh() {
-  case "$1 $2" in
-    'release view') echo "$DRAFT" ;;
-    'api repos/example/plugin/commits/refs/tags/v1') echo "$REVISION" ;;
-    'release edit') [[ "$3" == v1 && "$6" == --draft=false ]] && echo published ;;
-    *) return 1 ;;
-  esac
-}
-"""
-for tag, draft, revision, allowed in (
-    ("v1", True, "abc", True),
-    ("v1", True, "def", False),
-    ("v1", False, "abc", False),
-    ("v2", True, "abc", False),
-    ("--help", True, "abc", False),
-):
-    result = run(fake_cli + publish["steps"][0]["run"], GITHUB_REPOSITORY="example/plugin", GITHUB_SHA="abc",
-                 TAG=tag, DRAFT=json.dumps({"isDraft": draft, "tagName": "v1"}), REVISION=revision)
-    assert (result.returncode == 0) == allowed and ("published" in result.stdout) == allowed, result
-print("Candidate and draft publication gates OK")
+report = {"sha": "abc", "time": int(time.time()), "failed": [],
+          "passed": ["readsStandalonePlaygroundCapture(Path)", "editingOnlyTheExtendedFramePreservesTheBasicCapture(Path)"]}
+validate(report, "abc")
+for change in ({"sha": "def"}, {"time": 0}, {"failed": ["test"]}, {"passed": []}):
+    try:
+        validate({**report, **change}, "abc")
+    except ValueError:
+        continue
+    raise AssertionError(change)
+
+assert publish["environment"] == "release" and "workflow_dispatch" in publish["if"]
+credentials, draft, submit, release = publish["steps"][-4:]
+assert submit["if"] == credentials["if"] == "inputs.marketplace"
+assert run(credentials["run"]).returncode != 0
+assert "--generate-notes" in draft["run"] and "--draft" in draft["run"]
+assert "--draft=false" in release["run"]
+assert 'file=@slang-$TAG.zip' in submit["run"] and '"slang-$TAG.zip"' in draft["run"]
+assert run("curl() { return 22; }\n" + submit["run"], MARKETPLACE_TOKEN="test").returncode != 0
+
+# Use a synthetic nested plugin archive so a mismatched tag cannot reach the first write.
+with tempfile.TemporaryDirectory() as work:
+    root = Path.cwd()
+    os.chdir(work)
+    Path("verified").mkdir()
+    with ZipFile("plugin.jar", "w") as jar:
+        jar.writestr("META-INF/plugin.xml", "<idea-plugin><id>slanglsp_r</id><version>0.1.3</version></idea-plugin>")
+    with ZipFile("verified/plugin.zip", "w") as archive:
+        archive.write("plugin.jar")
+    cli = """
+    gh() {
+      case "$1 $2" in
+        'api repos/example/plugin/commits/main') echo "$REVISION" ;;
+        'api -X') echo tag-created ;;
+        'release create') echo draft-created ;;
+        *) return 1 ;;
+      esac
+    }
+    """
+    for tag, revision, allowed in (("v0.1.3", "abc", True), ("v0.1.4", "abc", False),
+                                   ("v0.1.3", "def", False), ("--help", "abc", False)):
+        script = draft["run"].replace("dev/prepare_release.py", '"$ROOT/dev/prepare_release.py"')
+        result = run(cli + script, ROOT=str(root), GITHUB_REPOSITORY="example/plugin", GITHUB_SHA="abc",
+                     TAG=tag, REVISION=revision)
+        assert (result.returncode == 0) == allowed and ("tag-created" in result.stdout) == allowed, result
+        assert ("draft-created" in result.stdout) == allowed
+    assert Path("slang-v0.1.3.zip").read_bytes() == Path("verified/plugin.zip").read_bytes()
+    os.chdir(root)
+print("Candidate and publication gates OK")

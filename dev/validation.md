@@ -62,7 +62,7 @@ test log as well as the XML display names.
 ## Candidate checks
 
 Run `python3 dev/check_workflow.py` with Bash, jq and PyYAML to exercise the gate scripts
-against missing, skipped, failed and cancelled jobs, stale artifacts, invalid drafts and mismatched tags.
+against missing, skipped, failed and cancelled jobs, stale artifacts, invalid replay reports and mismatched tags.
 
 The build workflow calls Qodana for the same SHA and requires its result alongside fast checks,
 the OS matrix and the strict verifier. The candidate job also checks GitHub's artifact inventory
@@ -71,13 +71,32 @@ report for the candidate SHA. PRs retain the full OS matrix and verifier. Before
 required checks, verify the `candidate` status on a PR and a merge group, including a failed job.
 Keep mergeable heads up to date if the repository has no merge queue.
 
-Configure protected `trusted-replay` and `release` environments restricted to `main`, and restrict
-the dedicated Linux GPU runner to this trusted workflow. Require release approval and protect
-release tags against movement. Scheduled runs require benchmark and replay reports.
+## Releasing the plugin
 
-To publish a GitHub release, create its tag on the current `main` commit and prepare a draft
-with that tag. In **Build and verify → Run workflow**, select `main` and enter the tag in
-`publish_draft`. Leave it blank for an ordinary validation run. Publication requires all three OS
-jobs, fast checks, Qodana, verification, trusted hardware replay and a tag pointing to the tested
-SHA. The publish job alone has write access to contents. Direct manual publication outside this
-workflow bypasses the gate; restrict repository release permissions accordingly.
+Merging a PR only starts validation. Keep `trusted-replay` and `release` restricted to `main`,
+require owner approval for `release`, and block updates and deletion of `v*` tags.
+
+1. Update `version` in `build.gradle.kts` via PR. After review and merge, use a clean checkout
+   of the current `main` on a trusted Linux GPU machine with the playground dependencies and
+   authenticated GitHub CLI. Run `python3 dev/renderdoc/release.py`. It captures both frames,
+   tests them and writes a test summary to `trusted-replay`'s `REPLAY_REPORT` variable.
+   The workflow trusts the environment's administrators to record genuine results. Scheduled
+   checks and releases fail if the report is missing, older than seven days or for another commit.
+   For automatic hardware runs, set the **repository** variable `GPU_RUNNER=enabled` only
+   after provisioning an isolated, ephemeral Linux runner labeled `gpu` restricted to trusted
+   workflows. Never register a personal workstation as a runner for public PRs.
+2. For optional stable Marketplace submission, create a [Marketplace token](https://plugins.jetbrains.com/author/me/tokens)
+   with access to plugin 34360 and run `gh secret set MARKETPLACE_TOKEN --env release`.
+   Enter the token at the hidden prompt. GitHub-only releases need no Marketplace token.
+3. In **Actions → Build and verify → Run workflow**, select `main`, enter the exact `release_tag`
+   (initially `v0.1.3`), and optionally select `marketplace`. A blank tag with the box unchecked
+   only validates. Do not pre-create a tag or draft.
+4. Review the candidate results and approve the `release` deployment. The job checks the
+   verified ZIP's embedded plugin ID and version and the current main SHA. It creates a new
+   protected tag and GitHub draft with generated notes, the verifier's ZIP and a SHA-256 file.
+   If selected, Marketplace receives that same ZIP before GitHub publication. JetBrains
+   reviews submissions independently. For manual Marketplace uploads use the release ZIP.
+
+If publication stops after tag creation, inspect the tag SHA, draft, checksum and Marketplace
+submission history before completing the draft manually. Never move a tag or blindly retry
+an upload after a timeout. Use a new version for a different build.
