@@ -53,6 +53,8 @@ internal class StaticIndex(
 ) {
     private val revision = MutableStateFlow(0L)
     private val dirty = mutableMapOf<String, VirtualFile>()
+    // Keep the previous marker paths across resets so removed links also get cleared.
+    private var lastLinked: Set<String> = emptySet()
     private var reset = true
     @Volatile
     var scans = 0
@@ -182,12 +184,18 @@ internal class StaticIndex(
             snapshot = StaticSnapshot(graph, files.build())
         }
         withContext(Dispatchers.EDT) {
-            if (project.isDisposed) return@withContext
+            if (project.isDisposed || revision.value != stamp) return@withContext
+            val linked = graph.linkedPaths
             for (file in FileEditorManager.getInstance(project).openFiles) {
-                if (pending != null && file.path !in graph.affected && file.path !in old.hidden) continue
+                val path = file.path
+                val hasLinks = path in linked
+                val hadLinks = path in lastLinked
+                if (!hasLinks && !hadLinks) continue
+                if (pending != null && hasLinks == hadLinks && path !in graph.affected && path !in old.hidden) continue
                 val psi = PsiManager.getInstance(project).findFile(file) ?: continue
                 DaemonCodeAnalyzer.getInstance(project).restart(psi, this@StaticIndex)
             }
+            lastLinked = linked
         }
     }
 

@@ -71,6 +71,7 @@ internal class ResourceGraph(
     private val traces: PersistentMap<String, PersistentSet<String>>
     private val routes: PersistentMap<String, List<Link>>
     private val edges: PersistentMap<String, Map<Int, Set<Link>>>
+    val linkedPaths: Set<String> get() = edges.keys
     val affected: Set<String>
     val joins: Int
 

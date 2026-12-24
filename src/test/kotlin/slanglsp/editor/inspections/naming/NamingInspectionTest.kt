@@ -142,6 +142,11 @@ internal class NamingInspectionTest {
                     "Editor rename resolved its batch row", { presentation.isProblemResolved(problems.first()) }, 20,
                 )
                 Assertions.assertFalse(presentation.isProblemResolved(problems.last()))
+                Assertions.assertEquals(source.replace("firstValue", "first_value"), file.text)
+            }
+            // The inspection row resolves on the EDT before slangd receives the new offsets.
+            NativeServerSupport.awaitLiveSymbols(file)
+            runInEdtAndWait {
                 val remaining = problems.last()
                 val batch = remaining.fixes!!.filterIsInstance<BatchQuickFix>().single()
                 var refreshed = false

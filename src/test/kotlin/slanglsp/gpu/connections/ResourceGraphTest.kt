@@ -38,6 +38,7 @@ internal class ResourceGraphTest : ResourceFixture() {
             }
         }
         val initial = ResourceGraph(files)
+        assertEquals(files.keys.filterTo(mutableSetOf()) { it.endsWith(".slang") }, initial.linkedPaths)
         val path = "first/shade.slang"
         val key = checkNotNull(initial.declaration(path, producer.indexOf("glow"))).key
         val prefix = "// 🔆\n"
@@ -52,6 +53,7 @@ internal class ResourceGraphTest : ResourceFixture() {
         val unchanged = ResourceGraph(mapOf(path to shaderFacts(producer)), previous = undo)
         assertEquals(0, unchanged.joins)
         val deleted = ResourceGraph(mapOf("first/frame" to emptyList()), previous = undo)
+        assertEquals(setOf("second/shade.slang", "second/post.slang"), deleted.linkedPaths)
         assertTrue(deleted.targets("first/post.slang").isEmpty())
         assertTrue(deleted.targets(path).isEmpty())
     }
