@@ -32,8 +32,6 @@ jobs:
       contents: read
       pull-requests: write
       checks: write
-    secrets:
-      QODANA_TOKEN: ${{ secrets.QODANA_TOKEN || secrets.QODANA_TOKEN_1621815520 }}
 
   fast:
     runs-on: ubuntu-latest

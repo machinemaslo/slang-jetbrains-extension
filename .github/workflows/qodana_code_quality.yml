@@ -7,11 +7,6 @@ name: Qodana
 on:
   # Build and verify calls this on pull_request, merge_group, main, manual runs and schedule.
   workflow_call:
-    secrets:
-      QODANA_TOKEN:
-        required: false
-      QODANA_TOKEN_1621815520:
-        required: false
   workflow_dispatch:
   push:
     branches:
@@ -25,17 +20,15 @@ jobs:
       pull-requests: write
       checks: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
       - name: 'Qodana Scan'
         uses: JetBrains/qodana-action@v2026.2.2
-        env:
-          QODANA_TOKEN: ${{ secrets.QODANA_TOKEN || secrets.QODANA_TOKEN_1621815520 }}
         with:
-          # When pr-mode is set to true, Qodana analyzes only the files that have been changed
-          pr-mode: ${{ github.event_name == 'pull_request' }}
+          # Run JVM Community on the same complete revision as the other candidate jobs.
+          pr-mode: false
           use-caches: true
           post-pr-comment: true
           use-annotations: true
