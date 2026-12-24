@@ -265,6 +265,9 @@ if (windowsHost) {
 val testSources = sourceSets.named("test")
 
 fun Test.configureSuite() {
+    val backgroundFailures = BackgroundFailures()
+    doFirst { (this as Test).addTestOutputListener(backgroundFailures) }
+    doLast { backgroundFailures.verify() }
     useJUnitPlatform {
         excludeEngines("junit-vintage")
     }
@@ -291,6 +294,7 @@ fun Test.configureIdeSuite() {
 
 val fastTest = tasks.register<Test>("fastTest") {
     group = "verification"
+    description = "Run fast tests without starting an IDE sandbox."
     testClassesDirs = testSources.get().output.classesDirs
     classpath = testSources.get().runtimeClasspath + testSources.get().compileClasspath
     configureSuite()
@@ -299,10 +303,12 @@ val fastTest = tasks.register<Test>("fastTest") {
 
 tasks.register("fastCheck") {
     group = "verification"
+    description = "Check the fast validation suite."
     dependsOn(fastTest)
 }
 
 val replayPreflight = tasks.register<Exec>("replayPreflight") {
+    description = "Check the RenderDoc replay tools and capture fixtures."
     commandLine(if (windowsHost) "python" else "python3", "dev/renderdoc/validate.py")
     inputs.dir("dev/renderdoc").withPathSensitivity(PathSensitivity.RELATIVE)
     inputs.dir("src/main/resources/renderdoc").withPathSensitivity(PathSensitivity.RELATIVE)
@@ -414,6 +420,7 @@ tasks {
 
     register("releaseCheck") {
         group = "verification"
+        description = "Run checks, build the plugin and verify IDE compatibility."
         dependsOn(check, buildPlugin, verifyPlugin)
     }
 }

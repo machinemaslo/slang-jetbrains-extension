@@ -2,6 +2,7 @@ package slanglsp.editor.actions.renderdoc
 
 import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
+import com.intellij.openapi.application.EDT
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
@@ -12,9 +13,11 @@ import com.intellij.platform.util.progress.withProgressText
 import java.io.IOException
 import java.nio.file.Path
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import slanglsp.SlangBundle.message
 import slanglsp.analysis.ProjectTrust
 import slanglsp.renderdoc.CaptureRegistry
@@ -50,13 +53,15 @@ internal class CaptureImportTasks(private val project: Project, private val scop
                     }
                 }
             }
-            if (project.isDisposed || !ProjectTrust.isTrusted(project)) return@launch
             val result = summary.ifEmpty { message("renderdoc.import.count", files.size - failures.size, files.size) }
             val content = (listOf(result) + failures.take(3)).joinToString("<br>") { StringUtil.escapeXmlEntities(it) }
             val type = if (failures.isEmpty()) NotificationType.INFORMATION else NotificationType.WARNING
-            NotificationGroupManager.getInstance().getNotificationGroup("Slang LSP")
-                .createNotification(message("renderdoc.import.title"), content, type)
-                .notify(project)
+            withContext(Dispatchers.EDT) {
+                if (project.isDisposed || !ProjectTrust.isTrusted(project)) return@withContext
+                NotificationGroupManager.getInstance().getNotificationGroup("Slang LSP")
+                    .createNotification(message("renderdoc.import.title"), content, type)
+                    .notify(project)
+            }
         }
     }
 

@@ -4,6 +4,12 @@ Run `python3 dev/check_tasks.py` from the repository root on Linux to check the 
 task graphs independently. Gradle writes JUnit XML to `build/test-results/<task>/` and HTML
 to `build/reports/tests/<task>/`. Archive `test` results before invoking `test` again with a filter.
 
+All five plugin test tasks also check worker stderr. An uncaught JVM thread exception or
+an IntelliJ `ERROR: Unhandled exception in …` / `ERROR: Uncaught exception in …` report
+fails the Gradle task even when JUnit reports every test passed. Search the task log for
+`Uncaught background exceptions` and the named thread. Handled warnings, including the
+malformed YAML fixture, remain visible without failing the task.
+
 | Test task | JUnit selection | Additional inputs |
 |---|---|---|
 | `fastTest` | `fast` | Kotlin sources, bundles, test resources and playground fixtures |
