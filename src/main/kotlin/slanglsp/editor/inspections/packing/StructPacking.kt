@@ -10,6 +10,8 @@ internal object StructPacking {
         val name: TextRange,
         val members: TextRange,
         val replacement: String,
+        val declarations: List<TextRange>,
+        val separator: String,
         val savings: List<Saving>,
         val canRepack: Boolean,
         val hint: Boolean = false,
@@ -64,9 +66,11 @@ internal object StructPacking {
             val start = fields.first().declaration.startOffset
             val end = fields.last().declaration.endOffset
             val separator = source.substring(record.body, start).ifEmpty { " " }
-            val replacement = chosen.joinToString(separator) { fields[it].declaration.substring(source) }
+            val declarations = chosen.map { fields[it].declaration }
+            val replacement = declarations.joinToString(separator) { it.substring(source) }
             Plan(
-                TextRange(record.name.start, record.name.end), TextRange(start, end), replacement, savings,
+                TextRange(record.name.start, record.name.end), TextRange(start, end),
+                replacement, declarations, separator, savings,
                 canRepack = !hint && !types.hasPositionalInitializer(name),
                 hint = hint,
             )

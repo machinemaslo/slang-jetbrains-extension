@@ -15,6 +15,7 @@ import com.intellij.psi.tree.IElementType
 import java.time.Duration
 import java.util.concurrent.CompletionException
 import slanglsp.analysis.AnalysisDeadline
+import slanglsp.editor.navigation.gpu.verifiedTargets
 import slanglsp.language.SlangLanguage
 import slanglsp.language.SlangLexer
 import slanglsp.language.adjacentCodeToken
@@ -63,6 +64,10 @@ class SymbolDeclarationHandler : GotoDeclarationHandler {
         } ?: return PsiElement.EMPTY_ARRAY
 
         val (type, position) = site
+        if (type === SlangLexer.VARIABLE) {
+            val producers = runReadActionBlocking { verifiedTargets(source, producer = true) }
+            if (producers.isNotEmpty()) return producers.toTypedArray()
+        }
         val targets = try {
             AnalysisDeadline.open(Duration.ofMillis(500)).use {
                 definitions(source, position)

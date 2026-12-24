@@ -152,6 +152,30 @@
                          groupBundle="messages.SlangBundle" groupKey="inspection.group.slang"
                          enabledByDefault="true" level="WEAK WARNING"
                          implementationClass="slanglsp.editor.inspections.packing.StructPackingInspection"/>
+        <localInspection language="Slang" shortName="SlangGpuAttachment" bundle="messages.SlangBundle"
+                         key="gpu.attachment" groupBundle="messages.SlangBundle" groupKey="gpu.title"
+                         enabledByDefault="true" level="WARNING"
+                         implementationClass="slanglsp.editor.inspections.AttachmentInspection"/>
+        <localInspection language="Slang" shortName="SlangGpuDescriptor" bundle="messages.SlangBundle"
+                         key="gpu.descriptor" groupBundle="messages.SlangBundle" groupKey="gpu.title"
+                         enabledByDefault="true" level="WARNING"
+                         implementationClass="slanglsp.editor.inspections.DescriptorInspection"/>
+        <localInspection language="Slang" shortName="SlangGpuUnbound" bundle="messages.SlangBundle"
+                         key="gpu.unbound" groupBundle="messages.SlangBundle" groupKey="gpu.title"
+                         enabledByDefault="true" level="WEAK WARNING"
+                         implementationClass="slanglsp.editor.inspections.UnboundInspection"/>
+        <localInspection language="Slang" shortName="SlangGpuOverwrite" bundle="messages.SlangBundle"
+                         key="gpu.overwrite" groupBundle="messages.SlangBundle" groupKey="gpu.title"
+                         enabledByDefault="false" level="WEAK WARNING"
+                         implementationClass="slanglsp.editor.inspections.OverwriteInspection"/>
+        <localInspection language="Slang" shortName="SlangGpuUnconsumed" bundle="messages.SlangBundle"
+                         key="gpu.unconsumed" groupBundle="messages.SlangBundle" groupKey="gpu.title"
+                         enabledByDefault="false" level="WEAK WARNING"
+                         implementationClass="slanglsp.editor.inspections.UnconsumedInspection"/>
+        <localInspection language="Slang" shortName="SlangGpuLayout" bundle="messages.SlangBundle"
+                         key="gpu.layout" groupBundle="messages.SlangBundle" groupKey="gpu.title"
+                         enabledByDefault="true" level="WARNING"
+                         implementationClass="slanglsp.editor.inspections.LayoutInspection"/>
         <localInspection language="Slang" shortName="SlangUnusedSymbols"
                          bundle="messages.SlangBundle" key="inspection.unused.name"
                          groupBundle="messages.SlangBundle" groupKey="inspection.group.slang"
@@ -165,6 +189,7 @@
         <projectViewNodeDecorator implementation="slanglsp.projectview.FilePresentationDecorator"/>
         <fileBasedIndex implementation="slanglsp.editor.typing.GenericDeclarationsIndex"/>
         <fileBasedIndex implementation="slanglsp.editor.completion.ModuleExportFileIndex"/>
+        <fileBasedIndex implementation="slanglsp.gpu.connections.index.ResourceIndex"/>
         <lang.formatter language="Slang" implementationClass="slanglsp.formatting.native.NativeFormattingModelBuilder"/>
 
         <!-- Per-file .clang-format overrides require this experimental platform extension. -->
@@ -214,6 +239,8 @@
         <codeInsight.lineMarkerProvider language="Slang"
                                         implementationClass="slanglsp.editor.navigation.ForwardDeclarationMarkers"/>
         <codeInsight.lineMarkerProvider language="Slang"
+                                        implementationClass="slanglsp.editor.navigation.gpu.ResourceMarkers"/>
+        <codeInsight.lineMarkerProvider language="Slang"
                                         implementationClass="slanglsp.editor.navigation.ImplementationMarkers"/>
 
         <lang.documentationProvider language="Slang"
@@ -225,6 +252,7 @@
                 implementationClass="slanglsp.editor.initializers.InitializerInlayHints"
                 group="PARAMETERS_GROUP" isEnabledByDefault="true" bundle="messages.SlangBundle"
                 nameKey="inlay.initializer.fields" descriptionKey="inlay.initializer.fields.description"/>
+        <postStartupActivity implementation="slanglsp.gpu.runtime.CaptureStartup"/>
         <postStartupActivity implementation="slanglsp.editor.inlay.PushToHintStartup"/>
         <postStartupActivity implementation="slanglsp.editor.inspections.unused.UnusedInspectionMigration"/>
         <postStartupActivity implementation="slanglsp.discovery.managed.ManagedSlangUpdateStartup"/>
@@ -258,6 +286,10 @@
         <platform.backend.documentation.inlineDocumentationProvider
                 implementation="slanglsp.editor.documentation.SourceInlineDocumentationProvider"/>
 
+        <fileDropHandler implementation="slanglsp.editor.actions.renderdoc.CaptureDropHandler"/>
+        <fileEditorProvider implementation="slanglsp.editor.rendergraph.GraphEditorProvider"/>
+        <toolWindow id="Slang Graph Inspector" anchor="left" icon="AllIcons.Toolwindows.ToolWindowDataView"
+                    factoryClass="slanglsp.editor.rendergraph.GraphInspectorWindow"/>
         <notificationGroup id="Slang LSP"
                            key="notification.group.slang"
                            displayType="BALLOON"/>
@@ -271,6 +303,9 @@
                 bundle="messages.SlangBundle"
                 key="settings.slang.display.name"
                 nonDefaultProject="true"/>
+        <projectConfigurable parentId="slanglsp.SlangConfigurable" id="slanglsp.GpuAnalysis"
+                             instance="slanglsp.settings.project.GpuConfigurable"
+                             bundle="messages.SlangBundle" key="gpu.title" nonDefaultProject="true"/>
         <projectConfigurable
                 parentId="inlay.hints"
                 instance="slanglsp.editor.inlay.InlaySettingsConfigurable"
@@ -302,6 +337,24 @@
     </projectListeners>
 
     <actions>
+        <group id="Slang.Captures" popup="true">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+            <action id="Slang.RenderGraph" class="slanglsp.editor.actions.renderdoc.RenderGraphAction"/>
+            <action id="Slang.OpenCapture" class="slanglsp.editor.actions.renderdoc.CaptureLaunchAction"/>
+            <separator/>
+            <action id="Slang.ImportCapture" class="slanglsp.editor.actions.renderdoc.ImportCaptureAction" icon="AllIcons.General.Add">
+                <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+            </action>
+            <action id="Slang.DiscoveredCaptures" class="slanglsp.editor.actions.renderdoc.CaptureManagement"/>
+            <action id="Slang.ReanalyzeCapture" class="slanglsp.editor.actions.renderdoc.CaptureManagement"/>
+            <action id="Slang.RemoveCapture" class="slanglsp.editor.actions.renderdoc.CaptureManagement"/>
+            <separator/>
+            <action id="Slang.RunCapture" class="slanglsp.editor.actions.renderdoc.CaptureLaunchAction" icon="AllIcons.Actions.Execute"/>
+            <action id="Slang.NextFrame" class="slanglsp.editor.actions.renderdoc.CaptureLaunchAction"/>
+            <separator/>
+            <action id="Slang.TrustCaptures" class="slanglsp.editor.actions.renderdoc.CaptureManagement"/>
+            <action id="Slang.UntrustCaptures" class="slanglsp.editor.actions.renderdoc.CaptureManagement"/>
+        </group>
         <action id="Slang.GotoShaderEntryPoint" class="slanglsp.projectview.GotoShaderEntryPointAction">
             <add-to-group group-id="ProjectViewPopupMenu" anchor="first"/>
         </action>

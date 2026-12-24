@@ -1,0 +1,3 @@
+slang-gpu-v1
+store	ResourceId::93/mip0/layer0/events8-14	resolve.frag.slang	main	d461931eb9573d45a8b424ad92c9e6015c2933157ce8cffea30ed9a7987ed9de	-1	1
+sample	ResourceId::93/mip0/layer0/events8-14	tonemap.frag.slang	main	c2f508227b80c979391582a2c11acbbecdaaa01ea1792ec58cb65c28ccba27fd	2	1

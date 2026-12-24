@@ -1,8 +1,12 @@
 package slanglsp.editor.inspections.packing
 
+import com.intellij.analysis.AnalysisScope
 import com.intellij.codeInsight.daemon.impl.tooltips.TooltipActionProvider
+import com.intellij.codeInspection.BatchQuickFix
 import com.intellij.codeInspection.InspectionManager
+import com.intellij.codeInspection.ex.GlobalInspectionContextEx
 import com.intellij.lang.annotation.HighlightSeverity
+import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.colors.CodeInsightColors
@@ -14,6 +18,7 @@ import com.intellij.psi.PsiFile
 import com.intellij.testFramework.LightVirtualFile
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.runInEdtAndWait
+import com.intellij.usages.UsageViewManager
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertSame
@@ -26,6 +31,70 @@ import slanglsp.editor.inspections.unused.UnusedSymbolsInspection
 import slanglsp.server.ServerSettings
 
 internal class StructPackingTest {
+    @Test
+    @Timeout(60)
+    fun repacksOpenBatchResultsAndLeavesNewlyPositionalRowsUnresolved() {
+        val fixture = NativeServerSupport.isolatedFixture("BatchRepack")
+        val inspection = StructPackingInspection().apply { target = PackingTarget.VULKAN }
+        val source = """
+            struct First { float x; float3 v; };
+            struct Second { float y; float3 w; };
+            struct Third { float z; float3 u; };
+            StructuredBuffer<First> a;
+            StructuredBuffer<Second> b;
+            StructuredBuffer<Third> c;
+        """.trimIndent()
+        lateinit var file: PsiFile
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            val project = fixture.project
+            NativeServerSupport.disable(project)
+            runInEdtAndWait {
+                ModuleRootModificationUtil.addContentRoot(fixture.module, fixture.tempDirPath)
+                fixture.enableInspections(inspection)
+                file = fixture.addFileToProject("data.slang", source)
+            }
+            val manager = InspectionManager.getInstance(project)
+            val context = manager.createNewGlobalContext() as GlobalInspectionContextEx
+            runReadActionBlocking {
+                context.currentScope = AnalysisScope(file)
+                context.initializeTools(mutableListOf(), mutableListOf(), mutableListOf())
+            }
+            val problems = inspection.checkFile(file, context, manager)
+            assertEquals(3, problems.size)
+            val presentation = runReadActionBlocking {
+                problems.sortBy { it.psiElement.textOffset }
+                val wrapper = context.tools.getValue(inspection.shortName).getEnabledTool(file)!!
+                context.getPresentation(wrapper).also {
+                    it.addProblemElement(checkNotNull(context.refManager.getReference(file)), *problems)
+                }
+            }
+            runInEdtAndWait {
+                fixture.configureFromExistingVirtualFile(file.virtualFile)
+                val document = fixture.editor.document
+                WriteCommandAction.runWriteCommandAction(project) {
+                    document.insertString(document.textLength, "\nThird value = {1, float3(2)};")
+                }
+                val fix = problems.first().fixes!!.filterIsInstance<BatchQuickFix>().single()
+                fix.applyFix(project, problems, mutableListOf()) { error("Unsafe row must remain unresolved") }
+                val views = UsageViewManager.getInstance(project)
+                PlatformTestUtil.waitWithEventsDispatching("Batch repack completed", { views.selectedUsageView != null }, 30)
+                assertEquals(1, views.selectedUsageView!!.usagesCount)
+                views.selectedUsageView!!.close()
+                assertTrue(presentation.isProblemResolved(problems[0]))
+                assertTrue(presentation.isProblemResolved(problems[1]))
+                assertFalse(presentation.isProblemResolved(problems[2]))
+                assertEquals(
+                    source.replace("float x; float3 v;", "float3 v; float x;")
+                        .replace("float y; float3 w;", "float3 w; float y;") + "\nThird value = {1, float3(2)};",
+                    document.text,
+                )
+            }
+        } finally {
+            runInEdtAndWait { fixture.tearDown() }
+        }
+    }
+
     @Test
     fun keepsWarningsButProtectsPositionalInitializationAcrossAliasesAndModules() {
         val source = "struct Item { float3 a; float3 b; float x; float y; }; StructuredBuffer<Item> items;"
@@ -552,11 +621,21 @@ internal class StructPackingTest {
             }
             NativeServerSupport.awaitLiveSymbols(file)
             val manager = InspectionManager.getInstance(fixture.project)
-            val context = manager.createNewGlobalContext()
+            val context = manager.createNewGlobalContext() as GlobalInspectionContextEx
+            runReadActionBlocking {
+                context.currentScope = AnalysisScope(file)
+                context.initializeTools(mutableListOf(), mutableListOf(), mutableListOf())
+            }
             val problems = unused.checkFile(file, context, manager)
             assertFalse(problems.any { it.descriptionTemplate.contains("pad") })
             val warning = packing.checkFile(file, context, manager).single()
             assertTrue(warning.descriptionTemplate.contains("96 to 80"), warning.descriptionTemplate)
+            val presentation = runReadActionBlocking {
+                val wrapper = context.tools.getValue(packing.shortName).getEnabledTool(file)!!
+                context.getPresentation(wrapper).also {
+                    it.addProblemElement(checkNotNull(context.refManager.getReference(file)), warning)
+                }
+            }
             runInEdtAndWait {
                 val offset = source.indexOf("PageGridGPU")
                 fixture.editor.caretModel.moveToOffset(offset + 2)
@@ -585,6 +664,7 @@ internal class StructPackingTest {
                     "Editor repack applied", { fixture.editor.document.text != source }, 30,
                 )
                 val result = fixture.editor.document.text
+                assertTrue(presentation.isProblemResolved(warning))
                 assertEquals(
                     source.lines().filterNot { it.contains("public uint pad") || it.contains("public float pad") }
                         .joinToString("\n").replace(

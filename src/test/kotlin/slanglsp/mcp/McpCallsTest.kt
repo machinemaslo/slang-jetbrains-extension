@@ -87,11 +87,19 @@ class McpCallsTest {
                             "slang_lookup" to "query",
                             "slang_check_files" to "files",
                             "slang_symbol" to "file",
+                            "slang_gpu_render_graph" to "capture",
                         )) {
                             val tool = tools.getValue(name)
                             assertTrue("Slang" in tool.getValue("description").jsonPrimitive.content)
                             val properties = tool.getValue("inputSchema").jsonObject.getValue("properties").jsonObject
                             assertTrue(argument in properties, "$name should describe its $argument argument")
+                        }
+                        for ((name, tool) in tools.filterKeys { it.startsWith("slang_gpu_") }) {
+                            val properties = tool.getValue("inputSchema").jsonObject.getValue("properties").jsonObject
+                            for ((argument, schema) in properties) {
+                                val description = schema.jsonObject["description"]?.jsonPrimitive?.content
+                                assertTrue(!description.isNullOrBlank(), "$name is missing a description for $argument")
+                            }
                         }
                     }
                 }

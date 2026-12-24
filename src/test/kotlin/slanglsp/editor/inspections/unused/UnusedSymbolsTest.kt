@@ -588,6 +588,13 @@ internal class UnusedSymbolsTest {
                         public struct PageGridGPU { public uint pad0; public uint pad1; }
                         struct OtherGrid { uint pad0; uint pad1; }
                         uint readPad(OtherGrid grid) { return grid.pad0; }
+                        struct FragmentOutputs {
+                            float4 albedo : SV_Target0;
+                            float4 emission /* attachment */ : SV_Target1;
+                        }
+                        [shader("fragment")]
+                        FragmentOutputs draw() { return FragmentOutputs(float4(1), float4(2)); }
+                        struct Ordinary { float4 emission; }
                         struct UsedType { float field; }
                         float unusedGlobal;
                         public float unusedPublicGlobal;
@@ -664,6 +671,11 @@ internal class UnusedSymbolsTest {
                         Assertions.assertNotNull(result)
                         Assertions.assertNull(result!!.failure, "Batch analysis must work before the file is opened")
                         val names = result.unused.map(UnusedSymbolsAnnotator.Candidate::name)
+                        Assertions.assertFalse("albedo" in names)
+                        Assertions.assertEquals(
+                            listOf(input.text.lastIndexOf("emission")),
+                            result.unused.filter { it.name == "emission" }.map { it.range.startOffset },
+                        )
                         val unusedPads = result.unused.filter { it.name == "pad0" || it.name == "pad1" }
                         Assertions.assertEquals(
                             setOf(input.text.indexOf("pad0"), input.text.indexOf("pad1"), input.text.lastIndexOf("pad1")),

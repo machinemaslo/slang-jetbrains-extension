@@ -1,6 +1,5 @@
 package slanglsp.editor.navigation
 
-import com.intellij.codeInsight.daemon.GutterMark
 import com.intellij.codeInsight.daemon.RelatedItemLineMarkerInfo
 import com.intellij.ide.hierarchy.HierarchyNodeDescriptor
 import com.intellij.ide.hierarchy.LanguageTypeHierarchy
@@ -33,7 +32,6 @@ import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.testFramework.IndexingTestUtil
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.CodeInsightTestFixture
-import com.intellij.testFramework.fixtures.impl.CodeInsightTestFixtureImpl
 import com.intellij.testFramework.runInEdtAndWait
 import com.intellij.util.ui.UIUtil
 import java.awt.event.MouseEvent
@@ -1177,17 +1175,6 @@ internal class MethodImplementationsTest {
             15,
         )
         return published
-    }
-
-    private fun CodeInsightTestFixture.findGuttersWithAsyncRefresh(): List<GutterMark> {
-        val fixture = this as CodeInsightTestFixtureImpl
-        // Compiler publication and server startup can restart the daemon while events are being dispatched.
-        fixture.canChangeDocumentDuringHighlighting(true)
-        return try {
-            fixture.findAllGutters()
-        } finally {
-            fixture.canChangeDocumentDuringHighlighting(false)
-        }
     }
 
     private fun <T : PsiElement> clickMarker(fixture: CodeInsightTestFixture, marker: RelatedItemLineMarkerInfo<T>) {

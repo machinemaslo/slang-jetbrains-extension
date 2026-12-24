@@ -524,7 +524,7 @@ internal class ForwardDeclarationMarkersTest {
                 val targets = analysis.targets(file)
                 if (targets.isEmpty()) return@waitWithEventsDispatching false
 
-                val gutters = fixture.findAllGutters()
+                val gutters = fixture.findGuttersWithAsyncRefresh()
                 // Highlighting can load files into the VFS and invalidate the completed analysis.
                 if (analysis.targets(file) !== targets) return@waitWithEventsDispatching false
 
@@ -538,7 +538,7 @@ internal class ForwardDeclarationMarkersTest {
 
     private fun markers(
         fixture: CodeInsightTestFixture,
-        rendered: List<GutterMark> = fixture.findAllGutters(),
+        rendered: List<GutterMark> = fixture.findGuttersWithAsyncRefresh(),
     ): List<RelatedItemLineMarkerInfo<*>> {
         val tooltips = setOf(
             SlangBundle.message("gutter.forward.declarations.to.declaration"),

@@ -33,6 +33,7 @@ import kotlinx.coroutines.withContext
 import org.jetbrains.annotations.Nls
 import slanglsp.SlangBundle
 import slanglsp.analysis.ProjectTrust
+import slanglsp.analysis.terminateTreeAndWait
 import slanglsp.editor.navigation.cpp.notify
 import slanglsp.editor.rename.ReflectionRenameRegistration.Entry
 import slanglsp.editor.rename.ReflectionRenameRegistration.GenerationTask
@@ -305,11 +306,7 @@ internal class ReflectionRenameRegeneration(private val project: Project, scope:
             }
             return output.text()
         } finally {
-            if (process.isAlive) {
-                val descendants = process.descendants().use { it.toList() }
-                process.destroyForcibly()
-                descendants.forEach { it.destroyForcibly() }
-            }
+            process.terminateTreeAndWait()
             drain.cancel(true)
         }
     }

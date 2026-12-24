@@ -1,2 +1,6 @@
 # Formatting fixtures are byte-sensitive, including intentional blank lines at EOF.
 src/test/resources/formatting/** text eol=lf whitespace=-blank-at-eof
+
+# The playground trace records the exact UTF-8 digests of these shaders.
+dev/playground/renderdoc/*.slang text eol=lf
+dev/playground/renderdoc/*.slang-gpu.tsv text eol=lf

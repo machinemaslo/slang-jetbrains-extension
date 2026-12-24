@@ -1,0 +1,22 @@
+{
+  "version": 12,
+  "renderDoc": "1.47",
+  "shaders": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "stage": "Compute", "entry": "main", "binary": "", "sources": [],
+      "bindings": [{"name": "tiles", "kind": "storage", "stride": 48, "offsets": {"weight": 32}}]
+    }
+  },
+  "resources": [
+    {"id": "a", "kind": "Texture"}, {"id": "b", "kind": "Texture"}, {"id": "tiles", "kind": "Buffer"}
+  ],
+  "events": [
+    {"id": 1, "accesses": [{"mode": "WRITE", "resource": "a", "partial": true}]},
+    {"id": 2, "accesses": [{"mode": "SOURCE", "resource": "a"}, {"mode": "DESTINATION", "resource": "b"}]},
+    {"id": 3, "accesses": [
+      {"mode": "READ", "resource": "b", "view": "v1"},
+      {"mode": "READ", "resource": "b", "view": "v2"},
+      {"mode": "WRITE", "resource": "tiles", "region": {"size": 480}, "stride": 48}
+    ]}
+  ]
+}

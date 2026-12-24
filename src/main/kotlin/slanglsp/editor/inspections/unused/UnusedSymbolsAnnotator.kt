@@ -1,5 +1,6 @@
 package slanglsp.editor.inspections.unused
 
+import slanglsp.gpu.connections.query.ResourceLinks
 import com.intellij.codeHighlighting.HighlightDisplayLevel
 import com.intellij.codeInsight.daemon.HighlightDisplayKey
 import com.intellij.codeInsight.intention.EmptyIntentionAction
@@ -61,7 +62,8 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
 
         internal fun isCurrent(): Boolean =
             document.modificationStamp == stamp && file.isValid &&
-                file.project.service<ProjectUsageCandidates>().revision() == revision.usage
+                file.project.service<ProjectUsageCandidates>().revision() == revision.usage &&
+                revision.observed == observedUses(file)
 
         internal fun declarationsCurrent(): Boolean =
             file.isValid && document.modificationStamp == stamp &&
@@ -274,7 +276,10 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
             },
             check = input::checkCurrent,
         )
-        val unused = candidates.filter { it.kind == "parameter" || it.range.startOffset in unusedOffsets }
+        val unused = candidates.filter {
+            it.range.startOffset !in input.source.revision.observed &&
+                (it.kind == "parameter" || it.range.startOffset in unusedOffsets)
+        }
 
         val removalRanges = if (unusedOffsets.isEmpty()) {
             emptyMap()
@@ -298,7 +303,7 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
         val candidate = declarationCandidates(input, tokens, offset)?.firstOrNull {
             it.range.startOffset == offset && it.name == expected.name && it.kind == expected.kind
         } ?: return@analyzeSafely null
-        if (candidate.isPadding) return@analyzeSafely null
+        if (candidate.isPadding || offset in input.source.revision.observed) return@analyzeSafely null
         val eligible = runReadActionBlocking {
             input.checkCurrent()
             !InspectionSuppressions.forDocument(input.document).suppresses(input.document, offset, UnusedSymbolsInspection.ID)
@@ -424,7 +429,9 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
                     else -> null
                 }
 
-            if (!external && kind != null && (offset == null || offset == symbol.range.startOffset)) {
+            if (!external && kind != null && (offset == null || offset == symbol.range.startOffset) &&
+                (kind != "field" || !hasInterfaceSemantic(tokens.value, symbol.range))
+            ) {
                 result.add(Candidate(symbol.name, kind, symbol.range))
             }
 
@@ -442,6 +449,32 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
             }
         }
 
+        // A pipeline can consume an output by semantic even if the shader only constructs
+        // the containing record positionally. Inspect this declarator, not other fields of the same name.
+        private fun hasInterfaceSemantic(tokens: GenericTokens, range: TextRange): Boolean {
+            val name = tokens.tokenAt(range.startOffset)
+            if (name < 0) return false
+            var needsType = tokens.word(name - 1) in namedFieldKeywords
+            var depth = 0
+            var i = name + 1
+            while (i < tokens.size) {
+                when (tokens.word(i)) {
+                    ";", "{", "}" -> return false
+                    "[", "<", "(" -> depth++
+                    "]", ">", ")" -> if (depth > 0) depth--
+                    "=", "," -> if (depth == 0) return false
+                    ":" -> if (depth == 0) {
+                        // In `var value: float4 : SV_Target1` the first colon introduces the type.
+                        if (tokens.word(i + 1) == ":") i++
+                        else if (needsType) needsType = false
+                        else return true
+                    }
+                }
+                i++
+            }
+            return false
+        }
+
         fun disabled(file: PsiFile): Boolean {
             val key = HighlightDisplayKey.find(UnusedSymbolsInspection.ID)
             return key != null &&
@@ -451,14 +484,19 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
 }
 
 private val paddingName = Regex("_*pad(?:ding)?(?:_?[0-9]+)?_*", RegexOption.IGNORE_CASE)
+private val namedFieldKeywords = setOf("var", "let", "property")
 
 internal fun isPaddingName(name: String): Boolean = paddingName.matches(name)
+
+internal fun observedUses(file: PsiFile): Set<Int> =
+    file.project.service<ResourceLinks>().protectedOffsets(file.virtualFile?.path)
 
 internal data class UnusedRevision(
     val file: PsiFile,
     val document: Document,
     val stamp: Long,
     val usage: ProjectUsageCandidates.Revision,
+    val observed: Set<Int> = observedUses(file),
 )
 
 internal typealias UnusedAnalysis = SharedAnalysis<UnusedRevision, UnusedSymbolsAnnotator.Result?>
