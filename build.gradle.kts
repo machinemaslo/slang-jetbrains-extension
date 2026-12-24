@@ -264,6 +264,16 @@ if (windowsHost) {
 
 val testSources = sourceSets.named("test")
 
+tasks.register<Exec>("releaseNewVersion") {
+    group = "publishing"
+    description = "Check main, record Vulkan replay and request a GitHub release for approval."
+    environment("JAVA_HOME", System.getProperty("java.home"))
+    commandLine("python3", "-B", "dev/release.py", "--launch")
+    if (providers.gradleProperty("marketplace").orNull.toBoolean()) {
+        args("--marketplace")
+    }
+}
+
 fun Test.configureSuite() {
     val backgroundFailures = BackgroundFailures()
     doFirst { (this as Test).addTestOutputListener(backgroundFailures) }

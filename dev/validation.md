@@ -70,39 +70,47 @@ test log as well as the XML display names.
 Run `python3 dev/check_workflow.py` with Bash, jq and PyYAML to exercise the gate scripts
 against missing, skipped, failed and cancelled jobs, stale artifacts, invalid replay reports and mismatched tags.
 
-The build workflow calls Qodana for the same SHA and requires its result alongside fast checks,
-the OS matrix and the strict verifier. The candidate job also checks GitHub's artifact inventory
-for this run, including each OS report and package, both integration reports and the verifier
-report for the candidate SHA. PRs retain the full OS matrix and verifier. Before changing
-required checks, verify the `candidate` status on a PR and a merge group, including a failed job.
-Keep mergeable heads up to date if the repository has no merge queue.
+`candidate` requires fast checks, Qodana, the OS matrix and Plugin Verifier. It checks each
+new job's reports and packages, then saves the verified ZIP as `validated-<Git tree ID>`.
+`plan` looks for an unexpired artifact from a successful run of this workflow in the same
+repository. It compares all tracked files, including workflow and build changes. Identical
+trees can reuse results across PRs, merge groups and `main` even when commit IDs differ.
+Fork artifacts are excluded. Missing or expired evidence requires validation again.
+Scheduled benchmarks and replay checks remain periodic.
 
 When GitHub cannot allocate a macOS runner, a maintainer can apply `skip-macos` to one PR
 (`gh pr edit NUMBER --add-label skip-macos`). Adding or removing a label starts a new run.
 The waiver persists on subsequent commits to that PR until removed. Use it only for runner
-outages. Linux and Windows remain mandatory. Merge groups, pushes to `main`, scheduled runs
-and manual runs including releases always require all three platforms.
+outages. A waived PR produces `validated-no-macos-<tree>`. If the files match, `main` runs
+only the missing macOS job. A release always requires a fully validated `main` distribution.
 
 ## Releasing the plugin
 
 Merging a PR only starts validation. Keep `trusted-replay` and `release` restricted to `main`,
 require owner approval for `release`, and block updates and deletion of `v*` tags.
 
-1. Update `version` in `build.gradle.kts` via PR. After review and merge, use a clean checkout
-   of the current `main` on a trusted Linux GPU machine with the playground dependencies and
-   authenticated GitHub CLI. Run `python3 dev/renderdoc/release.py`. It captures both frames,
-   tests them and writes a test summary to `trusted-replay`'s `REPLAY_REPORT` variable.
+1. Update `version` in `build.gradle.kts` via PR. After review and merge, update local `main`
+   and wait for `candidate` to pass. Use a trusted Linux GPU machine with the playground
+   dependencies and authenticated GitHub CLI. If the artifact expired, run **Build and verify**
+   on `main` with a blank tag to restore it.
+2. Select **Release New Version** in IntelliJ and press Run. The equivalent command is
+   `./gradlew releaseNewVersion -Pmarketplace=true`. Omit the property for GitHub only.
+   The launcher rejects an existing tag, draft, release or listed Marketplace version before
+   starting replay. It uses a temporary checkout of the exact `main` commit so local edits
+   are excluded. It reuses a current trusted report for this commit when available.
+   Otherwise it captures both frames, tests them and writes a test summary to
+   `trusted-replay`'s `REPLAY_REPORT` variable, then dispatches the workflow.
    The workflow trusts the environment's administrators to record genuine results. Scheduled
    checks and releases fail if the report is missing, older than seven days or for another commit.
    For automatic hardware runs, set the **repository** variable `GPU_RUNNER=enabled` only
    after provisioning an isolated, ephemeral Linux runner labeled `gpu` restricted to trusted
    workflows. Never register a personal workstation as a runner for public PRs.
-2. For optional stable Marketplace submission, create a [Marketplace token](https://plugins.jetbrains.com/author/me/tokens)
+3. For manual dispatch instead, record replay with `python3 dev/renderdoc/release.py` in a
+   clean checkout, then select **Actions → Build and verify → Run workflow**, `main`, the
+   exact `release_tag` (e.g. `v0.1.3`), and optionally `marketplace`. Do not pre-create a tag.
+   For Marketplace submission, configure a [Marketplace token](https://plugins.jetbrains.com/author/me/tokens)
    with access to plugin 34360 and run `gh secret set MARKETPLACE_TOKEN --env release`.
    Enter the token at the hidden prompt. GitHub-only releases need no Marketplace token.
-3. In **Actions → Build and verify → Run workflow**, select `main`, enter the exact `release_tag`
-   (initially `v0.1.3`), and optionally select `marketplace`. A blank tag with the box unchecked
-   only validates. Do not pre-create a tag or draft.
 4. Review the candidate results and approve the `release` deployment. The job checks the
    verified ZIP's embedded plugin ID and version and the current main SHA. It creates a new
    protected tag and GitHub draft with generated notes, the verifier's ZIP and a SHA-256 file.
