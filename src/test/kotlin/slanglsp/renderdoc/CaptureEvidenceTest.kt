@@ -2,10 +2,14 @@ package slanglsp.renderdoc
 
 import com.intellij.codeInsight.daemon.LineMarkerInfo
 import com.intellij.openapi.application.runReadActionBlocking
+import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.components.service
 import com.intellij.psi.PsiManager
+import com.intellij.psi.SmartPointerManager
 import com.intellij.testFramework.runInEdtAndWait
 import java.nio.file.Files
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
@@ -13,18 +17,22 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
-import slanglsp.SlangBundle.message
+import slanglsp.editor.documentation.shaderInterfaceDeclaration
+import slanglsp.editor.inlay.SelectedEvent
+import slanglsp.editor.navigation.gpu.CaptureChoice
+import slanglsp.editor.navigation.gpu.CaptureCommand
+import slanglsp.editor.navigation.gpu.ConnectionUsage
+import slanglsp.editor.navigation.gpu.ConnectionUsages
 import slanglsp.editor.navigation.gpu.ResourceMarkers
+import slanglsp.editor.navigation.gpu.ShaderConnections
+import slanglsp.editor.navigation.gpu.bufferLayout
+import slanglsp.editor.navigation.gpu.captureChoices
+import slanglsp.editor.navigation.gpu.imageRequest
+import slanglsp.editor.navigation.gpu.routeText
 import slanglsp.editor.navigation.gpu.verifiedTargets
-import slanglsp.editor.rendergraph.EventHistory
-import slanglsp.editor.rendergraph.FrameMemory
-import slanglsp.editor.rendergraph.bufferLayout
-import slanglsp.editor.rendergraph.pixelEntries
 import slanglsp.gpu.connections.query.ResourceLinks
-import slanglsp.gpu.graph.NodeId
-import slanglsp.gpu.graph.OperationKind
-import slanglsp.gpu.graph.layout
 import slanglsp.gpu.model.Confidence
+import slanglsp.gpu.runtime.CapturedSite
 import slanglsp.gpu.runtime.binding
 import slanglsp.mcp.GpuQuery
 
@@ -34,17 +42,39 @@ import slanglsp.mcp.GpuQuery
 @Tag("renderdoc")
 internal class CaptureEvidenceTest {
     @Test
+    fun indexedBuildResolvesStrippedStorageReader() = withExtendedCapture(withBuild = true) {
+        val reads = graph.connections.filter { it.consumer.access.evidence == "PS_RWResource" }
+        assertEquals(listOf(24L, 33L, 39L), reads.map { it.consumer.event })
+        assertTrue(reads.all { it.current && it.confidence == Confidence.VERIFIED })
+        val blend = fragment.files.values.single { it.file.name == "blend.frag.slang" }
+        assertEquals(blend.file.path, graph.matches[reads.last().consumer.access.shader]?.source)
+        assertEquals(setOf(24L, 33L, 39L), blend.invocations.values.flatten().map { it.event }.toSet())
+        runInEdtAndWait {
+            WriteCommandAction.runWriteCommandAction(project) {
+                blend.file.setBinaryContent(blend.file.contentsToByteArray() + "\n// edited".toByteArray())
+            }
+        }
+        val edited = project.awaitCapture(path).versions
+        assertEquals(null, edited.matches[reads.last().consumer.access.shader]?.source)
+    }
+
+    @Test
     fun outputKeepsDirectAndCopiedReadsAtTheSameDeclaration() = withExtendedCapture {
         val source = fragment.files.values.single { it.file.name == "resolve.frag.slang" }
         runReadActionBlocking {
             val file = checkNotNull(PsiManager.getInstance(project).findFile(source.file))
             val output = checkNotNull(file.findElementAt(file.text.indexOf("directEmission")))
+            val outputChoice = captureChoices(file, output.textOffset).single()
+            assertEquals(8L, outputChoice.site.event)
+            assertFalse(outputChoice.before)
+            assertTrue(outputChoice.supports(CaptureCommand.TEXTURE, true))
+            assertFalse(outputChoice.supports(CaptureCommand.TEXTURE, false))
             val links = project.service<ResourceLinks>().targets(file).getValue(output.textOffset)
             assertEquals(setOf("gDirectTexture", "light"), links.map { it.target.fact.name }.toSet())
             val direct = links.filter { it.verified }.map { checkNotNull(it.runtime).read }
             assertEquals(listOf(14L, 24L), direct.sorted())
             val copied = links.filterNot { it.verified }
-            assertEquals(listOf(33L, 39L), copied.map { checkNotNull(it.runtime).read }.sorted())
+            assertEquals(listOf(33L), copied.map { checkNotNull(it.runtime).read })
             assertTrue(copied.all { it.target.fact.name == "light" && it.runtime?.copies == listOf(27L) })
             for (link in copied) {
                 val reference = checkNotNull(link.runtime)
@@ -57,12 +87,29 @@ internal class CaptureEvidenceTest {
                 val reverse = fragment.files.getValue(link.target.path).links.getValue(link.target.fact.offset)
                 assertTrue(reverse.any { it.runtime == reference && !it.outgoing })
             }
-            assertEquals(2, verifiedTargets(output, producer = false).size)
+            assertEquals(2, verifiedTargets(output).size)
             val markers = mutableListOf<LineMarkerInfo<*>>()
             ResourceMarkers().collectSlowLineMarkers(listOf(output), markers)
-            val tooltip = checkNotNull(markers.single().lineMarkerTooltip)
-            for (route in listOf("8 → 14", "8 → 24", "8 → 27 → 33", "8 → 27 → 39")) {
-                assertTrue(route in tooltip, tooltip)
+            assertTrue(markers.isEmpty(), "Captured connections already appear in Code Vision")
+            val choices = ShaderConnections(links)
+            assertEquals(null, choices.direct)
+            val tentative = ShaderConnections(copied.toSet())
+            assertEquals(null, tentative.direct)
+            assertTrue(tentative.destinations.isEmpty())
+            assertTrue(choices.destinations.all { it.retaining(copied.toSet()) == null })
+            val probableOnly = ConnectionUsages(SmartPointerManager.createPointer(output), tentative)
+            probableOnly.createUsageSearcher().generate { error("A probable route produced a usage: $it") }
+            val handler = ConnectionUsages(SmartPointerManager.createPointer(output), choices)
+            val rows = buildList {
+                handler.createUsageSearcher().generate { add(it as ConnectionUsage) }
+            }
+            assertEquals(listOf("light", "gDirectTexture"), rows.map { it.element?.text })
+            assertEquals(listOf(2, 1), rows.map { it.routes.size })
+            assertTrue(rows.all { row -> row.routes.any { it.verified } })
+            assertFalse("8 → 27 → 39" in rows.first().tooltipText)
+            val labels = choices.routes.map(::routeText)
+            for (route in listOf("8 → 14", "8 → 24", "8 → 27 → 33")) {
+                assertTrue(labels.any { route in it }, labels.toString())
             }
         }
         val registry = project.service<CaptureRegistry>()
@@ -72,45 +119,26 @@ internal class CaptureEvidenceTest {
             val file = checkNotNull(PsiManager.getInstance(project).findFile(source.file))
             val links = project.service<ResourceLinks>().targets(file).getValue(file.text.indexOf("directEmission"))
             assertEquals(listOf(14L, 24L), links.map { checkNotNull(it.runtime).read }.sorted())
+            assertEquals(8L, captureChoices(file, file.text.indexOf("directEmission")).single().site.event)
         }
     }
 
     @Test
     fun extendedGraphKeepsStorageAndCopyEvidenceConservative() = withExtendedCapture {
-        assertEquals(5, passes.count { it.kind == OperationKind.DRAW })
-        assertEquals(1, passes.count { it.kind == OperationKind.COMPUTE })
-        val transfer = passes.single { it.kind == OperationKind.COPY }
-        val stripped = scene.cards.getValue(NodeId.Operation(39))
-        val light = stripped.inputs.single { it.name == "light" }
-        val reflectedType = "Texture2D<float> · ${message("graph.reflected")}"
-        assertEquals(2L, light.link.access.space)
-        assertEquals(1L, light.link.access.slot)
-        assertTrue(graph.capture.analysis.shaders.getValue(light.link.access.shader).sources.isEmpty())
-        assertEquals(reflectedType, light.type)
-        assertEquals(null, light.code?.jump)
-        assertTrue(stripped.inputs.single { it.name == "tiles" }.type.startsWith("StructuredBuffer<"))
-        assertEquals("float4 · ${message("graph.reflected")}", stripped.outputs.single().type)
-        val blend = scene.cards.getValue(NodeId.Operation(33))
-        assertEquals("Texture2D<float4>", blend.inputs.single { it.name == "light" }.type)
-        val copyLinks = scene.paths.filter { it.edge.from == transfer.id || it.edge.to == transfer.id }
-        assertEquals(2, copyLinks.size)
-        for (link in copyLinks) {
-            val marker = link.chevron.bounds2D
-            assertFalse(scene.paths.any { it !== link && it.chevron.bounds2D.intersects(marker) })
+        assertEquals(5, passes.count { "Drawcall" in it.flags })
+        assertEquals(1, passes.count { "Dispatch" in it.flags })
+        val transfer = passes.single { it.command == "vkCmdCopyImage" }
+        fun request(mode: AccessMode): ImageRequest {
+            val ordinal = transfer.accesses.indices.single { transfer.accesses[it].mode == mode }
+            return CaptureChoice(fragment, CapturedSite(path, transfer.id, ordinal)).imageRequest(false)
         }
-        assertEquals(Confidence.PROBABLE, diagram.incoming.getValue(transfer.id).single().confidence)
-        val slice = diagram.outgoing.getValue(transfer.id).single().to
-        val copied = scene.inspections.cards.getValue(slice as NodeId.Version).request
+        val copied = request(AccessMode.DESTINATION)
+        val source = request(AccessMode.SOURCE)
+        assertFalse(copied.before)
         assertEquals(1L, copied.mip)
         assertEquals(1L, copied.layer)
-        assertEquals(256L, scene.inspections.cards.getValue(slice).width)
-        assertEquals("vkCmdCopyImage", transfer.event.command)
-        assertTrue(scene.cards.getValue(transfer.id).lines.any { "256 × 256" in it })
-        assertFalse(scene.cards.getValue(transfer.id).lines.any { "512 × 512" in it })
-        assertFalse(scene.inspections.cards.getValue(slice).partial)
-        val source = scene.inspections.edges.getValue(diagram.incoming.getValue(transfer.id).single()).request
         assertTrue(source.before)
-        assertEquals(transfer.event.id, source.event)
+        assertEquals(transfer.id, source.event)
         val invalid = copied.copy(mip = 200)
         val images = loadImages(writes + listOf(source, invalid))
         fun center(request: ImageRequest): java.awt.Color {
@@ -122,16 +150,16 @@ internal class CaptureEvidenceTest {
         assertTrue(center(overwritten[1]).green in 60..68)
         assertTrue(center(copied).red > 245)
         assertTrue(kotlin.math.abs(center(copied).green - center(source).green) <= 2)
-        val readers = diagram.outgoing.getValue(slice)
-        assertEquals(2, readers.map { it.access.view }.distinct().size)
-        assertTrue(readers.all { it.confidence == Confidence.PROBABLE })
-        assertEquals(layout(diagram), layout(diagram))
         val copies = graph.connections.filter { it.version.copies.isNotEmpty() }
         assertTrue(copies.isNotEmpty())
         assertTrue(copies.all { it.confidence != Confidence.VERIFIED })
         val storage = graph.connections.filter { it.consumer.access.evidence == "PS_RWResource" }
         assertTrue(storage.isNotEmpty())
-        assertTrue(storage.all { it.confidence != Confidence.VERIFIED })
+        assertEquals(listOf(24L, 33L), storage.filter { it.confidence == Confidence.VERIFIED }.map { it.consumer.event })
+        assertEquals(listOf(39L), storage.filter { it.confidence != Confidence.VERIFIED }.map { it.consumer.event })
+        assertEquals(listOf(0L to 4L, 16L to 16L, 32L to 4L),
+            storage.first().version.writtenRanges.map { it.offset to it.size })
+        assertTrue(copies.all { it.version.exactTransfer })
         val resource = storage.first().version.resource
         val layout = GpuQuery(fragment, true).layouts(resource)
         assertTrue("weight=32" in layout.toString(), layout.toString())
@@ -145,32 +173,15 @@ internal class CaptureEvidenceTest {
         val images = loadImages()
         assertEquals(2, clears.size)
         val load = clears.first()
-        assertEquals("vkCmdBeginRendering", load.event.command)
-        assertEquals("vkCmdClearAttachments", rectangle.event.command)
-        assertEquals("Clear on load", scene.cards.getValue(load.id).title)
-        assertEquals("Clear rectangle", scene.cards.getValue(rectangle.id).title)
-        assertEquals(setOf("(-2, 4, 0.5, 1)", "0.75"), load.event.accesses.map { it.clearValue }.toSet())
-        assertEquals(setOf("(NaN, Inf, 8, 1)", "0.25"), rectangle.event.accesses.map { it.clearValue }.toSet())
-        assertTrue(rectangle.event.accesses.all { it.area == TransferArea(32, 48, 64, 32) && it.partial })
-        assertEquals(2, scene.layout.preserved.size)
-        assertTrue(diagram.incoming[rectangle.id].isNullOrEmpty())
-        assertEquals(setOf("HDR color 0", "Depth"), diagram.preserved.map { scene.cards.getValue(it.from).title }.toSet())
-        for ((from, to) in diagram.preserved) {
-            val old = from as NodeId.Version
-            val new = diagram.next.getValue(old)
-            assertEquals(old, diagram.previous[new])
-            assertEquals(rectangle.id, to)
-            assertEquals(old.resource, new.resource)
-            assertEquals(load.event.id, old.event)
-            assertEquals(rectangle.event.id, new.event)
-            assertTrue(scene.inspections.cards.getValue(new).partial)
-            assertFalse(scene.inspections.cards.getValue(old).partial)
-            assertFalse(diagram.trace(rectangle.id).any { it.from == old })
-        }
+        assertEquals("vkCmdBeginRendering", load.command)
+        assertEquals("vkCmdClearAttachments", rectangle.command)
+        assertEquals(setOf("(-2, 4, 0.5, 1)", "0.75"), load.accesses.map { it.clearValue }.toSet())
+        assertEquals(setOf("(NaN, Inf, 8, 1)", "0.25"), rectangle.accesses.map { it.clearValue }.toSet())
+        assertTrue(rectangle.accesses.all { it.area == TransferArea(32, 48, 64, 32) && it.partial })
         val targets = graph.capture.analysis.resources.filter { it.format in setOf("R32G32B32A32_FLOAT", "D32") }
         assertEquals(2, targets.size)
         for (target in targets) {
-            val request = writes.single { it.resource == target.id && it.event == clears.last().event.id }
+            val request = writes.single { it.resource == target.id && it.event == clears.last().id }
             assertTrue(images.getValue(request).image != null)
             val tile = checkNotNull(inspect(ReplayQuery(QueryKind.TEXELS, request)).tile)
             val hdr = target.format != "D32"
@@ -197,23 +208,50 @@ internal class CaptureEvidenceTest {
     fun storageRecordsRespectStrideAndOffsets() = withExtendedCapture {
         val storage = graph.connections.filter { it.consumer.access.evidence == "PS_RWResource" }
         val resource = storage.first().version.resource
-        val bufferAccess = dispatch.event.accesses.single { it.resource == resource }
+        val bufferAccess = dispatch.accesses.single { it.resource == resource }
         val binding = graph.capture.analysis.shaders.getValue(bufferAccess.shader).binding(bufferAccess)
         val records = checkNotNull(bufferLayout(binding, bufferAccess.stride, bufferAccess.region.size))
-        val query = ReplayQuery(QueryKind.BUFFER, event = dispatch.event.id, resource = resource, count = 480, compare = true)
+        val query = ReplayQuery(QueryKind.BUFFER, event = dispatch.id, resource = resource, count = 480, compare = true)
         val page = checkNotNull(inspect(query).page)
         val decoded = records.decode(page.bytes, 0)
         assertEquals(10, decoded.size)
         assertEquals(listOf("0", "0.25", "1.0, 0.0, 0.0, 1.0", "0.5"), decoded.first())
         val record = fragment.bufferSources.getValue(bufferAccess)
+        val hints = project.service<SelectedEvent>()
+        runInEdtAndWait {
+            val file = checkNotNull(PsiManager.getInstance(project).findFile(fragment.files.getValue(record.path).file))
+            val entry = file.text.indexOf("main")
+            val declaration = checkNotNull(shaderInterfaceDeclaration(checkNotNull(file.findElementAt(entry))))
+            assertTrue("1 × 1 × 1" in declaration.html(project))
+            assertEquals(dispatch.id, captureChoices(file, entry).single().site.event)
+            val choices = captureChoices(file, record.fields.getValue("weight"))
+            val write = choices.single { !it.before }
+            assertTrue(write.supports(CaptureCommand.BUFFER, true))
+            assertEquals(bufferAccess, write.access)
+            assertEquals(480L, bufferAccess.region.size)
+            assertEquals(48, records.stride)
+            assertTrue(hints.values(file).isEmpty())
+            hints.inspect(fragment, write.site)
+            val values = hints.values(file)
+            assertTrue(values.values.none { '#' in it })
+            assertTrue(values.values.any { "0.25" in it }, values.toString())
+            assertTrue(values.values.any { "0.5" in it }, values.toString())
+            val stale = hints.inspect(fragment, write.site, record = 1)
+            val current = hints.inspect(fragment, write.site)
+            current(mapOf("weight" to "42"), null)
+            stale(mapOf("weight" to "17"), null)
+            assertFalse(hints.beforeModification(fragment, write.site))
+            assertTrue(hints.values(file).values.any { it.endsWith("42") })
+            hints.clearSelection()
+            assertTrue(hints.values(file).isEmpty())
+        }
         assertTrue(record.fields.containsKey("weight"))
         assertEquals("RWStructuredBuffer<Tile>", record.type)
-        assertTrue(record.type in scene.cards.getValue(written).lines)
         assertTrue(Files.readString(directory.resolve("fill.comp.slang")).startsWith("Tile", record.offset))
         assertEquals(1, graph.versions(resource).size)
         assertTrue(bufferAccess.partial)
         assertEquals(3, storage.size)
-        assertTrue(storage.all { it.version.event == dispatch.event.id })
+        assertTrue(storage.all { it.version.event == dispatch.id })
         assertEquals("StructuredBuffer<Tile>", fragment.bufferSources.getValue(storage.first().consumer.access).type)
         val diff = records.compare(checkNotNull(page.priorBytes), page.bytes, 0)
         assertEquals(decoded.first(), diff.first().map { it.substringAfter(" → ") })
@@ -221,19 +259,28 @@ internal class CaptureEvidenceTest {
 
     @Test
     fun pipelineReportsActiveDescriptorsAndConstants() = withExtendedCapture {
-        val pipeline = inspect(ReplayQuery(QueryKind.PIPELINE, event = dispatch.event.id))
+        val detail = runBlocking(Dispatchers.IO) {
+            project.service<TexturePreviews>().preview(
+                path, fragment.digest, RenderDocOperation.Bindings(dispatch, fragment.frame.shaders),
+            )
+        }
+        assertEquals(dispatch.descriptors, detail.descriptors)
+        assertEquals(dispatch.push, detail.push)
+        val pipeline = inspect(ReplayQuery(QueryKind.PIPELINE, event = dispatch.id))
         fun property(group: PipelineGroup, label: String, vararg values: String) {
             assertTrue(PipelineProperty(group, label, values.toList()) in pipeline.properties, label)
         }
         property(PipelineGroup.CONSTANTS, "InlineUniform · Compute · material.color", "Float", "1.0, 0.0, 0.0, 1.0")
         assertEquals(Dimensions(1, 1, 1), pipeline.threads)
+        assertEquals(pipeline.groups, dispatch.groups)
+        assertEquals(pipeline.threads, fragment.frame.shaders.getValue(dispatch.shaders.single()).threads)
         assertTrue(checkNotNull(pipeline.groups?.invocations(pipeline.threads)) > 0)
         property(PipelineGroup.LAYOUT, "PushConstants +0", "8 B", "COMPUTE")
         property(PipelineGroup.CONSTANTS, "PushConstants · Compute · settings.scale", "Float", "0.25")
         property(PipelineGroup.CONSTANTS, "PushConstants · Compute · settings.weight", "Float", "0.5")
         assertTrue(pipeline.properties.any { it.label == "Set 2 · Binding 1" && it.group == PipelineGroup.BINDINGS })
-        assertFalse(dispatch.event.accesses.any { it.slot == 1L })
-        val resolve = inspect(ReplayQuery(QueryKind.PIPELINE, event = passes.first { it.kind == OperationKind.DRAW }.event.id))
+        assertFalse(dispatch.accesses.any { it.slot == 1L })
+        val resolve = inspect(ReplayQuery(QueryKind.PIPELINE, event = passes.first { "Drawcall" in it.flags }.id))
         assertTrue(resolve.properties.any { it.label == "Set 2 · Binding 2" && it.group == PipelineGroup.LAYOUT })
         assertFalse(resolve.properties.any { it.group in setOf(PipelineGroup.BINDINGS, PipelineGroup.CONSTANTS) })
         val graphics = inspect(ReplayQuery(QueryKind.PIPELINE, event = output.event))
@@ -244,7 +291,6 @@ internal class CaptureEvidenceTest {
 
     @Test
     fun textureComparisonMatchesPixelPicksAndHistory() = withExtendedCapture {
-        assertTrue(scene.inspections.cards.values.single { it.request == output }.comparable)
         val texels = inspect(ReplayQuery(QueryKind.TEXELS, output, compare = true, fingerprint = true))
         val tile = checkNotNull(texels.tile)
         val middle = 128 * 256 + 128
@@ -265,36 +311,19 @@ internal class CaptureEvidenceTest {
         }
         val history = inspect(ReplayQuery(QueryKind.HISTORY, output, x = 128, y = 128))
         assertTrue(history.rows.any { it.event == output.event })
-        runInEdtAndWait {
-            var located = 0L
-            val panel = EventHistory { located = it; false }
-            val failed = ReplayRow(1, listOf("depthTestFailed", "old", "new"))
-            panel.display(pixelEntries(history.rows + listOf(failed, failed)) { null })
-            assertEquals(history.rows.size + 2, panel.events.model.size)
-            assertEquals("depthTestFailed", panel.events.selectedValue.title)
-            assertEquals(listOf("old", "new"), panel.events.selectedValue.details.map { it.second })
-            val enter = javax.swing.KeyStroke.getKeyStroke(java.awt.event.KeyEvent.VK_ENTER, 0)
-            panel.events.getActionForKeyStroke(enter).actionPerformed(java.awt.event.ActionEvent(panel, 0, ""))
-            assertEquals(1L, located)
-            panel.display(pixelEntries(history.rows) { null })
-            panel.addNotify()
-            try {
-                renderSidebar(panel, "pixel-history")
-            } finally {
-                panel.removeNotify()
-            }
-        }
+        assertTrue(history.rows.all { it.event <= output.event })
+        val prior = inspect(ReplayQuery(QueryKind.HISTORY, output.copy(before = true), x = 128, y = 128))
+        assertTrue(prior.rows.all { it.event < output.event })
     }
 
     @Test
-    fun memoryAndCounterResultsAreEventScoped() = withExtendedCapture {
-        val memory = FrameMemory(graph.capture.analysis)
-        assertEquals(1, memory.intervals.count { it.resource.id == output.resource })
-        assertTrue(memory.knownBytes > 0)
+    fun counterResultsAreEventScoped() = withExtendedCapture {
         val counters = inspect(ReplayQuery(QueryKind.COUNTERS))
         counters.rows.firstOrNull { it.cells.last() == "Seconds" }?.let {
-            val times = inspect(ReplayQuery(QueryKind.MEASURE, counter = it.event))
-            assertTrue(times.rows.any { row -> row.event == output.event && row.cells[2] == "3" })
+            val times = inspect(ReplayQuery(QueryKind.MEASURE, event = output.event, counter = it.event))
+            val result = times.rows.single()
+            assertEquals(output.event, result.event)
+            assertEquals("3", result.cells[2])
         }
     }
 }

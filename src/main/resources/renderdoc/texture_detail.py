@@ -14,7 +14,7 @@ def values(pixel, component):
     return tuple(pixel.floatValue)
 
 
-def history(c, texture, x, y, sub, cast, component):
+def history(c, texture, x, y, sub, cast, component, through):
     require(getattr(c.GetAPIProperties(), "pixelHistory", False) and hasattr(c, "PixelHistory"))
     failures = ("backfaceCulled", "depthBoundsFailed", "depthClipped", "depthTestFailed", "predicationSkipped",
                 "sampleMasked", "scissorClipped", "shaderDiscarded", "stencilTestFailed", "unboundPS", "viewClipped")
@@ -28,6 +28,8 @@ def history(c, texture, x, y, sub, cast, component):
 
     rows = []
     for change in measured("readback", c.PixelHistory, texture.resourceId, x, y, sub, cast):
+        if change.eventId > through:
+            continue
         state = "Passed" if change.Passed() else ", ".join(k for k in failures if getattr(change, k, False))
         rows.append(row(change.eventId, state or "—", describe(change.preMod), describe(change.postMod)))
         require(len(rows) <= 8192)
@@ -42,26 +44,22 @@ def defined_load(c, timeline, event, resource):
     depth = pipe.GetDepthTarget().resource == resource
     if not pipe.IsCaptureVK() or not (slots or depth):
         return True
-    for a in reversed(timeline):
-        if a.eventId >= event:
-            continue
-        if resource in a.outputs or resource == a.depthOut:
-            if a.flags & rd.ActionFlags.Drawcall:
-                return True
-        if a.flags & rd.ActionFlags.BeginPass:
-            chunk = c.GetStructuredFile().chunks[a.events[-1].chunkIndex]
-            info = chunk.FindChild("pRenderingInfo")
-            if not info:
-                return False
-            array = info.FindChild("pColorAttachments")
-            target = info.FindChild("pDepthAttachment") if depth else (
-                array.GetChild(slots[0]) if array and slots[0] < array.NumChildren() else None)
-            load = target.FindChild("loadOp") if target else None
-            return bool(load and load.AsInt() in (0, 1))
-    return False
+    written, index = timeline.prior_attachment(c, event, resource)
+    if written:
+        return True
+    if index < 0:
+        return False
+    info = c.GetStructuredFile().chunks[index].FindChild("pRenderingInfo")
+    if not info:
+        return False
+    array = info.FindChild("pColorAttachments")
+    target = info.FindChild("pDepthAttachment") if depth else (
+        array.GetChild(slots[0]) if array and slots[0] < array.NumChildren() else None)
+    load = target.FindChild("loadOp") if target else None
+    return bool(load and load.AsInt() in (0, 1))
 
 
-def texture_detail(c, timeline, previous, q, work, result):
+def texture_detail(c, previous, q, work, result):
     item = q["image"]
     t = next((t for t in c.GetTextures() if str(t.resourceId) == item["resource"]), None)
     mip, layer, sample = item["mip"], item["layer"], item["sample"]
@@ -75,9 +73,10 @@ def texture_detail(c, timeline, previous, q, work, result):
     cast = getattr(rd.CompType, item["component"] or "Typeless", None)
     require(cast is not None)
     component = fmt.compType.name if cast == rd.CompType.Typeless else cast.name
-    measured("seek", c.SetFrameEvent, previous[event] if item["before"] else event, True)
+    position = previous[event] if item["before"] else event
+    measured("seek", c.SetFrameEvent, position, True)
     if q["kind"] == "HISTORY":
-        result["rows"] = history(c, t, x, y, sub, cast, component)
+        result["rows"] = history(c, t, x, y, sub, cast, component, position)
         return
     if q["kind"] == "PICK":
         pixel = measured("readback", c.PickPixel, t.resourceId, x, y, sub, cast)
@@ -118,7 +117,7 @@ def texture_detail(c, timeline, previous, q, work, result):
                     stream.write(line)
 
     save("tile.bin")
-    paired = q["compare"] and not item["before"] and defined_load(c, timeline, event, t.resourceId)
+    paired = q["compare"] and not item["before"] and defined_load(c, previous, event, t.resourceId)
     if paired:
         measured("seek", c.SetFrameEvent, previous[event], True)
         save("prior.bin")

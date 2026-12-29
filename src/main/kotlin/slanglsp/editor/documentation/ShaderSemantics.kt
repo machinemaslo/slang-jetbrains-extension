@@ -7,8 +7,14 @@ import slanglsp.language.SlangLexer
 import slanglsp.language.adjacentCodeToken
 import slanglsp.language.isSlangIdentifierToken
 
-internal fun semanticDetail(name: String): String =
-    SlangBundle.message("documentation.shader.semantic.detail", name, SlangBundle.message(shaderSemanticKey(name)))
+internal fun semanticDetail(name: String, standalone: Boolean = false): String {
+    val key = shaderSemanticKey(name)
+    if (key == "documentation.shader.semantic.target") {
+        return SlangBundle.message(key, name.drop("SV_Target".length).ifEmpty { "0" })
+    }
+    val text = SlangBundle.message(key)
+    return if (standalone) text else SlangBundle.message("documentation.shader.semantic.detail", name, text)
+}
 
 internal fun shaderSemanticKey(name: String): String {
     if (!name.startsWith("SV_", ignoreCase = true) && !name.startsWith("TEXCOORD", ignoreCase = true)) {
@@ -81,8 +87,8 @@ internal fun shaderAttributeDocumentation(name: PsiElement, next: PsiElement): H
         if (lines.isEmpty()) return null
         return HoverDefinition(
             source.subSequence(name.textOffset, close.textRange.endOffset).toString(),
-            SlangBundle.message("documentation.shader.interface"),
             details = lines,
+            sourceStart = name.textOffset,
         )
     }
 
@@ -96,19 +102,20 @@ internal fun shaderAttributeDocumentation(name: PsiElement, next: PsiElement): H
         type !== SlangLexer.BUILTIN_TYPE && type !== SlangLexer.KEYWORD
     ) return null
 
-    var title = "documentation.shader.interface"
+    var title: String? = null
     shaderAttributes(outer, end) {
         if (it.offset == name.textOffset) {
             it.describe(file, source, details)
-            if (it.kind == ShaderQualifier.THREADS) title = "documentation.shader.thread.group"
+            if (it.kind == ShaderQualifier.THREADS) title = SlangBundle.message("documentation.shader.thread.group")
         }
     }
     val lines = details.finish()
     if (lines.isEmpty()) return null
     return HoverDefinition(
         source.subSequence(outer.textOffset, end.textRange.endOffset).toString(),
-        SlangBundle.message(title),
+        title,
         details = lines,
+        sourceStart = outer.textOffset,
     )
 }
 

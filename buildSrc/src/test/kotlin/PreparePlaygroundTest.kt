@@ -14,6 +14,28 @@ class PreparePlaygroundTest {
     @get:Rule val directory = TemporaryFolder()
 
     @Test
+    fun retiresOnlyUnchangedGeneratedSamplesAndCapture() {
+        val templates = directory.newFolder("templates").toPath()
+        val playground = directory.newFolder("sandbox").toPath()
+        val task = prepareTask(templates, null, playground)
+        task.connectNativeTools.set(false)
+        write(templates, "old.slang", "original")
+        write(templates, "edited.slang", "original")
+        task.exampleCapture.set(directory.newFile("extended.rdc"))
+        task.prepare()
+        write(playground, "edited.slang", "local edit")
+        write(playground, "mine.slang", "mine")
+        Files.delete(templates.resolve("old.slang"))
+        Files.delete(templates.resolve("edited.slang"))
+        task.exampleCapture.unset()
+        task.prepare()
+        assertFalse(Files.exists(playground.resolve("old.slang")))
+        assertFalse(Files.exists(playground.resolve("renderdoc/extended.rdc")))
+        assertEquals("local edit", Files.readString(playground.resolve("edited.slang")))
+        assertEquals("mine", Files.readString(playground.resolve("mine.slang")))
+    }
+
+    @Test
     fun refreshesTheClionPlaygroundAndRetainsOnlyTheCurrentBuildDirectory() {
         val templates = directory.newFolder("idea-template").toPath()
         write(templates, ".idea/modules.xml", "IDEA module list")
@@ -54,6 +76,9 @@ class PreparePlaygroundTest {
         write(playground, activeHeader, "Current bindings")
         write(playground, "$activeBuild/CMakeCache.txt", "Current build cache")
         val task = prepareTask(templates, cpp, playground)
+        val capture = directory.newFile("extended.rdc").toPath()
+        Files.writeString(capture, "Local capture")
+        task.exampleCapture.set(capture.toFile())
         val helperPath = "jb-slanglsp-reflection-meta.hpp"
         write(templates, helperPath, "Bundled reflection helper")
         val helper = templates.resolve(helperPath)
@@ -61,6 +86,7 @@ class PreparePlaygroundTest {
         val projectHelper = playground.resolve("reflection/$helperPath")
 
         task.prepare()
+        assertEquals("Local capture", Files.readString(playground.resolve("renderdoc/extended.rdc")))
         assertFalse(Files.exists(playground.resolve(".idea/modules.xml")))
         assertFalse(Files.exists(playground.resolve(".idea/playground.iml")))
         assertFalse(Files.exists(playground.resolve(".idea/workspace.xml")))

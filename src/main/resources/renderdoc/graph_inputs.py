@@ -41,11 +41,13 @@ def remember_sampler(samplers, port, descriptor, name):
 class GraphInputs:
     """Bounded graph summaries collected at the existing event seek."""
 
-    def __init__(self, controller):
+    def __init__(self, controller, expanded=False, offset=0):
         self.controller = controller
         self.layouts = {}
         self.resources = None
-        self.remaining = 1024 * 1024
+        self.expanded = expanded
+        self.offset = offset
+        self.remaining = 4 * 1024 * 1024
 
     def vulkan_layout(self, event, compute):
         from descriptors import vk_layout
@@ -56,16 +58,21 @@ class GraphInputs:
             if self.resources is None:
                 self.resources = {str(r.resourceId): r for r in c.GetResources()}
             slots = []
-            vk_layout(c, compute, lambda *args: None, slots, self.resources)
-            self.layouts[pipeline_id] = slots
+            issues = set()
+            vk_layout(c, compute, lambda *args: None, slots, self.resources, issues, 4096 if self.expanded else 512)
+            self.layouts[pipeline_id] = slots, issues
+        slots, issues = self.layouts[pipeline_id]
+        if issues:
+            event["bindingCoverage"] = "unavailable" if "unavailable" in issues else "limited"
         sets = (state.compute if compute else state.graphics).descriptorSets
         bound = {i for i, s in enumerate(sets) if s.descriptorSetResourceId != rd.ResourceId.Null() or
                  s.pushDescriptor or getattr(s, "descriptorBufferIndex", -1) >= 0}
         return [dict(item, status="setBound" if item["space"] in bound else "declared")
-                for item in self.layouts[pipeline_id]]
+                for item in slots]
 
     def collect(self, pipe, event, compute, reflected, uses, samplers):
         if not (pipe.IsCaptureVK() or pipe.IsCaptureD3D12()):
+            event.update(bindingCoverage="unsupported", constantCoverage="unsupported")
             return
         from bindings import RootPorts, root_layout, constant_source, direct_heap, KINDS
         from descriptors import constant_values
@@ -91,7 +98,8 @@ class GraphInputs:
                 attach(a, stages[a["shader"]], prefix, a["space"], a["slot"], a["element"])
                 continue
             if a.get("space", -1) >= 0 and a["mode"] in ("READ", "WRITE", "MODIFY"):
-                prefix = "u" if a["evidence"].endswith("_RWResource") else "t"
+                prefix = "b" if a["evidence"].endswith("_Constants") else (
+                    "u" if a["evidence"].endswith("_RWResource") else "t")
                 attach(a, stages[a["shader"]], prefix, a["space"], a["slot"], a["element"])
         blocks = []
         for stage, key in reflected:
@@ -129,21 +137,34 @@ class GraphInputs:
                         attach(item, stage, "b", space, slot, use.access.arrayElement)
                         event["accesses"].append(item)
                     continue
-                if source not in ("PushConstants", "InlineUniform", "RootConstants") or len(blocks) >= 8:
+                if source not in ("PushConstants", "InlineUniform", "RootConstants"):
+                    event["constantCoverage"] = "unsupported"
                     continue
-                if self.remaining <= 0 or not 0 < block.byteSize <= 65536:
+                if len(blocks) >= (32 if self.expanded else 8) or self.remaining <= 0:
+                    event["constantCoverage"] = "limited"
+                    continue
+                if not 0 < block.byteSize <= 65536:
+                    event["constantCoverage"] = "unsupported"
                     continue
                 if source != "PushConstants" and not d.byteSize:
+                    event["constantCoverage"] = "unavailable"
                     continue
                 offsets = {v.name: v.byteOffset for v in block.variables}
                 values = []
 
                 def field(path, kind, value):
                     name = path.lstrip(".")
-                    if len(values) < 32:
+                    if len(name) > 128 or len(value) > 256:
+                        event["constantCoverage"] = "limited"
+                    if len(values) < (256 if self.expanded else 32):
                         values.append(dict(name=name[:128], scalar=kind, value=value[:256], offset=offsets.get(name, -1)))
+                    else:
+                        event["constantCoverage"] = "limited"
 
-                constant_values(c, pipe, shader, stage, index, block, d, "", field)
+                issue = constant_values(c, pipe, shader, stage, index, block, d, "", field,
+                                        1024 if self.expanded else 128)
+                if issue:
+                    event["constantCoverage"] = issue
                 item = dict(shader=key, name=block.name, size=block.byteSize, fields=values, source=source)
                 if source != "PushConstants":
                     item.update(space=space, slot=slot)
@@ -180,16 +201,49 @@ class GraphInputs:
             for item in slots:
                 if (item["space"], item["slot"]) in used:
                     item["status"] = "accessed"
-        if len(slots) > 64:
+        limit = 1024 if self.expanded else 64
+        if roots and (len(slots) >= 512 or len(layout) >= 512):
+            event["bindingCoverage"] = "limited"
+        if len(slots) > limit:
+            event["descriptorCount"] = len(slots)
+            event.setdefault("bindingCoverage", "limited")
             slots.sort(key=lambda s: s["status"] != "accessed")
-        for item in slots[:64]:
+        page = slots[self.offset:self.offset + limit]
+        for item in page:
             states = samplers.get((item["space"], item["slot"]))
             if states:
                 item["sampler"] = " · ".join(sorted(states)[:3])[:512]
-        extra = dict(push=blocks, descriptors=slots[:64])
-        self.remaining -= len(json.dumps(extra))
-        if self.remaining >= 0:
-            event.update(extra)
+        if page:
+            event["descriptors"] = page
+        if blocks:
+            self.remaining -= len(json.dumps(blocks))
+            if self.remaining >= 0:
+                event["push"] = blocks
+            else:
+                event["constantCoverage"] = "limited"
+
+
+def expanded_bindings(controller, request):
+    """Recover a selected event's detail without seeking or reanalysing any other event."""
+    from rd_replay import require
+    from shader_reflection import digest
+    measured("seek", controller.SetFrameEvent, request["event"], True)
+    pipe = controller.GetPipelineState()
+    reflected = []
+    for key, spec in request["stages"].items():
+        stage = getattr(rd.ShaderStage, spec["stage"])
+        shader = pipe.GetShaderReflection(stage)
+        require(shader and spec["binary"] and digest(shader.rawBytes) == spec["binary"])
+        reflected.append((stage, key))
+    compute = any(stage == rd.ShaderStage.Compute for stage, _ in reflected)
+    obj = pipe.GetComputePipelineObject() if compute else pipe.GetGraphicsPipelineObject()
+    event = dict(id=request["event"], pipeline=identity(obj), accesses=request["accesses"])
+    offset = request["offset"]
+    require(offset in (0, 1024, 2048, 3072))
+    GraphInputs(controller, expanded=True, offset=offset).collect(pipe, event, compute, reflected, {}, {})
+    event["descriptorOffset"] = offset
+    del event["accesses"]
+    return event
 
 
 def pipeline(controller, event, uses, reflect, inputs):
@@ -272,4 +326,4 @@ def pipeline(controller, event, uses, reflect, inputs):
     try:
         inputs.collect(pipe, event, compute, reflected, uses, samplers)
     except (AttributeError, IndexError, TypeError, RuntimeError):
-        pass  # Older bindings may lack API-specific layout state.
+        event.update(bindingCoverage="unavailable", constantCoverage="unavailable")

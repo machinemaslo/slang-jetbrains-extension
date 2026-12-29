@@ -24,6 +24,7 @@ import java.nio.file.StandardWatchEventKinds.OVERFLOW
 import java.nio.file.WatchKey
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -118,7 +119,7 @@ internal class CaptureWatcher(private val project: Project, private val scope: C
                     if (revision == null) {
                         if (known) registry.mark(key, CaptureStatus.MISSING)
                         else if (registry.status.remove(key) != null) registry.statusChanges.update { it + 1 }
-                    } else if (known && service<CaptureAnalysis>().cached(path)?.metadata?.sha256 ==
+                    } else if (known && service<CaptureAnalysis>().cachedDigest(revision) ==
                         registry.state.captures[key]
                     ) {
                         registry.mark(key, CaptureStatus.READY)
@@ -140,24 +141,44 @@ internal class CaptureWatcher(private val project: Project, private val scope: C
 internal suspend fun watchCaptures(
     roots: Set<Path>,
     known: Set<String>,
-    changed: suspend (Path, CaptureRevision?) -> Unit,
+    reloaded: (suspend () -> Unit)? = null,
+    outputs: Set<Path> = emptySet(),
+    built: suspend (Set<Path>) -> Unit = {},
+    observe: ((Path) -> suspend (CaptureRevision?) -> Unit)? = null,
+    changed: suspend (Path, CaptureRevision?) -> Unit = { _, _ -> },
 ) = withContext(Dispatchers.IO) {
     val pending = ConcurrentHashMap<Path, Job>()
+    val candidates = hashMapOf<Path, suspend (CaptureRevision?) -> Unit>()
+    val binaries = hashSetOf<Path>()
+    var batch: Job? = null
     fun schedule(path: Path) {
         val name = path.fileName.toString()
+        val signal = reloaded?.takeIf { name == "shader-reloaded" }
+        if (signal != null) {
+            pending.remove(path)?.cancel()
+            pending[path] = launch {
+                delay(250.milliseconds)
+                if (Files.isRegularFile(path, NOFOLLOW_LINKS)) signal()
+            }
+            return
+        }
         if (!name.endsWith(".rdc", true) || name.startsWith('.') || name.startsWith('~')) return
-        pending.remove(path)?.cancel()
+        val handler: suspend (CaptureRevision?) -> Unit = observe?.invoke(path) ?: { revision -> changed(path, revision) }
+        val deliver = synchronized(candidates) {
+            pending.remove(path)?.cancel()
+            candidates.getOrPut(path) { handler }
+        }
         val job = launch(start = CoroutineStart.LAZY) {
             repeat(3) { attempt ->
                 try {
                     if (!Files.isRegularFile(path, NOFOLLOW_LINKS)) {
-                        changed(path, null)
+                        deliver(null)
                         return@launch
                     }
                     val before = captureRevision(path)
                     delay((attempt + 1).seconds)
                     if (before.size > 0 && before == captureRevision(path)) {
-                        changed(path, before)
+                        deliver(before)
                         return@launch
                     }
                 } catch (error: IOException) {
@@ -168,20 +189,24 @@ internal suspend fun watchCaptures(
             }
         }
         pending[path] = job
-        job.invokeOnCompletion { pending.remove(path, job) }
+        job.invokeOnCompletion {
+            synchronized(candidates) {
+                if (pending.remove(path, job)) candidates.remove(path)
+            }
+        }
         job.start()
     }
 
     FileSystems.getDefault().newWatchService().use { watcher ->
         val watched = mutableMapOf<WatchKey, Path>()
         fun scan() {
-            for (root in roots) {
+            for (root in roots + outputs) {
                 try {
                     val directory = generateSequence(root) { it.parent }
                         .firstOrNull { Files.isDirectory(it) } ?: continue
                     val key = directory.register(watcher, ENTRY_CREATE, ENTRY_MODIFY, ENTRY_DELETE)
                     watched[key] = directory
-                    if (root == directory) Files.newDirectoryStream(root).use { files -> files.forEach(::schedule) }
+                    if (root == directory && root in roots) Files.newDirectoryStream(root).use { files -> files.forEach(::schedule) }
                 } catch (_: IOException) {
                     // A missing or inaccessible directory must not stop other watches.
                 }
@@ -200,7 +225,16 @@ internal suspend fun watchCaptures(
                 }
                 val path = directory.resolve(event.context() as Path)
                 if (directory in roots) schedule(path)
-                if (roots.any { it.startsWith(path) }) rescan = true
+                if (directory in outputs && path.fileName.toString().substringAfterLast('.').lowercase() in shaderExtensions) {
+                    batch?.cancel()
+                    synchronized(binaries) { binaries.add(path) }
+                    batch = launch {
+                        delay(500.milliseconds)
+                        val files = synchronized(binaries) { binaries.toSet().also { binaries.clear() } }
+                        if (files.isNotEmpty()) built(files)
+                    }
+                }
+                if (roots.any { it.startsWith(path) } || outputs.any { it.startsWith(path) }) rescan = true
             }
             if (!key.reset()) {
                 watched.remove(key)

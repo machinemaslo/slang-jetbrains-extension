@@ -190,6 +190,8 @@
         <fileBasedIndex implementation="slanglsp.editor.typing.GenericDeclarationsIndex"/>
         <fileBasedIndex implementation="slanglsp.editor.completion.ModuleExportFileIndex"/>
         <fileBasedIndex implementation="slanglsp.gpu.connections.index.ResourceIndex"/>
+        <fileBasedIndex implementation="slanglsp.gpu.runtime.ShaderBuildIndex"/>
+        <fileBasedIndex implementation="slanglsp.gpu.runtime.ShaderRevisionIndex"/>
         <lang.formatter language="Slang" implementationClass="slanglsp.formatting.native.NativeFormattingModelBuilder"/>
 
         <!-- Per-file .clang-format overrides require this experimental platform extension. -->
@@ -252,7 +254,46 @@
                 implementationClass="slanglsp.editor.initializers.InitializerInlayHints"
                 group="PARAMETERS_GROUP" isEnabledByDefault="true" bundle="messages.SlangBundle"
                 nameKey="inlay.initializer.fields" descriptionKey="inlay.initializer.fields.description"/>
+        <intentionAction>
+            <language>Slang</language>
+            <className>slanglsp.editor.navigation.gpu.GoToConsumers</className>
+            <categoryKey>gpu.links</categoryKey>
+            <bundleName>messages.SlangBundle</bundleName>
+            <skipBeforeAfter>true</skipBeforeAfter>
+        </intentionAction>
+        <intentionAction>
+            <language>Slang</language>
+            <className>slanglsp.editor.navigation.gpu.GoToProducer</className>
+            <categoryKey>gpu.links</categoryKey>
+            <bundleName>messages.SlangBundle</bundleName>
+            <skipBeforeAfter>true</skipBeforeAfter>
+        </intentionAction>
+        <intentionAction>
+            <language>Slang</language>
+            <className>slanglsp.editor.navigation.gpu.InspectTexture</className>
+            <categoryKey>gpu.links</categoryKey>
+            <bundleName>messages.SlangBundle</bundleName>
+            <skipBeforeAfter>true</skipBeforeAfter>
+        </intentionAction>
+        <intentionAction>
+            <language>Slang</language>
+            <className>slanglsp.editor.navigation.gpu.InspectBuffer</className>
+            <categoryKey>gpu.links</categoryKey>
+            <bundleName>messages.SlangBundle</bundleName>
+            <skipBeforeAfter>true</skipBeforeAfter>
+        </intentionAction>
+        <codeInsight.inlayActionHandler handlerId="slang.capture.inspect"
+                implementationClass="slanglsp.editor.inlay.InspectCapturedValue"/>
+        <codeInsight.declarativeInlayProvider language="Slang" providerId="slang.capture.values"
+                implementationClass="slanglsp.editor.inlay.CapturedValues"
+                group="VALUES_GROUP" isEnabledByDefault="true" bundle="messages.SlangBundle"
+                nameKey="gpu.values.title" descriptionKey="gpu.values.description"/>
         <postStartupActivity implementation="slanglsp.gpu.runtime.CaptureStartup"/>
+        <fileEditorProvider implementation="slanglsp.editor.navigation.gpu.TextureEditorProvider"/>
+        <configurationType implementation="slanglsp.editor.actions.renderdoc.CaptureConfigurationType"/>
+        <codeInsight.daemonBoundCodeVisionProvider implementation="slanglsp.editor.navigation.gpu.EventVision"/>
+        <codeInsight.daemonBoundCodeVisionProvider implementation="slanglsp.editor.navigation.gpu.PreviewVision"/>
+        <config.codeVisionGroupSettingProvider implementation="slanglsp.editor.navigation.gpu.VisionSettings"/>
         <postStartupActivity implementation="slanglsp.editor.inlay.PushToHintStartup"/>
         <postStartupActivity implementation="slanglsp.editor.inspections.unused.UnusedInspectionMigration"/>
         <postStartupActivity implementation="slanglsp.discovery.managed.ManagedSlangUpdateStartup"/>
@@ -281,15 +322,13 @@
         <platform.lsp.integrationProvider implementation="slanglsp.server.nativeclient.SlangLspProvider"/>
         <platform.backend.documentation.targetProvider id="SlangNativeDocumentation"
                                                        implementation="slanglsp.editor.documentation.NativeDocumentationTargetProvider"/>
+        <platform.backend.documentation.linkHandler implementation="slanglsp.editor.documentation.TextureDocumentationLinks"/>
         <platform.backend.documentation.lookupElementTargetProvider order="first"
                 implementation="slanglsp.editor.completion.CompletionDocumentation"/>
         <platform.backend.documentation.inlineDocumentationProvider
                 implementation="slanglsp.editor.documentation.SourceInlineDocumentationProvider"/>
 
         <fileDropHandler implementation="slanglsp.editor.actions.renderdoc.CaptureDropHandler"/>
-        <fileEditorProvider implementation="slanglsp.editor.rendergraph.GraphEditorProvider"/>
-        <toolWindow id="Slang Graph Inspector" anchor="left" icon="AllIcons.Toolwindows.ToolWindowDataView"
-                    factoryClass="slanglsp.editor.rendergraph.GraphInspectorWindow"/>
         <notificationGroup id="Slang LSP"
                            key="notification.group.slang"
                            displayType="BALLOON"/>
@@ -339,13 +378,13 @@
     <actions>
         <group id="Slang.Captures" popup="true">
             <add-to-group group-id="ToolsMenu" anchor="last"/>
-            <action id="Slang.RenderGraph" class="slanglsp.editor.actions.renderdoc.RenderGraphAction"/>
             <action id="Slang.OpenCapture" class="slanglsp.editor.actions.renderdoc.CaptureLaunchAction"/>
             <separator/>
             <action id="Slang.ImportCapture" class="slanglsp.editor.actions.renderdoc.ImportCaptureAction" icon="AllIcons.General.Add">
                 <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
             </action>
             <action id="Slang.DiscoveredCaptures" class="slanglsp.editor.actions.renderdoc.CaptureManagement"/>
+            <action id="Slang.CompareShader" class="slanglsp.editor.actions.renderdoc.CompareShader"/>
             <action id="Slang.ReanalyzeCapture" class="slanglsp.editor.actions.renderdoc.CaptureManagement"/>
             <action id="Slang.RemoveCapture" class="slanglsp.editor.actions.renderdoc.CaptureManagement"/>
             <separator/>
@@ -357,6 +396,21 @@
         </group>
         <action id="Slang.GotoShaderEntryPoint" class="slanglsp.projectview.GotoShaderEntryPointAction">
             <add-to-group group-id="ProjectViewPopupMenu" anchor="first"/>
+        </action>
+        <group id="Slang.CaptureActions" class="slanglsp.editor.navigation.gpu.CaptureActions" popup="true">
+            <add-to-group group-id="EditorPopupMenu1.FindRefactor" anchor="after" relative-to-action="Slang.ShaderConnections"/>
+            <action id="Slang.InspectTexture" class="slanglsp.editor.navigation.gpu.TextureAction"/>
+            <action id="Slang.InspectBuffer" class="slanglsp.editor.navigation.gpu.BufferAction"/>
+            <action id="Slang.ResourceHistory" class="slanglsp.editor.navigation.gpu.HistoryAction"/>
+            <separator/>
+            <action id="Slang.SelectCaptureEvent" class="slanglsp.editor.navigation.gpu.EventAction"/>
+            <action id="Slang.InspectBindings" class="slanglsp.editor.navigation.gpu.BindingsAction"/>
+            <action id="Slang.PipelineState" class="slanglsp.editor.navigation.gpu.PipelineAction"/>
+            <separator/>
+            <action id="Slang.ClearCaptureEvent" class="slanglsp.editor.navigation.gpu.ClearEventAction"/>
+        </group>
+        <action id="Slang.ShaderConnections" class="slanglsp.editor.navigation.gpu.ShaderConnectionsAction">
+            <add-to-group group-id="EditorPopupMenu1.FindRefactor" anchor="after" relative-to-action="FindUsages"/>
         </action>
         <action id="Slang.FindCppUsages" class="slanglsp.editor.navigation.cpp.FindCppUsagesAction">
             <add-to-group group-id="EditorPopupMenu1.FindRefactor" anchor="after" relative-to-action="FindUsages"/>

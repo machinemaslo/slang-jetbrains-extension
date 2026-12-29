@@ -5,16 +5,13 @@ import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.components.service
-import com.intellij.openapi.fileEditor.FileEditorManager
-import com.intellij.openapi.fileEditor.ex.FileEditorProviderManager
-import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.PsiDocumentManager
-import com.intellij.testFramework.LightVirtualFile
 import com.intellij.testFramework.runInEdtAndWait
 import com.intellij.util.xmlb.XmlSerializer
 import java.nio.file.Files
 import java.nio.file.Path
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -25,27 +22,16 @@ import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
 import org.junit.jupiter.api.io.TempDir
-import slanglsp.SlangBundle.message
 import slanglsp.compiler.Compiler
 import slanglsp.editor.NativeServerSupport
 import slanglsp.editor.inspections.unused.observedUses
-import slanglsp.editor.navigation.SymbolDeclarationHandler
 import slanglsp.editor.navigation.gpu.ResourceMarkers
+import slanglsp.editor.navigation.gpu.captureChoices
+import slanglsp.editor.navigation.gpu.preferCapture
 import slanglsp.editor.navigation.gpu.resourceDocumentation
+import slanglsp.editor.navigation.gpu.routeText
 import slanglsp.editor.navigation.gpu.verifiedTargets
-import slanglsp.editor.rendergraph.CaptureBrowser
-import slanglsp.editor.rendergraph.GraphCanvas
-import slanglsp.editor.rendergraph.GraphEditor
-import slanglsp.editor.rendergraph.GraphEditors
-import slanglsp.editor.rendergraph.GraphFile
-import slanglsp.editor.rendergraph.GraphInspector
-import slanglsp.editor.rendergraph.GraphModel
-import slanglsp.editor.rendergraph.GraphScene
-import slanglsp.editor.rendergraph.InspectorView
-import slanglsp.editor.rendergraph.ShaderReviewModel
 import slanglsp.gpu.connections.query.ResourceLinks
-import slanglsp.gpu.graph.NodeId
-import slanglsp.gpu.graph.frameGraph
 import slanglsp.gpu.model.Confidence
 import slanglsp.gpu.model.Origin
 import slanglsp.gpu.runtime.CaptureGraph
@@ -67,8 +53,6 @@ internal class CaptureWorkspaceTest {
         assertTrue(root in restored.trusted(project))
         val connection = graph.connections.single()
         assertEquals(2, writes.size)
-        assertEquals(NodeId.Operation(14), diagram.outgoing.getValue(emission).single().to)
-        assertFalse(NodeId.Operation(10) in diagram.nodes)
         assertEquals(Confidence.VERIFIED, connection.confidence)
         assertTrue(connection.current)
         assertEquals(8L, connection.version.writer?.event)
@@ -85,15 +69,20 @@ internal class CaptureWorkspaceTest {
         runReadActionBlocking {
             val input = checkNotNull(target.findElementAt(target.text.indexOf("gDirectTexture")))
             val output = checkNotNull(source.findElementAt(source.text.indexOf("directEmission")))
-            val handler = SymbolDeclarationHandler()
-            assertEquals(output, handler.getGotoDeclarationTargets(input, input.textOffset, null)?.singleOrNull())
-            assertEquals(listOf(input), verifiedTargets(output, producer = false))
+            assertEquals(output, verifiedTargets(input).single())
+            assertEquals(listOf(input), verifiedTargets(output))
             assertTrue(input.textOffset in observedUses(target))
+            val read = captureChoices(target, input.textOffset).single()
+            assertTrue(read.before)
+            assertEquals(14L, read.site.event)
+            assertEquals(read.site, captureChoices(target, target.text.lastIndexOf("gDirectTexture")).single().site)
             val docs = resourceDocumentation(target, input.textOffset)
-            assertTrue("R8G8B8A8_UNORM" in docs && "8 → 14" in docs, docs)
+            assertTrue("R8G8B8A8_UNORM" in docs && "8 → 14" !in docs, docs)
+            val route = project.service<ResourceLinks>().targets(source).getValue(output.textOffset).single()
+            assertTrue("new.rdc" in routeText(route) && "8 → 14" in routeText(route))
             val markers = mutableListOf<LineMarkerInfo<*>>()
             ResourceMarkers().collectSlowLineMarkers(listOf(output), markers)
-            assertTrue(checkNotNull(markers.single().lineMarkerTooltip).contains("new.rdc"))
+            assertTrue(markers.isEmpty(), "Captured connections already appear in Code Vision")
         }
     }
 
@@ -106,67 +95,22 @@ internal class CaptureWorkspaceTest {
         loadImages()
         val other = Files.copy(capture, root.resolve("another.rdc")).toString()
         project.awaitCapture(other)
-        assertTrue(graph === index.snapshot.fragments.getValue(path).versions)
-        lateinit var browser: CaptureBrowser
-        runInEdtAndWait { browser = CaptureBrowser(project) }
-        try {
-            awaitCaptureUi {
-                val model = browser.list.model
-                val rows = List(model.size) { model.getElementAt(it) }
-                rows.any { it.path == path && it.ready } && rows.any { it.path == other && it.ready }
-            }
-            runInEdtAndWait {
-                val list = browser.list
-                list.selectedIndex = (0 until list.model.size).first { list.model.getElementAt(it).path == path }
-                list.addNotify()
-                try {
-                    renderSidebar(list, "captures")
-                } finally {
-                    list.removeNotify()
-                }
-                assertTrue(list.getCellBounds(0, 0).height > list.getFontMetrics(list.font).height)
-                val enter = javax.swing.KeyStroke.getKeyStroke(java.awt.event.KeyEvent.VK_ENTER, 0)
-                val activate = checkNotNull(list.getActionForKeyStroke(enter))
-                val event = java.awt.event.ActionEvent(list, 0, "")
-                repeat(2) { activate.actionPerformed(event) }
-                val files = FileEditorManager.getInstance(project).openFiles.filterIsInstance<GraphFile>()
-                assertEquals(list.selectedValue.path, files.single().capture)
-            }
-        } finally {
-            browser.job.cancel()
+        val query = ReplayQuery(QueryKind.PICK, items.first())
+        runBlocking(Dispatchers.IO) {
+            assertTrue(previews.inspect(other, fragment.digest, query).rows.isNotEmpty())
         }
+        assertTrue(graph === index.snapshot.fragments.getValue(path).versions)
         fun assertPreviewBlocked() = runBlocking {
             val failure = runCatching { previews.load(other, fragment.digest, items) }.exceptionOrNull()
             assertEquals(Failure.CHANGED, (failure as? RenderDocException)?.reason)
-        }
-        runInEdtAndWait {
-            val editors = project.service<GraphEditors>()
-            val manager = FileEditorManager.getInstance(project)
-            editors.open(path)
-            editors.open(path)
-            editors.open(other)
-            val tabs = manager.openFiles.filterIsInstance<GraphFile>()
-            assertEquals(2, tabs.size)
-            assertEquals(setOf(path, other), tabs.map { it.capture }.toSet())
-            for (tab in tabs) {
-                val provider = FileEditorProviderManager.getInstance().getProviderList(project, tab).single()
-                assertEquals("slang.renderGraph", provider.editorTypeId)
-                assertFalse(provider.accept(project, LightVirtualFile("ordinary.rdc")))
-                assertFalse(provider.accept(project, source.virtualFile))
-                val editor = provider.createEditor(project, tab)
-                try {
-                    assertTrue(editor is GraphEditor && editor.isValid && !editor.isModified)
-                } finally {
-                    Disposer.dispose(editor)
-                }
-                manager.closeFile(tab)
-            }
+            val detail = runCatching { previews.inspect(other, fragment.digest, query) }.exceptionOrNull()
+            assertEquals(Failure.CHANGED, (detail as? RenderDocException)?.reason)
         }
         runReadActionBlocking {
             val output = checkNotNull(source.findElementAt(source.text.indexOf("directEmission")))
-            val docs = resourceDocumentation(source, output.textOffset)
-            assertTrue("new.rdc" in docs && "another.rdc" in docs, docs)
-            assertEquals(1, verifiedTargets(output, producer = false).size)
+            val routes = project.service<ResourceLinks>().targets(source).getValue(output.textOffset).map(::routeText)
+            assertTrue(routes.any { "new.rdc" in it } && routes.any { "another.rdc" in it })
+            assertEquals(1, verifiedTargets(output).size)
         }
         registry.enable(other, false)
         assertPreviewBlocked()
@@ -230,6 +174,13 @@ internal class CaptureWorkspaceTest {
         assertTrue(fill.path in other.dependencies)
         val original = checkNotNull(index.snapshot.fragments[path])
         runInEdtAndWait {
+            val outputs = captureChoices(source, source.text.indexOf("directEmission"))
+            assertEquals(listOf(8L, 8L), outputs.map { it.site.event })
+            assertEquals(setOf(path, extended.toString()), outputs.map { it.site.path }.toSet())
+            assertTrue(outputs.none { it.before })
+            assertEquals(path, outputs.preferCapture(path).single().site.path)
+            assertEquals(extended.toString(), outputs.preferCapture(extended.toString()).single().site.path)
+            assertTrue(outputs.all { "#8" in it.label(false) && "Mip" !in it.label(false) })
             WriteCommandAction.runWriteCommandAction(project) {
                 fill.setBinaryContent(" $text".toByteArray())
                 assertSame(original, index.snapshot.fragments[path])
@@ -240,6 +191,43 @@ internal class CaptureWorkspaceTest {
         val updated = project.awaitCapture(extended.toString())
         assertTrue(updated !== other)
         assertSame(original, index.snapshot.fragments[path])
+    }
+
+    @Test
+    fun externalDuplicateAndEditedCompetitorHideRenamedSourceImmediately(@TempDir temp: Path) = withDiscoveredCapture(temp) {
+        val index = project.service<RuntimeIndex>()
+        val inventory = project.service<CaptureGraph>().inventory
+        val scans = inventory.discoveries
+        val original = source.virtualFile
+        val bytes = original.contentsToByteArray()
+        val targetPath = target.virtualFile.path
+        runInEdtAndWait {
+            WriteCommandAction.runWriteCommandAction(project) { original.rename(this, "renamed.slang") }
+        }
+        assertTrue(project.awaitCapture(path).files.getValue(targetPath).links.isNotEmpty())
+
+        val directory = original.parent
+        val duplicate = directory.toNioPath().resolve("external.slang")
+        Files.write(duplicate, bytes)
+        directory.refresh(false, false)
+        val external = checkNotNull(directory.findChild("external.slang"))
+        assertTrue(index.file(targetPath)?.links.isNullOrEmpty())
+        assertTrue(project.awaitCapture(path).files.values.all { it.links.isEmpty() })
+        runInEdtAndWait {
+            WriteCommandAction.runWriteCommandAction(project) {
+                external.setBinaryContent("float unrelated;".toByteArray())
+            }
+        }
+        assertTrue(project.awaitCapture(path).files.getValue(targetPath).links.isNotEmpty())
+        runInEdtAndWait {
+            WriteCommandAction.runWriteCommandAction(project) {
+                external.setBinaryContent(bytes)
+                assertTrue(index.file(targetPath)?.links.isNullOrEmpty())
+                assertTrue(index.file(original.path)?.links.isNullOrEmpty())
+            }
+        }
+        assertTrue(project.awaitCapture(path).files.values.all { it.links.isEmpty() })
+        assertEquals(scans, inventory.discoveries)
     }
 
     @Test
@@ -306,7 +294,7 @@ internal class CaptureWorkspaceTest {
     }
 
     @Test
-    fun unsavedShaderInvalidatesNavigationAndShowsCapturedSource(@TempDir temp: Path) = withDiscoveredCapture(temp) {
+    fun unsavedShaderInvalidatesNavigationWithoutReplay(@TempDir temp: Path) = withDiscoveredCapture(temp) {
         val index = project.service<RuntimeIndex>()
         val inventory = project.service<CaptureGraph>().inventory
         val discoveries = inventory.discoveries
@@ -314,69 +302,23 @@ internal class CaptureWorkspaceTest {
         val replay = service<RenderDocRuntime>()
         val requests = replay.requestCount
         val compilerStarts = Compiler.processStarts
+        val reader = fragment.versions.matches.entries.single { it.value.source == target.virtualFile.path }
+        inventory.releaseCachedSources()
         runInEdtAndWait {
-            val inspector = GraphInspector(project, path, scene.model)
-            val writer = inspector.rows(emission, null).firstNotNullOf { it.jump }
-            assertTrue(inspector.navigation.descriptor(writer) != null)
             val document = checkNotNull(PsiDocumentManager.getInstance(project).getDocument(source))
             WriteCommandAction.runWriteCommandAction(project) { document.insertString(0, "// changed\n") }
+            assertTrue(captureChoices(source, source.text.indexOf("directEmission")).isEmpty())
             assertTrue(index.file(target.virtualFile.path)?.links.isNullOrEmpty())
-            assertEquals(null, inspector.navigation.descriptor(writer))
         }
         val updated = project.awaitCapture(path)
         assertEquals(discoveries, inventory.discoveries)
         assertEquals(extractions + 1, inventory.extractions)
         assertEquals(requests, replay.requestCount)
         assertEquals(compilerStarts, Compiler.processStarts)
+        assertSame(fragment.versions.history, updated.versions.history)
+        assertSame(reader.value, updated.versions.matches.getValue(reader.key))
         val stale = updated.versions.connections.single()
         assertFalse(stale.current)
         assertNotEquals(Confidence.VERIFIED, stale.confidence)
-        val review = ShaderReviewModel(updated)
-        val changed = review.sources.values.first { it.path == source.virtualFile.path }
-        assertTrue(changed.changed)
-        assertFalse(changed.verified)
-        assertEquals(changed.captured, changed.text)
-        assertTrue(checkNotNull(changed.current).startsWith("// changed"))
-        assertTrue(review.notes.any { it.shader != null })
-        val changedGraph = frameGraph(updated.versions)
-        val changedScene = GraphScene(GraphModel(changedGraph, updated))
-        runInEdtAndWait {
-            val comparison = changed.comparison(project)
-            assertEquals(listOf(message("graph.capturedSource"), source.virtualFile.path), comparison.contentTitles)
-            assertEquals(listOf(changed.captured, changed.current), comparison.contents.map {
-                (it as com.intellij.diff.contents.DocumentContent).document.text
-            })
-            val details = GraphInspector(project, path, changedScene.model)
-            details.review = review
-            val surface = GraphCanvas(changedScene, {}, details::select, details::navigate)
-            surface.review = review
-            surface.focusNote = details::refreshEvidence
-            val note = review.notes.first { it.shader != null }
-            val card = changedScene.cards.getValue(note.target)
-            val (_, stageY) = card.findingRows(note).single()
-            val scale = com.intellij.ui.scale.JBUIScale.scale(1f)
-            val event = java.awt.event.MouseEvent(surface, java.awt.event.MouseEvent.MOUSE_PRESSED, 0, 0,
-                ((card.box.x + 110) * scale).toInt(), (stageY * scale).toInt(), 1, false, java.awt.event.MouseEvent.BUTTON1)
-            assertEquals(note.description, surface.getToolTipText(event))
-            surface.setSize(520, 360)
-            surface.dispatchEvent(event)
-            assertTrue(surface.accessibleContext.accessibleName.contains(note.description))
-            assertEquals(InspectorView.CONNECTIONS, details.views.selector.selectedItem)
-            assertTrue(com.intellij.util.ui.UIUtil.findComponentsOfType(details, javax.swing.JTextArea::class.java)
-                .any { it.text == message("graph.capturedValues") })
-            assertTrue(com.intellij.util.ui.UIUtil.findComponentsOfType(details, com.intellij.ui.components.ActionLink::class.java)
-                .any { it.text == message("graph.compareShader") })
-            renderSidebar(surface, "changed-shader", 520, 360)
-            renderSidebar(details, "changed-shader-inspector", 260, 640)
-        }
-        for (note in review.notes.filter { it.shader != null }) {
-            assertEquals(1, changedScene.cards.getValue(note.target).findingRows(note).size)
-        }
-        val fallback = changedScene.cards.getValue(NodeId.Operation(8)).outputs
-        assertEquals("Resolve", changedScene.cards.getValue(NodeId.Operation(8)).title)
-        assertEquals(setOf("sky", "directEmission"), fallback.map { it.name }.toSet())
-        assertTrue(fallback.all { message("graph.reflected") in it.type })
-        assertTrue(fallback.all { it.code?.jump == null })
-        assertTrue(fallback.any { it.code?.text?.contains(message("graph.reflected")) == true })
     }
 }

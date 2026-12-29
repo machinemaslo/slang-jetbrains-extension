@@ -56,6 +56,7 @@ TODO.txt
 *.log
 
 # Local files
+.slang-index/
 gradle.zip
 gradle-8.5/
 local.properties

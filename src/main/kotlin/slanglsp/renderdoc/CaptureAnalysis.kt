@@ -27,7 +27,8 @@ internal class CaptureAnalysis(scope: CoroutineScope) {
 
     fun diskBytes(): Long {
         val metadata = if (java.nio.file.Files.exists(file)) java.nio.file.Files.size(file) else 0L
-        return metadata + service<PreviewCache>().store.diskBytes()
+        val frames = file.frameDirectory().toFile().listFiles().orEmpty().sumOf { it.length() }
+        return metadata + frames + service<PreviewCache>().store.diskBytes()
     }
 
     suspend fun configure(clear: Boolean) {
@@ -42,6 +43,8 @@ internal class CaptureAnalysis(scope: CoroutineScope) {
         imports.inspect(path, refresh, expected)
 
     suspend fun cached(path: Path): ImportedCapture? = imports.cached(path)
+
+    suspend fun cachedDigest(revision: CaptureRevision) = imports.cachedDigest(revision)
 }
 
 internal class CaptureImports(
@@ -60,6 +63,10 @@ internal class CaptureImports(
     private val store by lazy { options().let { CaptureStore(file, it.capacity.coerceIn(1, 128), it.retain) } }
 
     fun metadata(digest: String) = store.metadata(digest)
+
+    suspend fun cachedDigest(revision: CaptureRevision) = runInterruptible(Dispatchers.IO) {
+        store.cachedDigest(revision)
+    }
 
     suspend fun configure(clear: Boolean) = misses.withLock {
         runInterruptible(Dispatchers.IO) {

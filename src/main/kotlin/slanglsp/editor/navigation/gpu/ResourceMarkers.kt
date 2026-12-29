@@ -2,21 +2,25 @@ package slanglsp.editor.navigation.gpu
 
 import com.intellij.codeInsight.daemon.RelatedItemLineMarkerInfo
 import com.intellij.codeInsight.daemon.RelatedItemLineMarkerProvider
-import com.intellij.codeInsight.navigation.NavigationGutterIconBuilder
-import com.intellij.icons.AllIcons
+import com.intellij.ide.DataManager
+import com.intellij.navigation.GotoRelatedItem
+import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.components.service
-import com.intellij.openapi.util.NotNullLazyValue
+import com.intellij.openapi.editor.markup.GutterIconRenderer
+import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
 import com.intellij.psi.PsiManager
+import com.intellij.psi.SmartPointerManager
+import com.intellij.ui.awt.RelativePoint
 import slanglsp.SlangBundle
 import slanglsp.gpu.connections.query.ResourceLinks
-import slanglsp.gpu.model.Address
-import slanglsp.gpu.model.Link
+import slanglsp.gpu.connections.query.NavigationTarget
 import slanglsp.gpu.runtime.BufferObservation
+import slanglsp.gpu.runtime.RuntimeIndex
 import slanglsp.language.isSlangIdentifierToken
 
 internal class ResourceMarkers : RelatedItemLineMarkerProvider() {
@@ -31,78 +35,40 @@ internal class ResourceMarkers : RelatedItemLineMarkerProvider() {
         val service = file.project.service<ResourceLinks>()
         val links = service.targets(file)
         if (links.isEmpty()) return
+        val captured = if (forNavigation || !captureHintsEnabled()) null
+            else file.project.service<RuntimeIndex>().file(file.virtualFile?.path)
         for (element in elements) {
             val matches = links[element.textOffset] ?: continue
-            if (element.firstChild != null) continue
-            val targets = NotNullLazyValue.lazy<Collection<PsiElement>> {
-                runReadActionBlocking {
-                    if (!element.isValid) return@runReadActionBlocking emptyList()
-                    val current = service.targets(file)[element.textOffset].orEmpty()
-                    matches.filter { it in current }.mapNotNull { resolve(element, it) }.distinct()
-                }
-            }
-            val icon = if (matches.all { it.verified }) {
-                AllIcons.Gutter.ImplementedMethod
-            } else {
-                AllIcons.Actions.Help
-            }
+            if ((captured?.destinationCounts?.get(element.textOffset) ?: 0) > 0) continue
+            if (element.firstChild != null || matches.none { it.verifiedDestination && element.textMatches(it.source.name) }) continue
+            val direction = directionOf(matches)
+            val pointer = SmartPointerManager.createPointer(element)
             result.add(
-                NavigationGutterIconBuilder.create(icon)
-                    .setTargets(targets)
-                    .setTooltipText(matches.byDestination().joinToString("\n") { it.label(service) })
-                    .setPopupTitle(name)
-                    .createLineMarkerInfo(element),
+                RelatedItemLineMarkerInfo(
+                    element, element.textRange, direction.icon,
+                    { direction.title }, { direction.title },
+                    { event, source ->
+                        val context = DataManager.getInstance().getDataContext(event.component)
+                        val editor = CommonDataKeys.EDITOR.getData(context)
+                            ?: FileEditorManager.getInstance(source.project).selectedTextEditor
+                        if (editor != null) showConnections(editor, source, matches, RelativePoint(event))
+                    },
+                    GutterIconRenderer.Alignment.LEFT,
+                    {
+                        runReadActionBlocking {
+                            val source = pointer.element ?: return@runReadActionBlocking emptyList()
+                            GotoRelatedItem.createItems(verifiedTargets(source), direction.title)
+                        }
+                    },
+                    { direction.title },
+                ),
             )
         }
     }
 }
 
-private fun Set<Link>.byDestination() = groupBy { it.target.key }.values.flatten()
-
-private fun Address.label(): String = when (this) {
-    is Address.Color -> "SV_Target$location"
-    is Address.Vulkan -> SlangBundle.message("gpu.binding", set, binding)
-    is Address.Register -> "register($kind$index, space$space)"
-    Address.PushConstants -> "[[vk::push_constant]]"
-}
-
-private fun Link.label(service: ResourceLinks): String {
-    val output = producer.fact.address
-    val input = consumer.fact.address
-    val runtime = runtime
-    val level = SlangBundle.message(when {
-        !verified -> "gpu.probable"
-        runtime != null -> "gpu.captured"
-        else -> "gpu.verified"
-    })
-    if (runtime != null) {
-        val resource = service.resource(runtime) ?: return ""
-        val description = if (resource.kind == "Buffer") {
-            SlangBundle.message("gpu.bytes", resource.size)
-        } else {
-            "${resource.format} ${resource.width} × ${resource.height} × ${resource.depth}"
-        }
-        val events = buildList {
-            runtime.writer?.let { add(it.event) }
-            addAll(runtime.copies)
-            add(runtime.read)
-        }.joinToString(" → ")
-        val capture = runtime.capture.substringAfterLast('/').substringAfterLast('\\')
-        return StringUtil.escapeXmlEntities(SlangBundle.message(
-            "gpu.runtime", level, capture, runtime.digest.take(8), output.label(), resource.id, runtime.generation,
-            input.label(),
-            "${target.path.substringAfterLast('/')}:${target.fact.name}", description, events,
-        ))
-    }
-    if (output !is Address.Color || input !is Address.Vulkan) return ""
-    return SlangBundle.message(
-        "gpu.mapping", level, output.location.toString(), StringUtil.escapeXmlEntities(view),
-        input.set.toString(), input.binding.toString(),
-        StringUtil.escapeXmlEntities("${target.path.substringAfterLast('/')}:${target.fact.name}"),
-    )
-}
-
-private fun resolve(source: PsiElement, link: Link): PsiElement? {
+internal fun resolve(source: PsiElement, destination: NavigationTarget): PsiElement? {
+    val link = destination.anchor
     if (!source.textMatches(link.source.name)) return null
     val project = source.project
     val target = project.service<ResourceLinks>().file(link.target) ?: return null
@@ -113,26 +79,45 @@ private fun resolve(source: PsiElement, link: Link): PsiElement? {
     return psi.findElementAt(fact.offset)?.takeIf { it.textOffset == fact.offset && it.textMatches(fact.name) }
 }
 
-internal fun verifiedTargets(source: PsiElement, producer: Boolean): List<PsiElement> {
+internal fun verifiedTargets(source: PsiElement): List<PsiElement> {
     if (!source.isValid) return emptyList()
-    val links = source.project.service<ResourceLinks>().targets(source.containingFile)[source.textOffset]
-    return links.orEmpty().asSequence().filter { it.verified && it.outgoing != producer }
-        .distinctBy { it.target.key }.mapNotNull { resolve(source, it) }.toList()
+    val links = source.project.service<ResourceLinks>().targets(source.containingFile)[source.textOffset].orEmpty()
+    return links.asSequence().filter { it.verifiedDestination }
+        .distinctBy { it.target.key }.mapNotNull { resolve(source, NavigationTarget(it, listOf(it))) }.toList()
 }
 
 internal fun possibleEndpoint(element: PsiElement): Boolean {
     if (!element.node.elementType.isSlangIdentifierToken()) return false
-    return element.project.service<ResourceLinks>().declaration(element.containingFile, element.textOffset) != null
+    return element.project.service<ResourceLinks>().declarations(element.containingFile, element.textOffset).isNotEmpty()
 }
 
 internal fun resourceDocumentation(file: PsiFile, offset: Int): String {
     if (!file.isValid) return ""
     val element = file.findElementAt(offset) ?: return ""
-    val service = file.project.service<ResourceLinks>()
-    val declaration = service.declaration(file, element.textOffset)?.fact?.offset ?: element.textOffset
-    val links = service.targets(file)[declaration].orEmpty()
-    return links.byDestination().joinToString("") { "<p>${it.label(service)}</p>" } +
-        bufferDetails(file, declaration).joinToString("") { "<p>${StringUtil.escapeXmlEntities(it)}</p>" }
+    return resourceDocumentation(captureChoices(file, element.textOffset).inContext(file.project, summarize = true))
+}
+
+internal fun resourceDocumentation(choices: List<CaptureChoice>): String {
+    val dispatch = choices.singleOrNull()
+    val groups = dispatch?.event?.groups
+    if (groups != null && dispatch.access == null) {
+        val shader = dispatch.event.shaders.singleOrNull()
+        val threads = dispatch.fragment.frame.shaders[shader]?.threads
+        return "<p>${StringUtil.escapeXmlEntities(groups.summary(threads))}</p>"
+    }
+    val summary = choices.asSequence().mapNotNull { choice ->
+        val resource = choice.resource ?: return@mapNotNull null
+        when {
+            resource.kind == "Buffer" && resource.size > 0 -> SlangBundle.message("gpu.bytes", resource.size)
+            resource.kind != "Texture" || resource.width <= 0 || resource.height <= 0 -> null
+            else -> {
+                val format = resource.format.takeUnless { it.isBlank() || it.equals("Unknown", ignoreCase = true) }
+                val extent = "${resource.width} × ${resource.height}" + if (resource.depth > 1) " × ${resource.depth}" else ""
+                listOfNotNull(format, extent).joinToString(" · ")
+            }
+        }
+    }.distinct().singleOrNull() ?: return ""
+    return "<p>${StringUtil.escapeXmlEntities(summary)}</p>"
 }
 
 internal fun bufferDetails(
@@ -142,7 +127,7 @@ internal fun bufferDetails(
 ): List<String> {
     val path = file.virtualFile?.path ?: return emptyList()
     val rows = file.project.service<ResourceLinks>().observations(path)?.buffers?.get(offset) ?: return emptyList()
-    return rows.map { row -> bufferDetail(row, savings(row)) }.distinct()
+    return rows.examples().map { row -> bufferDetail(row, savings(row)) }.distinct().toList()
 }
 
 internal fun bufferDetail(row: BufferObservation, savings: Long?): String {

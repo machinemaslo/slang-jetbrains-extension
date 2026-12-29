@@ -78,6 +78,24 @@ val hostArch: String =
         else -> System.getProperty("os.arch")
     }
 val testTriplet = "$hostArch-$hostOs"
+tasks.processResources {
+    exclude("**/__pycache__/**", "**/*.pyc")
+}
+
+// Only a distribution built with a tested native artifact should inject the observer.
+providers.gradleProperty("vulkanObserverDir").orNull?.let { path ->
+    require(testTriplet == "x64-linux")
+    val observer = file(path)
+    val artifacts = listOf("libslang_observer.so", "VkLayer_slang_observer.json")
+    require(artifacts.all { observer.resolve(it).isFile }) { "Incomplete Vulkan observer: $observer" }
+    tasks.processResources {
+        from(observer) {
+            include(artifacts)
+            into("renderdoc/observer/x64-linux")
+        }
+    }
+}
+
 val vcpkgName = if (windowsHost) "vcpkg.exe" else "vcpkg"
 val vcpkgRoot = providers.environmentVariable("VCPKG_ROOT").getOrElse("")
 val testInstalled = layout.projectDirectory.dir("vcpkg_installed")
@@ -216,6 +234,11 @@ fun registerPluginPlayground(
         hostArchitecture.set(platformArchitecture)
         logTask.set(logTaskName)
         vmOptionsVariable.set(ide.vmOptionsVariable)
+        if (taskName == "runPlugin" || taskName == "runPluginCLion") {
+            additionalJvmProperties.put("slang.playground.project", playground.map { it.asFile.invariantSeparatorsPath })
+            additionalJvmProperties.put("slang.playground.sources",
+                layout.projectDirectory.dir("dev/playground/renderdoc").asFile.invariantSeparatorsPath)
+        }
         configureLaunch()
     }
 
@@ -231,9 +254,16 @@ fun registerPluginPlayground(
     }
 }
 
-registerPluginPlayground("runPlugin", PlaygroundIde.IDEA)
+val playgroundCapture = layout.buildDirectory.file("renderdoc/extended.rdc").let { capture ->
+    providers.provider { capture.get().takeIf { it.asFile.isFile } }
+}
+
+registerPluginPlayground("runPlugin", PlaygroundIde.IDEA, prepareProject = {
+    exampleCapture.set(playgroundCapture)
+})
 
 registerPluginPlayground("runPluginCLion", PlaygroundIde.CLION, prepareProject = {
+    exampleCapture.set(playgroundCapture)
     cppTemplateDirectory.set(layout.projectDirectory.dir("dev/playground-clion"))
     reflectionHelperFile.set(layout.projectDirectory.file("src/main/resources/reflection/jb-slanglsp-reflection-meta.hpp"))
 })
@@ -324,6 +354,10 @@ val replayPreflight = tasks.register<Exec>("replayPreflight") {
     inputs.dir("src/main/resources/renderdoc").withPathSensitivity(PathSensitivity.RELATIVE)
 }
 
+val gpuValidationSuites = listOf(
+    "gpuScaleTest", "gpuStressTest", "gpuFaultTest", "gpuSoakTest", "gpuIdePerformanceTest", "gpuEngineTest",
+)
+
 fun registerGpuSuite(suite: String, tags: String) {
     intellijPlatformTesting.testIde.register(suite) {
         prepareSandboxTask { sandboxSuffix.set("_$suite") }
@@ -339,13 +373,39 @@ fun registerGpuSuite(suite: String, tags: String) {
 
             outputs.upToDateWhen { false }
             outputs.doNotCacheIf("Live replay and timings must be fresh") { true }
+            if (suite in gpuValidationSuites) {
+                maxHeapSize = providers.gradleProperty("gpuValidationHeap").getOrElse("3g")
+                maxParallelForks = 1
+                // Track the worker inputs explicitly so configuration reuse cannot replay a previous run's files.
+                for (key in listOf(
+                    "SLANG_GPU_VALIDATION_RUN", "SLANG_GPU_TIER", "SLANG_GPU_SOAK_SECONDS",
+                    "SLANG_GPU_ENGINE_CAPTURES", "SLANG_PREVIEW_COMPILER",
+                )) {
+                    providers.environmentVariable(key).orNull?.let { environment(key, it) }
+                }
+                if (suite == "gpuIdePerformanceTest" || suite == "gpuSoakTest") {
+                    for ((key, path) in mapOf(
+                        "SLANG_RENDERDOC_CAPTURE" to "build/renderdoc/frame.rdc",
+                        "SLANG_RENDERDOC_EXTENDED" to "build/renderdoc/extended.rdc",
+                        "SLANG_RENDERDOC_FIXTURE" to "dev/playground/renderdoc",
+                    )) {
+                        environment(key, providers.environmentVariable(key).getOrElse(layout.projectDirectory.file(path).asFile.absolutePath))
+                    }
+                }
+                if (providers.gradleProperty("gpuJfr").orNull.toBoolean()) {
+                    val recording = layout.buildDirectory.file("gpu-validation/$suite.jfr").get().asFile
+                    doFirst { recording.parentFile.mkdirs() }
+                    jvmArgs("-XX:StartFlightRecording=filename=$recording,settings=profile,maxsize=256m,dumponexit=true")
+                }
+                return@configure
+            }
             for (variable in listOf(
-                "SLANG_GPU_SOURCE", "SLANG_GRAPH_PROFILE", "SLANG_RENDERDOC_CAPTURE", "SLANG_RENDERDOC_FIXTURE",
+                "SLANG_GPU_SOURCE", "SLANG_RENDERDOC_CAPTURE", "SLANG_RENDERDOC_FIXTURE",
                 "SLANG_RENDERDOC_EXTENDED", "SLANG_RENDERDOC_WINDOWS_FRAMES", "SLANG_RENDERDOC_VKCUBE",
             )) {
                 val value = providers.environmentVariable(variable)
                 inputs.property(variable, value.orElse(""))
-                if (variable != "SLANG_GRAPH_PROFILE" && !value.orNull.isNullOrBlank()) {
+                if (!value.orNull.isNullOrBlank()) {
                     inputs.files(value).withPathSensitivity(PathSensitivity.RELATIVE)
                 }
             }
@@ -387,6 +447,7 @@ fun registerGpuSuite(suite: String, tags: String) {
 registerGpuSuite("gpuTest", "gpu & (fast | platform)")
 registerGpuSuite("renderDocTest", "renderdoc")
 registerGpuSuite("benchmarkGpu", "benchmark & gpu")
+gpuValidationSuites.forEach { registerGpuSuite(it, it) }
 
 tasks {
     withType<JavaCompile> {
@@ -398,7 +459,7 @@ tasks {
         dependsOn(installTestDependencies)
         configureIdeSuite()
         useJUnitPlatform {
-            excludeTags("renderdoc", "benchmark")
+            excludeTags("renderdoc", "benchmark", "gpuValidation")
         }
         if (mcpSmokeTest) {
             filter {

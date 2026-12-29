@@ -15,6 +15,7 @@ internal class ArchitectureTest {
         val editor = """slanglsp\.editor|javax\.swing|java\.awt"""
         val query = """slanglsp\.gpu\.connections\.query"""
         val platform = """com\.intellij\.(?!openapi\.progress\.ProgressManager\b)"""
+        val history = setOf("CaptureHistory.kt", "ConnectionIndex.kt", "RecordedObservations.kt", "RecordedConnections.kt")
         Files.walk(root).use { paths ->
             for (file in paths.filter { it.toString().endsWith(".kt") }) {
                 val code = Files.readString(file)
@@ -25,8 +26,12 @@ internal class ArchitectureTest {
                     feature == "model" -> """$editor|com\.intellij|kotlinx\.|org\.|slanglsp\.(?!gpu\.model\b)"""
                     owner.startsWith("slanglsp.gpu.connections.index") ->
                         """$editor|$query|slanglsp\.(?:compiler|renderdoc|gpu\.runtime)\b"""
+                    feature == "runtime" && file.fileName.toString() in history ->
+                        """$editor|$platform|$query|Runtime(?:File|Source|Fragment|Index|Connection)|ShaderWorkspace|ResourceVersions"""
+                    feature == "runtime" && file.fileName.toString() in setOf("ShaderIdentity.kt", "ResourceVersions.kt") ->
+                        """$editor|$platform|$query|Runtime(?:File|Fragment|Index)|CaptureQueries"""
                     feature == "runtime" -> "$editor|$query"
-                    owner.startsWith("slanglsp.gpu.connections.query") || feature == "graph" -> editor
+                    owner.startsWith("slanglsp.gpu.connections.query") -> editor
                     feature in setOf("connections", "dependencies", "bindings", "buffers", "interfaces") -> {
                         val allowed = """language|analysis\.sourceDigest|gpu\.(?:model|$feature)"""
                         """$editor|$platform|$query|slanglsp\.gpu\.connections\.index|slanglsp\.(?!(?:$allowed)\b)"""

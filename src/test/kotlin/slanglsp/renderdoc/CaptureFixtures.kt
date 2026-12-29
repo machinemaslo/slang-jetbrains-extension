@@ -16,16 +16,13 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.Assertions.assertEquals
+import slanglsp.analysis.sourceDigest
 import slanglsp.editor.NativeServerSupport
-import slanglsp.editor.rendergraph.GraphModel
-import slanglsp.editor.rendergraph.GraphScene
-import slanglsp.gpu.model.Confidence
+import slanglsp.editor.navigation.gpu.CaptureChoice
+import slanglsp.editor.navigation.gpu.imageRequest
+import slanglsp.gpu.runtime.CapturedSite
 import slanglsp.gpu.runtime.RuntimeFragment
 import slanglsp.gpu.runtime.RuntimeIndex
-import slanglsp.gpu.graph.FrameNode
-import slanglsp.gpu.graph.NodeId
-import slanglsp.gpu.graph.OperationKind
-import slanglsp.gpu.graph.frameGraph
 
 internal fun Project.awaitCapture(path: String) = runBlocking {
     val index = service<RuntimeIndex>()
@@ -45,7 +42,9 @@ internal fun awaitCaptureUi(ready: () -> Boolean) = runBlocking {
 }
 
 /** Separate project and registry per scenario, including when a replay or UI assertion fails. */
-internal fun withExtendedCapture(test: ExtendedCapture.() -> Unit) {
+internal fun withExtendedCapture(
+    withBuild: Boolean = false, compiler: String? = null, test: ExtendedCapture.() -> Unit,
+) {
     val directory = Path.of(System.getenv("SLANG_RENDERDOC_FIXTURE"))
     val shaders = listOf("resolve.frag", "tonemap.frag", "fill.comp", "blend.frag").associate { name ->
         "$name.slang" to Files.readString(directory.resolve("$name.slang"))
@@ -55,16 +54,41 @@ internal fun withExtendedCapture(test: ExtendedCapture.() -> Unit) {
     try {
         val project = fixture.project
         runInEdtAndWait {
-            TrustedProjects.setProjectTrusted(project, true)
-            ModuleRootModificationUtil.addContentRoot(fixture.module, fixture.tempDirPath)
+            if (compiler != null) NativeServerSupport.configure(fixture, compiler)
+            else {
+                TrustedProjects.setProjectTrusted(project, true)
+                ModuleRootModificationUtil.addContentRoot(fixture.module, fixture.tempDirPath)
+            }
             for ((file, text) in shaders) {
                 fixture.addFileToProject(file, text)
             }
         }
         val registry = project.service<CaptureRegistry>()
+        registry.mapSources(directory.toRealPath().toString().replace('\\', '/'), fixture.tempDirPath)
+        // These scenarios inspect both tentative and verified graph routes, then exercise filtering.
+        if (!withBuild) registry.preferences(discover = false, automatic = false, probable = true)
+        val capture = Path.of(System.getenv("SLANG_RENDERDOC_EXTENDED"))
+        if (withBuild) {
+            val generated = directory.resolve(".slang-index/stripped.slangbuild")
+            val manifest = if (Files.isRegularFile(generated)) {
+                Files.readString(generated).replace(directory.toRealPath().toString().replace('\\', '/'), fixture.tempDirPath)
+            } else {
+                val metadata = runBlocking(Dispatchers.IO) { service<CaptureAnalysis>().inspect(capture).metadata }
+                val stripped = metadata.analysis.shaders.values.single { it.stage == "Pixel" && it.sources.isEmpty() }
+                val hash = sourceDigest(shaders.getValue("blend.frag.slang"))
+                val file = "${fixture.tempDirPath}/blend.frag.slang"
+                """
+                    {"version":1,"binary":"${stripped.binary}","source":"$file","entry":"main",
+                     "stage":"fragment","inputs":{"$file":"$hash"},
+                     "options":["-entry","main","-target","spirv","-profile","spirv_1_5","-O3","-g0"]}
+                """.trimIndent()
+            }
+            runInEdtAndWait {
+                fixture.addFileToProject(".slang-index/release.slangbuild", manifest)
+            }
+        }
         fun projectFiles() = Files.walk(Path.of(fixture.tempDirPath)).use { it.toList().toSet() }
         val originals = projectFiles()
-        val capture = Path.of(System.getenv("SLANG_RENDERDOC_EXTENDED"))
         val path = runBlocking(Dispatchers.IO) {
             registry.importCapture(capture, project.shaderConfiguration(), refresh = true).revision.path
         }
@@ -75,6 +99,15 @@ internal fun withExtendedCapture(test: ExtendedCapture.() -> Unit) {
     }
 }
 
+private fun RuntimeFragment.textureWrites(path: String) = frame.events.flatMap { event ->
+    event.accesses.mapIndexedNotNull { ordinal, access ->
+        if (byResource[access.resource]?.kind != "Texture" ||
+            access.mode != AccessMode.WRITE && access.mode != AccessMode.DESTINATION && access.evidence != "Clear"
+        ) return@mapIndexedNotNull null
+        CaptureChoice(this, CapturedSite(path, event.id, ordinal)).imageRequest(false)
+    }
+}
+
 internal class ExtendedCapture(
     val project: Project,
     val path: String,
@@ -82,27 +115,17 @@ internal class ExtendedCapture(
     val directory: Path,
 ) {
     val graph = fragment.versions
-    val diagram = frameGraph(graph)
-    val passes = diagram.nodes.values.filterIsInstance<FrameNode.Pass>()
-    val scene = GraphScene(GraphModel(diagram, fragment))
-    val writes = scene.inspections.cards.values.map { it.request }.filterNot { it.before }
+    val passes = fragment.frame.events
+    val writes = fragment.textureWrites(path)
     val overwritten by lazy { writes.groupBy { it.resource }.values.single { it.size == 4 }.sortedBy { it.event } }
-    val clears = passes.filter { it.kind == OperationKind.CLEAR }.sortedBy { it.event.id }
+    val clears = passes.filter { event -> event.accesses.any { it.evidence == "Clear" } }
     val rectangle get() = clears.last()
-    val dispatch by lazy { passes.single { it.kind == OperationKind.COMPUTE } }
-    val written by lazy { diagram.outgoing.getValue(dispatch.id).single().to }
-    val constants by lazy { diagram.incoming.getValue(dispatch.id) }
-    val pushEdge by lazy { constants.single { it.access.evidence == "PushConstants" } }
-    val inline by lazy { constants.single { it.access.evidence == "InlineUniform" } }
-    val cards by lazy { listOf(pushEdge.from, inline.from, written).map(scene.cards::getValue) }
-    val preview by lazy { checkNotNull(cards.last().binding?.preview) }
+    val dispatch by lazy { passes.single { "Dispatch" in it.flags } }
     val output get() = overwritten[1]
 
     fun inspect(query: ReplayQuery) = runBlocking(Dispatchers.IO) {
         project.service<TexturePreviews>().inspect(path, fragment.digest, query)
     }
-
-    fun bufferSample() = checkNotNull(inspect(checkNotNull(preview.request)).page).bytes
 
     fun loadImages(requests: List<ImageRequest> = writes) = runBlocking(Dispatchers.IO) {
         requests.chunked(IMAGE_BATCH).fold(emptyMap<ImageRequest, Preview>()) { result, batch ->
@@ -130,6 +153,9 @@ internal fun withDiscoveredCapture(temp: Path, test: DiscoveredCapture.() -> Uni
             target = fixture.addFileToProject("remote/tonemap.frag.slang", tonemap)
         }
         val capture = root.resolve("new.rdc")
+        project.service<CaptureRegistry>().mapSources(
+            directory.toRealPath().toString().replace('\\', '/'), source.virtualFile.parent.path,
+        )
         locations.set(project, root, true)
         Files.copy(Path.of(System.getenv("SLANG_RENDERDOC_CAPTURE")), capture)
         DiscoveredCapture(project, capture, source, target, project.awaitCapture(capture.toString())).test()
@@ -148,13 +174,8 @@ internal class DiscoveredCapture(
 ) {
     val path = capture.toString()
     val graph = fragment.versions
-    val diagram = frameGraph(graph)
-    val scene = GraphScene(GraphModel(diagram, fragment))
-    val writes = diagram.outgoing.getValue(NodeId.Operation(8))
-    val emission = writes.single { it.confidence == Confidence.VERIFIED }.to as NodeId.Version
-    val thumbnail = scene.inspections.cards.getValue(emission).request
-    val selectedImage = thumbnail.copy(large = true)
-    val items = scene.inspections.cards.values.map { it.request } + selectedImage
+    val writes = fragment.textureWrites(path).filter { it.event == 8L }
+    val items = writes + writes.single { it.resource == graph.connections.single().version.resource }.copy(large = true)
     val previews = project.service<TexturePreviews>()
 
     fun loadImages() = runBlocking(Dispatchers.IO) { previews.load(path, fragment.digest, items) }

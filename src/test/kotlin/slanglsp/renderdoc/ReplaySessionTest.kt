@@ -25,6 +25,7 @@ import org.junit.jupiter.api.io.TempDir
 @EnabledOnOs(OS.LINUX)
 @Tag("gpu")
 @Tag("platform")
+@Tag("gpuFaultTest")
 internal class ReplaySessionTest {
     @TempDir
     lateinit var temp: Path
@@ -67,6 +68,9 @@ internal class ReplaySessionTest {
             class Controller:
                 def GetRootActions(self): return []
                 def GetTextures(self):
+                    if (root / "once").exists():
+                        (root / "once").unlink()
+                        os._exit(17)
                     if (root / "crash").exists():
                         print("x" * 100000 + "driver failed", file=sys.stderr, flush=True)
                         os._exit(17)
@@ -109,6 +113,15 @@ internal class ReplaySessionTest {
     }
 
     @Test
+    fun crashRecoveryNeverRepeatsShaderReplacementsOrControlCommands() {
+        val replacement = ShaderReplacement(1, "Pixel", "a".repeat(64), "AAAA")
+        assertFalse(RenderDocOperation.Images(operation.items, replacement).retryAfterExit)
+        assertFalse(RenderDocOperation.Control(42, 1).retryAfterExit)
+        assertTrue(operation.retryAfterExit)
+        assertTrue(RenderDocOperation.Inspect.retryAfterExit)
+    }
+
+    @Test
     fun isolatesOwnersAndRecoversAfterCrash() = runBlocking(Dispatchers.IO) {
         val runtime = RenderDocRuntime()
         val host = installation()
@@ -117,6 +130,9 @@ internal class ReplaySessionTest {
             runtime.inspectResource(revision, host, operation, this) { true }
             runtime.inspectResource(revision, host, operation, temp) { true }
             assertEquals(2, Files.readAllLines(temp.resolve("log")).count { it == "init" })
+            Files.createFile(temp.resolve("once"))
+            runtime.inspectResource(revision, host, operation, temp) { true }
+            assertEquals(3, Files.readAllLines(temp.resolve("log")).count { it == "init" })
             val crash = Files.createFile(temp.resolve("crash"))
             val error = runCatching { runtime.inspectResource(revision, host, operation, temp) { true } }
                 .exceptionOrNull() as RenderDocException
@@ -124,7 +140,7 @@ internal class ReplaySessionTest {
             assertTrue(error.detail.endsWith("driver failed") && error.detail.length < 4200)
             Files.delete(crash)
             runtime.inspectResource(revision, host, operation, temp) { true }
-            assertEquals(3, Files.readAllLines(temp.resolve("log")).count { it == "init" })
+            assertEquals(5, Files.readAllLines(temp.resolve("log")).count { it == "init" })
         } finally {
             runtime.closeSession()
         }

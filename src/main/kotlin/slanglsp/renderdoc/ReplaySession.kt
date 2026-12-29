@@ -30,11 +30,12 @@ internal class ReplaySession(val owner: Any, val installation: RenderDocInstalla
         report: (ReplayTiming) -> Unit,
         timeoutSeconds: Long = operation.timeoutSeconds,
     ): T {
-        val interactive = operation is RenderDocOperation.Images || operation is RenderDocOperation.Detail
-        require(interactive)
+        val interactive = operation is RenderDocOperation.Images || operation is RenderDocOperation.Detail ||
+            operation is RenderDocOperation.Bindings
+        require(interactive || operation === RenderDocOperation.Inspect)
         val host = installation.host
         val directory = Files.createDirectory(work.resolve((++sequence).toString()))
-        val request = operation.request(host, Path.of(revision.path), revision.token()).encodeToByteArray()
+        val request = operation.request(host, Path.of(revision.path), revision.token(), directory).encodeToByteArray()
         if (request.size > MAX_REPLY_BYTES) throw RenderDocException(Failure.PROTOCOL, "request size")
         val pending = Files.write(directory.resolve("request.tmp"), request)
         val command = if (child == null) RenderDocWorker.command(host, work, true) else null

@@ -11,6 +11,10 @@ import com.intellij.lang.parameterInfo.UpdateParameterInfoContext
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.colors.EditorColorsManager
+import com.intellij.openapi.editor.colors.TextAttributesKey
+import com.intellij.openapi.editor.impl.DocumentMarkupModel
+import com.intellij.openapi.editor.markup.HighlighterLayer
+import com.intellij.openapi.editor.markup.HighlighterTargetArea
 import com.intellij.openapi.editor.richcopy.HtmlSyntaxInfoUtil
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.psi.PsiDocumentManager
@@ -48,6 +52,14 @@ internal class BraceInitializersTest {
                     void evaluate() { Material material = {combine(0.5, 0.5), 0.75}; }
                 """.trimIndent()
                 val file = fixture.configureByText("material.slang", source)
+                val model = DocumentMarkupModel.forDocument(fixture.editor.document, file.project, true)
+                for (field in listOf("roughness", "Metallic")) {
+                    val start = source.indexOf(field)
+                    model.addRangeHighlighter(
+                        SyntaxColors.CONSTANT, start, start + field.length,
+                        HighlighterLayer.ADDITIONAL_SYNTAX, HighlighterTargetArea.EXACT_RANGE,
+                    )
+                }
                 val opening = source.indexOf("{combine")
                 val second = source.indexOf("0.75")
                 var items = emptyArray<Any>()
@@ -76,7 +88,7 @@ internal class BraceInitializersTest {
                 val item = items.single() as CallParameterInfo.Item
                 handler.showParameterInfo(owner, create)
                 assertEquals(opening, hintOffset)
-                assertHighlightedField(handler, item, "roughness")
+                assertHighlightedField(handler, item, "roughness", SyntaxColors.CONSTANT)
                 val colored = item.state.presentation.signatures.single().coloredParameters
 
                 val update = proxy<UpdateParameterInfoContext> { method, _ ->
@@ -91,7 +103,7 @@ internal class BraceInitializersTest {
                     }
                 }
                 assertNotNull(handler.findElementForUpdatingParameterInfo(update))
-                assertHighlightedField(handler, item, "Metallic")
+                assertHighlightedField(handler, item, "Metallic", SyntaxColors.CONSTANT)
                 assertSame(colored, item.state.presentation.signatures.single().coloredParameters)
                 assertNull(BraceInitializers.slotAt(file, source.indexOf("0.5,") + 4))
                 assertNull(BraceInitializers.slotAt(file, source.indexOf("}; }") + 1))
@@ -325,7 +337,9 @@ internal class BraceInitializersTest {
         }
     }
 
-    private fun assertHighlightedField(handler: CallParameterInfo, item: CallParameterInfo.Item, field: String) {
+    private fun assertHighlightedField(
+        handler: CallParameterInfo, item: CallParameterInfo.Item, field: String, key: TextAttributesKey = SyntaxColors.VARIABLE,
+    ) {
         var html = ""
         val presentation = proxy<ParameterInfoUIContext> { method, args ->
             check(method == "setupRawUIComponentPresentation")
@@ -336,11 +350,13 @@ internal class BraceInitializersTest {
         val fields = html.split(", ")
         assertEquals(2, fields.size, html)
         val scheme = EditorColorsManager.getInstance().globalScheme
-        val attributes = checkNotNull(scheme.getAttributes(SyntaxColors.VARIABLE))
+        val attributes = checkNotNull(scheme.getAttributes(key))
         val expectedName = HtmlSyntaxInfoUtil.appendStyledSpan(StringBuilder(), attributes, field, 1f).toString()
         val active = fields.single { it.startsWith("<b>") && it.endsWith("</b>") }
         assertTrue(active.contains(expectedName), html)
-        assertTrue(fields.all { it.contains(">float&#32;</span>") }, html)
+        val type = checkNotNull(scheme.getAttributes(SyntaxColors.TYPE_NAME))
+        val expectedType = HtmlSyntaxInfoUtil.appendStyledSpan(StringBuilder(), type, "float", 1f).toString()
+        assertTrue(fields.all { it.contains("$expectedType&#32;") }, html)
         assertTrue(fields.first().contains("{"), html)
         assertTrue(fields.last().contains("}"), html)
     }

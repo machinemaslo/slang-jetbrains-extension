@@ -11,11 +11,12 @@ import slanglsp.analysis.LocalSourceChanges
 import slanglsp.analysis.ProjectSlangChanges
 import slanglsp.analysis.SharedAnalysis
 import slanglsp.analysis.WeightedCache
+import slanglsp.highlighting.sourceScheme
 import slanglsp.server.nativeclient.LiveSourceRevisions
 
 /** Share hover and its enrichment while the source and presentation are current. */
 @Service(Service.Level.PROJECT)
-internal class HoverPages(project: Project) {
+internal class HoverPages(private val project: Project) {
     private val sources = project.service<LiveSourceRevisions>()
     private val projectSources = project.service<ProjectSlangChanges>()
     private val localSources = service<LocalSourceChanges>()
@@ -44,7 +45,7 @@ internal class HoverPages(project: Project) {
             projectSources.slangPsiRevision,
             localSources.modificationCount,
             includes,
-            colors.revision(),
+            colors.revision().copy(scheme = sourceScheme(project, document)),
             offset,
         )
 

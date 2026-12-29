@@ -1,7 +1,7 @@
 """Event-local numerical inspection. No native handles escape a request."""
 
 import renderdoc as rd
-from rd_replay import Failure, actions, measured, require, row
+from rd_replay import Failure, actions, measured, predecessors, require, row
 
 
 def counters(c, q, result):
@@ -26,6 +26,8 @@ def counters(c, q, result):
     samples = {}
     for _ in range(3):
         for sample in measured("readback", c.FetchCounters, [counter]):
+            if q["event"] and sample.eventId != q["event"]:
+                continue
             value = getattr(sample.value, field)
             if sample.counter == counter and math.isfinite(value) and value >= 0:
                 samples.setdefault(sample.eventId, []).append(value)
@@ -34,7 +36,7 @@ def counters(c, q, result):
                                   statistics.median(values_), min(values_), max(values_)))
 
 
-def execute(request, work, c):
+def execute(request, work, c, previous=None):
     q = request["query"]
     result = dict(version=1, rows=[])
     if q["kind"] in ("COUNTERS", "MEASURE"):
@@ -42,12 +44,11 @@ def execute(request, work, c):
         measured("seek", c.SetFrameEvent, first.eventId if first else 0, True)
         counters(c, q, result)
         return result
-    timeline = sorted(actions(c), key=lambda a: a.eventId)
-    events = sorted({e.eventId for a in timeline for e in a.events} | {a.eventId for a in timeline})
-    previous = dict(zip(events, [0] + events))
+    if previous is None:
+        previous = predecessors(c)
     if q["kind"] in ("TEXELS", "PICK", "HISTORY"):
         from texture_detail import texture_detail
-        texture_detail(c, timeline, previous, q, work, result)
+        texture_detail(c, previous, q, work, result)
         return result
     event = q["event"]
     require(event in previous)
@@ -55,7 +56,7 @@ def execute(request, work, c):
     measured("seek", c.SetFrameEvent, previous[event] if q["before"] or paired else event, True)
     if q["kind"] == "PIPELINE":
         from pipeline_state import pipeline
-        action = next((a for a in timeline if a.eventId == event), None)
+        action = next((a for a in actions(c) if a.eventId == event), None)
         require(action)
         result["version"] = 2
         result["properties"] = pipeline(c, action, result)

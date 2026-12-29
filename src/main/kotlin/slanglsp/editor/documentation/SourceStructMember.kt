@@ -4,7 +4,6 @@ import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
 import slanglsp.SlangBundle
 import slanglsp.editor.navigation.isSlangIdentifier
-import slanglsp.highlighting.SyntaxColors
 import slanglsp.language.SlangLexer
 import slanglsp.language.adjacentCodeToken
 import slanglsp.language.matchingCodeDelimiter
@@ -18,7 +17,7 @@ internal object SourceStructMember {
         fun presentation(): HoverDefinition = HoverDefinition(
             signature.text,
             SlangBundle.message(if (method) "documentation.method" else "documentation.field", signature.visibility),
-            HoverDefinition.Name(signature.nameRange, if (method) SyntaxColors.METHOD else SyntaxColors.FIELD),
+            signature.nameRange,
             structOwner = owner,
         )
     }
@@ -44,7 +43,7 @@ internal object SourceStructMember {
         return HoverDefinition(
             signature.text,
             SlangBundle.message("documentation.constructor", signature.visibility),
-            HoverDefinition.Name(signature.nameRange, SyntaxColors.METHOD),
+            signature.nameRange,
             structOwner = owner,
         )
     }

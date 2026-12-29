@@ -1,7 +1,11 @@
 package slanglsp.gpu.connections
 
 import slanglsp.analysis.sourceDigest
+import slanglsp.gpu.model.Confidence
+import slanglsp.gpu.model.Evidence
 import slanglsp.gpu.model.Link
+import slanglsp.gpu.model.Origin
+import slanglsp.gpu.model.Reason
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertSame
@@ -29,6 +33,40 @@ internal abstract class ResourceFixture {
 @Tag("gpu")
 internal class ResourceGraphTest : ResourceFixture() {
     @Test
+    fun removingOneTraceKeepsTheRemainingFanOutAndThePreviousSnapshot() {
+        val files = buildMap {
+            put("shade.slang", shaderFacts(producer))
+            put("post.slang", shaderFacts(consumer))
+            val rows = traceFacts(trace())
+            repeat(1024) { put("frame$it", rows) }
+        }
+        val original = ResourceGraph(files)
+        val updated = ResourceGraph(mapOf("frame512" to emptyList()), previous = original)
+        for (path in listOf("shade.slang", "post.slang")) {
+            val before = original.targets(path).values.single()
+            val after = updated.targets(path).values.single()
+            assertEquals(1024, before.size)
+            assertEquals(1023, after.size)
+            assertEquals(before.filterNot { it.evidence.path == "frame512" }, after.toList())
+        }
+    }
+
+    @Test
+    fun sharedDeclarationRetainsBothEntriesAndResolvesUsesInContext() {
+        val first = shaderFacts(consumer).single()
+        val second = first.copy(entry = "alternate", uses = first.uses.map { it.copy(offset = it.offset + 100) })
+        val path = "post.slang"
+        val graph = ResourceGraph(mapOf(path to listOf(first, second)))
+        assertEquals(setOf(first, second), graph.declarations(path, first.offset).map { it.fact }.toSet())
+        for (fact in listOf(first, second)) {
+            assertEquals(fact, graph.declarations(path, fact.uses.single().offset).single().fact)
+        }
+        val updated = ResourceGraph(mapOf(path to listOf(second)), previous = graph)
+        assertEquals(second, updated.declarations(path, first.offset).single().fact)
+        assertTrue(updated.declarations(path, first.uses.single().offset).isEmpty())
+    }
+
+    @Test
     fun updatesOnlyAffectedRoutesAndPreservesDeclarationIdentity() {
         val files = buildMap {
             for (name in listOf("first", "second")) {
@@ -40,10 +78,10 @@ internal class ResourceGraphTest : ResourceFixture() {
         val initial = ResourceGraph(files)
         assertEquals(files.keys.filterTo(mutableSetOf()) { it.endsWith(".slang") }, initial.linkedPaths)
         val path = "first/shade.slang"
-        val key = checkNotNull(initial.declaration(path, producer.indexOf("glow"))).key
+        val key = initial.declarations(path, producer.indexOf("glow")).single().key
         val prefix = "// 🔆\n"
         val edit = ResourceGraph(mapOf(path to shaderFacts(prefix + producer)), previous = initial)
-        assertEquals(key, checkNotNull(edit.declaration(path, producer.indexOf("glow") + prefix.length)).key)
+        assertEquals(key, edit.declarations(path, producer.indexOf("glow") + prefix.length).single().key)
         assertTrue(edit.targets(path).isEmpty())
         assertTrue(edit.targets("first/post.slang").isEmpty())
         assertEquals(1, edit.joins)
@@ -84,6 +122,26 @@ internal class ResourceGraphTest : ResourceFixture() {
     }
 
     @Test
+    fun traceVerifiesDestinationWithoutPromotingProbableCapture() {
+        val graph = ResourceGraph(mapOf(
+            "shade.slang" to shaderFacts(producer),
+            "post.slang" to shaderFacts(consumer),
+            "capture" to traceFacts(trace()),
+        ))
+        for (path in listOf("shade.slang", "post.slang")) {
+            val link = graph.targets(path).values.single().single()
+            val probable = link.copy(
+                evidence = Evidence(Origin.CAPTURE, Confidence.PROBABLE, Reason.UNCERTAIN_ACCESS, "frame.rdc"),
+            )
+            val supported = probable.copy(corroboration = setOf(link.evidence))
+            assertFalse(supported.verified)
+            assertTrue(supported.verifiedDestination)
+            assertFalse(probable.copy(corroboration = setOf(link.evidence.copy(current = false))).verifiedDestination)
+            assertFalse(probable.copy(corroboration = setOf(link.evidence.copy(origin = Origin.COMPILER))).verifiedDestination)
+        }
+    }
+
+    @Test
     fun followsAttachmentRemappingAndDescriptorArraySlotsWithoutClaimingProof() {
         val host = """
             auto refs = Array { vk::AttachmentReference { .attachment = 1 }, vk::AttachmentReference { .attachment = 0 } };
@@ -106,7 +164,10 @@ internal class ResourceGraphTest : ResourceFixture() {
             cmd.bindDescriptorSets(point, layout, 0, descriptors, {});
         """.trimIndent()
         val shade = "screen::create(d,p,l,shaders::Shade,2);"
-        val shaders = mapOf("shade.slang" to shaderFacts(producer), "post.slang" to shaderFacts(consumer))
+        val shaders = mapOf(
+            "shade.slang" to shaderFacts(producer.replace("draw()", "shade()")),
+            "post.slang" to shaderFacts(consumer),
+        )
         fun build(code: String) = ResourceGraph(shaders + mapOf(
             "renderer/frame.cpp" to hostFacts(code),
             "renderer/post.cpp" to hostFacts(pipeline),
@@ -114,6 +175,11 @@ internal class ResourceGraphTest : ResourceFixture() {
         ))
         fun graph(code: String): Map<Int, Set<Link>> = build(code).targets("shade.slang")
         val original = build(host)
+        val wrongEntry = ResourceGraph(mapOf("shade.slang" to shaderFacts(producer)), previous = original)
+        assertTrue(wrongEntry.linkedPaths.isEmpty())
+        val vertex = shaderFacts(consumer).map { it.copy(stage = "vertex") }
+        val wrongStage = ResourceGraph(mapOf("post.slang" to vertex), previous = original)
+        assertTrue(wrongStage.linkedPaths.isEmpty())
         val shifted = ResourceGraph(mapOf("post.slang" to shaderFacts(" $consumer")), previous = original)
         assertEquals(0, shifted.joins)
         assertEquals(consumer.indexOf("bloom") + 1, shifted.targets("post.slang").keys.single())

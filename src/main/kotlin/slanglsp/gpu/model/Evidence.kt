@@ -2,7 +2,7 @@ package slanglsp.gpu.model
 
 internal enum class Confidence { UNKNOWN, PROBABLE, VERIFIED }
 internal enum class Origin { DECLARATION, INFERENCE, COMPILER, TRACE, CAPTURE }
-internal enum class Reason { DECLARED_ADDRESS, REFLECTED_LAYOUT, HOST_BINDING, EXACT_TRACE, DIRECT, COPY, CANDIDATE_SOURCE, UNCERTAIN_ACCESS }
+internal enum class Reason { DECLARED_ADDRESS, REFLECTED_LAYOUT, HOST_BINDING, EXACT_TRACE, DIRECT, COPY, UNCERTAIN_ACCESS }
 
 internal data class CaptureAccess(
     val event: Long,
@@ -20,6 +20,12 @@ internal data class CaptureAccess(
     val aspect: String,
 )
 
+/** A shared predecessor chain. Hashing a link must never enumerate its transfers. */
+internal interface TransferPath {
+    fun events(): List<Long>
+    fun accesses(): List<Pair<CaptureAccess, CaptureAccess>>
+}
+
 internal data class CaptureReference(
     val capture: String,
     val digest: String,
@@ -27,10 +33,11 @@ internal data class CaptureReference(
     val access: CaptureAccess,
     val generation: Int?,
     val writer: CaptureAccess? = null,
-    val transfers: List<Pair<CaptureAccess, CaptureAccess>> = emptyList(),
+    val transferPath: TransferPath? = null,
 ) {
     val read get() = access.event
-    val copies get() = transfers.map { it.first.event }
+    val transfers get() = transferPath?.accesses().orEmpty()
+    val copies get() = transferPath?.events().orEmpty()
 }
 
 internal data class Evidence(
@@ -56,4 +63,7 @@ internal data class Link(
     val target get() = if (outgoing) consumer else producer
     val runtime get() = evidence.capture
     val verified get() = evidence.current && evidence.confidence == Confidence.VERIFIED
+    val verifiedDestination get() = verified || corroboration.any {
+        it.origin == Origin.TRACE && it.current && it.confidence == Confidence.VERIFIED
+    }
 }

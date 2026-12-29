@@ -1,5 +1,6 @@
 package slanglsp.gpu.runtime
 
+import com.google.gson.Gson
 import slanglsp.analysis.sourceDigest
 import com.intellij.testFramework.LightVirtualFile
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -7,8 +8,6 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import slanglsp.editor.rendergraph.GraphCode
-import slanglsp.editor.rendergraph.eventJump
 import slanglsp.gpu.connections.shaderFacts
 import slanglsp.mcp.GpuQuery
 import slanglsp.renderdoc.AccessMode
@@ -22,6 +21,7 @@ import slanglsp.renderdoc.GpuResource
 import slanglsp.renderdoc.ReplaySupport
 import slanglsp.renderdoc.ResourceAccess
 import slanglsp.renderdoc.ShaderModule
+import slanglsp.renderdoc.Signature
 
 @Tag("gpu")
 @Tag("platform")
@@ -33,6 +33,27 @@ internal class ShaderResolutionTest {
     private val read = ResourceAccess(
         "buffer", AccessMode.READ, "PS_Resource", shader = "p", slot = 2, space = 1, groupIndex = 5, portIndex = 0,
     )
+
+    @Test
+    fun wideReflectionIndexPreservesAmbiguityAndIsNeverSerialized() {
+        val bindings = shader.bindings + List(300) { input.copy(slot = it + 3L) }
+        val outputs = List(8) { Signature(system = "ColorOutput", slot = it.toLong()) }
+        val wide = shader.copy(bindings = bindings, outputs = outputs)
+        val gson = Gson()
+        val original = gson.toJson(wide)
+        assertEquals(input, wide.binding(read.copy(element = 1)))
+        assertEquals(null, wide.binding(read.copy(element = 2)))
+        assertEquals(storage, wide.binding(read.copy(evidence = "PS_RWResource")))
+        assertEquals(outputs[2], wide.colorOutput(read))
+        assertEquals(original, gson.toJson(wide))
+        val decoded = gson.fromJson(original, ShaderModule::class.java)
+        assertEquals(bindings.last(), decoded.binding(read.copy(slot = 302)))
+        val duplicate = decoded.copy(bindings = bindings + listOf(input, input), outputs = outputs + listOf(outputs[2], outputs[2]))
+        assertEquals(null, duplicate.binding(read))
+        assertEquals(null, duplicate.colorOutput(read))
+        assertFalse(duplicate.supports(read))
+        assertEquals(uniform, duplicate.binding(read.copy(evidence = "PS_Constants")))
+    }
 
     @Test
     fun sourceAndReflectionResolveTheSameDeclarationAndRejectConflicts() {
@@ -47,14 +68,14 @@ internal class ShaderResolutionTest {
         }
         val current = endpoint(text)
         assertEquals(shaderFacts(text).single(), current.endpoint(module, read)?.fact)
-        assertTrue(current.source.reflects(module))
+        assertEquals(module.declaredAddress(input), current.source.declarations.unique("input")?.address)
         for (invalid in listOf(
             text.replace("2, 1", "3, 1"),
             "$text\n[[vk::binding(2, 1)]] Texture2D<float4> other;",
             "$text\n[[vk::binding(3, 1)]] Texture2D<float4> input;",
         )) {
             val candidate = endpoint(invalid)
-            assertFalse(candidate.source.reflects(module))
+            assertFalse(module.declaredAddress(input) == candidate.source.declarations.unique("input")?.address)
             assertEquals(null, candidate.endpoint(module, read))
         }
     }
@@ -86,18 +107,13 @@ internal class ShaderResolutionTest {
     }
 
     @Test
-    fun eventNavigationAndGraphCodePreferTheLastVerifiedSourceEntry() {
+    fun onlyCurrentShadersHaveVerifiedEntries() {
         val current = fragment()
-        val jump = checkNotNull(current.eventJump(5))
-        val line = checkNotNull(GraphCode(current).entry("p"))
-        assertEquals(line.jump?.path, jump.path)
-        assertEquals(line.jump?.offset, jump.offset)
-        assertTrue("shade" in jump.label)
-        assertEquals(null, current.eventJump(99))
 
+        assertTrue("p" in current.entries)
         val changed = fragment(stalePixel = true)
-        assertEquals(null, GraphCode(changed).entry("p"))
-        assertEquals(changed.entries.getValue("v").path, changed.eventJump(5)?.path)
+        assertEquals(null, changed.versions.verifiedMatch("p"))
+        assertTrue("v" in changed.entries)
     }
 
     private fun fragment(accesses: List<ResourceAccess> = emptyList(), stalePixel: Boolean = false): RuntimeFragment {
@@ -122,6 +138,6 @@ internal class ShaderResolutionTest {
             null, null, 1, 0, setOf("Vertex", "Pixel"), true, frame,
         )
         val workspace = ShaderWorkspace(emptyMap(), "config", prepared = sources.values.map { it.source })
-        return runtimeFragment("frame.rdc", 0, capture, ResourceVersions(capture, workspace, "config"), sources)
+        return runtimeFragment("frame.rdc", 0, ResourceVersions(capture, workspace, "config"), sources)
     }
 }

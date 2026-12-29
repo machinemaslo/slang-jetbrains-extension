@@ -101,7 +101,14 @@ internal class RenderDocRuntime : Disposable {
         settings: RenderDocSettings = RenderDocSettings(),
         canonical: Boolean = false,
         timeout: Long = RenderDocOperation.Inspect.timeoutSeconds,
-    ): CaptureMetadata = query(path, settings, RenderDocOperation.Inspect, canonical, timeout.coerceIn(10, 600))
+    ): CaptureMetadata {
+        val revision = runInterruptible(Dispatchers.IO) { captureRevision(path) }
+        if (canonical && revision.path != path.toString()) throw RenderDocException(Failure.CHANGED, path.toString())
+        return replayRequest(
+            revision, installation(settings), RenderDocOperation.Inspect,
+            this, timeout.coerceIn(10, 600),
+        ) { !disposed }
+    }
 
     suspend fun <T> inspectResource(
         revision: CaptureRevision,
@@ -109,11 +116,20 @@ internal class RenderDocRuntime : Disposable {
         operation: RenderDocOperation<T>,
         owner: Any = this,
         authorized: () -> Boolean,
+    ): T = replayRequest(revision, installation, operation, owner, operation.timeoutSeconds, authorized)
+
+    private suspend fun <T> replayRequest(
+        revision: CaptureRevision,
+        installation: RenderDocInstallation,
+        operation: RenderDocOperation<T>,
+        owner: Any,
+        timeoutSeconds: Long,
+        authorized: () -> Boolean,
     ): T = replay.withLock {
         requests.incrementAndGet()
         if (operation is RenderDocOperation.Images && !installation.images) throw RenderDocException(Failure.UNSUPPORTED)
         runInterruptible(Dispatchers.IO) {
-            try {
+            fun attempt(): T = try {
                 if (disposed || !authorized()) throw RenderDocException(Failure.CHANGED)
                 val current = session
                 if (current != null && (current.owner !== owner || current.installation != installation || current.expired())) {
@@ -127,13 +143,20 @@ internal class RenderDocRuntime : Disposable {
                 worker.request(revision, operation, { !disposed && authorized() }, { timing ->
                     lastTiming = timing
                     if (log.isDebugEnabled) log.debug("RenderDoc ${operation.javaClass.simpleName} ns: $timing")
-                })
+                }, timeoutSeconds)
             } catch (error: Throwable) {
                 release(false)
                 if (error is RenderDocException && error.reason != Failure.CHANGED) {
                     log.info("RenderDoc ${operation.javaClass.simpleName} failed: ${error.message}")
                 }
                 throw error
+            }
+            try {
+                attempt()
+            } catch (error: RenderDocException) {
+                if (error.reason != Failure.EXIT || !operation.retryAfterExit || disposed || !authorized()) throw error
+                revision.checkCurrent()
+                attempt()
             }
         }
     }
@@ -142,20 +165,13 @@ internal class RenderDocRuntime : Disposable {
         path: Path,
         settings: RenderDocSettings,
         operation: RenderDocOperation<T>,
-        canonical: Boolean = false,
-        timeout: Long = operation.timeoutSeconds,
     ): T {
         requests.incrementAndGet()
         val host = installation(settings).host
         return replay.withLock {
             runInterruptible(Dispatchers.IO) {
-                // Imports are coalesced across projects and must always analyze a fresh revision.
-                if (operation === RenderDocOperation.Inspect) release(true)
                 val revision = captureRevision(path)
-                if (canonical && revision.path != path.toString()) {
-                    throw RenderDocException(Failure.CHANGED, path.toString())
-                }
-                val result = RenderDocWorker.request(host, operation, Path.of(revision.path), timeout)
+                val result = RenderDocWorker.request(host, operation, Path.of(revision.path), operation.timeoutSeconds)
                 revision.checkCurrent()
                 result
             }

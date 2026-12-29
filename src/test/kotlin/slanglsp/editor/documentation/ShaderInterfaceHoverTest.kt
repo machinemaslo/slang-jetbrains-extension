@@ -4,6 +4,9 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.colors.EditorColorsManager
+import com.intellij.openapi.editor.impl.DocumentMarkupModel
+import com.intellij.openapi.editor.markup.HighlighterLayer
+import com.intellij.openapi.editor.markup.HighlighterTargetArea
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiFile
@@ -22,6 +25,40 @@ import slanglsp.editor.NativeServerSupport
 import slanglsp.highlighting.SyntaxColors
 
 internal class ShaderInterfaceHoverTest {
+    @Test
+    fun outputHoverFollowsEditorSemanticColors() {
+        val fixture = NativeServerSupport.isolatedFixture("ShaderOutputColors")
+        runInEdtAndWait {
+            fixture.setUp()
+            try {
+                val code = "struct Output { float4 directEmission : SV_Target1; };"
+                val file = fixture.configureByText("output.slang", code)
+                val offset = code.indexOf("directEmission")
+                val leaf = checkNotNull(file.findElementAt(offset))
+                val declaration = checkNotNull(shaderInterfaceDeclaration(leaf))
+                val original = declaration.html(file.project)
+                assertFalse(original.contains("Shader interface"))
+                assertTrue(original.contains(SlangBundle.message("documentation.shader.semantic.target", "1")))
+                val model = DocumentMarkupModel.forDocument(fixture.editor.document, file.project, true)
+                val mark = model.addRangeHighlighter(
+                    SyntaxColors.CONSTANT, offset, leaf.textRange.endOffset,
+                    HighlighterLayer.ADDITIONAL_SYNTAX, HighlighterTargetArea.EXACT_RANGE,
+                )
+                try {
+                    val html = declaration.html(file.project)
+                    val color = fixture.editor.colorsScheme.getAttributes(SyntaxColors.CONSTANT).foregroundColor
+                    val style = ColorUtil.toHtmlColor(checkNotNull(color))
+                    assertTrue(Regex("""<span style="color:$style;[^"]*">directEmission</span>""").containsMatchIn(html), html)
+                } finally {
+                    model.removeHighlighter(mark)
+                }
+                assertEquals(original, declaration.html(file.project))
+            } finally {
+                fixture.tearDown()
+            }
+        }
+    }
+
     @Test
     fun hoverShowsShaderInterfaceDeclarationsWithoutWaitingForSlangd() {
         val source = """
@@ -156,7 +193,7 @@ internal class ShaderInterfaceHoverTest {
                     "SV_DispatchThreadID" to listOf(SlangBundle.message("documentation.shader.semantic.dispatch.thread")),
                     "SV_GroupThreadID" to listOf(SlangBundle.message("documentation.shader.semantic.group.thread")),
                     "TEXCOORD0" to listOf(SlangBundle.message("documentation.shader.semantic.texcoord")),
-                    "SV_Target1" to listOf(SlangBundle.message("documentation.shader.semantic.target")),
+                    "SV_Target1" to listOf(SlangBundle.message("documentation.shader.semantic.target", "1")),
                     "NumThreads" to listOf(SlangBundle.message("documentation.shader.threads", "BINDING_SLOT(2, 2)", "1", "1")),
                     "kernel" to listOf(
                         entryPoint,

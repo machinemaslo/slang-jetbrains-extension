@@ -99,6 +99,8 @@ internal class GpuConfigurable(private val project: Project) : SearchableConfigu
     private val discover = JBCheckBox(message("gpu.discover"))
     private val automatic = JBCheckBox(message("gpu.automatic"))
     private val probable = JBCheckBox(message("gpu.showProbable"))
+    private val recordedRoot = JBTextField()
+    private val localRoot = JBTextField()
     private val retain = JBCheckBox(message("gpu.retain"))
     private val capacity = JSpinner(SpinnerNumberModel(128, 1, 128, 1))
     private val timeout = JSpinner(SpinnerNumberModel(120, 10, 600, 1))
@@ -140,6 +142,9 @@ internal class GpuConfigurable(private val project: Project) : SearchableConfigu
             row { cell(discover) }
             row { cell(automatic) }
             row { cell(probable) }
+            row(message("gpu.recordedRoot")) { cell(recordedRoot).align(Align.FILL) }
+            row(message("gpu.localRoot")) { cell(localRoot).align(Align.FILL) }
+            row { comment(message("gpu.hints.settings")) }
             row(message("gpu.directories")) {
                 cell(JBScrollPane(list).apply { preferredSize = JBUI.size(420, 72) }).align(Align.FILL)
             }
@@ -251,12 +256,18 @@ internal class GpuConfigurable(private val project: Project) : SearchableConfigu
     override fun isModified(): Boolean {
         val state = registry.state
         return options() != preferences.state || discover.isSelected != state.discover ||
+            recordedRoot.text != state.recordedRoot || localRoot.text != state.localRoot ||
             automatic.isSelected != state.automatic || probable.isSelected != state.probable ||
             directories.elements().toList().toSet() != locations.trusted(project)
     }
 
     override fun apply() {
         val value = options()
+        val recorded = recordedRoot.text.trim().replace('\\', '/').trimEnd('/')
+        val local = localRoot.text.trim().replace('\\', '/').trimEnd('/')
+        if (recorded.isEmpty() != local.isEmpty() ||
+            local.isNotEmpty() && ExecutableFinder.absolutePath(local) == null
+        ) throw ConfigurationException(message("gpu.absolute"))
         if (value.installation.isNotBlank() && ExecutableFinder.absolutePath(value.installation) == null) {
             throw ConfigurationException(message("gpu.absolute"))
         }
@@ -265,6 +276,9 @@ internal class GpuConfigurable(private val project: Project) : SearchableConfigu
             tasks.configure(false)
         }
         if (!ProjectTrust.isTrusted(project)) return
+        if (recorded != registry.state.recordedRoot || local != registry.state.localRoot) {
+            registry.mapSources(recorded, local)
+        }
         val old = locations.trusted(project)
         val next = directories.elements().toList().toSet()
         for (path in old - next) locations.set(project, path, false)
@@ -282,6 +296,8 @@ internal class GpuConfigurable(private val project: Project) : SearchableConfigu
         discover.isSelected = registry.state.discover
         automatic.isSelected = registry.state.automatic
         probable.isSelected = registry.state.probable
+        recordedRoot.text = registry.state.recordedRoot
+        localRoot.text = registry.state.localRoot
         directories.clear()
         directories.addAll(locations.trusted(project))
     }

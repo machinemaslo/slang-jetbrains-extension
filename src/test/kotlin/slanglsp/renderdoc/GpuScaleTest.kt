@@ -1,5 +1,13 @@
 package slanglsp.renderdoc
 
+import com.intellij.testFramework.LightVirtualFile
+import slanglsp.analysis.sourceDigest
+import slanglsp.gpu.connections.ResourceFixture
+import slanglsp.gpu.runtime.CaptureHistory
+import slanglsp.gpu.runtime.ConnectionIndex
+import slanglsp.gpu.runtime.RuntimeSource
+import slanglsp.gpu.runtime.ShaderSource
+import slanglsp.gpu.runtime.runtimeFragment
 import com.sun.management.ThreadMXBean
 import java.lang.management.ManagementFactory
 import java.lang.management.MemoryType
@@ -11,18 +19,18 @@ import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
 import org.junit.jupiter.api.io.TempDir
-import slanglsp.editor.rendergraph.Inspections
-import slanglsp.editor.rendergraph.Mapping
-import slanglsp.editor.rendergraph.renderTile
-import slanglsp.editor.rendergraph.textureStatistics
+import slanglsp.editor.navigation.gpu.CaptureChoice
+import slanglsp.editor.navigation.gpu.bindingRows
+import slanglsp.gpu.runtime.CapturedSite
+import slanglsp.gpu.runtime.CaptureQueries
 import slanglsp.gpu.runtime.ResourceVersions
+import slanglsp.gpu.runtime.RuntimeFragment
 import slanglsp.gpu.runtime.ShaderWorkspace
-import slanglsp.gpu.graph.frameGraph
 
 @EnabledIfEnvironmentVariable(named = "SLANG_GPU_SCALE", matches = "1")
 @Tag("gpu")
 @Tag("benchmark")
-internal class GpuScaleTest {
+internal class GpuScaleTest : ResourceFixture() {
     private val threads = ManagementFactory.getThreadMXBean() as ThreadMXBean
     private val pools = ManagementFactory.getMemoryPoolMXBeans().filter { it.type == MemoryType.HEAP }
     @Volatile
@@ -46,17 +54,107 @@ internal class GpuScaleTest {
     }
 
     @Test
-    fun textureStatistics() = runBlocking {
-        val spec = TileSpec(512, 512, 4, 1, "UNorm")
-        val bytes = ByteArray(spec.width * spec.height * spec.channels) { it.toByte() }
-        val tile = Texels(spec, bytes)
-        val prior = Texels(spec, bytes.copyOf().apply { this[0] = 1 })
-        measure("texture=render", 21) {
-            renderTile(tile, prior, Mapping(), histogram = false).statistics.also { check(it.changed == 1) }
+    fun mappedEditorProjection() {
+        val output = LightVirtualFile("draw.slang", producer)
+        val input = LightVirtualFile("post.slang", consumer)
+        val texts = mapOf(output.path to producer, input.path to consumer)
+        val sources = listOf(output, input).associate { file ->
+            file.path to RuntimeSource(file, ShaderSource(file.path, texts.getValue(file.path)))
         }
-        measure("texture=statistics", 21) {
-            textureStatistics(tile, prior).also { check(it.changed == 1) }
+        val workspace = ShaderWorkspace(emptyMap(), "config", prepared = sources.values.map { it.source })
+        val edit = "\n$consumer"
+        val editedSources = sources + (input.path to RuntimeSource(input, ShaderSource(input.path, edit)))
+        val changed = ShaderWorkspace(emptyMap(), "config", prepared = editedSources.values.map { it.source })
+        val writer = ShaderModule(
+            stage = "Pixel", entry = "draw", sources = listOf(DebugSource(output.path, sourceDigest(producer))),
+            outputs = listOf(Signature(slot = 1, system = "ColorOutput")),
+        )
+        val reader = ShaderModule(
+            stage = "Pixel", entry = "post", sources = listOf(DebugSource(input.path, sourceDigest(consumer))),
+            bindings = listOf(Binding("read", "bloom", 2, 1)),
+        )
+        val region = Region(mips = 1, layers = 1)
+        val write = ResourceAccess("image", AccessMode.WRITE, "ColorTarget", shader = "a", region = region, slot = 1)
+        val read = ResourceAccess("image", AccessMode.READ, "PS_Resource", shader = "b", region = region, slot = 1, space = 2)
+        for (count in listOf(10_000, 100_000)) {
+            val events = List(count + 1) {
+                if (it == 0) FrameEvent(1, accesses = listOf(write), shaders = listOf("a"))
+                else FrameEvent(it + 1L, accesses = listOf(read), shaders = listOf("b"))
+            }
+            val frame = FrameAnalysis(
+                shaders = mapOf("a" to writer, "b" to reader), events = events,
+                resources = listOf(GpuResource("image", "Texture")),
+            )
+            val capture = CaptureMetadata(
+                CaptureHeader("Vulkan", "", ReplaySupport.SUPPORTED), "frame", null, null, null, null, false,
+                null, null, count + 1L, 0, setOf("Pixel"), true, frame,
+            )
+            val history = CaptureHistory(capture)
+            val versions = ResourceVersions(history, workspace, "config")
+            val sample = runtimeFragment("frame", 0, versions, sources)
+            check(sample.verifiedCount == count) { "Verified ${sample.verifiedCount} of $count" }
+            val links = sample.files.getValue(output.path).links.values.single()
+            check(links.size == count)
+            check(links.representatives().single().runtime?.read == 2L)
+            check(sample.files.getValue(input.path).choices.values.any { it.last().event == count + 1L })
+            measure("mapped=$count cold", 11) {
+                runtimeFragment("frame", 0, ResourceVersions(capture, workspace, "config"), sources)
+            }
+            measure("mapped=$count history", 11) { CaptureHistory(capture) }
+            measure("mapped=$count confidence", 11) { ResourceVersions(history, workspace, "config") }
+            measure("mapped=$count projection", 11) { runtimeFragment("frame", 0, versions, sources) }
+            val edited = ResourceVersions(history, changed, "config", versions)
+            check(edited.verifiedMatch("b") == null)
+            measure("mapped=$count staleProjection", 11) { runtimeFragment("frame", 0, edited, editedSources) }
+            measure("mapped=$count editAndUndo", 11) {
+                val stale = ResourceVersions(history, changed, "config", versions)
+                val hidden = runtimeFragment("frame", 0, stale, editedSources)
+                check(hidden.files.getValue(output.path).links.isEmpty())
+                val restored = ResourceVersions(history, workspace, "config", stale)
+                runtimeFragment("frame", 0, restored, sources).also { check(it.verifiedCount == count) }
+            }
+            measure("mapped=$count navigation", 101) { links.representatives().single() }
         }
+    }
+
+    @Test
+    fun bindingPopup() {
+        for (count in listOf(128, 100_000)) {
+            val columns = IntArray(count * 8)
+            for (index in 0 until count) columns[index * 8 + 1] = index
+            val slots = DescriptorTable(columns, listOf(""), DescriptorSummary(0, 1))
+            val access = ResourceAccess("image", AccessMode.READ, slot = count - 1L, space = 0)
+            val event = FrameEvent(1, accesses = listOf(access), descriptors = slots)
+            val capture = CaptureMetadata(
+                CaptureHeader("Vulkan", "", ReplaySupport.SUPPORTED), "frame", null, null, null, null, false,
+                null, null, 1, 0, emptySet(), false, FrameAnalysis(events = listOf(event)),
+            )
+            val versions = ResourceVersions(capture, ShaderWorkspace(emptyMap(), ""), "")
+            val fragment = RuntimeFragment("frame", 1, versions, emptySet(), emptyMap(), emptyMap(), emptyMap())
+            val choice = CaptureChoice(fragment, CapturedSite("frame", 1, 0))
+            val rows = choice.bindingRows()
+            check(rows.size == count && rows.selection == count - 1)
+            measure("bindings=$count prepare") { choice.bindingRows() }
+            measure("bindings=$count lastPage") { List(64) { rows[count - 64 + it] } }
+        }
+    }
+
+    @Test
+    fun remapRecordedHistory() {
+        val region = Region(mips = 1, layers = 1)
+        val write = ResourceAccess("image", AccessMode.WRITE, "ColorTarget", shader = "a", region = region, slot = 0)
+        val read = ResourceAccess("image", AccessMode.READ, "PS_Resource", shader = "b", region = region, slot = 0)
+        val events = List(100_000) { FrameEvent(it + 1L, accesses = listOf(if (it % 2 == 0) write else read)) }
+        val frame = FrameAnalysis(events = events, resources = listOf(GpuResource("image", "Texture")))
+        val capture = CaptureMetadata(
+            CaptureHeader("Vulkan", "", ReplaySupport.SUPPORTED), "frame", null, null, null, null, false,
+            null, null, events.size.toLong(), 0, emptySet(), false, frame,
+        )
+        val workspace = ShaderWorkspace(emptyMap(), "")
+        val original = ResourceVersions(capture, workspace, "")
+        check(original.connections.size == events.size / 2)
+        measure("events=${events.size} rebuild", 51) { ResourceVersions(capture, workspace, "") }
+        measure("events=${events.size} remap", 51) { ResourceVersions(original.history, workspace, "") }
     }
 
     @Test
@@ -73,10 +171,8 @@ internal class GpuScaleTest {
                     CaptureHeader("Vulkan", "", ReplaySupport.SUPPORTED), "frame", null, null, null, null, false,
                     null, null, size.toLong(), 0, emptySet(), false, FrameAnalysis(resources = listOf(image), events = events),
                 )
-                val versions = ResourceVersions(capture, workspace, "")
-                val graph = frameGraph(versions)
                 measure("writes=$size partial=$partial", 21) {
-                    Inspections(graph, versions).also { check(it.cards.size == size) }
+                    ResourceVersions(capture, workspace, "").also { check(it.versions(image.id).size == size) }
                 }
             }
         }
@@ -108,6 +204,15 @@ internal class GpuScaleTest {
             }
             measure("connections=$size", samples) {
                 ResourceVersions(capture, workspace, "").also { check(it.connections.size == size) }
+            }
+            if (size >= 100_000) {
+                val versions = ResourceVersions(capture, workspace, "")
+                measure("editorIndexes=$size", samples) {
+                    ConnectionIndex(versions.history, byReader = true) to ConnectionIndex(versions.history, byReader = false)
+                }
+                measure("reusedIndexes=$size", samples) {
+                    CaptureQueries(versions).also { check(it.consumers[first.id]?.size == size) }
+                }
             }
         }
     }

@@ -19,6 +19,8 @@ import slanglsp.SlangBundle
 import slanglsp.TestDependencies
 import slanglsp.editor.NativeServerSupport
 import slanglsp.highlighting.SyntaxColors
+import slanglsp.highlighting.sourceColors
+import slanglsp.highlighting.syntaxHtml
 import slanglsp.server.nativeclient.runningSlangClient
 
 internal class SourceDocumentationTest {
@@ -61,8 +63,8 @@ internal class SourceDocumentationTest {
                 val page = checkNotNull(NativeHoverDocumentation.page(file, source.indexOf(operator) + 2))
                 val html = page.html
                 assertTrue(html.contains("<div class=\"bottom\"><code>autodiff.slang</code></div>"), html)
-                // The snippet renderer merges the adjacent keyword spans.
-                assertTrue(html.contains(styledSpan(SyntaxColors.KEYWORD, "func&#32;$operator")), html)
+                assertTrue(html.contains(styledSpan(SyntaxColors.KEYWORD, "func")), html)
+                assertTrue(html.contains(styledSpan(SyntaxColors.KEYWORD, operator)), html)
                 assertEquals(SlangBundle.message("documentation.operator"), plainText(definitionLines(html).first()))
                 assertTrue(html.contains(styledSpan(SyntaxColors.FUNCTION, "squaredLength")), html)
                 assertTrue(plainText(html).contains("Invokes the $mode-mode derivative of a differentiable function."), html)
@@ -243,8 +245,11 @@ internal class SourceDocumentationTest {
                 assertEquals("  in struct MaterialConstants", plainText(owner))
 
                 val name = code.substring(offset).takeWhile { it.isLetterOrDigit() || it == '_' }
-                val color = if (title.endsWith("method")) SyntaxColors.METHOD else SyntaxColors.FIELD
-                val styledName = styledSpan(color, name)
+                val declarationOffset = code.indexOf(signature.substringBefore(" = ")) + signature.indexOf(name)
+                val styledName = runReadActionBlocking {
+                    val colors = sourceColors(file.project, file.viewProvider.document, declarationOffset, name)
+                    colors.spans.syntaxHtml(colors.scheme)
+                }
                 assertTrue(declaration.contains("<b>$styledName</b>"), html)
                 val structKeyword = styledSpan(SyntaxColors.KEYWORD, "struct")
                 assertTrue(owner.contains("in $structKeyword MaterialConstants"), html)
@@ -257,7 +262,7 @@ internal class SourceDocumentationTest {
             assertTrue(fieldHover.contains("<div class=\"bottom\"><code>members.slang</code></div>"), fieldHover)
             checkMember(code.lastIndexOf("roughness"), "public field", "float roughness")
             val metallic = checkMember(code.indexOf("metallic"), "public field", "static float metallic = 0.5")
-            assertTrue(Regex("""<span style="[^"]+">static(?:&#32;| )</span>""").containsMatchIn(metallic), metallic)
+            assertTrue(metallic.contains(styledSpan(SyntaxColors.KEYWORD, "static")), metallic)
             checkMember(code.lastIndexOf("metallic"), "public field", "static float metallic = 0.5")
             checkMember(code.indexOf("someFunction"), "public method", "static float someFunction()")
             checkMember(code.lastIndexOf("someFunction"), "public method", "static float someFunction()")

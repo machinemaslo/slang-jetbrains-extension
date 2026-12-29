@@ -9,7 +9,9 @@ import com.intellij.psi.search.GlobalSearchScope
 import slanglsp.analysis.sourceDigest
 import slanglsp.settings.project.ProjectSettings
 
-private val buildInputs = listOf("slangconfig.json", "compile_commands.json", "CMakeLists.txt", "CMakePresets.json")
+internal val shaderDatabases = setOf("compile_commands.json", "build.ninja")
+internal val buildInputs = shaderDatabases + setOf("slangconfig.json", "CMakeLists.txt", "CMakePresets.json")
+internal val shaderExtensions = setOf("spv", "dxil", "dxbc", "cso")
 
 /** Project build settings are invalidation inputs only. Never invoke a compiler or build system. */
 internal suspend fun Project.shaderConfiguration(): String {

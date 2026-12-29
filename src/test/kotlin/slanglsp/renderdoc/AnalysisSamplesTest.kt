@@ -10,7 +10,7 @@ import org.junit.jupiter.api.Test
 @Tag("gpu")
 internal class AnalysisSamplesTest {
     private fun decode(name: String): FrameAnalysis {
-        val sample = checkNotNull(javaClass.getResource("/renderdoc/v12/$name.json")).readText()
+        val sample = checkNotNull(javaClass.getResource("/renderdoc/v$ANALYSIS_VERSION/$name.json")).readText()
         val reply = """{"protocol":1,"data":{
             "api":"Vulkan","machine":"local","support":"Supported","sha256":"${"0".repeat(64)}",
             "degraded":false,"frame":0,"time":0,"draws":1,"dispatches":1,"stages":[],"debug":false,

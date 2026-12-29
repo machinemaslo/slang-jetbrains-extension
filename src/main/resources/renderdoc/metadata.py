@@ -46,10 +46,23 @@ def recorded_vulkan(controller):
     return {"application": application}
 
 
-def summarize(controller):
+def summarize(controller, pages=None):
     props = controller.GetAPIProperties()
     frame = controller.GetFrameInfo()
-    analysis = extract(controller)
+    draws = dispatches = 0
+
+    def count(event):
+        nonlocal draws, dispatches
+        draws += not {"Drawcall", "MeshDispatch"}.isdisjoint(event["flags"])
+        dispatches += not {"Dispatch", "DispatchRay"}.isdisjoint(event["flags"])
+        if pages is not None:
+            pages.append(event)
+
+    analysis = extract(controller, count if pages is not None else None)
+    if hasattr(props, "shaderDebugging"):
+        analysis["shaderDebugging"] = bool(props.shaderDebugging)
+    for event in analysis["events"]:
+        count(event)
     modules = analysis["shaders"].values()
     recorded = recorded_vulkan(controller) if props.pipelineType == rd.GraphicsAPI.Vulkan else {}
     return {
@@ -58,15 +71,15 @@ def summarize(controller):
         "degraded": props.degraded,
         "frame": frame.frameNumber,
         "time": frame.captureTime,
-        "draws": sum(bool({"Drawcall", "MeshDispatch"}.intersection(e["flags"])) for e in analysis["events"]),
-        "dispatches": sum(bool({"Dispatch", "DispatchRay"}.intersection(e["flags"])) for e in analysis["events"]),
+        "draws": draws,
+        "dispatches": dispatches,
         "stages": sorted({m["stage"] for m in modules}),
         "debug": any(m["sources"] for m in modules),
         "analysis": analysis,
     }
 
 
-def execute(request):
+def execute(request, pages=None):
     path = request["path"]
     start = perf_counter_ns()
     with capture_file(path) as handle:
@@ -82,7 +95,7 @@ def execute(request):
             return result
         with replay(handle, support) as controller:
             opened = perf_counter_ns() - start
-            result.update(summarize(controller))
+            result.update(summarize(controller, pages))
             result["analysis"]["timings"]["open"] = opened
 
     # Only full inspection pays for a content identity. Stream even multi-GB captures.

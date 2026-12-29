@@ -8,6 +8,9 @@ import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.BasicFileAttributes
+import java.security.MessageDigest
+import java.util.HexFormat
+import java.util.Properties
 import javax.inject.Inject
 import org.gradle.api.DefaultTask
 import org.gradle.api.file.DirectoryProperty
@@ -33,6 +36,8 @@ abstract class PreparePlayground : DefaultTask() {
     @get:InputDirectory @get:Optional abstract val reflectionSourcesDirectory: DirectoryProperty
 
     @get:InputFile @get:Optional abstract val reflectionHelperFile: RegularFileProperty
+
+    @get:InputFile @get:Optional abstract val exampleCapture: RegularFileProperty
 
     @get:OutputDirectory abstract val playgroundDirectory: DirectoryProperty
 
@@ -68,7 +73,16 @@ abstract class PreparePlayground : DefaultTask() {
         } else {
             emptySet()
         }
-        copyTemplates(template, target, excluded)
+        val managed = Properties()
+        fun stage(source: Path, destination: Path) {
+            copyIfChanged(source, destination)
+            if (cppTemplate == null) managed.setProperty(target.relativize(destination).toString(), digest(source))
+        }
+        copyTemplates(template, target, excluded, copy = ::stage)
+        exampleCapture.orNull?.asFile?.toPath()?.let { capture ->
+            stage(capture, target.resolve("renderdoc").resolve(capture.fileName))
+        }
+        if (cppTemplate == null) removeRetiredTemplates(target, managed)
         if (cppTemplate != null) {
             copyTemplates(cppTemplate, target, excluded, excludeCMakeBuilds = true)
         }
@@ -87,6 +101,35 @@ abstract class PreparePlayground : DefaultTask() {
         }
 
         logger.lifecycle("Slang playground: {}", target)
+    }
+
+    /** Retire only unchanged copies from the last run. Keep sandbox experiments and IDE settings. */
+    private fun removeRetiredTemplates(target: Path, current: Properties) {
+        val manifest = temporaryDir.toPath().resolve("templates.properties")
+        if (Files.isRegularFile(manifest, NOFOLLOW_LINKS)) {
+            val previous = Properties()
+            Files.newInputStream(manifest).use(previous::load)
+            for (name in previous.stringPropertyNames() - current.stringPropertyNames()) {
+                val file = target.resolve(name).normalize()
+                if (!file.startsWith(target) || !Files.isRegularFile(file, NOFOLLOW_LINKS)) continue
+                if (file.toRealPath() != target.toRealPath().resolve(target.relativize(file))) continue
+                if (digest(file) == previous.getProperty(name)) Files.deleteIfExists(file)
+            }
+        }
+        Files.newOutputStream(manifest).use { current.store(it, null) }
+    }
+
+    private fun digest(file: Path): String {
+        val hash = MessageDigest.getInstance("SHA-256")
+        Files.newInputStream(file).use { stream ->
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            while (true) {
+                val count = stream.read(buffer)
+                if (count < 0) break
+                hash.update(buffer, 0, count)
+            }
+        }
+        return HexFormat.of().formatHex(hash.digest())
     }
 
     private fun clearPlayground(path: Path, activeBuilds: Set<Path>, retiredBuilds: Set<Path>) {
@@ -158,6 +201,7 @@ abstract class PreparePlayground : DefaultTask() {
         target: Path,
         excluded: Set<Path> = emptySet(),
         excludeCMakeBuilds: Boolean = false,
+        copy: (Path, Path) -> Unit = ::copyIfChanged,
     ) {
         fun isExcluded(relative: Path): Boolean =
             excluded.any(relative::startsWith) ||
@@ -174,12 +218,7 @@ abstract class PreparePlayground : DefaultTask() {
                     return FileVisitResult.CONTINUE
                 }
 
-                val destination = target.resolve(relative)
-                if (Files.isRegularFile(destination, NOFOLLOW_LINKS) && Files.mismatch(path, destination) == -1L) {
-                    return FileVisitResult.CONTINUE
-                }
-                Files.createDirectories(destination.parent)
-                Files.copy(path, destination, StandardCopyOption.REPLACE_EXISTING)
+                copy(path, target.resolve(relative))
                 return FileVisitResult.CONTINUE
             }
 
@@ -190,6 +229,12 @@ abstract class PreparePlayground : DefaultTask() {
                 throw exception
             }
         })
+    }
+
+    private fun copyIfChanged(source: Path, destination: Path) {
+        if (Files.isRegularFile(destination, NOFOLLOW_LINKS) && Files.mismatch(source, destination) == -1L) return
+        Files.createDirectories(destination.parent)
+        Files.copy(source, destination, StandardCopyOption.REPLACE_EXISTING)
     }
 
     private fun findExecutable(candidate: String, name: String): String {

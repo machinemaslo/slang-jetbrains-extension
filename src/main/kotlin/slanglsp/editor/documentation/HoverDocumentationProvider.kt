@@ -7,6 +7,7 @@ import com.intellij.psi.PsiElement
 import java.time.Duration
 import slanglsp.analysis.AnalysisDeadline
 import slanglsp.editor.navigation.DeferredNavigationTarget
+import slanglsp.editor.navigation.gpu.resourceDocumentation
 import slanglsp.language.SlangLanguage
 
 /** Legacy Quick Documentation bridge for Slang PSI. */
@@ -41,13 +42,14 @@ class HoverDocumentationProvider : AbstractDocumentationProvider() {
         }
 
         val leaf = file.findElementAt(source.textOffset) ?: return null
-        shaderInterfaceDeclaration(leaf)?.let { return it.html(file.project) }
+        val extra = resourceDocumentation(file, leaf.textOffset)
+        shaderInterfaceDeclaration(leaf)?.let { return it.html(file.project) + extra }
         if (isDumb(file.project)) {
             return null
         }
 
         return AnalysisDeadline.open(Duration.ofMillis(500)).use {
-            NativeHoverDocumentation.html(file, source.textOffset)
+            NativeHoverDocumentation.html(file, source.textOffset)?.plus(extra) ?: extra.ifEmpty { null }
         }
     }
 }

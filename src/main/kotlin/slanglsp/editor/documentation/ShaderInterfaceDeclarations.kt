@@ -3,6 +3,7 @@ package slanglsp.editor.documentation
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Key
+import com.intellij.openapi.editor.Document
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
 import com.intellij.psi.util.CachedValue
@@ -10,6 +11,9 @@ import com.intellij.psi.util.CachedValueProvider
 import com.intellij.psi.util.CachedValuesManager
 import slanglsp.SlangBundle
 import slanglsp.editor.navigation.isSlangIdentifier
+import slanglsp.highlighting.CodeSpan
+import slanglsp.highlighting.sourceColors
+import slanglsp.highlighting.sourceScheme
 import slanglsp.language.SlangLanguage
 import slanglsp.language.SlangLexer
 import slanglsp.language.adjacentCodeToken
@@ -32,30 +36,38 @@ private fun isShaderInterfaceKeyword(name: PsiElement): Boolean =
     name.node?.elementType === SlangLexer.KEYWORD && name.containingFile.language === SlangLanguage.INSTANCE &&
         (name.textMatches("layout") || name.text in shaderInterfaceModifiers)
 
-internal class ShaderInterfaceDeclaration(val definition: HoverDefinition, val enrichesUsage: Boolean = false) {
+internal class ShaderInterfaceDeclaration(
+    private val file: PsiFile,
+    val definition: HoverDefinition,
+    val enrichesUsage: Boolean = false,
+) {
     private var rendered: String? = null
     private var colorRevision: DocumentationColors.Revision? = null
+    private var spans: List<CodeSpan>? = null
 
     @Synchronized
-    fun html(project: Project): String {
-        val revision = service<DocumentationColors>().revision()
-        if (revision == colorRevision) {
+    fun html(project: Project, origin: Document? = null): String {
+        val colors = sourceColors(project, file.viewProvider.document, definition.sourceStart, definition.signature)
+        val scheme = origin?.let { sourceScheme(project, it) } ?: colors.scheme
+        val revision = service<DocumentationColors>().revision().copy(scheme = scheme)
+        if (revision == colorRevision && spans == colors.spans) {
             rendered?.let { return it }
         }
-        val signature = highlightShaderSignature(project, definition.signature)
-        val html = definition.render(project, signature).toString()
+        val html = definition.render(scheme, colors.spans).toString()
         colorRevision = revision
+        spans = colors.spans
         rendered = html
         return html
     }
 }
 
 private fun shaderDocumentation(name: PsiElement): ShaderInterfaceDeclaration? {
+    val file = name.containingFile
     val next = name.adjacentCodeToken() ?: return null
     val following = next.text
     if (name.node.elementType === SlangLexer.KEYWORD) {
         if (following == "(" && name.textMatches("layout")) {
-            return shaderAttributeDocumentation(name, next)?.let { ShaderInterfaceDeclaration(it) }
+            return shaderAttributeDocumentation(name, next)?.let { ShaderInterfaceDeclaration(file, it) }
         }
         val key = shaderInterfaceModifiers[name.text]?.detailKey
         val nextType = next.node.elementType
@@ -64,10 +76,10 @@ private fun shaderDocumentation(name: PsiElement): ShaderInterfaceDeclaration? {
         ) {
             val definition = HoverDefinition(
                 name.text,
-                SlangBundle.message("documentation.shader.interface"),
                 details = listOf(SlangBundle.message(key)),
+                sourceStart = name.textOffset,
             )
-            return ShaderInterfaceDeclaration(definition)
+            return ShaderInterfaceDeclaration(file, definition)
         }
     }
 
@@ -76,7 +88,7 @@ private fun shaderDocumentation(name: PsiElement): ShaderInterfaceDeclaration? {
     if (following in attributeContinuations && before.text in attributeContexts &&
         ShaderQualifier.hasSpelling(name.text)
     ) {
-        shaderAttributeDocumentation(name, next)?.let { return ShaderInterfaceDeclaration(it) }
+        shaderAttributeDocumentation(name, next)?.let { return ShaderInterfaceDeclaration(file, it) }
     }
     if (before.textMatches(":")) {
         if (following in semanticTerminators && hasSemanticOwner(before)) {
@@ -84,18 +96,19 @@ private fun shaderDocumentation(name: PsiElement): ShaderInterfaceDeclaration? {
             val definition = HoverDefinition(
                 spelling,
                 SlangBundle.message("documentation.shader.semantic"),
-                details = listOf(SlangBundle.message(shaderSemanticKey(spelling))),
+                details = listOf(semanticDetail(spelling, standalone = true)),
+                sourceStart = name.textOffset,
             )
-            return ShaderInterfaceDeclaration(definition)
+            return ShaderInterfaceDeclaration(file, definition)
         }
         if (following == "(" && name.text in interfaceSuffixes) {
-            shaderSuffixDocumentation(name, next, before)?.let { return ShaderInterfaceDeclaration(it) }
+            shaderSuffixDocumentation(name, next, before)?.let { return ShaderInterfaceDeclaration(file, it) }
         }
     }
     if (following !in functionSuffixes && following !in variableSuffixes) return null
     return if (following in functionSuffixes) {
         val type = declarationTypeStart(before) ?: return null
-        shaderFunctionDeclaration(name, type)?.let { ShaderInterfaceDeclaration(it, enrichesUsage = true) }
+        shaderFunctionDeclaration(name, type)?.let { ShaderInterfaceDeclaration(file, it, enrichesUsage = true) }
     } else {
         val named = following == ":" && canPrecedeNamedDeclarator(before) && followingNamedType(next)
         val anchor = when {
@@ -103,7 +116,7 @@ private fun shaderDocumentation(name: PsiElement): ShaderInterfaceDeclaration? {
             before.textMatches("let") || before.textMatches("var") -> before
             else -> name
         }
-        shaderVariableDeclaration(name, anchor, next, named)?.let { ShaderInterfaceDeclaration(it, enrichesUsage = true) }
+        shaderVariableDeclaration(name, anchor, next, named)?.let { ShaderInterfaceDeclaration(file, it, enrichesUsage = true) }
     }
 }
 
@@ -132,8 +145,8 @@ private fun shaderFunctionDeclaration(name: PsiElement, type: PsiElement): Hover
     if (returnSemantic != null) {
         details.lines.add(semanticDetail(returnSemantic.text))
     }
-    val title = if (hasShader) "documentation.shader.entry.point" else "documentation.shader.interface"
-    return HoverDefinition(range.subSequence(source).toString(), SlangBundle.message(title), details = details.finish())
+    val title = if (hasShader) SlangBundle.message("documentation.shader.entry.point") else null
+    return HoverDefinition(range.subSequence(source).toString(), title, details = details.finish(), sourceStart = range.startOffset)
 }
 
 private fun shaderVariableDeclaration(
@@ -166,8 +179,9 @@ private fun shaderVariableDeclaration(
     val signature = source.subSequence(start.textOffset, end.textRange.endOffset).toString()
     return HoverDefinition(
         VariableInitializer.after(end)?.appendTo(signature, source) ?: signature,
-        SlangBundle.message(if (details.hasBinding) "documentation.shader.resource.binding" else "documentation.shader.interface"),
+        if (details.hasBinding) SlangBundle.message("documentation.shader.resource.binding") else null,
         details = lines,
+        sourceStart = start.textOffset,
     )
 }
 
@@ -231,8 +245,8 @@ private fun shaderSuffixDocumentation(name: PsiElement, open: PsiElement, separa
     val detail = suffixDetail(name.text, source, open, close) ?: return null
     return HoverDefinition(
         source.subSequence(name.textOffset, close.textRange.endOffset).toString(),
-        SlangBundle.message("documentation.shader.interface"),
         details = listOf(detail),
+        sourceStart = name.textOffset,
     )
 }
 

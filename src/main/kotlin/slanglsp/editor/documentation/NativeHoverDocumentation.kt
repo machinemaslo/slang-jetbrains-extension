@@ -116,7 +116,7 @@ internal object NativeHoverDocumentation {
             } == true
         val externalUrl = name?.takeIf { builtin }?.let { ReferencePages.forBuiltin(it, parts.signature) }
         val preview = if (builtin && name !in derivativeOperators) {
-            runReadActionBlocking { Page(HoverDefinition(parts.signature).render(project).toString(), externalUrl) }
+            runReadActionBlocking { Page(HoverDefinition(parts.signature).render(project, document).toString(), externalUrl) }
         } else null
 
         return Hover(preview) {
@@ -265,12 +265,14 @@ internal object NativeHoverDocumentation {
                 }
             if (sizeExpression != null) {
                 val size = presentation.constantValue?.takeIf { it.all(Char::isDigit) } ?: return@runReadActionBlocking null
-                return@runReadActionBlocking Page(HoverDefinition(sizeExpression.text, constantSize = size).render(project).toString())
+                val definition = HoverDefinition(sizeExpression.text, constantSize = size)
+                return@runReadActionBlocking Page(definition.render(project, document).toString())
             }
 
             buildString {
                 if (presentation.signature.isNotEmpty()) {
-                    append(shaderInterface?.html(project) ?: presentation.render(project))
+                    val target = sourceTarget ?: file.findElementAt(hoverOffset)
+                    append(shaderInterface?.html(project, document) ?: presentation.render(project, document, target))
                 }
                 if (source != null) {
                     append(source.render(project))
@@ -358,7 +360,7 @@ internal object NativeHoverDocumentation {
                 DocumentationMarkup.CONTENT_ELEMENT.addText(summary)
             }
             val html = buildString {
-                append(definition.render(project))
+                append(definition.render(project, document))
                 append(content)
                 parts.fileName?.let { append(DocumentationMarkup.BOTTOM_ELEMENT.child(HtmlChunk.tag("code").addText(it))) }
             }

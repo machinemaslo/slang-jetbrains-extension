@@ -1,6 +1,7 @@
 """Capture-local evidence only. Never resolve a recorded filename on the replay machine."""
 
 import json
+from heapq import merge
 from time import perf_counter_ns
 
 import renderdoc as rd
@@ -39,6 +40,8 @@ def describe(controller):
                     if size:
                         item["size"] = max(0, size.AsInt())
                         break
+        if len(inventory) >= 1_000_000:
+            raise Failure("HELPER", "resource limit")
         inventory.append(item)
         if key in textures or key in buffers:
             for use in controller.GetUsage(resource.resourceId):
@@ -46,7 +49,72 @@ def describe(controller):
     return inventory, usages
 
 
-def extract(controller):
+def synchronized_dispatch(chunks, index, resources):
+    """Return the command buffer and any byte restrictions on compute-to-fragment visibility."""
+    try:
+        if not 0 <= index < len(chunks) - 1:
+            return None
+        dispatch, barrier = chunks[index], chunks[index + 1]
+        if dispatch.name != "vkCmdDispatch" or barrier.name not in (
+                "vkCmdPipelineBarrier", "vkCmdPipelineBarrier2", "vkCmdPipelineBarrier2KHR"):
+            return None
+        command = dispatch.FindChild("commandBuffer").AsResourceId()
+        if command != barrier.FindChild("commandBuffer").AsResourceId():
+            return None
+        sync2 = barrier.name != "vkCmdPipelineBarrier"
+        dependency = barrier.FindChild("pDependencyInfo") if sync2 else barrier
+
+        def visible(item):
+            stages = item if sync2 else barrier
+            src = stages.FindChild("srcStageMask").AsInt()
+            dst = stages.FindChild("destStageMask") or stages.FindChild("dstStageMask")
+            if not (src & (0x800 | 0x10000) and dst.AsInt() & (0x80 | 0x8000 | 0x10000)):
+                return False
+            writes = 0x40 | 0x10000 | (0x400000000 if sync2 else 0)
+            reads = 0x20 | 0x8000 | (0x200000000 if sync2 else 0)
+            return (item.FindChild("srcAccessMask").AsInt() & writes
+                    and item.FindChild("dstAccessMask").AsInt() & reads)
+
+        barriers = dependency.FindChild("pMemoryBarriers")
+        if barriers and any(visible(barriers.GetChild(i)) for i in range(min(64, barriers.NumChildren()))):
+            return command, {}
+        buffers = dependency.FindChild("pBufferMemoryBarriers")
+        ranges = {}
+        for i in range(min(64, buffers.NumChildren())):
+            item = buffers.GetChild(i)
+            if not visible(item):
+                continue
+            if item.FindChild("srcQueueFamilyIndex").AsInt() != item.FindChild("dstQueueFamilyIndex").AsInt():
+                continue
+            resource = str(item.FindChild("buffer").AsResourceId())
+            length = resources.get(resource, {}).get("size", 0)
+            offset = item.FindChild("offset").AsInt()
+            size = item.FindChild("size").AsInt()
+            if size in (-1, 0xffffffffffffffff):
+                size = length - offset
+            if 0 <= offset < length and 0 < size <= length - offset:
+                ranges.setdefault(resource, []).append(dict(offset=offset, size=size))
+        if ranges:
+            return command, ranges
+    except (AttributeError, IndexError, RuntimeError, TypeError):
+        pass
+    return None
+
+
+def event_ids(timeline, usages, limit=1_000_000):
+    """Merge in recording order without allocating a third, frame-sized set."""
+    last = None
+    for eid in merge(sorted(timeline), sorted(usages)):
+        if eid == last:
+            continue
+        if limit == 0:
+            raise Failure("HELPER", "unique event limit")
+        limit -= 1
+        last = eid
+        yield eid
+
+
+def extract(controller, emit=None):
     from transfers import describe_transfer
 
     start = perf_counter_ns()
@@ -67,10 +135,12 @@ def extract(controller):
             encoded = json.dumps(module, sort_keys=True).encode()
             code = digest(encoded)
             if code not in shaders:
+                if len(shaders) >= 100_000:
+                    raise Failure("HELPER", "shader count limit")
                 module_bytes += len(encoded)
-                if module_bytes > 8 * 1024 * 1024:
+                if module_bytes > 128 * 1024 * 1024:
                     raise Failure("HELPER", "shader size limit")
-            shaders[code] = module
+                shaders[code] = module
             registered[key] = code
         return registered[key]
 
@@ -95,15 +165,15 @@ def extract(controller):
     inventory, usages = describe(controller)
     by_id = {row["id"]: row for row in inventory}
     structured = controller.GetStructuredFile()
+    chunks = structured.chunks
     inputs = GraphInputs(controller)
     timeline = {a.eventId: a for a in actions(controller)}
     events = []
-    if len(timeline) + len(usages) > 200000:
-        raise Failure("HELPER", "event limit")
-    budget = 8 * 1024 * 1024
-    for eid in sorted(timeline.keys() | usages.keys()):
-        action = timeline.get(eid)
-        uses = usages.get(eid, {})
+    budget = 128 * 1024 * 1024
+    dispatch = None
+    for eid in event_ids(timeline, usages):
+        action = timeline.pop(eid, None)
+        uses = usages.pop(eid, {})
         flags = [name for name in ("Drawcall", "Dispatch", "Indirect", "MeshDispatch", "DispatchRay",
                                    "BeginPass", "EndPass", "Copy", "Resolve", "Clear", "PassBoundary")
                  if action and action.flags & getattr(rd.ActionFlags, name, 0)]
@@ -114,6 +184,24 @@ def extract(controller):
                 event["marker"] = " ".join(parent.customName.split())[:128]
         if action and any(f in flags for f in ("Drawcall", "Dispatch", "MeshDispatch")):
             pipeline(controller, event, uses, reflect, inputs)
+            if "Dispatch" in flags:
+                dispatch = None
+                x, y, z = action.dispatchDimension
+                if "Indirect" not in flags or min(x, y, z) > 0:
+                    event["groups"] = dict(x=x, y=y, z=z)
+                if action.events and "Indirect" not in flags and (x, y, z) == (1, 1, 1):
+                    visibility = synchronized_dispatch(chunks, action.events[-1].chunkIndex, by_id)
+                    if visibility is not None:
+                        dispatch = eid, visibility[0], action.events[-1].chunkIndex
+                        event["singleGroup"] = True
+                        if visibility[1]:
+                            event["bufferBarriers"] = visibility[1]
+            elif dispatch and action.events and "Drawcall" in flags:
+                index = action.events[-1].chunkIndex
+                if dispatch[2] < index < len(chunks):
+                    command = chunks[index].FindChild("commandBuffer")
+                    if command and command.AsResourceId() == dispatch[1]:
+                        event["visibleDispatch"] = dispatch[0]
         handled = {(a["resource"], a["evidence"]) for a in event["accesses"]}
         for key, history in uses.items():
             for usage in sorted(history):
@@ -135,10 +223,13 @@ def extract(controller):
                     item.update(region=dict(mip=sub.mip, mips=1, layer=sub.slice, layers=1))
                 event["accesses"].append(item)
         describe_transfer(structured, action, event, by_id)
-        events.append(event)
-        budget -= len(json.dumps(event, separators=(",", ":")))
-        if budget < 0:
-            raise Failure("HELPER", "event size limit")
+        if emit is not None:
+            emit(event)
+        else:
+            events.append(event)
+            budget -= len(json.dumps(event, separators=(",", ":")))
+            if budget < 0:
+                raise Failure("HELPER", "event size limit")
     before = perf_counter_ns()
     for resource in controller.GetResources():
         if resource.type == rd.ResourceType.Shader:
@@ -149,5 +240,5 @@ def extract(controller):
                         register(shader)
     timings["shaders"] += perf_counter_ns() - before
     timings["resources"] = perf_counter_ns() - start - timings["shaders"]
-    return dict(version=12, renderDoc=rd.GetVersionString(), shaders=shaders, resources=inventory,
+    return dict(version=18, renderDoc=rd.GetVersionString(), shaders=shaders, resources=inventory,
                 events=events, timings=timings)

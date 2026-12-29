@@ -3,7 +3,7 @@
 import struct
 from contextlib import ExitStack
 import renderdoc as rd
-from rd_replay import Failure, actions, capture_file, measured, replay
+from rd_replay import Failure, capture_file, measured, predecessors, replay
 
 
 def stencil_view(controller, texture, sub, width, height):
@@ -60,7 +60,7 @@ def extract(controller, output, texture, item, target):
     return "ok"
 
 
-def execute(request, work, controller=None):
+def execute(request, work, controller=None, previous=None):
     items = request["items"]
     if request["images"] != 1 or not 1 <= len(items) <= 12 or sum(i["large"] for i in items) > 1:
         raise Failure("PROTOCOL", "image batch")
@@ -70,17 +70,12 @@ def execute(request, work, controller=None):
             handle = stack.enter_context(capture_file(request["path"]))
             controller = stack.enter_context(replay(handle))
         textures = {str(t.resourceId): t for t in controller.GetTextures()}
-        events = set()
-        for action in actions(controller):
-            events.add(action.eventId)
-            events.update(event.eventId for event in action.events)
-        # API events include transitions and load operations between draws.
-        ordered = sorted(events)
-        previous = dict(zip(ordered, [0] + ordered))
+        if previous is None:
+            previous = predecessors(controller)
         groups = {}
         for index, item in enumerate(items):
             event = item["event"]
-            if event not in events or item["resource"] not in textures:
+            if event not in previous or item["resource"] not in textures:
                 continue
             position = previous[event] if item["before"] else event
             groups.setdefault(position, []).append(index)

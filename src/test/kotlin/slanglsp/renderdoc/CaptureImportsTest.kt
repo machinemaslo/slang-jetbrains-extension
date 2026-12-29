@@ -18,6 +18,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
@@ -25,7 +26,75 @@ import org.junit.jupiter.api.io.TempDir
 
 @Tag("gpu")
 @Tag("platform")
+@Tag("gpuFaultTest")
 internal class CaptureImportsTest {
+    @Test
+    fun cachedDescriptorsRetainSummaryAndRandomAccess(@TempDir temp: Path) {
+        val file = temp.resolve("catalog")
+        val path = Files.writeString(temp.resolve("frame.rdc"), "frame")
+        val slots = List(512) {
+            DescriptorSlot(it / 256, it, kind = "Texture", status = if (it % 2 == 0) "accessed" else "declared")
+        }
+        val frame = FrameAnalysis(events = listOf(FrameEvent(1, descriptors = slots)))
+        val item = ImportedCapture(captureRevision(path), metadata(path).copy(analysis = frame))
+        CaptureStore(file).save(item, item.revision.fingerprint())
+        val event = checkNotNull(CaptureStore(file).lookup(item.revision)).analysis.events.single()
+        assertTrue(event.descriptors is DescriptorTable)
+        assertEquals(256, event.descriptorSummary.active)
+        assertNull(event.descriptorSummary.space)
+        assertEquals(slots.last(), event.descriptors.last())
+        assertEquals(slots, event.descriptors)
+    }
+
+    @Test
+    fun chunkedFramesReuseLayoutsAndRejectMissingChunks(@TempDir temp: Path) {
+        val file = temp.resolve("index")
+        val path = Files.writeString(temp.resolve("frame.rdc"), "frame")
+        val slots = listOf(DescriptorSlot(slot = 3))
+        val access = ResourceAccess("buffer", AccessMode.READ)
+        val events = List(8200) { FrameEvent(it + 1L, descriptors = slots, accesses = listOf(access, access)) }
+        val item = ImportedCapture(captureRevision(path), metadata(path).copy(analysis = FrameAnalysis(events = events)))
+        CaptureStore(file).save(item, item.revision.fingerprint())
+        val restored = checkNotNull(CaptureStore(file).lookup(item.revision)).analysis.events
+        assertEquals(events, restored)
+        assertSame(restored.first().descriptors, restored.last().descriptors)
+        assertSame(restored.first().accesses.first(), restored.last().accesses.last())
+        val pages = Files.list(file.frameDirectory()).use { it.toList() }
+        assertEquals(4, pages.size)
+        Files.delete(pages.first())
+        val reopened = CaptureStore(file)
+        assertNull(reopened.cachedDigest(item.revision))
+        assertNull(reopened.lookup(item.revision))
+    }
+
+    @Test
+    fun opensOnlyRequestedFrameAndIsolatesDamagedPages(@TempDir temp: Path) {
+        val file = temp.resolve("catalog")
+        val store = CaptureStore(file)
+        fun save(name: String): ImportedCapture {
+            val path = Files.writeString(temp.resolve("$name.rdc"), name)
+            val frame = FrameAnalysis(events = listOf(FrameEvent(12, marker = name)))
+            val item = ImportedCapture(captureRevision(path), metadata(path).copy(analysis = frame))
+            store.save(item, item.revision.fingerprint())
+            return item
+        }
+        val first = save("first")
+        val damaged = Files.list(file.frameDirectory()).use { it.toList().single() }
+        val second = save("second")
+        val reopened = CaptureStore(file)
+        assertEquals("Playground", reopened.metadata(first.metadata.sha256)?.application)
+        assertEquals(first.metadata.sha256, reopened.cachedDigest(first.revision))
+        Files.writeString(damaged, "truncated")
+        assertNull(reopened.cachedDigest(first.revision))
+        assertNull(reopened.lookup(first.revision))
+        assertEquals(second.metadata, reopened.lookup(second.revision))
+        reopened.configure(1, persistent = true, clear = false)
+        assertTrue(Files.notExists(damaged))
+        assertEquals(second.metadata, CaptureStore(file).lookup(second.revision))
+        reopened.configure(1, persistent = true, clear = true)
+        assertTrue(Files.list(file.frameDirectory()).use { it.findAny().isEmpty })
+    }
+
     @Test
     fun sessionOnlyCacheEvictsAndClearsWithoutDeletingCaptures(@TempDir temp: Path) = runBlocking(Dispatchers.IO) {
         val file = temp.resolve("cache")

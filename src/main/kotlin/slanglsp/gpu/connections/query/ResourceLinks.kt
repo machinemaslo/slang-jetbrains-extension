@@ -4,8 +4,10 @@ import com.intellij.openapi.Disposable
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.LowMemoryWatcher
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.PsiFile
+import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import org.jetbrains.annotations.TestOnly
@@ -39,20 +41,29 @@ internal class ResourceLinks(project: Project, scope: CoroutineScope) : Disposab
 
     private class Combined(
         val static: Map<Int, Set<Link>>,
-        val observed: RuntimeFile?,
+        observed: RuntimeFile?,
         val probable: Boolean,
-        val links: Map<Int, Set<Link>>,
-    )
+        links: Map<Int, Set<Link>>,
+    ) {
+        private val reference = observed?.let { WeakReference(it) }
+        // Transfer evidence resolves ordinals against its frame. Never pin a retired capture.
+        private val retained = links.takeUnless { rows ->
+            rows.values.any { bucket -> bucket.any { it.runtime?.transferPath != null } }
+        }
+        private val borrowed = if (retained == null) WeakReference(links) else null
+        val links get() = retained ?: borrowed?.get()
+        fun matches(file: RuntimeFile?) = if (file == null) reference == null else reference?.get() === file
+    }
 
     private val combined = WeightedCache<String, Combined>(4L * 1024 * 1024, 512)
+
+    init {
+        LowMemoryWatcher.register({ combined.clear() }, this)
+    }
 
     fun observations(path: String?) = runtime.file(path)
 
     fun protectedOffsets(path: String?) = runtime.protectedOffsets(path)
-
-    fun resource(reference: CaptureReference) = runtime.snapshot.fragments[reference.capture]?.takeIf {
-        it.digest == reference.digest && it.refresh == reference.refresh
-    }?.byResource?.get(reference.access.resource)
 
     // Reflection only corroborates the local descriptor. It cannot establish a relationship or raise its confidence.
     private fun supportingEvidence(row: Link): Set<Evidence> = buildSet {
@@ -72,14 +83,32 @@ internal class ResourceLinks(project: Project, scope: CoroutineScope) : Disposab
         }
     }
 
-    fun declaration(file: PsiFile, offset: Int): Endpoint? {
-        val path = file.virtualFile?.path ?: return null
+    fun declarations(file: PsiFile, offset: Int): List<Endpoint> {
+        val path = file.virtualFile?.path ?: return emptyList()
         val snapshot = publisher.value.snapshot
-        if (path !in snapshot.hidden) {
-            snapshot.graph.declaration(path, offset)?.let { return it }
+        val local = if (path in snapshot.hidden) emptyList() else snapshot.graph.declarations(path, offset)
+        val fileRows = observations(path) ?: return local
+        val rows = fileRows.links[offset]
+        val observed = fileRows.endpoints[offset].orEmpty()
+        if (rows == null && observed.isEmpty()) return local
+        return buildList {
+            addAll(local)
+            addAll(observed)
+            rows?.representatives()?.mapTo(this) { if (it.outgoing) it.producer else it.consumer }
+        }.distinctBy { it.key }
+    }
+
+    fun relationships(file: PsiFile, offset: Int): Set<Link> {
+        val links = targets(file)
+        links[offset]?.let { return it }
+        return buildSet {
+            for (site in declarations(file, offset)) {
+                for (row in links[site.fact.offset].orEmpty()) {
+                    val local = if (row.outgoing) row.producer else row.consumer
+                    if (local.key == site.key) add(row)
+                }
+            }
         }
-        val row = observations(path)?.links?.get(offset)?.firstOrNull() ?: return null
-        return if (row.outgoing) row.producer else row.consumer
     }
 
     fun targets(file: PsiFile): Map<Int, Set<Link>> {
@@ -89,7 +118,7 @@ internal class ResourceLinks(project: Project, scope: CoroutineScope) : Disposab
         val probable = registry.state.probable
         val static = if (path in snapshot.hidden) emptyMap() else snapshot.graph.targets(path)
         combined[path]?.let {
-            if (it.static === static && it.observed === observed && it.probable == probable) return it.links
+            if (it.static === static && it.matches(observed) && it.probable == probable) it.links?.let { links -> return links }
         }
         val captured = observed?.links.orEmpty()
         if (static.isEmpty() && captured.isEmpty()) {
@@ -100,31 +129,32 @@ internal class ResourceLinks(project: Project, scope: CoroutineScope) : Disposab
             for (offset in static.keys + captured.keys) {
                 fun visible(row: Link) = row.evidence.current && (row.verified ||
                     probable && row.evidence.confidence == Confidence.PROBABLE)
-                val local = static[offset].orEmpty().filter(::visible)
-                val remaining = local.toMutableSet()
+                val remaining = static[offset].orEmpty().filterTo(linkedSetOf(), ::visible)
+                val traces = if (offset in captured && remaining.isNotEmpty()) {
+                    remaining.asSequence().filter { it.evidence.origin == Origin.TRACE }.groupBy { it.view }
+                } else emptyMap()
                 val rows = linkedSetOf<Link>()
-                for (row in captured[offset].orEmpty().filter(::visible)) {
-                    val supporting = local.filter {
+                for (row in captured[offset]?.representatives() ?: emptyList()) {
+                    if (!visible(row)) continue
+                    val view = if (traces.isEmpty()) null else row.runtime?.traceView()
+                    val supporting = traces[view].orEmpty().filter {
                         it.producer.key == row.producer.key && it.consumer.key == row.consumer.key &&
                             it.producer.fact.address == row.producer.fact.address &&
-                            it.consumer.fact.address == row.consumer.fact.address && it.originatesFrom(row.runtime)
+                            it.consumer.fact.address == row.consumer.fact.address
                     }
-                    remaining.removeAll(supporting.toSet())
+                    for (link in supporting) remaining.remove(link)
                     rows.add(row.copy(corroboration = supportingEvidence(row) + supporting.map { it.evidence }))
                 }
                 remaining.mapTo(rows) { it.copy(corroboration = supportingEvidence(it)) }
-                if (rows.isNotEmpty()) put(offset, rows.toSet())
+                if (rows.isNotEmpty()) put(offset, rows)
             }
         }
         combined.put(path, Combined(static, observed, probable, result), 256L + result.values.sumOf { it.size * 768L })
         return result
     }
 
-    private fun Link.originatesFrom(capture: CaptureReference?): Boolean {
-        if (capture == null || evidence.origin != Origin.TRACE || capture.transfers.isNotEmpty()) return false
-        val access = capture.access
-        return view == "${access.resource}/mip${access.mip}/layer${access.layer}/events${capture.writer?.event}-${access.event}"
-    }
+    private fun CaptureReference.traceView() = if (transferPath != null) null else
+        "${access.resource}/mip${access.mip}/layer${access.layer}/events${writer?.event}-${access.event}"
 
     fun file(endpoint: Endpoint): VirtualFile? {
         resolutions.incrementAndGet()

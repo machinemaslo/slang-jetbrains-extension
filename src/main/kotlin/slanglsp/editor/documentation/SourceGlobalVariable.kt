@@ -3,7 +3,6 @@ package slanglsp.editor.documentation
 import com.intellij.psi.PsiFile
 import slanglsp.SlangBundle
 import slanglsp.editor.navigation.isSlangIdentifier
-import slanglsp.highlighting.SyntaxColors
 
 internal object SourceGlobalVariable {
     fun at(file: PsiFile, offset: Int, serverSignature: String, isValue: Boolean): HoverDefinition? {
@@ -13,7 +12,7 @@ internal object SourceGlobalVariable {
         val definition = HoverDefinition(
             signature.text,
             SlangBundle.message(if (isValue) "documentation.global.value" else "documentation.global.variable", signature.visibility),
-            HoverDefinition.Name(signature.nameRange, SyntaxColors.VARIABLE),
+            signature.nameRange,
         )
         return VerifiedConstant.enrich(definition, name, range, serverSignature)
     }

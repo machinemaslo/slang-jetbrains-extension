@@ -1,36 +1,50 @@
-# Welcome to the playground
+# Slang playground
 
-## You can see how the plugin works here
+## Try the GPU hints
 
-### RenderDoc (Linux)
+In the sandbox IDE, use **Find Action → Import RenderDoc Captures** and select
+`renderdoc/extended.rdc`. Import only this frame for the following checks.
 
-From the plugin repository root, run `python3 dev/renderdoc/run.py` and then `./gradlew runPlugin`.
-The first command builds the Vulkan example, captures one offscreen frame, replays both draws
-and compares the exported trace with `renderdoc/frame.slang-gpu.tsv` in the project template.
-`runPlugin` copies them into the IDE playground. Use `runPluginCLion` for CLion.
+1. Open `renderdoc/fill.comp.slang`. Click **Dispatch** above `main`. Look for
+   `scale = 0.25` and `weight = 0.5` in `FillSettings`.
+2. Click **Bindings** above `tiles`. Record 0 shows the same scale and weight
+   and a red tint. Change the record number and watch the inlays in `Tile`.
+   Only record 0 is written by this dispatch.
+3. Click **Resource History** above `tiles` to inspect the dispatch and three
+   subsequent draws. **Consumers** navigates to verified declarations. One draw
+   uses a stripped shader, so it may appear in history without a source link.
+4. Open `renderdoc/blend.frag.slang`. Select a **Draw**, then inspect `light`
+   to see the texture thumbnail. Try **Live Shader Preview**, change `tile.weight`
+   to `0.0` in the return expression, compare the result, then undo.
+5. Use **Clear Event Selection** to hide the values.
 
-In `renderdoc/tonemap.frag.slang`, use Go to Declaration on the **declaration** of `gDirectTexture`.
-It should jump to `directEmission` in `resolve.frag.slang`. Hover or use the gutter for the reverse
-link. `sky` is intentionally unconsumed.
+Without a capture, use **Go to Declaration** on `gDirectTexture` in
+`renderdoc/tonemap.frag.slang`. The checked-in trace links it to `directEmission`
+in `resolve.frag.slang`. `sky` is intentionally unconsumed.
 
-Open `build/renderdoc/frame.rdc` in RenderDoc to inspect the two draws. Compare the first draw's
-second color attachment with the second draw's fragment texture at set 2, binding 1. To launch
-the compiled program manually, open `build/renderdoc/playground.cap` and click **Launch**.
-It captures automatically and exits. Only the Python runner also exports the plugin trace.
+## Other editor checks
 
-Requirements: a Vulkan 1.3 GPU, Vulkan headers (including Vulkan-Hpp), loader and validation layers,
-RenderDoc with `qrenderdoc`, `renderdoccmd` and `renderdoc_app.h`, CMake, Ninja, a C++20 compiler,
-Python 3 and `slangc` on PATH or in the repository's Linux vcpkg installation.
-Run `./gradlew gpuTest --tests '*ResourceNavigationTest.navigateCapturedPlayground'` to test the
-checked-in trace. For live replay, generate both captures and validate the exported trace:
+| Open | Try |
+| --- | --- |
+| `main.slang` | Hover dual Vulkan/DirectX bindings. Rename `shadeSurface` across files. Try naming fixes, spelling, documentation, unused symbols and reformatting. |
+| `lighting.slang` | Edit `PREVIEW_QUALITY` in `lighting-options.slangh` and check inactive branches before saving. |
+| `implementing/` | Switch between declarations and implementations, including overloads, generics and the intentionally disconnected pair. |
+| `slang-only/` | Explore custom derivatives, higher-order functions, packed colors, wave operations and CUDA dispatch. |
+
+## Generate the capture on Linux
+
+From the plugin repository root:
 
 ```sh
 python3 dev/renderdoc/run.py --validate --extended
-SLANG_RENDERDOC_CAPTURE="$PWD/build/renderdoc/frame.rdc" \
-SLANG_RENDERDOC_EXTENDED="$PWD/build/renderdoc/extended.rdc" \
-SLANG_RENDERDOC_FIXTURE="$PWD/dev/playground/renderdoc" ./gradlew renderDocTest
+./gradlew runPlugin
 ```
 
-Use `--regenerate` instead of `--validate` only to intentionally replace the tracked TSV.
-The same environment enables capture benchmarks in `benchmarkGpu`; set `SLANG_GRAPH_PROFILE=1`
-for graph profiling or `SLANG_GPU_SOURCE` to measure a local source tree.
+The runner builds the example, checks the trace and writes `frame.rdc` and
+`extended.rdc` under `build/renderdoc`. `runPlugin` and `runPluginCLion` copy
+only the extended capture into the playground when available. The example
+renders one frame and exits; it does not demonstrate application hot reload.
+
+Building requires Vulkan 1.3, Vulkan-Hpp, the loader and validation layers,
+RenderDoc (`qrenderdoc`, `renderdoccmd`, `renderdoc_app.h`), CMake, Ninja,
+a C++20 compiler, Python 3 and `slangc` on PATH or in the repository's Linux vcpkg installation.

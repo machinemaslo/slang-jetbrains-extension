@@ -3,6 +3,8 @@ package slanglsp.gpu.runtime
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.vfs.VirtualFile
+import java.util.concurrent.ConcurrentHashMap
 import java.io.IOException
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
@@ -20,10 +22,16 @@ import slanglsp.renderdoc.shaderConfiguration
 @Service(Service.Level.PROJECT)
 internal class CaptureGraph(private val project: Project) {
     val inventory = SourceInventory(project)
+    private val renamed = ConcurrentHashMap<String, VirtualFile>()
+
+    fun trackRename(file: VirtualFile) {
+        renamed[file.path] = file
+    }
 
     suspend fun build(
         paths: Set<String>,
         previous: Map<String, RuntimeFragment>,
+        reuseMappings: Boolean = true,
     ): Map<String, RuntimeFragment> = withContext(Dispatchers.IO) {
         val registry = project.service<CaptureRegistry>()
         if (!ProjectTrust.isTrusted(project)) return@withContext emptyMap()
@@ -46,7 +54,7 @@ internal class CaptureGraph(private val project: Project) {
         if (captures.isEmpty()) return@withContext emptyMap()
         // A PSI commit can race a document overlay read. Retry the source snapshot, never replay.
         repeat(3) {
-            val graph = snapshot(captures, state, registry, previous)
+            val graph = snapshot(captures, state, registry, previous, reuseMappings)
             if (registry.changes.value != revision || !ProjectTrust.isTrusted(project)) return@withContext emptyMap()
             if (graph != null) return@withContext graph
         }
@@ -58,23 +66,38 @@ internal class CaptureGraph(private val project: Project) {
         state: CaptureRegistry.State,
         registry: CaptureRegistry,
         previous: Map<String, RuntimeFragment>,
+        reuseMappings: Boolean,
     ): Map<String, RuntimeFragment>? = withContext(Dispatchers.Default) {
         val changes = project.service<ProjectSlangChanges>()
         val before = changes.projectRevision()
         val configuration = project.shaderConfiguration()
-        val selection = withContext(Dispatchers.IO) { inventory.select(captures) } ?: return@withContext null
+        val keys = captures.mapValues { (path, metadata) ->
+            previous[path]?.takeIf {
+                it.digest == metadata.sha256 && it.refresh == (registry.refreshes[path] ?: 0L)
+            }?.versions?.history?.sourceKeys ?: SourceKeys(metadata.analysis)
+        }
+        val selection = withContext(Dispatchers.IO) { inventory.selectKeys(keys) } ?: return@withContext null
         val runtime = selection.sources
-        val workspace = ShaderWorkspace(emptyMap(), configuration, selection.artifacts, runtime.values.map { it.source })
+        renamed.entries.removeIf { !it.value.isValid }
+        val workspace = ShaderWorkspace(
+            emptyMap(), configuration, selection.artifacts, runtime.values.map { it.source }, selection.builds,
+            SourceRoots(state.recordedRoot, state.localRoot),
+            renamed.mapNotNull { (path, file) ->
+                if (runtime[file.path]?.file == file) path to file.path else null
+            }.toMap(),
+        )
         val graph = captures.mapValues { (path, metadata) ->
             ensureActive()
             val candidates = selection.candidates.getValue(path)
             val refresh = registry.refreshes[path] ?: 0L
-            val prior = previous[path]
-            if (prior != null && prior.digest == metadata.sha256 && refresh == prior.refresh &&
-                prior.candidates == candidates
-            ) return@mapValues prior
-            val versions = ResourceVersions(metadata, workspace, state.configurations[path].orEmpty())
-            runtimeFragment(path, refresh, metadata, versions, runtime, candidates)
+            val prior = previous[path]?.takeIf { it.digest == metadata.sha256 && refresh == it.refresh }
+            if (reuseMappings && prior != null && prior.candidates == candidates) return@mapValues prior
+            val history = prior?.versions?.history ?: CaptureHistory(metadata, keys.getValue(path))
+            ensureActive()
+            val mapping = prior?.versions?.takeIf { reuseMappings }
+            val versions = ResourceVersions(history, workspace, state.configurations[path].orEmpty(), mapping)
+            ensureActive()
+            runtimeFragment(path, refresh, versions, runtime, candidates, prior.takeIf { reuseMappings })
         }
         if (project.shaderConfiguration() != configuration) return@withContext null
         ensureActive()

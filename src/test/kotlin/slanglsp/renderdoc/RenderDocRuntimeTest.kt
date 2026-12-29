@@ -122,7 +122,16 @@ internal class RenderDocRuntimeTest {
         val header = runtime.header(copy)
         assertEquals("Vulkan", header.api)
         assertEquals(ReplaySupport.SUPPORTED, header.support)
-        val metadata = runtime.inspect(copy)
+        val metadata = try {
+            val first = runtime.inspect(copy)
+            assertTrue(checkNotNull(runtime.lastTiming).initialization > 0)
+            val second = runtime.inspect(source)
+            assertEquals(0L, checkNotNull(runtime.lastTiming).initialization)
+            assertEquals(first.sha256, second.sha256)
+            first
+        } finally {
+            runtime.closeSession()
+        }
         assertEquals(header, metadata.header)
         assertEquals("Slang Playground", metadata.application)
         assertEquals(2L, metadata.drawCount)

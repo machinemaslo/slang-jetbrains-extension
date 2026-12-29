@@ -2,7 +2,8 @@ module wave_reduction;
 
 // https://docs.shader-slang.org/en/latest/external/core-module-reference/global-decls/wave.html
 // For SPIR-V, enable spvGroupNonUniform, spvGroupNonUniformBallot, and spvGroupNonUniformArithmetic.
-StructuredBuffer<float> samples;
+StructuredBuffer<float4> samples;
+RWStructuredBuffer<uint> packedColors;
 RWStructuredBuffer<float4> waveResults;
 
 [shader("compute")]
@@ -15,7 +16,9 @@ void waveReductionMain(uint3 id : SV_DispatchThreadID)
     if (id.x >= count)
         return;
 
-    let value = samples[id.x];
+    let packed = packUnorm4x8(saturate(samples[id.x]));
+    packedColors[id.x] = packed;
+    let value = unpackUnorm4x8ToFloat(packed).r;
     let total = WaveActiveSum(value);
     let prefix = WavePrefixSum(value);
     let first = WaveReadLaneFirst(value);

@@ -8,7 +8,6 @@ import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
 import slanglsp.SlangBundle
 import slanglsp.editor.navigation.isSlangIdentifier
-import slanglsp.highlighting.SyntaxColors
 import slanglsp.language.adjacentCodeToken
 
 internal object SourceLocalVariable {
@@ -56,7 +55,7 @@ internal object SourceLocalVariable {
         val definition = HoverDefinition(
             signature.text,
             SlangBundle.message(if (isValue) "documentation.local.value" else "documentation.local.variable"),
-            HoverDefinition.Name(signature.nameRange, SyntaxColors.VARIABLE),
+            signature.nameRange,
         )
         return Local(VerifiedConstant.enrich(definition, name, range, serverSignature), aggregate)
     }

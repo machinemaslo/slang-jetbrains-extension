@@ -8,7 +8,7 @@ import slanglsp.renderdoc.ShaderModule
 
 internal val ShaderModule.entryName get() = sourceEntry.ifBlank { entry }
 
-internal fun ShaderModule.address(access: ResourceAccess): Address? {
+internal fun ShaderModule.address(access: ResourceAccess, reflected: Binding? = null): Address? {
     if (access.slot !in 0..Int.MAX_VALUE.toLong()) return null
     val slot = access.slot.toInt()
     if (access.evidence == "ColorTarget") return Address.Color(slot, 0)
@@ -16,7 +16,7 @@ internal fun ShaderModule.address(access: ResourceAccess): Address? {
     val space = access.space.toInt()
     val element = access.element.takeIf { it in 0..Int.MAX_VALUE.toLong() }?.toInt()
     if (encoding != "DXIL" && encoding != "DXBC") return Address.Vulkan(space, slot, element)
-    val kind = binding(access)?.registerClass() ?: return null
+    val kind = (reflected ?: binding(access))?.registerClass() ?: return null
     return Address.Register(kind, space, slot, element)
 }
 
@@ -37,8 +37,7 @@ internal fun ShaderModule.declaredAddress(binding: Binding): Address? {
     return Address.Register(binding.registerClass() ?: return null, space, slot, 0)
 }
 
-internal fun ShaderModule.colorOutput(access: ResourceAccess) =
-    outputs.singleOrNull { it.system == "ColorOutput" && it.slot == access.slot }
+internal fun ShaderModule.colorOutput(access: ResourceAccess) = colorOutput(access.slot)
 
 /** Register classes are independent. Graph group/port numbers describe presentation, not shader registers. */
 internal fun ShaderModule.binding(access: ResourceAccess): Binding? {
@@ -51,8 +50,7 @@ internal fun ShaderModule.binding(access: ResourceAccess): Binding? {
         access.evidence == "Unbound" && access.store == "READ" -> "read"
         else -> return null
     }
-    val binding = bindings.singleOrNull { it.kind == kind && it.slot == access.slot && it.space == access.space }
-        ?: return null
+    val binding = reflectedBinding(kind, access.space, access.slot) ?: return null
     // Unknown array bounds may supply a label, but cannot prove a particular element was read.
     return binding.takeIf { it.count <= 0 || access.element < it.count }
 }

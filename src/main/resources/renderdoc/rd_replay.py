@@ -1,5 +1,6 @@
 """Handle ownership shared by the packaged reader and the independent playground checks."""
 
+from bisect import bisect_left
 from contextlib import contextmanager
 from time import perf_counter_ns
 
@@ -73,3 +74,42 @@ def actions(controller):
         pending.extend(reversed(action.children))
         if not action.flags & rd.ActionFlags.MultiAction:
             yield action
+
+
+class Timeline(dict):
+    """Index attachment evidence lazily, only for explicit before/after comparisons."""
+
+    def prior_attachment(self, controller, event, resource):
+        if not hasattr(self, "passes"):
+            passes = []
+            writes = {}
+            for action in actions(controller):
+                if action.flags & rd.ActionFlags.BeginPass:
+                    passes.append((action.eventId, action.events[-1].chunkIndex if action.events else -1))
+                if action.flags & rd.ActionFlags.Drawcall:
+                    for target in (*action.outputs, action.depthOut):
+                        if target != rd.ResourceId.Null():
+                            writes.setdefault(str(target), []).append(action.eventId)
+            for ids in writes.values():
+                ids.sort()
+            self.writes = writes
+            self.passes = sorted(passes)
+        draws = self.writes.get(str(resource), ())
+        draw = bisect_left(draws, event)
+        start = bisect_left(self.passes, (event,))
+        begin, chunk = self.passes[start - 1] if start else (-1, -1)
+        return bool(draw and draws[draw - 1] >= begin), chunk
+
+
+def predecessors(controller):
+    """Only plain event IDs survive a seek. Include transitions and attachment loads."""
+    ids = set()
+    for action in actions(controller):
+        ids.add(action.eventId)
+        ids.update(event.eventId for event in action.events)
+    prior = 0
+    result = Timeline()
+    for event in sorted(ids):
+        result[event] = prior
+        prior = event
+    return result

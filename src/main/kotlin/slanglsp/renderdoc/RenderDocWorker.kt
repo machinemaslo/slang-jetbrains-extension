@@ -18,7 +18,7 @@ private val isolatedPaths = listOf(
 
 private val replayModules = listOf(
     "rd_replay", "metadata", "analysis", "shader_reflection", "graph_inputs", "transfers", "bindings", "dxil",
-    "previews", "detail", "descriptors", "pipeline_state", "texture_detail",
+    "previews", "detail", "descriptors", "pipeline_state", "texture_detail", "replacement",
 )
 
 internal data class ReplayHost(val executable: Path, val standalone: Boolean, val modules: Path? = null)
@@ -37,9 +37,9 @@ internal object RenderDocWorker {
         readReply(work, operation)
     }
 
-    fun command(host: ReplayHost, work: Path, persistent: Boolean): ProcessBuilder {
-        val script = copyHelper("worker.py", work)
-        for (module in replayModules) {
+    fun command(host: ReplayHost, work: Path, persistent: Boolean, compiler: Boolean = false): ProcessBuilder {
+        val script = copyHelper(if (compiler) "compile_preview.py" else "worker.py", work)
+        if (!compiler) for (module in replayModules) {
             copyHelper("$module.py", work)
         }
         val flag = if (host.standalone) "-I" else "--python"

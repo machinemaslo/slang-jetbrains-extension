@@ -16,12 +16,12 @@
         </entry>
       </file>
       <file pinned="false" current-in-tab="false">
-        <entry file="file://$PROJECT_DIR$/naming.slang">
+        <entry file="file://$PROJECT_DIR$/renderdoc/fill.comp.slang">
           <provider selected="true" editor-type-id="text-editor" />
         </entry>
       </file>
       <file pinned="false" current-in-tab="false">
-        <entry file="file://$PROJECT_DIR$/preview.slang">
+        <entry file="file://$PROJECT_DIR$/renderdoc/blend.frag.slang">
           <provider selected="true" editor-type-id="text-editor" />
         </entry>
       </file>

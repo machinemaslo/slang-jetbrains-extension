@@ -10,8 +10,7 @@ import com.intellij.lang.parameterInfo.UpdateParameterInfoContext
 import com.intellij.markdown.utils.doc.DocMarkdownToHtmlConverter
 import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.Document
-import com.intellij.openapi.editor.markup.TextAttributes
-import com.intellij.openapi.editor.richcopy.HtmlSyntaxInfoUtil
+import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.TextRange
@@ -27,7 +26,11 @@ import org.eclipse.lsp4j.ParameterInformation
 import slanglsp.SlangBundle
 import slanglsp.editor.initializers.BraceInitializers
 import slanglsp.editor.navigation.NavigationTargets
-import slanglsp.highlighting.SyntaxColors
+import slanglsp.highlighting.CodeSpan
+import slanglsp.highlighting.codeSpans
+import slanglsp.highlighting.sliceSpans
+import slanglsp.highlighting.sourceColors
+import slanglsp.highlighting.syntaxHtml
 import slanglsp.language.CallSite
 import slanglsp.language.InitializerSite
 import slanglsp.language.SlangLanguage
@@ -37,13 +40,14 @@ import slanglsp.server.nativeclient.NativeSignatureRequests
 
 /** Supplies Slang signature help to the IDE's standard Parameter Info action and popup. */
 internal class CallParameterInfo : ParameterInfoHandler<PsiElement, CallParameterInfo.Item>, DumbAware {
-    data class Parameter(val range: TextRange?, val description: String?, val initializerName: TextRange? = null)
+    data class Parameter(val range: TextRange?, val description: String?)
     data class Signature(
         val label: String,
         val parameters: List<Parameter>,
         val active: Int,
         val argumentList: TextRange? = null,
         val coloredParameters: List<String>? = null,
+        val source: List<CodeSpan>? = null,
     ) {
         val activeParameter: Parameter? get() = parameters.getOrNull(active)
     }
@@ -53,7 +57,6 @@ internal class CallParameterInfo : ParameterInfoHandler<PsiElement, CallParamete
     data class Style(
         val fullSignatures: Boolean,
         val colors: DocumentationColors.Revision,
-        val fieldStyle: TextAttributes? = null,
     )
 
     class Presentation(
@@ -261,7 +264,7 @@ internal class CallParameterInfo : ParameterInfoHandler<PsiElement, CallParamete
         val ordered = listOf(help.signatures[activeIndex]) + help.signatures.filterIndexed { index, _ -> index != activeIndex }
         val style = Style(
             CodeInsightSettings.getInstance().SHOW_FULL_SIGNATURES_IN_PARAMETER_INFO,
-            service<DocumentationColors>().revision(),
+            service<DocumentationColors>().revision().copy(scheme = context.editor.colorsScheme),
         )
         val oldSignatures = previous?.signatures?.associateBy(Signature::label).orEmpty()
         val inputs = linkedMapOf<String, SignatureInput>()
@@ -273,14 +276,21 @@ internal class CallParameterInfo : ParameterInfoHandler<PsiElement, CallParamete
             val old = oldSignatures[label]
             if (old != null && previous?.style?.colors == style.colors && previous.inputs[label] == input) {
                 val updated = old.copy(active = active)
-                return@map if (previous.style == style) updated else updated.withCallStyle(project, style)
+                return@map if (previous.style == style) updated else updated.withCallStyle(style)
             }
 
             var docs = SourceDocumentation.parameterDescriptions(input.documentation)
+            var source = old?.source
             if (previous == null && docs.isEmpty()) {
                 val sourceDocs = if (help.signatures.size == 1) {
                     val element = uniqueDefinition(project, file, document, call.calleeOffset, deadline)
                     element?.let {
+                        val range = SourceFunctionSignature.rangeAt(it)
+                        if (range != null) {
+                            val declaration = it.containingFile.viewProvider
+                            val text = range.subSequence(declaration.contents).toString()
+                            source = sourceColors(project, declaration.document, range.startOffset, text).spans
+                        }
                         SourceDocumentation.forDeclaration(it.containingFile, it.textOffset)?.parameterDescriptions()
                     }.orEmpty()
                 } else {
@@ -295,12 +305,12 @@ internal class CallParameterInfo : ParameterInfoHandler<PsiElement, CallParamete
                 }
                 docs = sourceDocs + docs
             }
-            val updated = describe(project, label, input.parameters, active, docs, old)
+            val updated = describe(project, label, input.parameters, active, docs, old).copy(source = source)
             if (old != null && previous?.style == style &&
                 updated.parameters.map(Parameter::range) == old.parameters.map(Parameter::range)) {
                 updated.copy(argumentList = old.argumentList, coloredParameters = old.coloredParameters)
             } else {
-                updated.withCallStyle(project, style)
+                updated.withCallStyle(style)
             }
         }
         return Presentation(signatures, style, inputs)
@@ -347,39 +357,43 @@ private fun initializerPresentation(
     initializer: BraceInitializers.Active,
     previous: CallParameterInfo.Presentation? = null,
 ): CallParameterInfo.Presentation {
-    // slangd classifies ordinary struct fields as variables, regardless of how their names are spelled.
     val style = CallParameterInfo.Style(
         false,
-        service<DocumentationColors>().revision(),
-        context.editor.colorsScheme.getAttributes(SyntaxColors.VARIABLE)?.clone(),
+        service<DocumentationColors>().revision().copy(scheme = context.editor.colorsScheme),
     )
-    if (previous?.fields == initializer.fields && previous.style == style) {
+    val document = initializer.fields.first().file?.let { FileDocumentManager.getInstance().getCachedDocument(it) }
+    val spans = mutableListOf<CodeSpan>()
+    val label = StringBuilder()
+    fun append(text: String, offset: Int? = null) {
+        label.append(text)
+        spans += if (offset == null) codeSpans(text) else sourceColors(context.project, document, offset, text).spans
+    }
+
+    append("{ ")
+    val parameters = initializer.fields.mapIndexed { index, field ->
+        if (index > 0) append(", ")
+        val start = label.length
+        append(field.type, field.typeOffset)
+        append(" ")
+        append(field.name, field.nameOffset)
+        CallParameterInfo.Parameter(TextRange(start, label.length), null)
+    }
+    append(" }")
+    if (previous?.fields == initializer.fields && previous.style == style && previous.signatures.single().source == spans) {
         val signature = previous.signatures.single().copy(active = initializer.index)
         return CallParameterInfo.Presentation(listOf(signature), style, fields = initializer.fields)
     }
 
-    val label = StringBuilder("{ ")
-    val parameters = initializer.fields.mapIndexed { index, field ->
-        if (index > 0) {
-            label.append(", ")
-        }
-        val start = label.length
-        label.append(field.type).append(' ')
-        val nameStart = label.length
-        label.append(field.name)
-        CallParameterInfo.Parameter(TextRange(start, label.length), null, TextRange(nameStart, label.length))
-    }
-    label.append(" }")
-    val signature = CallParameterInfo.Signature(label.toString(), parameters, initializer.index)
-        .withSyntaxColors(context.project, style.fieldStyle)
+    val signature = CallParameterInfo.Signature(label.toString(), parameters, initializer.index, source = spans)
+        .withSyntaxColors(style)
     return CallParameterInfo.Presentation(listOf(signature), style, fields = initializer.fields)
 }
 
-private fun CallParameterInfo.Signature.withCallStyle(project: Project, style: CallParameterInfo.Style): CallParameterInfo.Signature =
+private fun CallParameterInfo.Signature.withCallStyle(style: CallParameterInfo.Style): CallParameterInfo.Signature =
     copy(
         argumentList = if (style.fullSignatures) null else CallablePreview.parameters(label),
         coloredParameters = null,
-    ).withSyntaxColors(project)
+    ).withSyntaxColors(style)
 
 private fun renderDescription(project: Project, name: String?, text: String, plaintext: Boolean): String {
     val html = if (plaintext) {
@@ -394,10 +408,7 @@ private fun renderDescription(project: Project, name: String?, text: String, pla
     return if (html.startsWith("<p>")) "<p>$named" else "<p>$named</p>"
 }
 
-private fun CallParameterInfo.Signature.withSyntaxColors(
-    project: Project,
-    variableStyle: TextAttributes? = null,
-): CallParameterInfo.Signature {
+private fun CallParameterInfo.Signature.withSyntaxColors(style: CallParameterInfo.Style): CallParameterInfo.Signature {
     val display = argumentList ?: TextRange(0, label.length)
     val ranges = parameters.map { it.range ?: return this }
     // Keep the original label when the server's parameter offsets cannot describe a comma-separated list.
@@ -407,27 +418,8 @@ private fun CallParameterInfo.Signature.withSyntaxColors(
         return this
     }
 
-    fun StringBuilder.appendSyntax(start: Int, end: Int) {
-        HtmlSyntaxInfoUtil.appendHighlightedByLexerAndEncodedAsHtmlCodeSnippet(
-            this, project, SlangLanguage.INSTANCE, label.substring(start, end), false, 1f,
-        )
-    }
-
-    fun coloredFragment(start: Int, end: Int, initializerName: TextRange? = null): String =
-        buildString {
-            if (initializerName == null) {
-                appendSyntax(start, end)
-            } else {
-                appendSyntax(start, initializerName.startOffset)
-                val name = escape(initializerName.substring(label))
-                if (variableStyle == null) {
-                    append(name)
-                } else {
-                    HtmlSyntaxInfoUtil.appendStyledSpan(this, variableStyle, name, 1f)
-                }
-                appendSyntax(initializerName.endOffset, end)
-            }
-        }.replace("\n", "<br>")
+    val spans = signatureSpans(label, source)
+    fun coloredFragment(start: Int, end: Int) = spans.sliceSpans(start, end).syntaxHtml(style.colors.scheme)
 
     if (ranges.isEmpty()) {
         return copy(coloredParameters = listOf(coloredFragment(display.startOffset, display.endOffset)))
@@ -436,9 +428,21 @@ private fun CallParameterInfo.Signature.withSyntaxColors(
     val colored = ranges.mapIndexed { index, range ->
         val start = if (index == 0) display.startOffset else range.startOffset
         val end = if (index == ranges.lastIndex) display.endOffset else range.endOffset
-        coloredFragment(start, end, parameters[index].initializerName)
+        coloredFragment(start, end)
     }
     return copy(coloredParameters = colored)
+}
+
+/** slangd may reorder `float x` into `x: float`. Only transfer keys for unambiguous whole tokens. */
+private fun signatureSpans(label: String, source: List<CodeSpan>?): List<CodeSpan> {
+    if (source == null) return codeSpans(label)
+    if (source.joinToString("") { it.text } == label) return source
+    val tokens = codeSpans(label)
+    val occurrences = tokens.groupingBy { it.text }.eachCount()
+    val original = source.groupBy { it.text }
+    return tokens.map { token ->
+        if (occurrences[token.text] == 1) original[token.text]?.singleOrNull() ?: token else token
+    }
 }
 
 private const val REQUEST_TIMEOUT_MS = 800

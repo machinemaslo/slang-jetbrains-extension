@@ -5,11 +5,24 @@ import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.google.gson.JsonSyntaxException
+import com.google.gson.stream.JsonReader
+import com.google.gson.stream.JsonToken
+import com.intellij.openapi.progress.ProgressManager
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.util.Base64
+import java.util.HexFormat
+import slanglsp.analysis.sha256
 
 private const val PROTOCOL = 1
 internal const val MAX_REPLY_BYTES = 8 * 1024 * 1024
+
+internal data class ShaderReplacement(
+    val event: Long, val stage: String, val binary: String, val spirv: String,
+    val additional: List<ShaderReplacement> = emptyList(),
+)
 
 internal enum class Failure {
     UNAVAILABLE, BINDINGS, START, TIMEOUT, EXIT, PROTOCOL, OPEN, UNSUPPORTED, REPLAY, HELPER, CHANGED,
@@ -26,16 +39,53 @@ internal data class ReplayCapabilities(
 )
 
 /** Each operation owns both its wire name and its result type. Only this file interprets JSON. */
-internal sealed class RenderDocOperation<T>(private val name: String, val timeoutSeconds: Long) {
+internal sealed class RenderDocOperation<T>(
+    private val name: String,
+    val timeoutSeconds: Long,
+    private val replacement: ShaderReplacement? = null,
+) {
+    val retryAfterExit get() = replacement == null && (this is Images || this is Detail || this is Bindings || this === Inspect)
+
     protected abstract fun result(data: JsonObject, work: Path?): T
 
-    fun request(host: ReplayHost, path: Path?, revision: String? = null): String = JsonObject().apply {
+    fun request(host: ReplayHost, path: Path?, revision: String? = null, directory: Path? = null): String = JsonObject().apply {
         addProperty("protocol", PROTOCOL)
         addProperty("standalone", host.standalone)
         addProperty("operation", name)
+        if (this@RenderDocOperation is Inspect) addProperty("pages", true)
         addProperty("modules", host.modules?.toString())
         addProperty("path", path?.toString())
         if (revision != null) addProperty("revision", revision)
+        if (replacement != null) {
+            require(replacement.additional.size < 16 && replacement.additional.all { it.additional.isEmpty() })
+            val changes = listOf(replacement.copy(additional = emptyList())) + replacement.additional
+            val encoded = Gson().toJsonTree(changes).asJsonArray
+            if (directory != null) for ((index, item) in encoded.withIndex()) {
+                val shader = item.asJsonObject
+                val payload = shader.remove("spirv").asString
+                if (payload.length > 5_592_408) invalid("replacement length")
+                val bytes = try {
+                    Base64.getDecoder().decode(payload)
+                } catch (_: IllegalArgumentException) {
+                    invalid("replacement encoding")
+                }
+                if (bytes.size !in 20..4_194_304) invalid("replacement length")
+                Files.write(directory.resolve("shader-$index.spv"), bytes)
+                shader.addProperty("payload", bytes.size)
+                shader.addProperty("digest", HexFormat.of().formatHex(sha256(bytes)))
+            }
+            add("replacements", encoded)
+        }
+        if (this@RenderDocOperation is Bindings) {
+            addProperty("event", event.id)
+            addProperty("offset", offset)
+            val gson = Gson()
+            add("stages", gson.toJsonTree(event.shaders.associateWith { key ->
+                val shader = modules.getValue(key)
+                mapOf("stage" to shader.stage, "binary" to shader.binary)
+            }))
+            add("accesses", gson.toJsonTree(event.accesses.filter { it.shader in event.shaders && it.space >= 0 }))
+        }
         if (this@RenderDocOperation is Detail) add("query", Gson().toJsonTree(query))
         if (this@RenderDocOperation is Images) {
             addProperty("images", IMAGE_VERSION)
@@ -44,6 +94,7 @@ internal sealed class RenderDocOperation<T>(private val name: String, val timeou
         if (this@RenderDocOperation is Control) {
             addProperty("ident", ident)
             addProperty("pid", pid)
+            addProperty("frame", frame)
         }
     }.toString()
 
@@ -64,7 +115,13 @@ internal sealed class RenderDocOperation<T>(private val name: String, val timeou
         }
         val data = envelope.get("data")?.takeIf { it.isJsonObject } ?: invalid("data")
         envelope.get("timings")?.takeIf { it.isJsonObject }?.let { measured?.invoke(it.asJsonObject) }
-        return result(data.asJsonObject, work)
+        return try {
+            result(data.asJsonObject, work)
+        } catch (error: JsonSyntaxException) {
+            throw RenderDocException(Failure.PROTOCOL, cause = error)
+        } catch (error: com.google.gson.stream.MalformedJsonException) {
+            throw RenderDocException(Failure.PROTOCOL, cause = error)
+        }
     }
 
     object Probe : RenderDocOperation<ReplayCapabilities>("probe", 15) {
@@ -82,11 +139,12 @@ internal sealed class RenderDocOperation<T>(private val name: String, val timeou
         override fun result(data: JsonObject, work: Path?) = header(data)
     }
 
-    class Control(val ident: Int, val pid: Long) : RenderDocOperation<Long>("control", 15) {
+    class Control(val ident: Int, val pid: Long, val frame: Int = 0) : RenderDocOperation<Long>("control", 15) {
         override fun result(data: JsonObject, work: Path?) = data.number("pid").takeIf { it > 0 } ?: invalid("pid")
     }
 
-    class Images(val items: List<ImageRequest>) : RenderDocOperation<List<Preview>>("images", 45) {
+    class Images(val items: List<ImageRequest>, replacement: ShaderReplacement? = null) :
+        RenderDocOperation<List<Preview>>("images", 45, replacement) {
         init {
             require(items.size in 1..IMAGE_BATCH && items.count { it.large } <= 1)
         }
@@ -105,7 +163,25 @@ internal sealed class RenderDocOperation<T>(private val name: String, val timeou
         }
     }
 
-    class Detail(val query: ReplayQuery) : RenderDocOperation<ReplayData>("detail", 90) {
+    class Bindings(val event: FrameEvent, val modules: Map<String, ShaderModule>, val offset: Int = 0) :
+        RenderDocOperation<FrameEvent>("bindings", 30) {
+        override fun result(data: JsonObject, work: Path?): FrameEvent {
+            validateTree(data, 0)
+            val detail = Gson().fromJson(data, FrameEvent::class.java)
+            if (detail.id != event.id || detail.pipeline != event.pipeline || detail.descriptorOffset != offset ||
+                detail.descriptors.size > 1024 || detail.descriptorCount > 4096 ||
+                offset > 0 && (detail.descriptors.isEmpty() || detail.descriptorCount <= offset) ||
+                detail.push.any { it.shader !in event.shaders }
+            ) invalid("binding event")
+            return event.copy(
+                descriptors = detail.descriptors, descriptorCount = detail.descriptorCount, descriptorOffset = offset,
+                push = detail.push, bindingCoverage = detail.bindingCoverage, constantCoverage = detail.constantCoverage,
+            )
+        }
+    }
+
+    class Detail(val query: ReplayQuery, replacement: ShaderReplacement? = null) :
+        RenderDocOperation<ReplayData>("detail", 90, replacement) {
         override fun result(data: JsonObject, work: Path?): ReplayData {
             val version = if (query.kind == QueryKind.PIPELINE) 2L else 1L
             if (work == null || data.number("version") != version) invalid("detail")
@@ -167,15 +243,101 @@ internal sealed class RenderDocOperation<T>(private val name: String, val timeou
                 data.number("time").takeIf { it > 0 },
                 data.number("draws"), data.number("dispatches"),
                 data.strings("stages").toSet(), data.flag("debug"),
-                analysis(data),
+                analysis(data, work),
             )
         }
     }
 }
 
-private fun analysis(data: JsonObject): FrameAnalysis {
+private fun analysis(data: JsonObject, work: Path?): FrameAnalysis {
     val json = data.get("analysis")?.takeIf { it.isJsonObject }?.asJsonObject ?: invalid("analysis")
     if (json.number("version") != ANALYSIS_VERSION.toLong() || json.text("renderDoc").isBlank()) invalid("version")
+    val frame = if (json.has("pages")) {
+        readPages(json, work ?: invalid("pages"))
+    } else decodeFrame(json)
+    var last = -1L
+    for ((id, _, accesses) in frame.events) {
+        if (id <= last) invalid("event order")
+        last = id
+        for (access in accesses) {
+            if (access.resource.isBlank() || (access.shader.isNotEmpty() && access.shader !in frame.shaders)) {
+                invalid("access")
+            }
+        }
+    }
+    return frame
+}
+
+private fun readPages(json: JsonObject, work: Path): FrameAnalysis {
+    val shaders = linkedMapOf<String, ShaderModule>()
+    val events = ArrayList<FrameEvent>()
+    val resources = ArrayList<GpuResource>()
+    var budget = 512L * 1024 * 1024
+    val pages = json.objects("pages").toList()
+    if (pages.size > 1024) invalid("pages")
+    json.remove("pages")
+    json.add("events", com.google.gson.JsonArray())
+    json.add("resources", com.google.gson.JsonArray())
+    json.add("shaders", JsonObject())
+    val header = decodeFrame(json)
+    val gson = Gson()
+    val accesses = hashMapOf<ResourceAccess, ResourceAccess>()
+    var accessCount = 0L
+    for ((index, page) in pages.withIndex()) {
+        val size = page.number("size")
+        budget -= size
+        if (size !in 2..MAX_REPLY_BYTES.toLong() || budget < 0) invalid("page size")
+        val file = work.resolve("analysis-$index.json")
+        if (!Files.isRegularFile(file, NOFOLLOW_LINKS)) invalid("page")
+        val bytes = Files.newInputStream(file, NOFOLLOW_LINKS).use { it.readNBytes(size.toInt() + 1) }
+        if (bytes.size.toLong() != size || HexFormat.of().formatHex(sha256(bytes)) != page.text("digest")) invalid("page")
+        val section = page.text("section")
+        if (section !in setOf("events", "resources", "shaders")) invalid("section")
+        if (Thread.currentThread().isInterrupted) throw InterruptedException()
+        if (section == "events") {
+            JsonReader(bytes.inputStream().reader()).use { reader ->
+                if (reader.peek() != JsonToken.BEGIN_ARRAY) invalid("event page")
+                reader.beginArray()
+                while (reader.hasNext()) {
+                    if (events.size >= 1_000_000) invalid("event limit")
+                    if (events.size % 1024 == 0) ProgressManager.checkCanceled()
+                    val row = JsonParser.parseReader(reader)
+                    if (!row.isJsonObject) invalid("event")
+                    validateTree(row, 0)
+                    val jsonEvent = row.asJsonObject
+                    validateAccesses(jsonEvent)
+                    val event = gson.fromJson(jsonEvent, FrameEvent::class.java)
+                    accessCount += event.accesses.size
+                    if (accessCount > 8_000_000) invalid("access limit")
+                    val slots = if (jsonEvent.has("descriptorRef")) {
+                        val ref = jsonEvent.number("descriptorRef")
+                        if (ref !in 0L until events.size.toLong() || jsonEvent.has("descriptors")) invalid("descriptor reference")
+                        events[ref.toInt()].descriptors.takeIf { it.isNotEmpty() } ?: invalid("empty layout")
+                    } else event.descriptors
+                    events.add(event.compact(slots, accesses))
+                }
+                reader.endArray()
+                if (reader.peek() != JsonToken.END_DOCUMENT) invalid("event page")
+            }
+            continue
+        }
+        val part = json.deepCopy()
+        try {
+            part.add(section, JsonParser.parseString(bytes.decodeToString()))
+        } catch (error: JsonSyntaxException) {
+            throw RenderDocException(Failure.PROTOCOL, cause = error)
+        }
+        val frame = decodeFrame(part)
+        if (shaders.size + frame.shaders.size > 100_000) invalid("shader count limit")
+        if (resources.size + frame.resources.size > 1_000_000) invalid("resource limit")
+        if (frame.shaders.keys.any(shaders::containsKey)) invalid("duplicate shader")
+        shaders.putAll(frame.shaders)
+        resources.addAll(frame.resources)
+    }
+    return header.copy(shaders = shaders, events = events, resources = resources)
+}
+
+private fun decodeFrame(json: JsonObject): FrameAnalysis {
     if (json.get("shaders")?.isJsonObject != true || json.get("events")?.isJsonArray != true ||
         json.get("resources")?.isJsonArray != true
     ) invalid("analysis")
@@ -192,28 +354,19 @@ private fun analysis(data: JsonObject): FrameAnalysis {
             source.text("digest")
         }
     }
-    for (event in json.objects("events")) {
-        for (access in event.objects("accesses")) {
-            val mode = access.text("mode")
-            if (AccessMode.entries.none { it.name == mode }) invalid("mode")
-        }
-    }
-    val frame = try {
+    for (event in json.objects("events")) validateAccesses(event)
+    return try {
         Gson().fromJson(json, FrameAnalysis::class.java)
     } catch (error: JsonSyntaxException) {
         throw RenderDocException(Failure.PROTOCOL, cause = error)
     }
-    var last = -1L
-    for ((id, _, accesses) in frame.events) {
-        if (id <= last) invalid("event order")
-        last = id
-        for (access in accesses) {
-            if (access.resource.isBlank() || (access.shader.isNotEmpty() && access.shader !in frame.shaders)) {
-                invalid("access")
-            }
-        }
+}
+
+private fun validateAccesses(event: JsonObject) {
+    for (access in event.objects("accesses")) {
+        val mode = access.text("mode")
+        if (AccessMode.entries.none { it.name == mode }) invalid("mode")
     }
-    return frame
 }
 
 private fun validateTree(element: JsonElement, depth: Int) {

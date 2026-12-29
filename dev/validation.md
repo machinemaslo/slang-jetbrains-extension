@@ -1,10 +1,10 @@
 # GPU test selection and CI
 
-Run `python3 dev/check_tasks.py` from the repository root on Linux to check the six public
+Run `python3 dev/check_tasks.py` from the repository root on Linux to check the public
 task graphs independently. Gradle writes JUnit XML to `build/test-results/<task>/` and HTML
 to `build/reports/tests/<task>/`. Archive `test` results before invoking `test` again with a filter.
 
-All five plugin test tasks also check worker stderr. An uncaught JVM thread exception or
+Plugin test tasks also check worker stderr. An uncaught JVM thread exception or
 an IntelliJ `ERROR: Unhandled exception in …` / `ERROR: Uncaught exception in …` report
 fails the Gradle task even when JUnit reports every test passed. Search the task log for
 `Uncaught background exceptions` and the named thread. Handled warnings, including the
@@ -14,9 +14,9 @@ malformed YAML fixture, remain visible without failing the task.
 |---|---|---|
 | `fastTest` | `fast` | Kotlin sources, bundles, test resources and playground fixtures |
 | `gpuTest` | `gpu & (fast \| platform)` | IDE test sandbox and worker helpers |
-| `test` | All except `renderdoc` and `benchmark`, including untagged tests | Native installation, manifest and compiler, language server and formatting fixtures |
+| `test` | All except `renderdoc`, `benchmark` and `gpuValidation`, including untagged tests | Native installation, manifest and compiler, language server and formatting fixtures |
 | `renderDocTest` | `renderdoc` | [Prepared captures, bindings and replay](playground/README.md); both basic and extended cases must pass |
-| `benchmarkGpu` | `gpu & benchmark` | Sets `SLANG_GPU_BENCH=1` and `SLANG_GPU_SCALE=1`; optional `SLANG_GPU_SOURCE`, capture fixtures and `SLANG_GRAPH_PROFILE=1` |
+| `benchmarkGpu` | `gpu & benchmark` | Sets `SLANG_GPU_BENCH=1` and `SLANG_GPU_SCALE=1`; optional `SLANG_GPU_SOURCE` and capture fixtures |
 
 Use one cost tag per test. `gpu` selects the feature independently. For a class with mixed costs,
 put only `gpu` on the class and cost tags on individual methods. Live replay and benchmarks run
@@ -26,6 +26,58 @@ For the migration check on Linux with OpenJDK 27 and IDEA `262.8665.258`, a smal
 edit took 1.9 s for `fastCheck` and 14.9 s for the subsequent `gpuTest` (wall time, one run
 each, warm configuration cache). `VCPKG_ROOT` was unset and the native tools and RenderDoc
 were excluded from `PATH`. These measurements are local observations, not CI thresholds.
+
+## Local production workload checks
+
+Use Python 3.11+ and the project's Gradle JDK. The six opt-in tasks below use separate
+IDE sandboxes and run serially. They do not run during `check` or publish artifacts.
+For the complete run, first prepare [both playground captures](playground/README.md)
+and install RenderDoc. Set `SLANG_PREVIEW_COMPILER` to a trusted absolute `slangc` path
+to exercise shader replacement; omitting it leaves the replacement count at zero.
+
+```sh
+# Synthetic and fault checks without replay
+python3 dev/gpu_validation.py --tier large --suite gpuScaleTest --suite gpuStressTest --suite gpuFaultTest
+
+# All six suites with playground replay and a short soak
+python3 dev/gpu_validation.py --tier extreme --jfr
+
+# Local endurance gate; repeat --engine for additional trusted inputs
+python3 dev/gpu_validation.py --tier extreme --seconds 28800 --engine /path/to/trusted.rdc --require-evidence
+```
+
+Each invocation writes `build/gpu-validation/<run-id>/report.json`. Run one invocation
+at a time per checkout because Gradle shares XML output directories. `--offline` applies
+to Gradle dependency resolution. `--jfr` collects one recording per worker (up to 256 MiB
+each); keep recordings private because they may contain source paths and process details.
+
+| Task | Evidence |
+|---|---|
+| `gpuScaleTest` | Checks each read against a last-writer oracle, partial writes against a cell model, copy chains, shared include invalidation and merged navigation destinations. |
+| `gpuStressTest` | Interleaves 100,000 requests across independent reducer states and rotates 1,000 synthetic files through registry and retention. |
+| `gpuFaultTest` | Runs existing replay worker, cancellation, damaged cache, preview and discovery regressions. Some worker tests require Linux. |
+| `gpuIdePerformanceTest` | Measures 101 warm samples in an IntelliJ test editor. Compares insert p95 with a capture disabled and enabled; allows 1 ms additional latency. Checks replay, compiler and discovery counters. |
+| `gpuEngineTest` | Replays trusted captures, validates both directions of the event index and rejects verified matches in an empty workspace. Direct Gradle runs require `SLANG_GPU_ENGINE_CAPTURES` as a platform path list. |
+| `gpuSoakTest` | Reopens projects, edits and restores documents, constructs and disposes binding popups, samples images and optionally replaces shaders and checks restoration. |
+
+`small`, `medium`, `large` and `extreme` start at 1,000 events and grow tenfold per tier.
+Extreme uses a 5 GiB worker heap, 1 million events, 5 million edges and 100,000 resources.
+Separate workloads use 100,000 prepared shader sources and up to ten captures with 512
+distinct navigation targets each. Allocation counters cover the measuring thread only.
+
+`checksPassed` requires successful Gradle execution, passing cases and expected metrics.
+`--require-evidence` also fails for skipped or omitted suites, missing external replay,
+a tier below extreme, or fewer than eight hours, 100 project sessions, 10,000 edit/restore
+cycles, 20,000 popups and 5,000 replacement checks. The runner compares SHA-256 digests
+with the two local playground files; verify engine provenance separately. Use `--seconds 86400`
+for a 24-hour follow-up. After two warm-up samples and ten more samples about a minute
+apart, the soak compares five-sample medians against the first post-warm-up window.
+Limits are 128 MiB additional heap after requesting GC, 16 threads, two child processes
+and 32 file descriptors where supported. Inspect RSS and JFR separately for native growth.
+
+These checks do not measure screen painting, interactive CLion behavior, or the overhead
+of the entire plugin compared with a clean IDE. Review real project traces, GPU/driver
+coverage and platform-specific replay separately before making a readiness decision.
 
 ## Coverage across suites
 
@@ -40,8 +92,31 @@ test log as well as the XML display names.
   extracted `warmLookup` measurement. `GpuScaleTest` runs under `benchmarkGpu`.
 - `ResourceVersionsTest`, `RuntimeBufferTest` and `ShaderResolutionTest` moved to `gpu.runtime`.
 - `CaptureWorkspaceTest` and `CaptureEvidenceTest` keep their functional assertions.
-  Their measurements moved to `CaptureBenchmarkTest.runtimeLookup` and `realGraph`. The latter
-  owns the temporary directory formerly passed to `extendedGraphKeepsStorageAndCopyEvidenceConservative`.
+  `CaptureBenchmarkTest.runtimeLookup` measures cached queries separately.
+  Run `./gradlew benchmarkGpu --tests '*GpuScaleTest.remapRecordedHistory'` to compare
+  rebuilding the resource timeline with reusing it for a new source mapping. The synthetic
+  frame alternates 50,000 writes and 50,000 reads of one texture. This isolates history and
+  shader matching; it excludes PSI, editor presentation, compilation and replay.
+  Use `--tests '*GpuScaleTest.scale'` to measure one writer with up to a million readers.
+  `connections` builds history and a source mapping. `editorIndexes` builds both
+  directions. For dense captures, reader events use contiguous slices of the recorded
+  connections; only the writer index needs a separate ordering. `reusedIndexes` binds
+  the existing indexes to a mapping. None of these cases creates every per-event navigation record.
+  Use `--tests '*GpuScaleTest.mappedEditorProjection'` for repeated reads from a single
+  verified output. `cold` includes history, access grouping, both indexes and editor rows
+  from decoded metadata and prepared sources. `projection` reuses the recorded data.
+  `editAndUndo` invalidates the reader and restores it, checking that the previous writer
+  loses its links and that all verified connections return. `navigation` expands the
+  representative evidence for that destination. These cases exclude replay, PSI and painting.
+  Use `--tests '*GpuScaleTest.bindingPopup'` to measure preparation of 128 and 100,000 packed
+  descriptors with a single accessed slot at the end. `lastPage` materializes the final
+  64 rows from a prepared model. Neither measurement includes painting or replay.
+  Each case warms up three times. `allocatedBytes` is the average allocation on the measuring
+  thread per sample; `peakPoolBytes` sums JVM heap pool peaks and includes other live objects.
+  `ResourceBenchmarkTest.benchmark` measures a full static join separately from a single
+  producer edit with an updated trace. `incremental` starts with extracted facts, checks
+  that only one trace was joined and verifies that the last unrelated file retained its
+  original links. It uses five warm-ups and 41 samples.
 - Linux runs fake worker and session tests, including the unsupported capture preflight. macOS
   checks unavailable replay. `SLANG_RENDERDOC_VKCUBE` enables the optional Linux launch case;
   `SLANG_RENDERDOC_WINDOWS_FRAMES` selects the optional native Windows Vulkan and D3D cases.
@@ -54,8 +129,10 @@ test log as well as the XML display names.
 
 - `ResourceGraphTest` extracts the framebuffer, descriptor binding and producer pipeline
   from separate files. Cross-file inference is limited to sibling files in one content root
-  with an unambiguous framebuffer setup and pipeline namespace. It checks deletion,
-  restoration, conflicting bindings and a second directory.
+  with an unambiguous framebuffer setup and pipeline namespace. The final pipeline symbol
+  must match both the filename (`name.slang` or `name.frag.slang`) and a unique fragment
+  entry, ignoring case. This convention supports probable inference only. Tests cover
+  conflicting stages and entries, shared declaration offsets and independent trace certainty.
 - `ResourceNavigationTest` checks cached navigation during indexing and a fresh snapshot after
   returning to smart mode. The playground adds C++ and the trace separately. Only the trace
   establishes verified navigation in that fixture.
@@ -64,6 +141,8 @@ test log as well as the XML display names.
 - `CaptureWorkspaceTest` uses both Vulkan captures. An unrelated shader leaves the snapshot
   available. Editing Fill temporarily hides only the extended frame. A competing copy of
   Resolve invalidates navigation in both directions until source identity is unambiguous.
+  For a renamed source, creating a duplicate outside the IDE or editing an existing file
+  into a duplicate also hides navigation while the inventory rechecks its digest.
 
 ## Candidate checks
 
@@ -83,6 +162,27 @@ When GitHub cannot allocate a macOS runner, a maintainer can apply `skip-macos` 
 The waiver persists on subsequent commits to that PR until removed. Use it only for runner
 outages. A waived PR produces `validated-no-macos-<tree>`. If the files match, `main` runs
 only the missing macOS job. A release always requires a fully validated `main` distribution.
+
+### Large shader workspaces
+
+Run `python3 -B dev/renderdoc/test_ranges.py` for nested SPIR-V buffer range tests. The
+[Linux observer checks](renderdoc/observer/README.md) exercise in-memory shader changes,
+submission timing and launch-local layer ordering. For the packaged path, pass
+`-PvulkanObserverDir=build/observer` to `renderDocTest`, set `SLANG_RENDERDOC_VKCUBE`
+to the installed executable and leave `SLANG_VULKAN_OBSERVER` unset.
+
+If `qrenderdoc` exits with SIGSEGV during Vulkan preflight on Linux, compare against
+a fresh RenderDoc cache without changing the user's files. With the same fixture
+environment and Bubblewrap installed, run
+`bwrap --bind / / --dev-bind /dev /dev --tmpfs "$HOME/.renderdoc" ./gradlew --no-daemon --max-workers=1 renderDocTest`.
+This isolates the RenderDoc directory for diagnostics only. It does not sandbox untrusted captures.
+
+Run `SLANG_GPU_WORKSPACE=100000 ./gradlew benchmarkGpu --tests '*CaptureBenchmarkTest.indexedWorkspace'`
+to create an isolated project with 100,000 unrelated shaders and one captured source. Other supported
+counts are 1000, 10000 and 50000. The test reports the first selection (including any remaining IDE
+indexing), warm median and p99. It asserts a single source extraction across 102 selections. This
+measures the capture inventory only. To exercise compilation in `renderDocTest`, set
+`SLANG_PREVIEW_COMPILER` to the absolute path of `slangc`.
 
 ## Releasing the plugin
 

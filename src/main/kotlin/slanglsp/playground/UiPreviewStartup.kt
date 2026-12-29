@@ -2,6 +2,7 @@ package slanglsp.playground
 
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.runReadActionBlocking
+import com.intellij.openapi.components.service
 import com.intellij.openapi.fileEditor.impl.JComponentEditorProviderUtils
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
@@ -22,11 +23,19 @@ import slanglsp.discovery.managed.SlangVersion
 import slanglsp.discovery.managed.createUpdateNotification
 import slanglsp.editor.inspections.BatchFixSummary
 import slanglsp.editor.navigation.cpp.ReflectionHeaderSetup
+import slanglsp.renderdoc.CaptureRegistry
 import slanglsp.server.showMissingDaemonPopup
 import slanglsp.showWelcomeNotification
 
 internal class UiPreviewStartup : ProjectActivity, DumbAware {
     override suspend fun execute(project: Project) {
+        // The sandbox stages the exact source tree beside the copied example capture.
+        val sandbox = System.getProperty("slang.playground.project")
+        val recorded = System.getProperty("slang.playground.sources")
+        if (sandbox != null && recorded != null && project.basePath == sandbox) {
+            val registry = project.service<CaptureRegistry>()
+            if (registry.state.recordedRoot.isEmpty()) registry.mapSources(recorded, "$sandbox/renderdoc")
+        }
         if (!java.lang.Boolean.getBoolean("slang.playground.previewUi")) {
             return
         }

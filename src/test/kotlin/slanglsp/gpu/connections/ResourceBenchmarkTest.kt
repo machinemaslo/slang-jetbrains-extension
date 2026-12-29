@@ -9,6 +9,7 @@ import com.intellij.testFramework.runInEdtAndWait
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.system.measureNanoTime
+import slanglsp.analysis.sourceDigest
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
@@ -93,6 +94,15 @@ internal class ResourceBenchmarkTest : ResourceFixture() {
             }
             var hits = 0
             val build = time(1) { graph = ResourceGraph(files) }
+            val changed = "\n$producer"
+            val updatedTrace = trace("producer.slang", "consumer.slang").replace(sourceDigest(producer), sourceDigest(changed))
+            val edit = mapOf(keys.first() to shaderFacts(changed), "0/trace" to traceFacts(updatedTrace))
+            val incremental = time(1) {
+                val updated = ResourceGraph(edit, previous = graph)
+                check(updated.joins == 1)
+                check(updated.targets(keys.first())[offset + 1]?.size == 1)
+                check(updated.targets(keys.last()) === graph.targets(keys.last()))
+            }
             var next = 0
             val baseline = keys.associateWith { checkNotNull(graph.targets(it)[offset]) }
             val singleMap = time(10000) {
@@ -105,7 +115,7 @@ internal class ResourceBenchmarkTest : ResourceFixture() {
                 hits += graph.targets(path)[offset]?.size ?: 0
             }
             assertEquals(460000, hits)
-            println("GPU edges=$count graph=$build lookup=$warm single-map=$singleMap")
+            println("GPU edges=$count graph=$build incremental=$incremental lookup=$warm single-map=$singleMap")
         }
     }
 }

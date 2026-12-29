@@ -26,6 +26,7 @@ import kotlinx.collections.immutable.PersistentMap
 import kotlinx.collections.immutable.persistentHashMapOf
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -52,6 +53,7 @@ internal class StaticIndex(
     scope: CoroutineScope,
 ) {
     private val revision = MutableStateFlow(0L)
+    private val updates: Job
     private val dirty = mutableMapOf<String, VirtualFile>()
     // Keep the previous marker paths across resets so removed links also get cleared.
     private var lastLinked: Set<String> = emptySet()
@@ -84,10 +86,12 @@ internal class StaticIndex(
                 override fun after(events: List<VFileEvent>) = update(events, false)
             },
         )
-        scope.launch(Dispatchers.Default) {
+        updates = scope.launch(Dispatchers.Default) {
             revision.collectLatest { stamp ->
                 if (stamp != 0L) delay(170.milliseconds)
-                refresh(stamp)
+                if (project.isOpen && !project.isDisposed) {
+                    refresh(stamp)
+                }
             }
         }
     }
@@ -201,8 +205,8 @@ internal class StaticIndex(
 
     @Synchronized
     fun clear() {
+        updates.cancel()
         dirty.clear()
         snapshot = StaticSnapshot()
-        revision.value++
     }
 }

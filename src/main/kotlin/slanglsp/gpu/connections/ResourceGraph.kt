@@ -5,6 +5,8 @@ import kotlinx.collections.immutable.PersistentMap
 import kotlinx.collections.immutable.PersistentSet
 import kotlinx.collections.immutable.persistentHashMapOf
 import kotlinx.collections.immutable.persistentHashSetOf
+import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.collections.immutable.persistentSetOf
 import slanglsp.gpu.model.Access
 import slanglsp.gpu.model.Address
 import slanglsp.gpu.model.Attachment
@@ -27,28 +29,53 @@ private data class PipelineKey(val root: String, val name: String)
 
 private fun pipeline(root: String, name: String) = PipelineKey(root, name.substringAfterLast("::").lowercase())
 
+private fun shaderKey(root: String, path: String) =
+    PipelineKey(root, path.substringAfterLast('/').removeSuffix(".slang").removeSuffix(".frag").lowercase())
+
 private fun hostGroup(root: String, path: String) = "$root\u0000${path.substringBeforeLast('/', "")}"
 
 private class Source(val path: String, val root: String, val facts: List<ResourceFact>) {
     val shaders = facts.filterIsInstance<ShaderFact>().map { Endpoint(path, it, root) }
-    val offsets = buildMap {
+    private val byKey by lazy { shaders.groupBy { it.key } }
+    private val byAddress by lazy { shaders.groupBy { it.fact.address } }
+
+    fun current(site: Endpoint) = byKey.getValue(site.key).single()
+
+    fun resolve(row: TraceFact): Endpoint? {
+        val sites = if (shaders.size <= 4) shaders else byAddress[row.address].orEmpty()
+        return sites.singleOrNull {
+            it.fact.address == row.address && it.fact.entry == row.entry && it.fact.stage == "fragment" &&
+                it.fact.digest == row.digest
+        }
+    }
+
+    val offsets: Map<Int, List<Endpoint>> = buildMap {
         for (site in shaders) {
-            put(site.fact.offset, site)
-            for (use in site.fact.uses) put(use.offset, site)
+            fun record(offset: Int) {
+                val bucket = get(offset)
+                if (bucket == null) put(offset, listOf(site))
+                else if (bucket.last() !== site) put(offset, bucket + site)
+            }
+            record(site.fact.offset)
+            for (use in site.fact.uses) record(use.offset)
         }
     }
     val trace = facts.filterIsInstance<TraceFact>()
     val host = facts.filterIsInstance<HostFact>()
-    val candidate = if (shaders.isEmpty()) null else PipelineKey(root, path.substringAfterLast('/').substringBefore('.').lowercase())
+    val candidate = if (shaders.isEmpty()) null else shaderKey(root, path)
     val pipelines = host.filterIsInstance<Pipeline>().map { pipeline(root, it.name) }.toSet()
-    fun relative(row: TraceFact) = path.substring(0, path.lastIndexOf('/') + 1) + row.path
+    private val prefix = if (trace.isEmpty()) "" else path.substring(0, path.lastIndexOf('/') + 1)
+
+    fun relative(row: TraceFact) = prefix + row.path
+
+    private fun ShaderFact.accessModes() = uses.fold(0) { modes, use -> modes or (1 shl use.mode.ordinal) }
 
     fun sameInterface(other: Source): Boolean = shaders.isNotEmpty() && shaders.size == other.shaders.size &&
         shaders.indices.all { i ->
             val old = shaders[i]
             val next = other.shaders[i]
             old.key == next.key && old.fact.address == next.fact.address &&
-                old.fact.uses.map { it.mode }.toSet() == next.fact.uses.map { it.mode }.toSet()
+                old.fact.accessModes() == next.fact.accessModes()
         }
 }
 
@@ -70,7 +97,7 @@ internal class ResourceGraph(
     private val units: PersistentMap<String, PersistentSet<String>>
     private val traces: PersistentMap<String, PersistentSet<String>>
     private val routes: PersistentMap<String, List<Link>>
-    private val edges: PersistentMap<String, Map<Int, Set<Link>>>
+    private val edges: PersistentMap<String, PersistentMap<Int, PersistentSet<Link>>>
     val linkedPaths: Set<String> get() = edges.keys
     val affected: Set<String>
     val joins: Int
@@ -79,11 +106,11 @@ internal class ResourceGraph(
 
     private fun declarations(path: String): List<Endpoint> = sources[path]?.shaders.orEmpty()
 
-    fun declaration(path: String, offset: Int) = sources[path]?.offsets?.get(offset)
+    fun declarations(path: String, offset: Int) = sources[path]?.offsets?.get(offset).orEmpty()
 
     fun incident(path: String, root: String): Set<String> = buildSet {
         add(path)
-        val key = PipelineKey(root, path.substringAfterLast('/').substringBefore('.').lowercase())
+        val key = shaderKey(root, path)
         val owners = buildSet {
             addAll(traces[path].orEmpty())
             addAll(hosts[key].orEmpty())
@@ -120,8 +147,10 @@ internal class ResourceGraph(
                 changedGroups.add(group)
                 dirty.add(group)
             }
-            if (file.trace.isNotEmpty()) dirty.add(file.path)
-            for (row in file.trace) references.membership(file.relative(row), file.path, add)
+            if (file.trace.isNotEmpty()) {
+                dirty.add(file.path)
+                for (path in file.trace.mapTo(hashSetOf(), file::relative)) references.membership(path, file.path, add)
+            }
         }
         for ((path, facts) in changes) {
             ProgressManager.checkCanceled()
@@ -162,14 +191,14 @@ internal class ResourceGraph(
         fun apply(link: Link, add: Boolean) {
             val path = if (link.outgoing) link.producer.path else link.consumer.path
             val offset = link.source.offset
-            val file = index[path].orEmpty()
-            val bucket = file[offset].orEmpty()
-            val rows = if (add) bucket + link else bucket - link
-            val result = if (rows.isEmpty()) file - offset else file + (offset to rows)
+            val file = index[path] ?: persistentMapOf()
+            val bucket = file[offset] ?: persistentSetOf()
+            val rows = if (add) bucket.adding(link) else bucket.removing(link)
+            val result = if (rows.isEmpty()) file.removing(offset) else file.putting(offset, rows)
             if (result.isEmpty()) index.remove(path) else index[path] = result
             changed.add(path)
         }
-        fun current(site: Endpoint) = declarations(site.path).single { it.key == site.key }
+        fun current(site: Endpoint) = sources.getValue(site.path).current(site)
         joins = dirty.count { it in sources || it in units }
         rebase.addAll(dirty)
         for (owner in rebase) {
@@ -201,10 +230,9 @@ internal class ResourceGraph(
         for (row in file.trace) {
             ProgressManager.checkCanceled()
             if (stores[row.resource] != 1) continue
-            val site = declarations(file.relative(row)).singleOrNull {
-                it.root == file.root && it.fact.entry == row.entry && it.fact.stage == "fragment" &&
-                    it.fact.digest == row.digest && it.fact.address == row.address
-            } ?: continue
+            val source = sources[file.relative(row)] ?: continue
+            if (source.root != file.root) continue
+            val site = source.resolve(row) ?: continue
             if (row.address is Address.Color) {
                 writers[row.resource] = site
             } else if (site.fact.uses.any { it.mode != Access.WRITE }) {
@@ -235,13 +263,20 @@ internal class ResourceGraph(
         val sets = facts.filterIsInstance<BoundSet>().groupBy { it.name }
         val writes = facts.filterIsInstance<DescriptorWrite>().groupBy { it.set to it.binding }
         val producers = mutableMapOf<Int, MutableList<Endpoint>>()
+        val readers = hashMapOf<PipelineKey, Map<Address, List<Endpoint>>>()
         fun sites(key: PipelineKey): List<Endpoint> {
             val path = candidates[key]?.singleOrNull() ?: return emptyList()
-            return declarations(path)
+            // The supported host convention names both the shader file and its fragment entry.
+            val sites = declarations(path).filter { it.fact.stage == "fragment" && it.fact.entry.lowercase() == key.name }
+            val entry = sites.firstOrNull()?.fact?.entry ?: return emptyList()
+            return sites.takeIf { rows -> rows.all { it.fact.entry == entry } }.orEmpty()
         }
         for ((key, entries) in pipelines) {
             val pipeline = entries.singleOrNull() ?: continue
-            for (output in sites(key)) {
+            val endpoints = sites(key)
+            readers[key] = endpoints.filter { it.fact.uses.any { use -> use.mode != Access.WRITE } }
+                .groupBy { it.fact.address }
+            for (output in endpoints) {
                 val address = output.fact.address as? Address.Color ?: continue
                 if (address.location !in 0 until pipeline.outputs || address.index != 0) continue
                 val attachment = locations[address.location]?.singleOrNull()?.attachment ?: continue
@@ -257,9 +292,7 @@ internal class ResourceGraph(
             val key = pipeline(file.root, set.pipeline)
             if (pipelines[key]?.singleOrNull()?.name != set.pipeline) continue
             val address = Address.Vulkan(set.set, write.binding, 0)
-            val consumer = sites(key).singleOrNull {
-                it.fact.address == address && it.fact.uses.any { use -> use.mode != Access.WRITE }
-            } ?: continue
+            val consumer = readers[key]?.get(address)?.singleOrNull() ?: continue
             val evidence = Evidence(Origin.INFERENCE, Confidence.PROBABLE, Reason.HOST_BINDING, file.path)
             add(Link(producer, consumer, view.view, evidence, outgoing = true))
         }

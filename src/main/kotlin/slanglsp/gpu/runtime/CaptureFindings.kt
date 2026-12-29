@@ -55,7 +55,7 @@ internal fun mismatch(
     return null
 }
 
-internal data class OutputObservation(val event: Long, val access: ResourceAccess, val nextWrite: Long? = null) {
+internal data class OutputObservation(val event: Long, val access: ResourceAccess, val nextWrite: Long? = null, val ordinal: Int = -1) {
     val kind get() = if (nextWrite == null) FindingKind.UNCONSUMED else FindingKind.OVERWRITE
 }
 
@@ -64,7 +64,7 @@ internal class PendingOutputs {
     private val pending = hashMapOf<String, OutputObservation>()
     private val overwritten = mutableListOf<OutputObservation>()
 
-    fun visit(event: Long, access: ResourceAccess, eligible: Boolean) {
+    fun visit(event: Long, access: ResourceAccess, eligible: Boolean, ordinal: Int = -1) {
         if (access.mode == AccessMode.BARRIER) return
         val previous = pending.remove(access.resource)
         if (!eligible || access.mode != AccessMode.WRITE || access.evidence != "ColorTarget") return
@@ -73,7 +73,7 @@ internal class PendingOutputs {
         if (!access.partial && previous != null && previous.event != event && previous.access.region == access.region) {
             overwritten.add(previous.copy(nextWrite = event))
         }
-        pending[access.resource] = OutputObservation(event, access)
+        pending[access.resource] = OutputObservation(event, access, ordinal = ordinal)
     }
 
     fun finish() = overwritten + pending.values

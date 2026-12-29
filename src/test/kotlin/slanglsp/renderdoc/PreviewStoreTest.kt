@@ -23,6 +23,7 @@ import org.junit.jupiter.api.io.TempDir
 
 @Tag("gpu")
 @Tag("platform")
+@Tag("gpuFaultTest")
 internal class PreviewStoreTest {
     private val digest = "a".repeat(64)
     private val item = ImageRequest("target", 10, false, 1, 2)
@@ -49,6 +50,11 @@ internal class PreviewStoreTest {
         }
         gate.complete(Unit)
         assertSame(first.await()[item], other.await()[item])
+        store.releaseMemory()
+        store.load(digest, "vk", listOf(item, large), true) {
+            assertEquals(listOf(large), it)
+            listOf(preview)
+        }
         val reopened = PreviewStore(temp)
         val before = item.copy(before = true)
         val result = reopened.load(digest, "vk", listOf(item, large, before), true) {

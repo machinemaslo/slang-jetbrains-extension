@@ -1,6 +1,6 @@
 package slanglsp.renderdoc
 
-internal const val ANALYSIS_VERSION = 12
+internal const val ANALYSIS_VERSION = 18
 
 internal data class FrameAnalysis(
     val version: Int = ANALYSIS_VERSION,
@@ -9,6 +9,7 @@ internal data class FrameAnalysis(
     val resources: List<GpuResource> = emptyList(),
     val events: List<FrameEvent> = emptyList(),
     val timings: Map<String, Long> = emptyMap(),
+    val shaderDebugging: Boolean? = null,
 )
 
 internal data class ShaderModule(
@@ -25,9 +26,43 @@ internal data class ShaderModule(
     val inputs: List<Signature> = emptyList(),
     val outputs: List<Signature> = emptyList(),
     val bindings: List<Binding> = emptyList(),
-)
+    val debuggable: Boolean? = null,
+    val debugStatus: String = "",
+    val threads: Dimensions? = null,
+) {
+    private data class Slot(val kind: String, val space: Long, val slot: Long)
 
-internal data class DebugSource(val path: String, val digest: String, val text: String = "")
+    // Derived from this module only. A duplicate stays ambiguous even after a third entry.
+    @delegate:Transient
+    private val bySlot by lazy {
+        buildMap {
+            for (binding in bindings) {
+                val key = Slot(binding.kind, binding.space, binding.slot)
+                put(key, if (containsKey(key)) null else binding)
+            }
+        }
+    }
+
+    @delegate:Transient
+    private val colors by lazy {
+        buildMap {
+            for (output in outputs) {
+                if (output.system != "ColorOutput") continue
+                put(output.slot, if (containsKey(output.slot)) null else output)
+            }
+        }
+    }
+
+    fun reflectedBinding(kind: String, space: Long, slot: Long): Binding? =
+        if (bindings.size <= 4) bindings.singleOrNull { it.kind == kind && it.space == space && it.slot == slot }
+        else bySlot[Slot(kind, space, slot)]
+
+    fun colorOutput(slot: Long): Signature? =
+        if (outputs.size <= 4) outputs.singleOrNull { it.system == "ColorOutput" && it.slot == slot }
+        else colors[slot]
+}
+
+internal data class DebugSource(val path: String, val digest: String)
 
 internal data class Signature(
     val name: String = "",
@@ -53,6 +88,7 @@ internal data class Binding(
     val resourceType: String = "",
     val scalar: String = "",
     val columns: Int = 0,
+    val ranges: List<Region> = emptyList(),
 )
 
 internal data class BufferField(
@@ -93,10 +129,38 @@ internal data class FrameEvent(
     val dynamic: Boolean = false,
     val subpass: Int = 0,
     val push: List<PushBlock> = emptyList(),
+    @field:com.google.gson.annotations.JsonAdapter(DescriptorAdapter::class)
     val descriptors: List<DescriptorSlot> = emptyList(),
     val marker: String = "",
     val command: String = "",
-)
+    val singleGroup: Boolean = false,
+    val visibleDispatch: Long = -1,
+    val bufferBarriers: Map<String, List<Region>> = emptyMap(),
+    val descriptorCount: Int = -1,
+    val descriptorOffset: Int = 0,
+    val bindingCoverage: String = "",
+    val constantCoverage: String = "",
+    val groups: Dimensions? = null,
+) {
+    val incomplete get() = bindingCoverage.isNotEmpty() || constantCoverage.isNotEmpty()
+
+    val descriptorSummary: DescriptorSummary
+        get() = (descriptors as? DescriptorTable)?.summary ?: DescriptorSummary(
+            descriptors.firstOrNull()?.space?.takeIf { space -> descriptors.all { it.space == space } },
+            descriptors.count { it.status == "accessed" },
+        )
+}
+
+/** Bound interning to a single import or cache load. Preserve each original access ordinal. */
+internal fun FrameEvent.compact(
+    slots: List<DescriptorSlot>, pool: MutableMap<ResourceAccess, ResourceAccess>,
+): FrameEvent {
+    if (accesses.isEmpty() && slots === descriptors) return this
+    val shared = accesses.map { access ->
+        pool[access] ?: access.also { if (pool.size < 65_536) pool[it] = it }
+    }
+    return copy(descriptors = slots, accesses = shared)
+}
 
 internal data class PushBlock(
     val shader: String = "",

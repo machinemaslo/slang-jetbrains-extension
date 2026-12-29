@@ -1,7 +1,6 @@
 package slanglsp.language
 
 import com.intellij.lexer.LexerBase
-import com.intellij.openapi.util.TextRange
 import com.intellij.openapi.util.text.Strings
 import com.intellij.psi.TokenType
 import com.intellij.psi.tree.IElementType
@@ -228,7 +227,10 @@ class SlangLexer(private val highlightDeclarations: Boolean) : LexerBase() {
     private fun callableHighlighting(nextState: Int): Int {
         val source = buffer!!
         when (tokenType) {
-            KEYWORD -> if (isCallableKeyword(source, tokenStart, position)) {
+            // Generated dispatch signatures use `func (kernel)()` without an operator.
+            KEYWORD -> if (isCallableKeyword(source, tokenStart, position) ||
+                position - tokenStart == 4 && source.regionMatches(tokenStart, "func", 0, 4)
+            ) {
                 return CALLABLE_OPEN
             }
             LPAREN -> if (state == CALLABLE_OPEN) {
@@ -533,18 +535,9 @@ internal fun IElementType?.isSlangTrivia(): Boolean =
 internal fun isCallableKeyword(source: CharSequence, start: Int, end: Int): Boolean =
     matchesName(source, start, end, callableKeywords)
 
-/** Find the terminal name of a bare, qualified, or specialized callable operand. */
-internal fun callableOperand(source: CharSequence, start: Int, end: Int = source.length): TextRange? {
-    val scanner = CallableOperandScanner()
-    val found = scanner.findStart(source, start, end)
-    return if (found >= 0) TextRange(found, scanner.nameEnd) else null
-}
-
 /** The color pass only needs an offset; reuse the plain lexer for every speculative scan. */
 internal class CallableOperandScanner {
     private val lexer = SlangLexer()
-    var nameEnd = 0
-        private set
 
     fun findStart(source: CharSequence, start: Int, end: Int): Int {
         startLookahead(source, start, end)
@@ -552,13 +545,11 @@ internal class CallableOperandScanner {
             lexer.tokenType === SlangLexer.KEYWORD && isCallableKeyword(source, lexer.tokenStart, lexer.tokenEnd)
         ) {
             val nameStart = lexer.tokenStart
-            val endOfName = lexer.tokenEnd
             lexer.advance()
             skipTrivia()
             if (!skipTypeArguments()) return -1
 
             if (at(')') || at(',') || at('(')) {
-                nameEnd = endOfName
                 return nameStart
             }
             if (at(':')) {

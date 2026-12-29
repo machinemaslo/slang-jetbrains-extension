@@ -24,7 +24,7 @@ internal abstract class CaptureInspection(private val kind: FindingKind) : Local
         val rows = file.project.service<ResourceLinks>().observations(file.virtualFile?.path)?.findings ?: return null
         val holder = ProblemsHolder(manager, file, isOnTheFly)
         for ((offset, observations) in rows) {
-            val first = observations.firstOrNull { it.kind == kind } ?: continue
+            val first = observations.examples().firstOrNull { it.kind == kind } ?: continue
             val element = file.findElementAt(offset)?.takeIf { it.textOffset == offset } ?: continue
             val capture = first.capture.substringAfterLast('/').substringAfterLast('\\')
             val text = message("gpu.inspection.at", displayName, capture, first.event.toString(), first.resource)

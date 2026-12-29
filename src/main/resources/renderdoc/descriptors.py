@@ -4,7 +4,7 @@ import renderdoc as rd
 from bindings import REGISTERS, register_name
 
 
-def vk_layout(c, compute, add, slot_info=None, resources=None):
+def vk_layout(c, compute, add, slot_info=None, resources=None, issues=None, capacity=512):
     """Include declared slots even when no descriptor set was bound at this event."""
     state = c.GetVulkanPipelineState()
     pipe = state.compute if compute else state.graphics
@@ -26,6 +26,8 @@ def vk_layout(c, compute, add, slot_info=None, resources=None):
     def children(info, name, limit):
         array = info.FindChild(name) if info else None
         if array:
+            if issues is not None and array.NumChildren() > limit:
+                issues.add("limited")
             for i in range(min(limit, array.NumChildren())):
                 yield array.GetChild(i)
 
@@ -33,9 +35,13 @@ def vk_layout(c, compute, add, slot_info=None, resources=None):
         return item.FindChild("stageFlags").AsString().replace("VK_SHADER_STAGE_", "").replace("_BIT", "")
 
     seen = set()
-    remaining = 512
+    remaining = capacity
     for layout in dict.fromkeys(map(str, layouts)):
+        if layout == str(rd.ResourceId.Null()):
+            continue
         info = creation(layout, "vkCreatePipelineLayout")
+        if not info and issues is not None:
+            issues.add("unavailable")
         for item in children(info, "pPushConstantRanges", 64):
             offset = item.FindChild("offset").AsInt()
             size = item.FindChild("size").AsInt()
@@ -46,6 +52,8 @@ def vk_layout(c, compute, add, slot_info=None, resources=None):
                 continue
             seen.add(key)
             desc = creation(key[1], "vkCreateDescriptorSetLayout")
+            if not desc and issues is not None and key[1] != str(rd.ResourceId.Null()):
+                issues.add("unavailable")
             add(f"Set {index}", key[1])
             for item in children(desc, "pBindings", remaining):
                 slot = item.FindChild("binding").AsInt()
@@ -140,24 +148,26 @@ def table_descriptors(c, state, add):
                     add(key, *descriptor_parts(d))
 
 
-def constant_values(c, pipe, shader, stage, index, block, descriptor, label, add):
+def constant_values(c, pipe, shader, stage, index, block, descriptor, label, add, capacity=128):
     if not 0 < block.byteSize <= 65536:
-        return
+        return "unsupported"
     if block.bufferBacked and not descriptor.flags & rd.DescriptorFlags.InlineData and (
             descriptor.resource == rd.ResourceId.Null() or descriptor.byteSize < block.byteSize):
-        return
+        return "unavailable"
     pipeline_id = pipe.GetComputePipelineObject() if stage == rd.ShaderStage.Compute else pipe.GetGraphicsPipelineObject()
     values = c.GetCBufferVariableContents(pipeline_id, shader.resourceId, stage, shader.entryPoint, index,
                                          descriptor.resource, descriptor.byteOffset, block.byteSize)
     types = {"Float": "f32v", "Double": "f64v", "SInt": "s32v", "UInt": "u32v", "Bool": "u32v",
              "SShort": "s16v", "UShort": "u16v", "SLong": "s64v", "ULong": "u64v",
              "SByte": "s8v", "UByte": "u8v"}
-    remaining = 128
+    remaining = capacity
+    issue = "unavailable" if not values and block.variables else ""
 
     def visit(items, prefix, depth):
-        nonlocal remaining
+        nonlocal remaining, issue
         for item in items:
             if remaining <= 0 or depth > 6:
+                issue = "limited"
                 return
             remaining -= 1
             path = prefix + ("" if item.name.startswith("[") else ".") + item.name
@@ -169,5 +179,8 @@ def constant_values(c, pipe, shader, stage, index, block, descriptor, label, add
             if kind in types and 0 < count <= 16:
                 data = getattr(item.value, types[kind])[:count]
                 add(path, kind, ", ".join(map(str, data)))
+            else:
+                issue = "unsupported"
 
     visit(values, label, 0)
+    return issue

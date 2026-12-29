@@ -1,0 +1,8 @@
+// 0: fast, 1: balanced, 2: multisample.
+#ifndef PREVIEW_QUALITY
+#define PREVIEW_QUALITY 1
+#endif
+
+#ifndef PREVIEW_CLAMP
+#define PREVIEW_CLAMP 1
+#endif

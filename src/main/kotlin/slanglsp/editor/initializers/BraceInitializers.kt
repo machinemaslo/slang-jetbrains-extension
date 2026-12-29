@@ -1,6 +1,7 @@
 package slanglsp.editor.initializers
 
 import com.intellij.openapi.progress.ProgressManager
+import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
 import com.intellij.psi.util.CachedValueProvider
@@ -16,7 +17,7 @@ import slanglsp.language.matchingCodeDelimiter
 
 /** Source model for positional struct initializers. Unknown field order means no hints. */
 internal object BraceInitializers {
-    data class Field(val type: String, val name: String)
+    data class Field(val type: String, val name: String, val file: VirtualFile?, val typeOffset: Int, val nameOffset: Int)
 
     data class DeclaredType(val offset: Int, val name: String)
 
@@ -173,7 +174,10 @@ internal object BraceInitializers {
         val lexer = SlangLexer().apply { start(text, opening.textOffset, text.length, 0) }
         val members = SimpleStructFields(lexer).read() ?: return null
         return members.filterNot { it.isStatic }.map {
-            Field(it.type.subSequence(text).toString(), it.name.subSequence(text).toString())
+            Field(
+                it.type.subSequence(text).toString(), it.name.subSequence(text).toString(),
+                opening.containingFile.virtualFile, it.type.startOffset, it.name.startOffset,
+            )
         }.takeIf { it.isNotEmpty() && it.map(Field::name).toSet().size == it.size }
     }
 

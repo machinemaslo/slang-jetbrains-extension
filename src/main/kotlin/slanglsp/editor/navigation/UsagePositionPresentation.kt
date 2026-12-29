@@ -8,7 +8,7 @@ import com.intellij.usageView.UsageInfo
 import java.awt.Font
 import slanglsp.SlangBundle
 
-internal class UsagePositionPresentation(usage: UsageInfo) : UsageInfo2UsageAdapter(usage) {
+internal open class UsagePositionPresentation(usage: UsageInfo) : UsageInfo2UsageAdapter(usage) {
     public override fun computeIcon() =
         usageInfo.file?.let { UsageSiteIcon.at(it, navigationOffset) } ?: super.computeIcon()
 
