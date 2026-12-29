@@ -33,17 +33,14 @@ class CoverageTest(unittest.TestCase):
             list(event_ids([1, 3], [2, 4], 3))
 
     def test_late_event_retains_bindings_after_constant_exhaustion(self):
-        block = SimpleNamespace(fixedBindSetOrSpace=0, fixedBindNumber=0, byteSize=16,
-                                variables=[], name="settings")
+        variables = [SimpleNamespace(name=f"field{i}", byteOffset=i * 4) for i in range(33)]
+        block = SimpleNamespace(fixedBindSetOrSpace=0, fixedBindNumber=0, byteSize=132,
+                                variables=variables, name="settings")
         shader = SimpleNamespace(constantBlocks=[block])
         use = SimpleNamespace(access=SimpleNamespace(index=0, staticallyUnused=False), descriptor=None)
         pipe = SimpleNamespace(IsCaptureVK=lambda: True, IsCaptureD3D12=lambda: False,
                                GetShaderReflection=lambda stage: shader, GetSamplers=lambda *_: [],
                                GetConstantBlocks=lambda *_: [use])
-
-        def fields(*args):
-            for i in range(33):
-                args[8](f".field{i}", "Float", str(i))
 
         def collect(expanded, remaining):
             inputs = GraphInputs(None, expanded)
@@ -51,14 +48,16 @@ class CoverageTest(unittest.TestCase):
             inputs.vulkan_layout = lambda *_: [dict(space=0, slot=i, status="declared") for i in range(65)]
             event = dict(accesses=[])
             with patch("bindings.constant_source", return_value="PushConstants"), \
-                    patch("descriptors.constant_values", side_effect=fields):
+                    patch("descriptors.constant_values") as read_values:
                 inputs.collect(pipe, event, True, [(0, "shader")], {}, {})
+                read_values.assert_not_called()
             return event
 
         summary = collect(False, 4096)
         self.assertEqual(65, summary["descriptorCount"])
         self.assertEqual(64, len(summary["descriptors"]))
         self.assertEqual(32, len(summary["push"][0]["fields"]))
+        self.assertEqual({"name": "field31", "offset": 124}, summary["push"][0]["fields"][-1])
         self.assertEqual("limited", summary["constantCoverage"])
         exhausted = collect(False, 0)
         self.assertEqual("limited", exhausted["constantCoverage"])

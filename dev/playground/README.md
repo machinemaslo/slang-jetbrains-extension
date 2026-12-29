@@ -5,20 +5,15 @@
 In the sandbox IDE, use **Find Action → Import RenderDoc Captures** and select
 `renderdoc/extended.rdc`. Import only this frame for the following checks.
 
-1. Open `renderdoc/fill.comp.slang`. Click **Dispatch** above `main`. Look for
-   `scale = 0.25` and `weight = 0.5` in `FillSettings`.
-2. Click **Bindings** above `tiles`. Record 0 shows the same scale and weight
-   and a red tint. Change the record number and watch the inlays in `Tile`.
-   Only record 0 is written by this dispatch.
-3. Click **Resource History** above `tiles` to inspect the dispatch and three
-   subsequent draws. **Consumers** navigates to verified declarations. One draw
-   uses a stripped shader, so it may appear in history without a source link.
-4. Open `renderdoc/blend.frag.slang`. Select a **Draw**, then inspect `light`
-   to see the texture thumbnail. Try **Live Shader Preview**, change `tile.weight`
-   to `0.0` in the return expression, compare the result, then undo.
-5. Use **Clear Event Selection** to hide the values.
+1. Open `renderdoc/fill.comp.slang`. Hover over `tiles` and check the buffer's
+   480-byte size, 10 elements and 48-byte stride.
+2. Place the caret on `Tile` and choose **Alt+Enter → Show Memory Layout**.
+   Check the offsets and padding.
+3. Use **Go to Consumers** on `tiles` to follow the verified resource links.
+4. Open `renderdoc/blend.frag.slang`. Click **Preview** above `main`, change
+   `tile.weight` to `0.0` in the return expression, compare the result, then undo.
 
-Without a capture, use **Go to Declaration** on `gDirectTexture` in
+Without a capture, use **Go to Producer** on `gDirectTexture` in
 `renderdoc/tonemap.frag.slang`. The checked-in trace links it to `directEmission`
 in `resolve.frag.slang`. `sky` is intentionally unconsumed.
 

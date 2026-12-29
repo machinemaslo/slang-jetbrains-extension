@@ -2,10 +2,9 @@ package slanglsp.editor.navigation.gpu
 
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.HexFormat
 
 internal class BufferRecords(
-    private val layout: BufferLayout,
+    val layout: BufferLayout,
     bytes: ByteArray,
     prior: ByteArray?,
     val first: Long,
@@ -31,10 +30,4 @@ internal class BufferRecords(
     fun rows() = List(count) { record ->
         listOf((first + record).toString()) + layout.fields.indices.map { field(record, it) }
     }
-}
-
-private val hex = HexFormat.ofDelimiter(" ")
-
-internal fun hexRows(bytes: ByteArray, offset: Long) = (bytes.indices step 16).map { i ->
-    listOf("0x${(offset + i).toString(16)}", hex.formatHex(bytes, i, minOf(i + 16, bytes.size)))
 }

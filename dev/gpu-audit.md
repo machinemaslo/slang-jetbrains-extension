@@ -99,11 +99,32 @@ The paged importer allows up to 1,000,000 distinct events, 8,000,000 accesses, 1
 
 The default summary retains up to 64 descriptors, eight constant blocks and 32 fields per block. The frame-wide constant budget is 4 MiB. On demand, replay can return larger summaries, with up to 1,024 descriptors per page and 32 blocks of up to 256 fields. Underlying API and extraction limits still apply. An incomplete response stays visibly partial. An overflow of possible writers suppresses source navigation and exposes a bounded sample in inspection. It does not establish that any specific writer supplied the value.
 
+## Linux replay isolation
+
+RenderDoc 1.47 [resolves the Linux profile through `getpwuid`](https://github.com/baldurk/renderdoc/blob/v1.47/renderdoc/os/posix/linux/linux_stringio.cpp).
+Changing `HOME` and the XDG variables alone left the desktop Vulkan cache in use. An
+existing `vkshaders.cache` reproduced a crash in `libvulkan_intel.so` when opening the
+extended playground capture. The same capture opened with an empty profile and with a
+regenerated cache. This isolates the trigger; it does not establish why the driver crashed.
+
+The worker launcher checks that the native profile and its private directory point to
+the same inode before starting RenderDoc. A session gets a private copy of a compatible
+`vkshaders.cache`. A clean exit publishes it atomically. Only four snapshots of up to
+16 MiB each are retained. Missing driver identity, ambiguous Vulkan adapters or disabled
+retention cause a cold start. Configuration and per-request files stay in the worker's
+temporary directory. A crash evicts the snapshot; eligible operations can retry once.
+Repeated import crashes block that capture revision and installation until manual
+retry, a change of revision or environment, or a runtime reset.
+
+Windows [resolves roaming application data through `SHGetKnownFolderPath`](https://github.com/baldurk/renderdoc/blob/v1.47/renderdoc/os/win32/win32_stringio.cpp).
+The [native checks](validation.md#windows-replay) cover replay and worker restarts.
+Native Windows profile redirection remains open.
+
 ## Phase 2 implementation
 
 Analysis version 18 records dispatch dimensions and reflected compute group sizes. Older cached analyses are rebuilt from their captures. A project-local detail cache retains up to 256 results under a 48 MiB estimated byte budget. Every lookup checks capture authorization and revision. Measurements and shader replacements bypass this cache. Texture previews still use the existing preview store.
 
-Code Vision shows entry-point counts, the selected event, explicit timing, live preview and verified relationship counts. A limited read with no verified destination links to resource history. Mixed evidence marks the count as partial. The gutter retains navigation when Code Vision is disabled. The GPU Capture submenu exposes registered actions for Find Action and keymap customization.
+Code Vision shows entry-point counts, explicit timing and live preview. Entry-point counts open the binding inspector. Usages opens the IDE's source reference search for the variable or field. Limited reads link to resource history. Gutter navigation always uses the shared verified resource links. The GPU Capture submenu exposes registered actions for Find Action and keymap customization.
 
 Inspect Bindings groups constants, textures and buffers. Selecting a row does not request replay. Opening it shows a focused preview. Structured reads are aligned to whole records within 64 KiB pages. The selected record appears once beside the type. Inline field actions carry the mapping, event, access, record and phase, and reject stale selections. The read-only texture editor closes on remapping. It separates GPU-scaled previews, single-pixel queries and bounded raw regions. Pixel history navigation targets the verified pixel shader entry point, without attributing a modification to a source expression.
 

@@ -24,8 +24,10 @@ internal data class HoverDefinition(
     val structOwner: String? = null,
     val constantValue: String? = null,
     val constantSize: String? = null,
-    val details: List<String> = emptyList(),
+    val details: List<ShaderProperty> = emptyList(),
     val sourceStart: Int = -1,
+    val layout: LayoutDetails? = null,
+    val field: FieldLayout? = null,
 ) {
     fun render(project: Project, document: Document? = null, declaration: PsiElement? = null): HtmlChunk {
         val source = declaration?.containingFile?.viewProvider?.document ?: document
@@ -60,17 +62,30 @@ internal data class HoverDefinition(
             val owner = SlangBundle.message("documentation.in.struct", keyword, StringUtil.escapeXmlEntities(structOwner))
             add(HtmlChunk.raw("&nbsp;&nbsp;$owner"))
         }
-        if (constantValue != null) {
-            val value = SlangBundle.message("documentation.constant.value", highlighted(constantValue))
-            add(HtmlChunk.raw("&nbsp;&nbsp;$value"))
+        fun metric(label: String, value: String, padding: Long = 0) {
+            var line = HtmlChunk.tag("span").child(HtmlChunk.text(label).bold()).addText(" ").child(metricValue(value, scheme))
+            if (padding > 0) {
+                line = line.addText(" (+ ").child(metricValue(padding.toString(), scheme))
+                    .addText(" ${SlangBundle.message("documentation.field.padding")})")
+            }
+            add(line)
         }
-        if (constantSize != null) {
-            val size = SlangBundle.message("documentation.constant.size", highlighted(constantSize))
-            add(HtmlChunk.raw("&nbsp;&nbsp;$size"))
+        if (constantValue != null || constantSize != null || layout != null) add(HtmlChunk.empty())
+        constantValue?.let { metric(SlangBundle.message("documentation.constant.value"), it) }
+        (layout?.size?.toString() ?: constantSize)?.let { metric(SlangBundle.message("documentation.constant.size"), it) }
+        layout?.let { metric(SlangBundle.message("documentation.alignment"), it.alignment.toString()) }
+        if (layout != null && layout.padding > 0) {
+            metric(SlangBundle.message("documentation.wasted.padding"), layout.padding.toString())
+        }
+        field?.let {
+            add(HtmlChunk.empty())
+            metric(SlangBundle.message("documentation.constant.size"), it.member.size.toString(), it.padding)
+            metric(SlangBundle.message("documentation.alignment"), it.member.alignment.toString())
+            metric(SlangBundle.message("documentation.shader.member.offset") + ":", it.member.offset.toString())
         }
         if (details.isNotEmpty()) {
             add(HtmlChunk.empty())
-            details.forEach { add(HtmlChunk.text(it)) }
+            add(details.propertyText(scheme))
         }
     }
 }

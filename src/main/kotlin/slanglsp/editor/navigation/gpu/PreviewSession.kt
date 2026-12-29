@@ -35,7 +35,6 @@ internal class PreviewResult(
     val target: PreviewTarget,
     val modified: Boolean,
     val images: List<BufferedImage> = emptyList(),
-    val values: List<String> = emptyList(),
 )
 
 internal class PreviewInputs(files: Map<String, VirtualFile>) {
@@ -89,13 +88,7 @@ internal class PreviewSession(private val project: Project) : AutoCloseable {
                 if (!current()) return@observe
                 validate()
                 val output = selected.output
-                val result = if (output.resource?.kind == "Buffer") {
-                    val first = prior?.values?.firstOrNull() ?: output.sample(project)
-                    if (!current()) return@observe
-                    validate()
-                    val second = if (change == null) first else output.sample(project, change)
-                    PreviewResult(selected, change != null, values = listOf(first, second))
-                } else {
+                val result = run {
                     val request = output.imageRequest(true)
                     suspend fun load(replacement: ShaderReplacement?) = project.service<TexturePreviews>().preview(
                         output.site.path, output.fragment.digest, RenderDocOperation.Images(listOf(request), replacement),

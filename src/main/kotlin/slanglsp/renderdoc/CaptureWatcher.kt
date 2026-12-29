@@ -40,6 +40,7 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import slanglsp.analysis.ProjectTrust
 import slanglsp.discovery.ExecutableFinder
+import slanglsp.editor.actions.renderdoc.CaptureImportTasks
 
 /** Automatic replay permissions must never come from files checked into a project. */
 @Service(Service.Level.APP)
@@ -127,7 +128,14 @@ internal class CaptureWatcher(private val project: Project, private val scope: C
                         path.parent in trusted && path.parent in service<CaptureLocations>().trusted(project) &&
                         revision.path == key && registry.state.automatic && key !in registry.state.disabled
                     ) {
-                        registry.importCapture(path, project.shaderConfiguration(), discovered = revision)
+                        try {
+                            registry.importCapture(path, project.shaderConfiguration(), discovered = revision)
+                        } catch (failure: RenderDocException) {
+                            if (failure.reason !in setOf(Failure.OPEN, Failure.CHANGED)) {
+                                project.service<CaptureImportTasks>().reportFailure(revision, failure)
+                            }
+                            throw failure
+                        }
                     } else {
                         registry.mark(key, if (known) CaptureStatus.STALE else CaptureStatus.DISCOVERED)
                     }

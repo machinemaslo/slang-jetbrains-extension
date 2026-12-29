@@ -38,7 +38,7 @@ internal class ShaderInterfaceHoverTest {
                 val declaration = checkNotNull(shaderInterfaceDeclaration(leaf))
                 val original = declaration.html(file.project)
                 assertFalse(original.contains("Shader interface"))
-                assertTrue(original.contains(SlangBundle.message("documentation.shader.semantic.target", "1")))
+                assertTrue(original.contains(SlangBundle.message("documentation.shader.semantic.target")))
                 val model = DocumentMarkupModel.forDocument(fixture.editor.document, file.project, true)
                 val mark = model.addRangeHighlighter(
                     SyntaxColors.CONSTANT, offset, leaf.textRange.endOffset,
@@ -135,73 +135,66 @@ internal class ShaderInterfaceHoverTest {
             runReadActionBlocking {
                 val provider = NativeDocumentationTargetProvider()
                 val hover = HoverDocumentationProvider()
-                val resourceBinding = SlangBundle.message("documentation.shader.resource.binding")
-                val entryPoint = SlangBundle.message("documentation.shader.entry.point")
                 val declarations = mapOf(
                     "lighting_tags" to listOf(
-                        resourceBinding,
-                        "[[vk::binding(3, 3)]]",
                         "StructuredBuffer<uint2, Std430DataLayout> lighting_tags",
-                        SlangBundle.message("documentation.shader.binding.vulkan", "3", "3"),
+                        SlangBundle.message("documentation.shader.binding.vulkan"), "3", "3",
                     ),
-                    "vulkanSampler" to listOf(SlangBundle.message("documentation.shader.binding.vulkan", "0", "4")),
+                    "vulkanSampler" to listOf(SlangBundle.message("documentation.shader.binding.vulkan"), "0", "4"),
                     "textures" to listOf(
-                        resourceBinding,
-                        "Texture2D<float4> textures[4] : register(t0, space1)",
-                        SlangBundle.message("documentation.shader.binding.directx", "t0", "1"),
+                        "Texture2D<float4> textures[4]",
+                        SlangBundle.message("documentation.shader.binding.directx"), "t0", "1",
                     ),
-                    "outputTexture" to listOf(SlangBundle.message("documentation.shader.binding.directx", "u0", "0")),
-                    "textureSampler" to listOf(SlangBundle.message("documentation.shader.binding.directx", "s0", "0")),
+                    "outputTexture" to listOf(SlangBundle.message("documentation.shader.binding.directx"), "u0", "0"),
+                    "textureSampler" to listOf(SlangBundle.message("documentation.shader.binding.directx"), "s0", "0"),
                     "Globals" to listOf(
-                        "[[vk::binding(2, 1)]] cbuffer Globals : register(space2, b0)",
-                        SlangBundle.message("documentation.shader.binding.vulkan", "1", "2"),
-                        SlangBundle.message("documentation.shader.binding.directx", "b0", "2"),
+                        "cbuffer Globals",
+                        SlangBundle.message("documentation.shader.binding.vulkan"), "1", "2",
+                        SlangBundle.message("documentation.shader.binding.directx"), "b0", "2",
                     ),
-                    "material :" to listOf(SlangBundle.message("documentation.shader.binding.directx.space", "4")),
+                    "material :" to listOf(SlangBundle.message("documentation.shader.binding.directx.space"), "4"),
                     "materialTexture" to listOf(
-                        SlangBundle.message("documentation.shader.binding.vulkan", "MATERIAL_SET", "BINDING_SLOT(1, 2)"),
+                        SlangBundle.message("documentation.shader.binding.vulkan"), "MATERIAL_SET", "BINDING_SLOT(1, 2)",
                     ),
-                    "vulkanAlias" to listOf(SlangBundle.message("documentation.shader.binding.vulkan", "0", "3")),
-                    "glAlias" to listOf(SlangBundle.message("documentation.shader.binding.descriptor", "2", "4")),
-                    "glQualified" to listOf(SlangBundle.message("documentation.shader.binding.descriptor", "3", "5")),
+                    "vulkanAlias" to listOf(SlangBundle.message("documentation.shader.binding.vulkan"), "0", "3"),
+                    "glAlias" to listOf(SlangBundle.message("documentation.shader.binding.descriptor"), "2", "4"),
+                    "glQualified" to listOf(SlangBundle.message("documentation.shader.binding.descriptor"), "3", "5"),
                     "layoutBuffer" to listOf(
-                        resourceBinding,
-                        SlangBundle.message("documentation.shader.binding.descriptor", "MATERIAL_SET", "BINDING_SLOT(3, 4)"),
+                        SlangBundle.message("documentation.shader.binding.descriptor"), "MATERIAL_SET", "BINDING_SLOT(3, 4)",
                     ),
                     "pushData" to listOf(SlangBundle.message("documentation.shader.push.constant")),
                     "layoutPushData" to listOf(SlangBundle.message("documentation.shader.push.constant")),
                     "automaticValue" to listOf(SlangBundle.message("documentation.shader.constant.automatic")),
-                    "explicitValue" to listOf("const int explicitValue = 2", SlangBundle.message("documentation.shader.constant.id", "6")),
-                    "layoutValue" to listOf(SlangBundle.message("documentation.shader.constant.id", "7")),
-                    "packedColor" to listOf(SlangBundle.message("documentation.shader.packoffset", "c1.z")),
+                    "explicitValue" to listOf("const int explicitValue = 2", SlangBundle.message("documentation.shader.constant.id"), "6"),
+                    "layoutValue" to listOf(SlangBundle.message("documentation.shader.constant.id"), "7"),
+                    "packedColor" to listOf(SlangBundle.message("documentation.shader.packoffset"), "c1.z"),
                     "combinedSampler" to listOf(
-                        SlangBundle.message("documentation.shader.binding.directx", "t4", "0"),
-                        SlangBundle.message("documentation.shader.binding.directx", "s3", "0"),
+                        SlangBundle.message("documentation.shader.binding.directx"), "t4", "0",
+                        SlangBundle.message("documentation.shader.binding.directx"), "s3", "0",
                     ),
                     "main" to listOf(
-                        entryPoint, """[shader("compute")]""", "[numthreads(8, 8, 1)]", "void main(uint3 id : SV_DispatchThreadID)",
-                        SlangBundle.message("documentation.shader.threads", "8", "8", "1"),
+                        "8 × 8 × 1", "64", "void main(uint3 id : SV_DispatchThreadID)",
+                        SlangBundle.message("documentation.shader.threads"), "8", "8", "1",
                     ),
-                    "firstBuffer" to listOf(SlangBundle.message("documentation.shader.binding.vulkan", "4", "2")),
-                    "finalBuffer" to listOf(SlangBundle.message("documentation.shader.binding.vulkan", "5", "7")),
-                    "namedMain" to listOf(entryPoint, SlangBundle.message("documentation.shader.threads", "2", "1", "1")),
-                    "numthreads(2, 1, 1)" to listOf(SlangBundle.message("documentation.shader.threads", "2", "1", "1")),
-                    "namedBuffer" to listOf(SlangBundle.message("documentation.shader.binding.vulkan", "9", "6")),
-                    "namedGlobal" to listOf(SlangBundle.message("documentation.shader.binding.directx", "u6", "0")),
-                    "pixelMain" to listOf(entryPoint, """[[vk::location(1)]] float2 uv : TEXCOORD0) : SV_Target1"""),
-                    "uv : " to listOf(SlangBundle.message("documentation.shader.location", "1")),
+                    "firstBuffer" to listOf(SlangBundle.message("documentation.shader.binding.vulkan"), "4", "2"),
+                    "finalBuffer" to listOf(SlangBundle.message("documentation.shader.binding.vulkan"), "5", "7"),
+                    "namedMain" to listOf(SlangBundle.message("documentation.shader.threads"), "2", "1", "1"),
+                    "numthreads(2, 1, 1)" to listOf(SlangBundle.message("documentation.shader.threads"), "2", "1", "1"),
+                    "namedBuffer" to listOf(SlangBundle.message("documentation.shader.binding.vulkan"), "9", "6"),
+                    "namedGlobal" to listOf(SlangBundle.message("documentation.shader.binding.directx"), "u6", "0"),
+                    "pixelMain" to listOf("""[[vk::location(1)]] float2 uv : TEXCOORD0) : SV_Target1"""),
+                    "uv : " to listOf(SlangBundle.message("documentation.shader.location"), "1"),
                     "SV_DispatchThreadID" to listOf(SlangBundle.message("documentation.shader.semantic.dispatch.thread")),
                     "SV_GroupThreadID" to listOf(SlangBundle.message("documentation.shader.semantic.group.thread")),
                     "TEXCOORD0" to listOf(SlangBundle.message("documentation.shader.semantic.texcoord")),
-                    "SV_Target1" to listOf(SlangBundle.message("documentation.shader.semantic.target", "1")),
-                    "NumThreads" to listOf(SlangBundle.message("documentation.shader.threads", "BINDING_SLOT(2, 2)", "1", "1")),
+                    "SV_Target1" to listOf(SlangBundle.message("documentation.shader.semantic.target"), "1"),
+                    "NumThreads" to listOf(SlangBundle.message("documentation.shader.threads"), "BINDING_SLOT(2, 2) × 1 × 1"),
                     "kernel" to listOf(
-                        entryPoint,
-                        SlangBundle.message("documentation.shader.stage", "\"compute\""),
-                        SlangBundle.message("documentation.shader.threads", "8", "1", "1"),
-                        SlangBundle.message("documentation.shader.wave.size", "32"),
+                        SlangBundle.message("documentation.shader.stage"), "\"compute\"",
+                        SlangBundle.message("documentation.shader.threads"), "8", "1", "1",
+                        SlangBundle.message("documentation.shader.wave.size"), "32",
                     ),
-                    "WaveSize" to listOf(SlangBundle.message("documentation.shader.wave.size", "32")),
+                    "WaveSize" to listOf(SlangBundle.message("documentation.shader.wave.size"), "32"),
                     "conservativeDepth" to listOf(
                         SlangBundle.message("documentation.shader.early.depth"),
                         SlangBundle.message("documentation.shader.semantic.depth.ge"),
@@ -213,32 +206,32 @@ internal class ShaderInterfaceHoverTest {
                     "nointerpolation" to listOf(SlangBundle.message("documentation.shader.interpolation.flat")),
                     "COLOR2)" to listOf(SlangBundle.message("documentation.shader.semantic.user")),
                     "storageImage" to listOf(
-                        SlangBundle.message("documentation.shader.image.format", "\"rgba8\""),
-                        SlangBundle.message("documentation.shader.binding.vulkan", "0", "1"),
+                        SlangBundle.message("documentation.shader.image.format"), "\"rgba8\"",
+                        SlangBundle.message("documentation.shader.binding.vulkan"), "0", "1",
                     ),
                     "layout(rgba32f" to listOf(
-                        SlangBundle.message("documentation.shader.image.format", "rgba32f"),
+                        SlangBundle.message("documentation.shader.image.format"), "rgba32f",
                     ),
-                    "formattedImage" to listOf(SlangBundle.message("documentation.shader.binding.descriptor", "2", "3")),
-                    "explicitLayout" to listOf(SlangBundle.message("documentation.shader.memory.layout", "std430")),
+                    "formattedImage" to listOf(SlangBundle.message("documentation.shader.binding.descriptor"), "2", "3"),
+                    "explicitLayout" to listOf(SlangBundle.message("documentation.shader.memory.layout"), "std430"),
                     "secondOutput" to listOf(
-                        SlangBundle.message("documentation.shader.location", "0"),
-                        SlangBundle.message("documentation.shader.output.index", "1"),
+                        SlangBundle.message("documentation.shader.location"), "0",
+                        SlangBundle.message("documentation.shader.output.index"), "1",
                     ),
-                    "index(1)" to listOf(SlangBundle.message("documentation.shader.output.index", "1")),
-                    "inputAttachment" to listOf(SlangBundle.message("documentation.shader.input.attachment", "2")),
+                    "index(1)" to listOf(SlangBundle.message("documentation.shader.output.index"), "1"),
+                    "inputAttachment" to listOf(SlangBundle.message("documentation.shader.input.attachment"), "2"),
                     "transformation" to listOf(
                         SlangBundle.message("documentation.shader.matrix.row"),
-                        SlangBundle.message("documentation.shader.member.offset", "16"),
+                        SlangBundle.message("documentation.shader.member.offset"), "16",
                     ),
                     "shaderRecord" to listOf(SlangBundle.message("documentation.shader.record")),
                     "Payload {" to listOf(SlangBundle.message("documentation.shader.ray.payload")),
                     "payloadColor" to listOf(
-                        SlangBundle.message("documentation.shader.payload.read", "caller, anyhit"),
-                        SlangBundle.message("documentation.shader.payload.write", "caller"),
+                        SlangBundle.message("documentation.shader.payload.read"), "caller, anyhit",
+                        SlangBundle.message("documentation.shader.payload.write"), "caller",
                     ),
-                    "write(caller)" to listOf(SlangBundle.message("documentation.shader.payload.write", "caller")),
-                    "packoffset(c1" to listOf(SlangBundle.message("documentation.shader.packoffset", "c1.z")),
+                    "write(caller)" to listOf(SlangBundle.message("documentation.shader.payload.write"), "caller"),
+                    "packoffset(c1" to listOf(SlangBundle.message("documentation.shader.packoffset"), "c1.z"),
                     "sv_ClipDistance3" to listOf(SlangBundle.message("documentation.shader.semantic.clip.distance")),
                     "CUSTOM_UV" to listOf(SlangBundle.message("documentation.shader.semantic.user")),
                 )
@@ -249,20 +242,20 @@ internal class ShaderInterfaceHoverTest {
                     val leaf = checkNotNull(file.findElementAt(offset))
                     val html = checkNotNull(hover.generateDoc(leaf, leaf))
                     if (symbol == "Globals") {
+                        val rows = html.substringBefore("</pre>").split(Regex("<br\\s*/?>")).takeLast(2).map {
+                            it.replace(Regex("<[^>]*>"), "")
+                        }
+                        assertEquals(listOf("Vulkan: Set 1, Binding 2", "DirectX: Register b0, Space 2"), rows)
                         assertBindingDetails(
                             html,
-                            SlangBundle.message("documentation.shader.binding.vulkan", "1", "2"),
-                            SlangBundle.message("documentation.shader.binding.directx", "b0", "2"),
+                            SlangBundle.message("documentation.shader.binding.vulkan"), "1", "2",
+                            SlangBundle.message("documentation.shader.binding.directx"), "b0", "2",
                         )
                     }
                     if (symbol == "main" || symbol == "namedMain" || symbol == "lighting_tags") {
-                        val attributeNames = if (symbol == "lighting_tags") listOf("binding") else listOf("shader", "numthreads")
-                        val color = checkNotNull(EditorColorsManager.getInstance().globalScheme
-                            .getAttributes(SyntaxColors.TYPE_NAME).foregroundColor)
-                        val style = ColorUtil.toHtmlColor(color)
-                        for (attribute in attributeNames) {
-                            assertTrue(Regex("""<span style="color:$style;[^"]*">$attribute</span>""").containsMatchIn(html), html)
-                        }
+                        val signature = html.substringAfter("<pre>").substringBefore("</pre>")
+                        assertTrue("<b>" in signature && !signature.startsWith("["), html)
+                        assertFalse(html.contains("Shader resource binding"), html)
                     }
                     val text = StringUtil.unescapeXmlEntities(
                         html.replace(Regex("<[^>]*>"), "").replace("&#32;", " ").replace("&nbsp;", " "),
@@ -276,11 +269,11 @@ internal class ShaderInterfaceHoverTest {
                 }
 
                 val finalParameter = checkNotNull(file.findElementAt(source.indexOf("finalBuffer")))
-                assertEquals("[[vk::binding(7, 5)]] RWStructuredBuffer<uint> finalBuffer",
+                assertEquals("RWStructuredBuffer<uint> finalBuffer",
                     shaderInterfaceDeclaration(finalParameter)?.definition?.signature)
                 val specialization = checkNotNull(file.findElementAt(source.indexOf("explicitValue")))
                 assertEquals(
-                    listOf(SlangBundle.message("documentation.shader.constant.id", "6")),
+                    listOf(ShaderProperty(SlangBundle.message("documentation.shader.constant.id"), "6")),
                     shaderInterfaceDeclaration(specialization)?.definition?.details,
                 )
                 val ordinary = listOf(
@@ -363,8 +356,8 @@ internal class ShaderInterfaceHoverTest {
             val outputPage = warmPageAt(use)
             assertBindingDetails(
                 outputPage.html,
-                SlangBundle.message("documentation.shader.binding.vulkan", "1", "3"),
-                SlangBundle.message("documentation.shader.binding.directx", "u0", "2"),
+                SlangBundle.message("documentation.shader.binding.vulkan"), "1", "3",
+                SlangBundle.message("documentation.shader.binding.directx"), "u0", "2",
             )
             assertTrue(outputPage.html.contains("Output buffer shared by both targets."), outputPage.html)
             assertTrue(outputPage.html.contains("r32ui"), outputPage.html)
@@ -388,17 +381,17 @@ internal class ShaderInterfaceHoverTest {
                 documents.commitDocument(document)
             }
             val updated = checkNotNull(NativeHoverDocumentation.html(file, use))
-            assertBindingDetails(updated, SlangBundle.message("documentation.shader.binding.vulkan", "1", "7"))
+            assertBindingDetails(updated, SlangBundle.message("documentation.shader.binding.vulkan"), "1", "7")
 
             val input = checkNotNull(NativeHoverDocumentation.html(file, source.indexOf("inputValues[id.x]")))
-            assertBindingDetails(input, SlangBundle.message("documentation.shader.binding.directx", "t1", "3"))
+            assertBindingDetails(input, SlangBundle.message("documentation.shader.binding.directx"), "t1", "3")
 
             val parameterOffset = source.indexOf("parameterOutput[id.x]")
             val parameter = warmPageAt(parameterOffset)
-            assertBindingDetails(parameter.html, SlangBundle.message("documentation.shader.binding.vulkan", "2", "7"))
+            assertBindingDetails(parameter.html, SlangBundle.message("documentation.shader.binding.vulkan"), "2", "7")
 
             val shadow = checkNotNull(NativeHoverDocumentation.html(file, source.lastIndexOf("outputValues")))
-            assertFalse(shadow.contains(SlangBundle.message("documentation.shader.resource.binding")), shadow)
+            assertFalse("Vulkan:" in shadow || "DirectX:" in shadow, shadow)
         } finally {
             try {
                 NativeServerSupport.stop(fixture.project)
@@ -409,12 +402,11 @@ internal class ShaderInterfaceHoverTest {
     }
 
     private fun assertBindingDetails(html: String, vararg details: String) {
-        val definition = html.substringAfter("<pre>", "").substringBefore("</pre>")
-        val spacing = definition.indexOf("<br><br>${details.first()}")
-        assertTrue(spacing >= 0, html)
-        assertFalse(html.contains("border-top:") || html.contains("<hr"), html)
+        val bindings = html.substringAfter("<pre>").substringBefore("</pre>").substringAfter("<br><br>")
+        assertTrue("<code>" !in bindings && "<b>" in bindings, html)
+        assertFalse("register(" in html || "vk::binding" in html, html)
         for (detail in details) {
-            assertTrue(definition.indexOf(detail) > spacing, html)
+            assertTrue(bindings.contains(detail), html)
         }
     }
 }

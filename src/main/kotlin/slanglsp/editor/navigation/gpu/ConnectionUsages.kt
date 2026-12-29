@@ -6,9 +6,7 @@ import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.ui.DialogBuilder
-import com.intellij.openapi.ui.popup.JBPopupFactory
-import com.intellij.openapi.ui.popup.util.BaseListPopupStep
-import com.intellij.openapi.util.text.StringUtil
+import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.psi.PsiElement
 import com.intellij.psi.SmartPsiElementPointer
 import com.intellij.psi.search.GlobalSearchScope
@@ -28,6 +26,8 @@ import java.util.concurrent.Future
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import slanglsp.SlangBundle.message
+import slanglsp.editor.documentation.ShaderProperty
+import slanglsp.editor.documentation.propertyLines
 import slanglsp.editor.navigation.UsagePositionPresentation
 import slanglsp.gpu.connections.query.NavigationTarget
 import slanglsp.gpu.model.Link
@@ -71,30 +71,26 @@ internal class ConnectionUsages(
                     add(-3)
                     add(-4)
                 }
-                val step = object : BaseListPopupStep<Int>(choices.title, items) {
-                    override fun isSpeedSearchEnabled() = true
-                    override fun getTextFor(value: Int) = when (value) {
-                        -1 -> message("vision.previous")
-                        -2 -> message("vision.next")
-                        -3 -> message("gpu.nav.scope", scope.displayName)
-                        -4 -> message("gpu.nav.find")
+                capturePopup(choices.title, items, { value ->
+                    when (value) {
+                        -1 -> CaptureRow(message("vision.previous"))
+                        -2 -> CaptureRow(message("vision.next"))
+                        -3 -> CaptureRow(message("gpu.nav.scope", scope.displayName))
+                        -4 -> CaptureRow(message("gpu.nav.find"))
                         else -> rows[value].let { row ->
-                            "${row.file?.name.orEmpty()}  ${row.computeText().joinToString("") { it.text }}"
+                            CaptureRow(row.file?.name.orEmpty(), listOf(row.computeText().joinToString("") { it.text }))
                         }
                     }
-
-                    override fun onChosen(selectedValue: Int, finalChoice: Boolean) = doFinalStep {
-                        if (project.isDisposed || editor.isDisposed) return@doFinalStep
-                        when (selectedValue) {
-                            -1 -> page(number - 1)
-                            -2 -> page(number + 1)
-                            -3 -> showDialog()?.show(editor, anchor)
-                            -4 -> findUsages()
-                            else -> rows[selectedValue].navigate(true)
-                        }
+                }) { selected ->
+                    if (project.isDisposed || editor.isDisposed) return@capturePopup
+                    when (selected) {
+                        -1 -> page(number - 1)
+                        -2 -> page(number + 1)
+                        -3 -> showDialog()?.show(editor, anchor)
+                        -4 -> findUsages()
+                        else -> rows[selected].navigate(true)
                     }
-                }
-                JBPopupFactory.getInstance().createListPopup(step).show(anchor)
+                }.show(anchor)
             }
             job.invokeOnCompletion { error -> if (error != null) first.completeExceptionally(error) }
         }
@@ -149,8 +145,26 @@ internal class ConnectionUsage(
 ) : UsagePositionPresentation(UsageInfo(target)) {
     override fun computeIcon() = directionOf(routes.toSet()).icon
 
-    override fun getTooltipText() = routes.joinToString("<br>", "<html>", "</html>") {
-        StringUtil.escapeXmlEntities(routeText(it))
+    override fun getTooltipText() = routes.joinToString("", "<html>", "</html>") { route ->
+        val capture = route.runtime
+        buildList {
+            add(ShaderProperty(route.target.key.file, route.target.fact.name))
+            add(ShaderProperty(message("vision.pass"), route.target.fact.entry))
+            if (capture != null) {
+                val events = buildList {
+                    capture.writer?.let { add(it.event) }
+                    addAll(capture.copies)
+                    add(capture.read)
+                }
+                add(ShaderProperty(message("vision.capture"), capture.capture.substringAfterLast('/').substringAfterLast('\\')))
+                add(ShaderProperty(message("vision.history"), events.joinToString(" → ")))
+                add(ShaderProperty(message(if (route.verified) "gpu.captured" else "gpu.probable")))
+            } else {
+                add(ShaderProperty(message("vision.origin"), route.evidence.path.substringAfterLast('/')))
+                add(ShaderProperty(message("vision.resource"), route.view))
+                add(ShaderProperty(message(if (route.verified) "gpu.verified" else "gpu.nav.inferred")))
+            }
+        }.propertyLines(EditorColorsManager.getInstance().globalScheme).toString()
     }
 
     override fun merge(other: MergeableUsage) = false

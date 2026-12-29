@@ -98,8 +98,7 @@ internal class RuntimeProjectionTest : ResourceFixture() {
                 val actual = incremental.files.getValue(path)
                 if (path != reader && path != writer) assertSame(initial.files[path], actual)
                 assertEquals(expected.links, actual.links)
-                assertEquals(expected.eventCounts, actual.eventCounts)
-                assertEquals(expected.destinationCounts, actual.destinationCounts)
+                assertEquals(expected.choices.mapValues { it.value.events }, actual.choices.mapValues { it.value.events })
                 assertEquals(expected.choices, actual.choices)
             }
             previous = incremental

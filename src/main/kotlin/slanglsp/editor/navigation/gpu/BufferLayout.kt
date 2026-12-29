@@ -1,6 +1,7 @@
 package slanglsp.editor.navigation.gpu
 
 import java.nio.ByteBuffer
+import slanglsp.editor.documentation.LayoutMember
 import slanglsp.renderdoc.Binding
 import slanglsp.renderdoc.BufferField
 
@@ -64,6 +65,24 @@ internal class BufferLayout(
     private val positions: List<List<Int>>,
 ) {
     val fieldOrder by lazy { fields.indices.sortedBy { fields[it].offset } }
+    val segments by lazy {
+        val owner = IntArray(stride) { -1 }
+        for ((index, cells) in positions.withIndex()) {
+            val width = widths.getValue(fields[index].scalar)
+            for (start in cells) owner.fill(index, start, start + width)
+        }
+        segments(owner)
+    }
+
+    private fun segments(owner: IntArray) = buildList {
+        var start = 0
+        for (end in 1..stride) {
+            if (end < stride && owner[end] == owner[start]) continue
+            add(LayoutMember(fields.getOrNull(owner[start])?.name, start.toLong(), (end - start).toLong()))
+            start = end
+        }
+    }
+
     fun compare(before: ByteArray, after: ByteArray, first: Long) = BufferRecords(this, after, before, first).rows()
 
     fun decode(bytes: ByteArray, first: Long) = BufferRecords(this, bytes, null, first).rows()

@@ -16,7 +16,8 @@ internal class GpuPreferences : SerializablePersistentStateComponent<GpuPreferen
         var capacity: Int = 128,
         var timeout: Int = 120,
     ) {
-        fun settings() = if (installation.isBlank()) RenderDocSettings() else RenderDocSettings(installation)
+        fun settings() = if (installation.isBlank()) RenderDocSettings(retain = retain)
+            else RenderDocSettings(installation, retain = retain)
     }
 
     fun apply(value: State) = updateState { value }

@@ -5,10 +5,12 @@ import com.intellij.find.findUsages.FindUsagesManager
 import com.intellij.find.findUsages.FindUsagesOptions
 import com.intellij.icons.AllIcons
 import com.intellij.openapi.application.runReadActionBlocking
+import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.progress.EmptyProgressIndicator
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.psi.PsiElement
+import com.intellij.psi.PsiFile
 import com.intellij.psi.search.GlobalSearchScope
 import com.intellij.testFramework.fixtures.IdeaTestFixtureFactory
 import com.intellij.testFramework.fixtures.impl.TempDirTestFixtureImpl
@@ -23,6 +25,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import slanglsp.TestDependencies
 import slanglsp.editor.NativeServerSupport
+import slanglsp.editor.navigation.gpu.UsageVision
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator
 import slanglsp.editor.navigation.UsageSearch.isUnused
 import slanglsp.editor.navigation.UsageSearch.process
@@ -30,6 +33,47 @@ import slanglsp.language.NodeIcons
 import slanglsp.language.SlangFileType
 
 internal class UsageTargetTest {
+    @Test
+    fun visionResolvesNonLocalDeclarationsWithoutCapture() {
+        val fixture = NativeServerSupport.isolatedFixture("DeclarationVision")
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            lateinit var file: PsiFile
+            lateinit var editor: Editor
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd())
+                file = fixture.configureByText("counts.slang", """
+                    static const float factor = 2.0;
+                    struct Params {
+                        float gain;
+                    };
+                    float scale(Params p) {
+                        float value = p.gain + p.gain;
+                        return value * factor + value * factor;
+                    }
+                    float result(Params p) { return scale(p) + scale(p); }
+                """.trimIndent())
+                editor = fixture.editor
+            }
+            NativeServerSupport.awaitLiveSymbols(file)
+            val provider = UsageVision()
+            val counts = NativeServerSupport.awaitResult {
+                runReadActionBlocking {
+                    provider.computeForEditor(editor, file).associate { (range, hint) ->
+                        range.substring(file.text).substringAfterLast(' ') to hint.longPresentation
+                    }.takeIf { it.isNotEmpty() }
+                }
+            }
+            Assertions.assertEquals(listOf("factor", "Params", "gain", "scale").associateWith { "2 Usages" }, counts)
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
     @Test
     fun missingUsageTargetIsNotAnUnusedSymbol() {
         Assertions.assertFalse(isUnused(null))

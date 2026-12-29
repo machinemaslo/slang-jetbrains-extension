@@ -26,6 +26,9 @@ internal class RenderDocRuntime : Disposable {
     private val log = Logger.getInstance(RenderDocRuntime::class.java)
     private val discovery = Mutex()
     private val replay = Mutex()
+    private val environment by lazy { ReplayEnvironment() }
+    private val failedImports = linkedMapOf<CaptureRevision, RenderDocInstallation>()
+
     private var cached: Cached? = null
     private var session: ReplaySession? = null
     private var cleanup: ScheduledFuture<*>? = null
@@ -35,13 +38,19 @@ internal class RenderDocRuntime : Disposable {
     internal var lastTiming: ReplayTiming? = null
         private set
 
-    private fun release(graceful: Boolean) {
+    fun replayCacheBytes() = environment.diskBytes()
+
+    suspend fun retryImport(path: String) {
+        replay.withLock { failedImports.keys.removeIf { it.path == path } }
+    }
+
+    private fun release(graceful: Boolean, crashed: Boolean = false) {
         cleanup?.cancel(false)
         cleanup = null
         val current = session ?: return
         session = null
         try {
-            current.close(graceful)
+            current.close(graceful, crashed)
         } catch (error: IOException) {
             log.warn("RenderDoc worker cleanup failed", error)
         }
@@ -61,8 +70,12 @@ internal class RenderDocRuntime : Disposable {
         AppExecutorUtil.getAppExecutorService().execute(::checkIdle)
     }
 
-    internal suspend fun closeSession() = replay.withLock {
-        runInterruptible(Dispatchers.IO) { release(true) }
+    internal suspend fun closeSession(clear: Boolean = false) = replay.withLock {
+        runInterruptible(Dispatchers.IO) {
+            release(true)
+            failedImports.clear()
+            if (clear) environment.clear()
+        }
     }
 
     private data class Cached(
@@ -84,7 +97,7 @@ internal class RenderDocRuntime : Disposable {
         } catch (failure: RenderDocException) {
             // A missing installation should not start a Python process per filesystem event.
             // Never cache cancellation, transient worker crashes or replay errors.
-            if (failure.reason != Failure.UNAVAILABLE && failure.reason != Failure.BINDINGS) throw failure
+            if (failure.reason !in setOf(Failure.UNAVAILABLE, Failure.BINDINGS, Failure.ISOLATION)) throw failure
             Result.failure(failure)
         }
         val ttl = if (result.isSuccess) TimeUnit.MINUTES.toNanos(5) else TimeUnit.SECONDS.toNanos(30)
@@ -126,16 +139,19 @@ internal class RenderDocRuntime : Disposable {
         timeoutSeconds: Long,
         authorized: () -> Boolean,
     ): T = replay.withLock {
+        if (operation === RenderDocOperation.Inspect && failedImports[revision] == installation) {
+            throw RenderDocException(Failure.EXIT, "previous replay failed")
+        }
         requests.incrementAndGet()
         if (operation is RenderDocOperation.Images && !installation.images) throw RenderDocException(Failure.UNSUPPORTED)
         runInterruptible(Dispatchers.IO) {
-            fun attempt(): T = try {
+            fun attempt(cold: Boolean): T = try {
                 if (disposed || !authorized()) throw RenderDocException(Failure.CHANGED)
                 val current = session
                 if (current != null && (current.owner !== owner || current.installation != installation || current.expired())) {
                     release(true)
                 }
-                val worker = session ?: ReplaySession(owner, installation).also {
+                val worker = session ?: ReplaySession(owner, installation, environment, cold).also {
                     session = it
                     cleanup = AppExecutorUtil.getAppScheduledExecutorService()
                         .scheduleWithFixedDelay(::checkIdle, 1, 1, TimeUnit.SECONDS)
@@ -145,18 +161,26 @@ internal class RenderDocRuntime : Disposable {
                     if (log.isDebugEnabled) log.debug("RenderDoc ${operation.javaClass.simpleName} ns: $timing")
                 }, timeoutSeconds)
             } catch (error: Throwable) {
-                release(false)
+                release(false, error is RenderDocException && error.reason == Failure.EXIT)
                 if (error is RenderDocException && error.reason != Failure.CHANGED) {
                     log.info("RenderDoc ${operation.javaClass.simpleName} failed: ${error.message}")
                 }
                 throw error
             }
             try {
-                attempt()
+                attempt(false)
             } catch (error: RenderDocException) {
                 if (error.reason != Failure.EXIT || !operation.retryAfterExit || disposed || !authorized()) throw error
                 revision.checkCurrent()
-                attempt()
+                try {
+                    attempt(true)
+                } catch (retry: RenderDocException) {
+                    if (operation === RenderDocOperation.Inspect && retry.reason == Failure.EXIT) {
+                        failedImports[revision] = installation
+                        if (failedImports.size > 64) failedImports.remove(failedImports.keys.first())
+                    }
+                    throw retry
+                }
             }
         }
     }

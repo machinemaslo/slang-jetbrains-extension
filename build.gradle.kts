@@ -409,8 +409,18 @@ fun registerGpuSuite(suite: String, tags: String) {
                     inputs.files(value).withPathSensitivity(PathSensitivity.RELATIVE)
                 }
             }
-            if (suite == "renderDocTest") {
-                dependsOn(replayPreflight)
+            if (suite == "renderDocTest" || suite == "windowsReplayTest") {
+                if (suite == "renderDocTest") dependsOn(replayPreflight)
+                else {
+                    val nativeWindows = windowsHost
+                    val frames = providers.environmentVariable("SLANG_RENDERDOC_WINDOWS_FRAMES")
+                    doFirst {
+                        check(nativeWindows) { "windowsReplayTest requires Windows." }
+                        check(!frames.orNull.isNullOrBlank()) {
+                            "Set SLANG_RENDERDOC_WINDOWS_FRAMES to a directory containing Vulkan.rdc, D3D11.rdc and D3D12.rdc."
+                        }
+                    }
+                }
                 val results = reports.junitXml.outputLocation
                 doLast {
                     val reader = DocumentBuilderFactory.newDefaultInstance().apply {
@@ -428,11 +438,15 @@ fun registerGpuSuite(suite: String, tags: String) {
                             ) passed.add(case.getAttribute("name").substringBefore('('))
                         }
                     }
-                    for (method in listOf("readsStandalonePlaygroundCapture", "outputKeepsDirectAndCopiedReadsAtTheSameDeclaration")) {
+                    val required = if (suite == "windowsReplayTest") listOf("nativeWindowsFrames")
+                        else listOf("readsStandalonePlaygroundCapture", "outputKeepsDirectAndCopiedReadsAtTheSameDeclaration")
+                    for (method in required) {
                         check(method in passed) { "Required replay case did not pass: $method" }
                     }
-                    for (method in listOf("launchesAndRequestsOneFrame", "nativeWindowsFrames")) {
-                        logger.lifecycle("Optional replay: $method ${if (method in passed) "passed" else "skipped"}")
+                    if (suite == "renderDocTest") {
+                        for (method in listOf("launchesAndRequestsOneFrame", "nativeWindowsFrames")) {
+                            logger.lifecycle("Optional replay: $method ${if (method in passed) "passed" else "skipped"}")
+                        }
                     }
                 }
             } else {
@@ -446,6 +460,7 @@ fun registerGpuSuite(suite: String, tags: String) {
 
 registerGpuSuite("gpuTest", "gpu & (fast | platform)")
 registerGpuSuite("renderDocTest", "renderdoc")
+registerGpuSuite("windowsReplayTest", "windowsReplay")
 registerGpuSuite("benchmarkGpu", "benchmark & gpu")
 gpuValidationSuites.forEach { registerGpuSuite(it, it) }
 

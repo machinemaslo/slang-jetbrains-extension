@@ -7,13 +7,13 @@ import slanglsp.language.SlangLexer
 import slanglsp.language.adjacentCodeToken
 import slanglsp.language.isSlangIdentifierToken
 
-internal fun semanticDetail(name: String, standalone: Boolean = false): String {
+internal fun semanticDetail(name: String, standalone: Boolean = false): ShaderProperty {
     val key = shaderSemanticKey(name)
     if (key == "documentation.shader.semantic.target") {
-        return SlangBundle.message(key, name.drop("SV_Target".length).ifEmpty { "0" })
+        return ShaderProperty(SlangBundle.message(key), name.drop("SV_Target".length).ifEmpty { "0" })
     }
     val text = SlangBundle.message(key)
-    return if (standalone) text else SlangBundle.message("documentation.shader.semantic.detail", name, text)
+    return ShaderProperty(if (standalone) SlangBundle.message("documentation.shader.semantic") else name, text, description = true)
 }
 
 internal fun shaderSemanticKey(name: String): String {

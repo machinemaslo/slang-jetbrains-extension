@@ -45,7 +45,7 @@ class HoverDocumentationProvider : AbstractDocumentationProvider() {
         val extra = resourceDocumentation(file, leaf.textOffset)
         shaderInterfaceDeclaration(leaf)?.let { return it.html(file.project) + extra }
         if (isDumb(file.project)) {
-            return null
+            return extra.ifEmpty { null }
         }
 
         return AnalysisDeadline.open(Duration.ofMillis(500)).use {

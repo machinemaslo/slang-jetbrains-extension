@@ -16,6 +16,7 @@ malformed YAML fixture, remain visible without failing the task.
 | `gpuTest` | `gpu & (fast \| platform)` | IDE test sandbox and worker helpers |
 | `test` | All except `renderdoc`, `benchmark` and `gpuValidation`, including untagged tests | Native installation, manifest and compiler, language server and formatting fixtures |
 | `renderDocTest` | `renderdoc` | [Prepared captures, bindings and replay](playground/README.md); both basic and extended cases must pass |
+| `windowsReplayTest` | `windowsReplay` | Native Windows replay of three trusted frames; fails on missing input or skipped test |
 | `benchmarkGpu` | `gpu & benchmark` | Sets `SLANG_GPU_BENCH=1` and `SLANG_GPU_SCALE=1`; optional `SLANG_GPU_SOURCE` and capture fixtures |
 
 Use one cost tag per test. `gpu` selects the feature independently. For a class with mixed costs,
@@ -58,7 +59,7 @@ each); keep recordings private because they may contain source paths and process
 | `gpuFaultTest` | Runs existing replay worker, cancellation, damaged cache, preview and discovery regressions. Some worker tests require Linux. |
 | `gpuIdePerformanceTest` | Measures 101 warm samples in an IntelliJ test editor. Compares insert p95 with a capture disabled and enabled; allows 1 ms additional latency. Checks replay, compiler and discovery counters. |
 | `gpuEngineTest` | Replays trusted captures, validates both directions of the event index and rejects verified matches in an empty workspace. Direct Gradle runs require `SLANG_GPU_ENGINE_CAPTURES` as a platform path list. |
-| `gpuSoakTest` | Reopens projects, edits and restores documents, constructs and disposes binding popups, samples images and optionally replaces shaders and checks restoration. |
+| `gpuSoakTest` | Reopens projects, edits and restores documents, checks usage hints, samples images and optionally replaces shaders and checks restoration. |
 
 `small`, `medium`, `large` and `extreme` start at 1,000 events and grow tenfold per tier.
 Extreme uses a 5 GiB worker heap, 1 million events, 5 million edges and 100,000 resources.
@@ -68,7 +69,7 @@ distinct navigation targets each. Allocation counters cover the measuring thread
 `checksPassed` requires successful Gradle execution, passing cases and expected metrics.
 `--require-evidence` also fails for skipped or omitted suites, missing external replay,
 a tier below extreme, or fewer than eight hours, 100 project sessions, 10,000 edit/restore
-cycles, 20,000 popups and 5,000 replacement checks. The runner compares SHA-256 digests
+cycles, 20,000 usage lookups and 5,000 replacement checks. The runner compares SHA-256 digests
 with the two local playground files; verify engine provenance separately. Use `--seconds 86400`
 for a 24-hour follow-up. After two warm-up samples and ten more samples about a minute
 apart, the soak compares five-sample medians against the first post-warm-up window.
@@ -171,11 +172,36 @@ submission timing and launch-local layer ordering. For the packaged path, pass
 `-PvulkanObserverDir=build/observer` to `renderDocTest`, set `SLANG_RENDERDOC_VKCUBE`
 to the installed executable and leave `SLANG_VULKAN_OBSERVER` unset.
 
-If `qrenderdoc` exits with SIGSEGV during Vulkan preflight on Linux, compare against
-a fresh RenderDoc cache without changing the user's files. With the same fixture
-environment and Bubblewrap installed, run
-`bwrap --bind / / --dev-bind /dev /dev --tmpfs "$HOME/.renderdoc" ./gradlew --no-daemon --max-workers=1 renderDocTest`.
-This isolates the RenderDoc directory for diagnostics only. It does not sandbox untrusted captures.
+Linux replay preflight and IDE workers both launch through `replay-linux.sh`. Run
+`renderDocTest` directly. Wrapping Gradle in a separate clean RenderDoc profile can hide
+isolation regressions. Verify the hashes of the desktop profile before and after replay.
+`ReplaySessionTest` checks the private mount, cache reuse, driver invalidation and crash
+budget. Test on machines with Bubblewrap and with only util-linux. The worker needs mount
+namespaces and GPU access. It retains filesystem access to captures: only use trusted inputs.
+
+### Windows replay
+
+Use a clean Windows VM to test MSI discovery, standard-user permissions, non-ASCII paths,
+missing tools, and `.\gradlew.bat gpuTest`. For driver validation, use a physical Windows
+host or a VM with a passed-through supported GPU and vendor drivers. Check the adapter
+inside the guest. A virtual display adapter alone cannot validate the vendor replay path.
+
+Install RenderDoc and use the project's Gradle JDK. Capture small, trusted frames on the
+machine being tested. Include draws with shader reflection in each frame and a graphics
+pipeline with a root signature in the D3D12 frame. Put `Vulkan.rdc`, `D3D11.rdc` and
+`D3D12.rdc` in one directory, then run in PowerShell:
+
+```powershell
+$env:SLANG_RENDERDOC_WINDOWS_FRAMES = (Resolve-Path ".\frames").Path
+.\gradlew.bat windowsReplayTest --no-daemon
+```
+
+The task requires all three APIs, reopens each capture in a fresh worker and inspects
+the D3D12 root signature. Keep `build/test-results/windowsReplayTest/` with the GPU,
+driver and RenderDoc versions. Repeat with a cold IDE cache and after a driver update.
+Use Process Monitor filtered to the worker PID to check writes to the roaming RenderDoc
+directory. Windows uses a known-folder API; setting `APPDATA` alone does not establish
+native profile isolation. Linux mount isolation does not apply to Windows.
 
 Run `SLANG_GPU_WORKSPACE=100000 ./gradlew benchmarkGpu --tests '*CaptureBenchmarkTest.indexedWorkspace'`
 to create an isolated project with 100,000 unrelated shaders and one captured source. Other supported

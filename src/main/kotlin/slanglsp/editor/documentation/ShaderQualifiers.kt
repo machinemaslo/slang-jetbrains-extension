@@ -136,7 +136,7 @@ internal class ShaderAttribute(
         }
         val key = kind.detailKey
         if (key != null && kind.flag) {
-            if (arguments == null || arguments.isEmpty) details.lines.add(SlangBundle.message(key))
+            if (arguments == null || arguments.isEmpty) details.lines.add(ShaderProperty(SlangBundle.message(key)))
             return
         }
         val ranges = arguments?.let { shaderArgumentRanges(source, it.startOffset, it.endOffset) }.orEmpty()
@@ -147,7 +147,9 @@ internal class ShaderAttribute(
 
         if (ranges.isEmpty()) return
         if (key != null) {
-            ranges.singleOrNull()?.let { details.lines.add(SlangBundle.message(key, it.subSequence(source).toString())) }
+            ranges.singleOrNull()?.let {
+                details.lines.add(ShaderProperty(SlangBundle.message(key), it.subSequence(source).toString(), kind == ShaderQualifier.OFFSET))
+            }
             return
         }
 
@@ -168,34 +170,37 @@ internal class ShaderAttribute(
 }
 
 internal class ShaderDetails {
-    val lines: MutableList<String> = ArrayList(2)
+    val lines: MutableList<ShaderProperty> = ArrayList(2)
     var hasBinding = false
+    var register = false
     var specialization = false
     private var hasConstantId = false
 
     fun descriptorBinding(binding: String, set: String, vulkan: Boolean) {
-        val key = if (vulkan) "documentation.shader.binding.vulkan" else "documentation.shader.binding.descriptor"
-        lines.add(SlangBundle.message(key, set, binding))
-        hasBinding = true
+        if (vulkan) lines.add(ShaderProperty(SlangBundle.message("documentation.shader.binding.vulkan")))
+        descriptorSet(set, sameLine = vulkan)
+        lines.add(ShaderProperty(SlangBundle.message("documentation.shader.binding.descriptor"), binding, sameLine = true))
     }
 
-    fun descriptorSet(set: String) {
-        lines.add(SlangBundle.message("documentation.shader.descriptor.set", set))
+    fun descriptorSet(set: String, sameLine: Boolean = false) {
+        lines.add(ShaderProperty(SlangBundle.message("documentation.shader.descriptor.set"), set, sameLine = sameLine))
         hasBinding = true
     }
 
     fun constantId(id: String) {
-        lines.add(SlangBundle.message("documentation.shader.constant.id", id))
+        lines.add(ShaderProperty(SlangBundle.message("documentation.shader.constant.id"), id))
         hasConstantId = true
     }
 
     fun threads(x: String, y: String, z: String) {
-        lines.add(SlangBundle.message("documentation.shader.threads", x, y, z))
+        lines.add(ShaderProperty(SlangBundle.message("documentation.shader.threads"), "$x × $y × $z"))
+        val dimensions = listOf(x, y, z).map { it.toLongOrNull()?.takeIf { n -> n in 1..65536 } ?: return }
+        lines.add(ShaderProperty(SlangBundle.message("vision.threadCount"), dimensions.reduce(Long::times).toString()))
     }
 
-    fun finish(): List<String> {
+    fun finish(): List<ShaderProperty> {
         if (specialization && !hasConstantId) {
-            lines.add(SlangBundle.message("documentation.shader.constant.automatic"))
+            lines.add(ShaderProperty(SlangBundle.message("documentation.shader.constant.automatic")))
         }
         return lines
     }
@@ -311,11 +316,11 @@ private fun layoutDetails(file: PsiFile, source: CharSequence, ranges: List<Text
         if (key.textRange.endOffset == range.endOffset) {
             val label = layoutFlags[name]
             if (label != null) {
-                details.lines.add(SlangBundle.message(label))
+                details.lines.add(ShaderProperty(SlangBundle.message(label)))
             } else if (name in imageFormats) {
-                details.lines.add(SlangBundle.message("documentation.shader.image.format", name))
+                details.lines.add(ShaderProperty(SlangBundle.message("documentation.shader.image.format"), name))
             } else if (name in memoryLayouts) {
-                details.lines.add(SlangBundle.message("documentation.shader.memory.layout", name))
+                details.lines.add(ShaderProperty(SlangBundle.message("documentation.shader.memory.layout"), name))
             }
             continue
         }
@@ -326,7 +331,7 @@ private fun layoutDetails(file: PsiFile, source: CharSequence, ranges: List<Text
             "binding" -> binding = spelling
             "set" -> set = spelling
             "constant_id" -> details.constantId(spelling)
-            else -> layoutValues[name]?.let { details.lines.add(SlangBundle.message(it, spelling)) }
+            else -> layoutValues[name]?.let { details.lines.add(ShaderProperty(SlangBundle.message(it), spelling, name == "offset")) }
         }
     }
     if (binding != null) {

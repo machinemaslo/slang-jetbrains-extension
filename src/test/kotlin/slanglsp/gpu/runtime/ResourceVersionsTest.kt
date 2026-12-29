@@ -68,8 +68,10 @@ internal class ResourceVersionsTest {
         var runs = 0
         recorded.forEachRun { start, size ->
             runs++
-            readers.addAll(ConnectionEvents(history.connections, start, size, readers = true))
-            writers.addAll(ConnectionEvents(history.connections, start, size, readers = false))
+            for (index in start until start + size) {
+                readers.add(history.connections.event(index).id)
+                writers.add(checkNotNull(history.connections.version(index).writer).event)
+            }
         }
         assertTrue(runs < history.connections.size)
         assertEquals(listOf(2L, 4L, 6L, 7L, 8L, 10L), readers)

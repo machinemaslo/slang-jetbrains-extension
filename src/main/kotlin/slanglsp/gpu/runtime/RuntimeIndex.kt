@@ -160,20 +160,18 @@ internal class RuntimeSnapshot(
             return result.mapValues { ObservationRows(it.value) }
         }
         val links = hashMapOf<Int, MutableList<RecordedLinks.Segment>>()
-        val routes = hashMapOf<Int, MutableList<RouteGroup>>()
         val sites = SiteBuckets()
         val invocations = SiteBuckets()
         for (row in rows) {
             for ((offset, values) in row.sites) sites.add(offset, values)
             for ((offset, values) in row.invocations) invocations.add(offset, values)
             for ((offset, values) in row.links) values.appendTo(links.getOrPut(offset) { arrayListOf() })
-            for ((offset, values) in row.routes) routes.getOrPut(offset) { arrayListOf() }.addAll(values)
         }
         return RuntimeFile(
             rows.first().file, links.mapValues { RecordedLinks(it.value) }, rows.flatMapTo(hashSetOf()) { it.used },
             observations { it.buffers }, observations { it.findings },
             sites = sites.build(), invocations = invocations.build(), endpoints = union { it.endpoints },
-            previews = rows.flatMapTo(hashSetOf()) { it.previews }, routes = routes,
+            previews = rows.flatMapTo(hashSetOf()) { it.previews },
             limitedOffsets = rows.flatMapTo(hashSetOf()) { it.limitedOffsets },
         ) { site ->
             val fragment = captures.getValue(site.path)
@@ -216,11 +214,6 @@ internal class RuntimeIndex(private val project: Project, private val scope: Cor
         }
 
     fun file(path: String?): RuntimeFile? = path?.let { snapshot.files[it] }
-
-    @Synchronized
-    fun selectionChanged(capture: String?, paths: Set<String>) {
-        selection = capture?.let { it to paths }
-    }
 
     // Keep an old protection while a dependency is being rechecked. This never introduces a fix.
     fun protectedOffsets(path: String?): Set<Int> = if (authorized) published.files[path]?.used.orEmpty() else emptySet()

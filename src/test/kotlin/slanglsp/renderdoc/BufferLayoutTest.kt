@@ -8,19 +8,17 @@ import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import slanglsp.editor.navigation.gpu.boundLayout
 import slanglsp.editor.navigation.gpu.bufferLayout
-import slanglsp.editor.navigation.gpu.hexRows
 
 @Tag("gpu")
 @Tag("fast")
 internal class BufferLayoutTest {
     @Test
-    fun constantBlocksRespectAlignmentAndRawOffsets() {
+    fun constantBlocksRespectAlignment() {
         val binding = Binding(kind = "constant", stride = 4, fields = listOf(BufferField("scale", 0, "Float")))
         assertNull(binding.boundLayout(0, 3))
         val layout = checkNotNull(binding.boundLayout(0, 256))
         val bytes = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putFloat(0.25f).array()
         assertEquals(listOf("0", "0.25"), layout.decode(bytes, 0).single())
-        assertEquals(listOf("0x900", "01 ff"), hexRows(byteArrayOf(1, -1), 2304).single())
     }
 
     @Test

@@ -28,19 +28,21 @@ internal class CaptureAnalysis(scope: CoroutineScope) {
     fun diskBytes(): Long {
         val metadata = if (java.nio.file.Files.exists(file)) java.nio.file.Files.size(file) else 0L
         val frames = file.frameDirectory().toFile().listFiles().orEmpty().sumOf { it.length() }
-        return metadata + frames + service<PreviewCache>().store.diskBytes()
+        return metadata + frames + service<PreviewCache>().store.diskBytes() + service<RenderDocRuntime>().replayCacheBytes()
     }
 
     suspend fun configure(clear: Boolean) {
-        service<RenderDocRuntime>().closeSession()
+        service<RenderDocRuntime>().closeSession(clear || !preferences.state.retain)
         imports.configure(clear)
         if (clear || !preferences.state.retain) service<PreviewCache>().store.clear()
     }
 
     fun metadata(digest: String) = imports.metadata(digest)
 
-    suspend fun inspect(path: Path, refresh: Boolean = false, expected: CaptureRevision? = null): ImportedCapture =
-        imports.inspect(path, refresh, expected)
+    suspend fun inspect(path: Path, refresh: Boolean = false, expected: CaptureRevision? = null): ImportedCapture {
+        if (refresh) service<RenderDocRuntime>().retryImport(path.toString())
+        return imports.inspect(path, refresh, expected)
+    }
 
     suspend fun cached(path: Path): ImportedCapture? = imports.cached(path)
 

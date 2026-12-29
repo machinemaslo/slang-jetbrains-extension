@@ -7,7 +7,6 @@ from unittest.mock import patch
 
 from dev import gpu_validation as validation
 
-
 class ValidationReportTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -46,7 +45,7 @@ class ValidationReportTest(unittest.TestCase):
         self.assertTrue(validation.evidence_gaps(results, "extreme", {"external"}))
         results["gpuSoakTest"]["metrics"].append({
             "name": "soak", "elapsedMs": 28_800_000, "projects": 100, "editRestoreCycles": 10_000,
-            "popups": 20_000, "replacements": 5_000, "growthChecked": True,
+            "usageLookups": 20_000, "replacements": 5_000, "growthChecked": True,
         })
         self.assertEqual([], validation.evidence_gaps(results, "extreme", {"external"}))
         results["gpuFaultTest"]["skipped"] = 1

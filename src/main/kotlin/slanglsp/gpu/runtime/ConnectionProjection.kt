@@ -1,8 +1,6 @@
 package slanglsp.gpu.runtime
 
 import com.intellij.openapi.progress.ProgressManager
-import it.unimi.dsi.fastutil.longs.LongArrayList
-import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet
 import slanglsp.gpu.model.CaptureAccess
 import slanglsp.gpu.model.CaptureReference
 import slanglsp.gpu.model.Confidence
@@ -86,47 +84,6 @@ internal class RecordedLinks(private val segments: List<Segment>) : AbstractSet<
 
     fun appendTo(target: MutableList<Segment>) {
         target.addAll(segments)
-    }
-}
-
-/** Keep repeated event labels in recording order without creating a route object per draw. */
-internal class RouteGroup(val capture: String, val destination: Endpoint?, val events: List<Long>, val outgoing: Boolean)
-
-internal class RouteRows {
-    private val events = linkedMapOf<Pair<Endpoint?, Boolean>, MutableList<List<Long>>>()
-
-    fun add(target: Endpoint?, ids: List<Long>, outgoing: Boolean = false) {
-        events.getOrPut(target to outgoing) { arrayListOf() }.add(ids)
-    }
-
-    fun groups(path: String) = events.map { (target, parts) ->
-        // A run can contain several accesses at one event. Keep the packed view when already distinct.
-        val ids = parts.singleOrNull()?.takeIf { part ->
-            (1 until part.size).all { i ->
-                if (i % 4096 == 0) ProgressManager.checkCanceled()
-                part[i - 1] < part[i]
-            }
-        } ?: run {
-            val unique = LongLinkedOpenHashSet()
-            for (part in parts) {
-                for (i in part.indices) {
-                    if (i % 4096 == 0) ProgressManager.checkCanceled()
-                    unique.add(part[i])
-                }
-            }
-            LongArrayList.wrap(unique.toLongArray())
-        }
-        RouteGroup(path, target.first, ids, target.second)
-    }
-}
-
-internal class ConnectionEvents(
-    private val edges: RecordedConnections, private val start: Int, override val size: Int,
-    private val readers: Boolean,
-) : AbstractList<Long>() {
-    override fun get(index: Int): Long {
-        if (index !in indices) throw IndexOutOfBoundsException(index)
-        return if (readers) edges.event(start + index).id else checkNotNull(edges.version(start + index).writer).event
     }
 }
 

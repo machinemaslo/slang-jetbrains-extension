@@ -43,7 +43,16 @@ internal object RenderDocWorker {
             copyHelper("$module.py", work)
         }
         val flag = if (host.standalone) "-I" else "--python"
-        val command = ProcessBuilder(host.executable.toString(), flag, script.toString())
+        val command = ProcessBuilder(buildList {
+            if (SystemInfo.isLinux) {
+                add("/bin/sh")
+                add(copyHelper("replay-linux.sh", work).toString())
+                add(Files.createDirectories(work.resolve(".renderdoc")).toString())
+            }
+            add(host.executable.toString())
+            add(flag)
+            add(script.toString())
+        })
         command.directory(work.toFile()).redirectErrorStream(true)
         command.environment().apply {
             remove("PYTHONPATH")
@@ -132,6 +141,8 @@ internal data class ReplayTiming(
 
 /** Drain output even after the diagnostic limit so a noisy driver cannot fill its pipe. */
 internal class WorkerProcess(command: ProcessBuilder) {
+    private val mountMarker = command.environment()["SLANG_RENDERDOC_WORK"]?.takeIf { SystemInfo.isLinux }
+        ?.let { Path.of(it, ".renderdoc", ".mounted") }
     val process: Process = try {
         command.redirectErrorStream(true).start()
     } catch (error: IOException) {
@@ -172,6 +183,7 @@ internal class WorkerProcess(command: ProcessBuilder) {
 
     fun failure(reason: Failure): RenderDocException {
         val status = if (process.isAlive) "pid=${process.pid()}" else "exit=${process.exitValue()}"
-        return RenderDocException(reason, "$status ${diagnostics()}".trim())
+        val failedMount = reason == Failure.EXIT && mountMarker != null && !Files.exists(mountMarker)
+        return RenderDocException(if (failedMount) Failure.ISOLATION else reason, "$status ${diagnostics()}".trim())
     }
 }

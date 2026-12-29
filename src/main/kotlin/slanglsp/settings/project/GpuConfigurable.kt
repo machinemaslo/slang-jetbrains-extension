@@ -144,7 +144,6 @@ internal class GpuConfigurable(private val project: Project) : SearchableConfigu
             row { cell(probable) }
             row(message("gpu.recordedRoot")) { cell(recordedRoot).align(Align.FILL) }
             row(message("gpu.localRoot")) { cell(localRoot).align(Align.FILL) }
-            row { comment(message("gpu.hints.settings")) }
             row(message("gpu.directories")) {
                 cell(JBScrollPane(list).apply { preferredSize = JBUI.size(420, 72) }).align(Align.FILL)
             }
@@ -240,6 +239,7 @@ internal class GpuConfigurable(private val project: Project) : SearchableConfigu
             } catch (error: IOException) {
                 val summary = when ((error as? RenderDocException)?.reason) {
                     Failure.BINDINGS -> message("renderdoc.validate.bindings")
+                    Failure.ISOLATION -> message("renderdoc.isolation")
                     Failure.TIMEOUT -> message("renderdoc.import.timeout")
                     Failure.EXIT, Failure.PROTOCOL, Failure.START -> message("renderdoc.validate.worker")
                     else -> message("renderdoc.import.unavailable")

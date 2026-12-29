@@ -12,8 +12,11 @@ import slanglsp.analysis.terminateTreeAndWait
 
 /** Access is serialized by RenderDocRuntime. A process belongs to exactly one project and installation. */
 @OptIn(ExperimentalPathApi::class)
-internal class ReplaySession(val owner: Any, val installation: RenderDocInstallation) {
+internal class ReplaySession(
+    val owner: Any, val installation: RenderDocInstallation, environment: ReplayEnvironment? = null, cold: Boolean = false,
+) {
     private val work = Files.createTempDirectory("slang-renderdoc-")
+    private val profile = environment?.prepare(installation, work, cold)
     private var sequence = 0L
     private var child: WorkerProcess? = null
     private var expires = 0L
@@ -75,14 +78,15 @@ internal class ReplaySession(val owner: Any, val installation: RenderDocInstalla
         return result
     }
 
-    fun close(graceful: Boolean) {
+    fun close(graceful: Boolean, crashed: Boolean = false) {
         try {
             val process = child?.process ?: return
             try {
                 if (graceful && process.isAlive) {
                     Files.createFile(work.resolve("stop"))
-                    process.waitFor(1, TimeUnit.SECONDS)
+                    if (process.waitFor(1, TimeUnit.SECONDS) && process.exitValue() == 0) profile?.publish()
                 }
+                if (crashed || !process.isAlive && process.exitValue() != 0) profile?.discard()
             } finally {
                 process.terminateTreeAndWait()
             }

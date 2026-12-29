@@ -28,22 +28,34 @@ import org.junit.jupiter.api.io.TempDir
 @Tag("gpu")
 internal class RenderDocRuntimeTest {
     @Tag("renderdoc")
+    @Tag("windowsReplay")
     @Test
     @EnabledOnOs(OS.WINDOWS)
     @EnabledIfEnvironmentVariable(named = "SLANG_RENDERDOC_WINDOWS_FRAMES", matches = ".+")
-    fun nativeWindowsFrames() = runBlocking {
+    fun nativeWindowsFrames() = runBlocking(Dispatchers.IO) {
         val directory = Path.of(System.getenv("SLANG_RENDERDOC_WINDOWS_FRAMES"))
         val runtime = RenderDocRuntime()
+        try {
+            runtime.checkWindowsFrames(directory)
+        } finally {
+            runtime.closeSession()
+        }
+    }
+
+    private suspend fun RenderDocRuntime.checkWindowsFrames(directory: Path) {
         for (api in listOf("Vulkan", "D3D11", "D3D12")) {
-            val capture = runtime.inspect(directory.resolve("$api.rdc"))
+            val path = directory.resolve("$api.rdc")
+            val capture = inspect(path)
             assertEquals(api, capture.header.api)
             assertTrue(capture.analysis.events.isNotEmpty())
             assertTrue(capture.analysis.shaders.isNotEmpty())
+            closeSession()
+            assertEquals(capture.sha256, inspect(path).sha256)
             if (api == "D3D12") {
                 val event = capture.analysis.events.first { it.shaders.isNotEmpty() }
                 val query = ReplayQuery(QueryKind.PIPELINE, event = event.id)
-                val report = runtime.inspectResource(
-                    captureRevision(directory.resolve("$api.rdc")), runtime.installation(), RenderDocOperation.Detail(query),
+                val report = inspectResource(
+                    captureRevision(path), installation(), RenderDocOperation.Detail(query),
                 ) { true }
                 assertTrue(report.properties.any { it.label == "RootSignature" })
                 assertTrue(event.push.none { it.source == "PushConstants" })

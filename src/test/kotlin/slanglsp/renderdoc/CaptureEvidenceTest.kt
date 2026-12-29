@@ -17,10 +17,10 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
+import slanglsp.editor.navigation.gpu.resourceProperties
 import slanglsp.editor.documentation.shaderInterfaceDeclaration
-import slanglsp.editor.inlay.SelectedEvent
 import slanglsp.editor.navigation.gpu.CaptureChoice
-import slanglsp.editor.navigation.gpu.CaptureCommand
+import slanglsp.gpu.runtime.Inspection
 import slanglsp.editor.navigation.gpu.ConnectionUsage
 import slanglsp.editor.navigation.gpu.ConnectionUsages
 import slanglsp.editor.navigation.gpu.ResourceMarkers
@@ -67,8 +67,8 @@ internal class CaptureEvidenceTest {
             val outputChoice = captureChoices(file, output.textOffset).single()
             assertEquals(8L, outputChoice.site.event)
             assertFalse(outputChoice.before)
-            assertTrue(outputChoice.supports(CaptureCommand.TEXTURE, true))
-            assertFalse(outputChoice.supports(CaptureCommand.TEXTURE, false))
+            assertTrue(outputChoice.supports(Inspection.TEXTURE, true))
+            assertFalse(outputChoice.supports(Inspection.TEXTURE, false))
             val links = project.service<ResourceLinks>().targets(file).getValue(output.textOffset)
             assertEquals(setOf("gDirectTexture", "light"), links.map { it.target.fact.name }.toSet())
             val direct = links.filter { it.verified }.map { checkNotNull(it.runtime).read }
@@ -90,7 +90,7 @@ internal class CaptureEvidenceTest {
             assertEquals(2, verifiedTargets(output).size)
             val markers = mutableListOf<LineMarkerInfo<*>>()
             ResourceMarkers().collectSlowLineMarkers(listOf(output), markers)
-            assertTrue(markers.isEmpty(), "Captured connections already appear in Code Vision")
+            assertEquals(output, markers.single().element)
             val choices = ShaderConnections(links)
             assertEquals(null, choices.direct)
             val tentative = ShaderConnections(copied.toSet())
@@ -217,33 +217,22 @@ internal class CaptureEvidenceTest {
         assertEquals(10, decoded.size)
         assertEquals(listOf("0", "0.25", "1.0, 0.0, 0.0, 1.0", "0.5"), decoded.first())
         val record = fragment.bufferSources.getValue(bufferAccess)
-        val hints = project.service<SelectedEvent>()
         runInEdtAndWait {
             val file = checkNotNull(PsiManager.getInstance(project).findFile(fragment.files.getValue(record.path).file))
             val entry = file.text.indexOf("main")
             val declaration = checkNotNull(shaderInterfaceDeclaration(checkNotNull(file.findElementAt(entry))))
-            assertTrue("1 × 1 × 1" in declaration.html(project))
+            assertTrue(declaration.definition.details.any { it.value == "1 × 1 × 1" })
             assertEquals(dispatch.id, captureChoices(file, entry).single().site.event)
             val choices = captureChoices(file, record.fields.getValue("weight"))
             val write = choices.single { !it.before }
-            assertTrue(write.supports(CaptureCommand.BUFFER, true))
+            assertTrue(write.supports(Inspection.BUFFER, true))
             assertEquals(bufferAccess, write.access)
             assertEquals(480L, bufferAccess.region.size)
             assertEquals(48, records.stride)
-            assertTrue(hints.values(file).isEmpty())
-            hints.inspect(fragment, write.site)
-            val values = hints.values(file)
-            assertTrue(values.values.none { '#' in it })
-            assertTrue(values.values.any { "0.25" in it }, values.toString())
-            assertTrue(values.values.any { "0.5" in it }, values.toString())
-            val stale = hints.inspect(fragment, write.site, record = 1)
-            val current = hints.inspect(fragment, write.site)
-            current(mapOf("weight" to "42"), null)
-            stale(mapOf("weight" to "17"), null)
-            assertFalse(hints.beforeModification(fragment, write.site))
-            assertTrue(hints.values(file).values.any { it.endsWith("42") })
-            hints.clearSelection()
-            assertTrue(hints.values(file).isEmpty())
+            val details = write.resourceProperties().associate { it.label to it.value }
+            assertEquals("480", details["Size"])
+            assertEquals("10", details["Elements"])
+            assertEquals("48", details["Stride"])
         }
         assertTrue(record.fields.containsKey("weight"))
         assertEquals("RWStructuredBuffer<Tile>", record.type)

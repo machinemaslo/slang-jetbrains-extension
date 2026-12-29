@@ -170,10 +170,6 @@ internal class RuntimeBufferTest {
         assertEquals(listOf(exact.copy(ordinal = 0), exact), rows.context(exact.copy(ordinal = -1)))
         assertEquals(2050, rows.context(exact.copy(event = 2))?.size)
         assertEquals(null, rows.context(exact.copy(path = "unknown")))
-        val routes = RouteRows()
-        routes.add(null, listOf(4, 2, 7))
-        routes.add(null, listOf(2, 6, 4))
-        assertEquals(listOf(4L, 2L, 7L, 6L), routes.groups("a").single().events)
     }
 
     @Test
@@ -190,21 +186,6 @@ internal class RuntimeBufferTest {
         val input = fragment(read)
         assertFalse(input.selection(site, beforeModification = true).beforeModification)
         assertTrue(CaptureChoice(input, site).before)
-    }
-
-    @Test
-    fun mergedRoutesCountDistinctCaptureEventsAcrossDirections() {
-        val routes = RouteRows()
-        routes.add(null, listOf(5L, 5L, 6L))
-        routes.add(null, listOf(5L), outgoing = true)
-        val groups = routes.groups("a") + routes.groups("b")
-        assertEquals(listOf(5L, 6L), groups.first().events)
-        assertEquals(listOf(false, true, false, true), groups.map { it.outgoing })
-        val rows = RuntimeFile(
-            LightVirtualFile("test.slang"), emptyMap(), emptySet(), emptyMap(), emptyMap(),
-            routes = mapOf(0 to groups),
-        ) { null }
-        assertEquals(4, rows.eventCounts[0])
     }
 
     @Test

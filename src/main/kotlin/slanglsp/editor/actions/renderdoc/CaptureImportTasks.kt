@@ -1,10 +1,12 @@
 package slanglsp.editor.actions.renderdoc
 
+import com.intellij.notification.NotificationAction
 import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
+import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.platform.ide.progress.withBackgroundProgress
@@ -21,12 +23,34 @@ import kotlinx.coroutines.withContext
 import slanglsp.SlangBundle.message
 import slanglsp.analysis.ProjectTrust
 import slanglsp.renderdoc.CaptureRegistry
+import slanglsp.renderdoc.CaptureRevision
 import slanglsp.renderdoc.Failure
 import slanglsp.renderdoc.RenderDocException
 import slanglsp.renderdoc.shaderConfiguration
+import slanglsp.settings.project.GpuConfigurable
 
 @Service(Service.Level.PROJECT)
 internal class CaptureImportTasks(private val project: Project, private val scope: CoroutineScope) {
+    private val reported = linkedSetOf<CaptureRevision>()
+
+    fun reportFailure(revision: CaptureRevision, failure: RenderDocException) {
+        scope.launch(Dispatchers.EDT) {
+            if (project.isDisposed || !ProjectTrust.isTrusted(project) || !reported.add(revision)) return@launch
+            if (reported.size > 64) reported.remove(reported.first())
+            val path = Path.of(revision.path)
+            val content = StringUtil.escapeXmlEntities("${path.fileName}: ${reason(failure)}")
+            NotificationGroupManager.getInstance().getNotificationGroup("Slang LSP")
+                .createNotification(message("renderdoc.replay.failed"), content, NotificationType.WARNING)
+                .addAction(NotificationAction.createExpiring(message("renderdoc.retry")) { _, _ ->
+                    start(listOf(path), refresh = true)
+                })
+                .addAction(NotificationAction.create(message("gpu.title")) { _, _ ->
+                    ShowSettingsUtil.getInstance().showSettingsDialog(project, GpuConfigurable::class.java)
+                })
+                .notify(project)
+        }
+    }
+
     fun start(paths: List<Path>, refresh: Boolean = false) {
         if (paths.isEmpty()) return
         scope.launch {
@@ -66,7 +90,10 @@ internal class CaptureImportTasks(private val project: Project, private val scop
     }
 
     private fun reason(error: IOException): String = when ((error as? RenderDocException)?.reason) {
-        Failure.UNAVAILABLE, Failure.BINDINGS, Failure.START -> message("renderdoc.import.unavailable")
+        Failure.UNAVAILABLE, Failure.BINDINGS -> message("renderdoc.import.unavailable")
+        Failure.START -> message("renderdoc.validate.worker")
+        Failure.ISOLATION -> message("renderdoc.isolation")
+        Failure.EXIT -> message("renderdoc.replay.exit")
         Failure.UNSUPPORTED -> message("renderdoc.import.unsupported")
         Failure.CHANGED -> message("renderdoc.import.changed")
         Failure.TIMEOUT -> message("renderdoc.import.timeout")

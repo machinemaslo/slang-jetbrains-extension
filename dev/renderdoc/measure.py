@@ -47,6 +47,8 @@ if "PLAYGROUND_MEASURE" in os.environ:
     worker(Path(os.environ["PLAYGROUND_MEASURE"]))
     raise SystemExit
 
+from replay_host import replay_command
+
 root = Path(__file__).resolve().parents[2]
 with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
@@ -57,7 +59,7 @@ with tempfile.TemporaryDirectory() as directory:
     shutil.copyfile(helpers / "UI.config", work / "qrenderdoc/UI.config")
     env = dict(os.environ, XDG_DATA_HOME=directory, QT_QPA_PLATFORM="offscreen", PLAYGROUND_MEASURE=directory,
                PLAYGROUND_RDC=str(root / "build/renderdoc/frame.rdc"))
-    subprocess.run(["qrenderdoc", "--python", Path(__file__).resolve()], env=env, cwd=work, timeout=90, check=True)
+    subprocess.run(replay_command(work, Path(__file__).resolve(), env), env=env, cwd=work, timeout=90, check=True)
     stats = json.loads((work / "stats.json").read_text())
     for label, times in zip(("container", "controller", "module IDs", "inventory"), zip(*stats.pop("samples"))):
         values = sorted(times)

@@ -47,6 +47,15 @@ internal class ReplaySessionTest {
                     print(value, file=out)
                 if value == "init":
                     (root / "workspace").write_text(os.getcwd())
+                    if (root / "profile").exists():
+                        import pwd
+                        native = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".renderdoc"
+                        assert native.samefile(Path.cwd() / ".renderdoc")
+                        cache = native / "vkshaders.cache"
+                        log(cache.read_text() if cache.exists() else "cold")
+                        cache.write_text("warm")
+                    if (root / "startup-crash").exists():
+                        os._exit(17)
 
             GlobalEnvironment = object
             ReplayOptions = object
@@ -84,6 +93,63 @@ internal class ReplaySessionTest {
         return RenderDocInstallation(
             ReplayHost(Path.of("/usr/bin/python3"), true, temp), "test", null, null, emptySet(), emptySet(), emptyList(), true,
         )
+    }
+
+    @Test
+    fun privateSnapshotsSurviveCleanShutdownAndRejectIncompatibleDrivers() {
+        val store = temp.resolve("snapshots")
+        val host = installation().copy(vulkanDriver = "first")
+        val frame = captureRevision(Files.createFile(temp.resolve("frame.rdc")))
+        Files.createFile(temp.resolve("profile"))
+        fun inspect(install: RenderDocInstallation, cold: Boolean = false) {
+            val session = ReplaySession(this, install, ReplayEnvironment(store), cold)
+            try {
+                session.request(frame, operation, { true }, {})
+            } finally {
+                session.close(true)
+            }
+        }
+        inspect(host)
+        assertEquals(4L, ReplayEnvironment(store).diskBytes())
+        inspect(host)
+        inspect(host, cold = true)
+        inspect(host.copy(vulkanDriver = "second"))
+        inspect(host.copy(version = "updated"))
+        inspect(host.copy(vulkanDriver = ""))
+        val states = Files.readAllLines(temp.resolve("log")).filter { it == "cold" || it == "warm" }
+        assertEquals(listOf("cold", "warm", "cold", "cold", "cold", "cold"), states)
+        assertEquals(12L, ReplayEnvironment(store).diskBytes())
+        val other = Files.createFile(store.resolve("unrelated"))
+        ReplayEnvironment(store).clear()
+        assertEquals(0L, ReplayEnvironment(store).diskBytes())
+        assertTrue(Files.exists(other))
+    }
+
+    @Test
+    fun repeatedImportCrashesStopUntilRetryOrRevisionChange() = runBlocking(Dispatchers.IO) {
+        val runtime = RenderDocRuntime()
+        val host = installation()
+        val path = Files.createFile(temp.resolve("frame.rdc"))
+        val revision = captureRevision(path)
+        Files.createFile(temp.resolve("startup-crash"))
+        suspend fun fail() {
+            val error = runCatching {
+                runtime.inspectResource(captureRevision(path), host, RenderDocOperation.Inspect) { true }
+            }.exceptionOrNull()
+            assertEquals(Failure.EXIT, (error as RenderDocException).reason)
+        }
+        try {
+            repeat(3) { fail() }
+            assertEquals(2, Files.readAllLines(temp.resolve("log")).size)
+            runtime.retryImport(revision.path)
+            fail()
+            assertEquals(4, Files.readAllLines(temp.resolve("log")).size)
+            Files.writeString(path, "new")
+            fail()
+            assertEquals(6, Files.readAllLines(temp.resolve("log")).size)
+        } finally {
+            runtime.closeSession()
+        }
     }
 
     @Test

@@ -10,27 +10,28 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.util.Disposer
+import com.intellij.ui.ColoredListCellRenderer
+import com.intellij.ui.SimpleColoredComponent
+import com.intellij.ui.SimpleTextAttributes
 import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
-import com.intellij.ui.components.JBTextArea
 import com.intellij.util.ui.JBUI
-import kotlinx.coroutines.currentCoroutineContext
-import com.intellij.util.ui.WrapLayout
+import com.intellij.ui.dsl.builder.panel
 import java.awt.BorderLayout
-import java.awt.FlowLayout
 import java.awt.event.MouseEvent
 import java.awt.event.MouseMotionAdapter
 import java.awt.image.BufferedImage
 import javax.swing.Action
 import javax.swing.DefaultComboBoxModel
 import javax.swing.ImageIcon
-import javax.swing.JButton
+import javax.swing.JList
 import javax.swing.JPanel
 import javax.swing.JSlider
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filter
@@ -40,6 +41,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import slanglsp.SlangBundle.message
 import slanglsp.analysis.ProjectTrust
 import slanglsp.gpu.model.Confidence
+import slanglsp.gpu.runtime.Inspection
 import slanglsp.gpu.runtime.ShaderBuild
 import slanglsp.gpu.runtime.RuntimeIndex
 import slanglsp.gpu.runtime.RuntimeFragment
@@ -59,11 +61,12 @@ internal class PreviewTarget(
         choice.fragment.versions.verifiedMatch(key)?.build?.takeIf { it.previewable && it.binary != build.binary }
     }
 
-    override fun toString(): String {
-        val name = build.source.substringAfterLast('/')
-        val destination = if (choice.event.id == output.event.id) "" else " → #${output.event.id}"
-        return "$name #${choice.event.id}$destination · ${output.access?.resource}"
+    fun context(): String {
+        val destination = if (choice.event.id == output.event.id) "" else " → ${output.label(false)}"
+        return "${choice.label(false)}$destination"
     }
+
+    override fun toString() = output.resourceName()
 
     val binding get() = output.access?.let { output.fragment.declarations[it]?.previewBinding(it) }
 }
@@ -77,7 +80,7 @@ internal suspend fun RuntimeFragment.replacementFor(selected: PreviewTarget): Pr
     for (site in outputsByBinding[binding].orEmpty()) {
         context.ensureActive()
         val output = CaptureChoice(this, site)
-        if (CaptureCommand.entries.none { output.supports(it, true) }) continue
+        if (Inspection.entries.none { output.supports(it, true) }) continue
         val root = site.event to checkNotNull(output.access).shader
         if (root in misses) continue
         val pending = ArrayDeque<Pair<Long, String>>()
@@ -135,7 +138,7 @@ internal fun previewTargets(
                 if (ordinal % 1024 == 0) checkActive()
                 if (access.shader != shader || access.mode != AccessMode.WRITE && access.mode != AccessMode.MODIFY) continue
                 val output = CaptureChoice(fragment, site.copy(ordinal = ordinal))
-                if (output.supports(CaptureCommand.TEXTURE, true) || output.supports(CaptureCommand.BUFFER, true)) {
+                if (output.supports(Inspection.TEXTURE, true) || output.supports(Inspection.BUFFER, true)) {
                     add(PreviewTarget(choice, build, stage, output))
                 }
             }
@@ -155,13 +158,11 @@ internal fun openPreview(editor: Editor, choices: List<CaptureChoice>, path: Str
     if (!ProjectTrust.isTrusted(project)) return
     project.service<InspectionTasks>().observe {
         val targets = withContext(Dispatchers.Default) {
-            val selected = (choices as? IndexedChoices)?.selected(project) ?: -1
-            val candidates = if (selected >= 0) selected..selected else choices.indices
-            for (i in candidates) {
+            for (choice in choices) {
                 ensureActive()
-                val choice = choices[i]
                 if (!choice.current(project)) continue
                 val outputs = previewTargets(listOf(choice), path, offset) { ensureActive() }
+                    .filter { it.output.resource?.kind == "Texture" }
                 if (outputs.isNotEmpty()) return@withContext outputs
             }
             emptyList()
@@ -180,27 +181,36 @@ internal class LivePreview(
     targets: List<PreviewTarget>,
 ) : DialogWrapper(project, false, IdeModalityType.MODELESS) {
     private val target = ComboBox(targets.toTypedArray())
-    private val live = JBCheckBox(message("vision.live"), true)
-    private val mode = ComboBox(arrayOf(message("vision.modified"), message("vision.original"), message("vision.diff"), message("vision.split")))
+    private val context = SimpleColoredComponent()
+    private val details = SimpleColoredComponent()
+    private val live = JBCheckBox(message("vision.autoUpdate"), true)
+    private val mode = ComboBox(arrayOf(message("vision.result"), message("vision.original"), message("vision.diff"), message("vision.split")))
     private val split = JSlider(0, 100, 50)
     private val status = JBLabel()
     private val pixels = JBLabel()
     private val image = JBLabel().apply { horizontalAlignment = javax.swing.SwingConstants.CENTER }
-    private val fields = JBTextArea().apply { isEditable = false }
     private val view = JBScrollPane(image)
     private val session = PreviewSession(project)
     private var comparison: Job? = null
     private var differenceImage: BufferedImage? = null
     private var images = emptyList<BufferedImage>()
-    private var values = emptyList<String>()
     private var baseline: PreviewTarget? = null
     private var capture = targets.first().choice.site.path
     private var selection = targets.first()
     private var rotating = false
-    val panel by lazy { buildPanel() }
+    val panel: JPanel by lazy { buildPanel() }
 
     init {
         title = message("vision.live")
+        target.renderer = object : ColoredListCellRenderer<PreviewTarget>() {
+            override fun customizeCellRenderer(
+                list: JList<out PreviewTarget>, value: PreviewTarget?, index: Int, selected: Boolean, hasFocus: Boolean,
+            ) {
+                if (value == null) return
+                append(value.output.resourceName())
+                if (index >= 0) append("  ${value.context()}", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+            }
+        }
         init()
         EditorFactory.getInstance().eventMulticaster.addDocumentListener(object : DocumentListener {
             override fun documentChanged(event: DocumentEvent) {
@@ -217,6 +227,8 @@ internal class LivePreview(
                 rotating = true
                 target.isEnabled = false
                 target.model = DefaultComboBoxModel()
+                context.clear()
+                details.clear()
                 capture = next
                 clearResult()
                 status.text = message("gpu.nav.stale")
@@ -243,7 +255,8 @@ internal class LivePreview(
                     currentCoroutineContext().ensureActive()
                     if (index.snapshot.fragments[next] !== fragment || capture != next) return@collectLatest
                     selection = match
-                    val others = options.filter { it.output.site != match.output.site }
+                    showTarget(match)
+                    val others = options.filter { it.output.site != match.output.site && it.output.resource?.kind == "Texture" }
                     target.model = DefaultComboBoxModel((listOf(match) + others).toTypedArray())
                     target.isEnabled = true
                     rotating = false
@@ -260,6 +273,7 @@ internal class LivePreview(
             if (rotating) return@addActionListener
             val selected = target.selectedItem as? PreviewTarget ?: return@addActionListener
             selection = selected
+            showTarget(selected)
             capture = selected.choice.site.path
             refresh(false)
         }
@@ -288,30 +302,57 @@ internal class LivePreview(
         refresh(false)
     }
 
-    override fun createActions(): Array<Action> = arrayOf(cancelAction)
+    override fun createActions(): Array<Action> {
+        setCancelButtonText(message("vision.close"))
+        return arrayOf(cancelAction)
+    }
 
     override fun createCenterPanel() = panel
 
-    private fun buildPanel() = JPanel(BorderLayout()).apply {
+    private fun showTarget(selected: PreviewTarget) {
+        context.clear()
+        context.accessibleContext.accessibleName = selected.context()
+        for (choice in listOf(selected.choice, selected.output).distinctBy { it.event.id }) {
+            if (choice !== selected.choice) context.append(" → ")
+            context.append(choice.title(), SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES)
+            context.append("  ${choice.context()}", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+        }
+        details.clear()
+        for ((label, value, bytes) in selected.output.resourceProperties()) {
+            if (value == null) continue
+            details.append(label, SimpleTextAttributes.GRAYED_ATTRIBUTES)
+            details.append("  $value")
+            if (bytes) details.append(" ${message("vision.byteUnit")}", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+            details.append("    ")
+        }
+    }
+
+    private fun buildPanel() = JPanel(BorderLayout(0, JBUI.scale(6))).apply {
         preferredSize = JBUI.size(720, 510)
         border = JBUI.Borders.empty(6, 10, 8, 10)
         target.accessibleContext.accessibleName = message("vision.output")
         mode.accessibleContext.accessibleName = message("vision.compare")
         split.accessibleContext.accessibleName = message("vision.split")
-        add(JPanel(WrapLayout(FlowLayout.LEADING)).apply {
-            add(target)
-            add(live)
-            add(mode)
-            add(split)
-            add(JButton(message("vision.reset")).apply {
-                addActionListener {
+        showTarget(selection)
+        val controls = panel {
+            row(message("vision.output")) {
+                cell(target)
+                cell(context)
+            }
+            row(message("vision.compare")) {
+                cell(mode)
+                cell(split)
+                cell(live)
+                button(message("vision.reset")) {
                     live.isSelected = false
                     refresh(false)
                 }
-            })
-        }, BorderLayout.NORTH)
+            }
+        }
+        add(controls, BorderLayout.NORTH)
         add(view)
         add(JPanel(BorderLayout()).apply {
+            add(details, BorderLayout.NORTH)
             add(status)
             add(pixels, BorderLayout.EAST)
         }, BorderLayout.SOUTH)
@@ -320,14 +361,6 @@ internal class LivePreview(
     private fun display() {
         split.isVisible = mode.selectedIndex == 3 && images.isNotEmpty()
         if (images.isEmpty()) {
-            fields.text = when (mode.selectedIndex) {
-                0 -> values.getOrNull(1)
-                1 -> values.firstOrNull()
-                2 -> values.firstOrNull()?.lines()?.zip(values.last().lines())?.filter { it.first != it.second }
-                    ?.joinToString("\n") { "${it.first} → ${it.second}" }
-                else -> values.joinToString("\n→\n")
-            }.orEmpty()
-            view.setViewportView(fields)
             return
         }
         val pair = images
@@ -358,7 +391,6 @@ internal class LivePreview(
             }
             else -> ImageIcon(pair[if (mode.selectedIndex == 0) 1 else 0])
         }
-        view.setViewportView(image)
     }
 
     private fun clearResult() {
@@ -366,9 +398,7 @@ internal class LivePreview(
         comparison?.cancel()
         differenceImage = null
         images = emptyList()
-        values = emptyList()
         image.icon = null
-        fields.text = ""
         pixels.text = ""
         baseline = null
     }
@@ -390,7 +420,6 @@ internal class LivePreview(
                 comparison?.cancel()
                 differenceImage = null
                 images = result.images
-                values = result.values
                 baseline = result.target
                 display()
                 status.text = if (result.modified) message("vision.modified") else message("vision.original")

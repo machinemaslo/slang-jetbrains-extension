@@ -40,6 +40,7 @@ import slanglsp.gpu.capture.SUBMISSION_FILE
 import slanglsp.renderdoc.CaptureRegistry
 import slanglsp.renderdoc.CaptureRevision
 import slanglsp.renderdoc.CaptureStatus
+import slanglsp.renderdoc.RenderDocException
 import slanglsp.renderdoc.GpuPreferences
 import slanglsp.renderdoc.RenderDocInstallation
 import slanglsp.renderdoc.RenderDocOperation
@@ -166,6 +167,8 @@ internal class CaptureLaunch(private val project: Project, private val scope: Co
                 val settings = project.shaderConfiguration()
                 if (!allowed() || !registry.state.automatic) return@launch
                 registry.importCapture(path, settings, discovered = revision)
+            } catch (error: RenderDocException) {
+                project.service<CaptureImportTasks>().reportFailure(revision, error)
             } catch (_: IOException) {
                 notify(message("gpu.run.importFailed", key), NotificationType.WARNING)
             }

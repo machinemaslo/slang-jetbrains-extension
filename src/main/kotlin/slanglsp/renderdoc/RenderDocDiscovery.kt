@@ -17,6 +17,7 @@ internal data class RenderDocSettings(
     val python: String? = EnvironmentUtil.getValue("SLANG_RENDERDOC_PYTHON"),
     val modules: String? = EnvironmentUtil.getValue("SLANG_RENDERDOC_MODULES"),
     val searchPath: String = EnvironmentUtil.getValue("PATH").orEmpty(),
+    val retain: Boolean = true,
 )
 
 internal data class RenderDocInstallation(
@@ -28,6 +29,7 @@ internal data class RenderDocInstallation(
     val localApis: Set<String>,
     val localGpus: List<String>,
     val images: Boolean,
+    val vulkanDriver: String = "",
 )
 
 private val cliVersion = Regex("""(?im)^renderdoccmd\b[^\r\n]*?\bv(\d+\.\d+(?:\.\d+)?)""")
@@ -78,6 +80,7 @@ internal fun discoverRenderDoc(settings: RenderDocSettings): RenderDocInstallati
             return RenderDocInstallation(
                 host, probe.version, gui, cli.takeIf { matchesCli },
                 if (matchesCli) compiled else emptySet(), probe.apis, probe.gpus, probe.images,
+                if (settings.retain) probe.vulkanDriver else "",
             )
         } catch (error: IOException) {
             failure = error

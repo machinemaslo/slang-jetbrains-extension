@@ -1,6 +1,9 @@
 package slanglsp.renderdoc
 
 import com.intellij.codeInsight.daemon.LineMarkerInfo
+import com.intellij.codeInsight.intention.preview.IntentionPreviewInfo
+import com.intellij.codeInspection.InspectionManager
+import com.intellij.codeInspection.LocalInspectionEP
 import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.command.WriteCommandAction
@@ -24,11 +27,13 @@ import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
 import org.junit.jupiter.api.io.TempDir
 import slanglsp.compiler.Compiler
 import slanglsp.editor.NativeServerSupport
+import slanglsp.editor.inspections.CaptureDetails
+import slanglsp.editor.inspections.UnconsumedInspection
 import slanglsp.editor.inspections.unused.observedUses
 import slanglsp.editor.navigation.gpu.ResourceMarkers
 import slanglsp.editor.navigation.gpu.captureChoices
-import slanglsp.editor.navigation.gpu.preferCapture
-import slanglsp.editor.navigation.gpu.resourceDocumentation
+import slanglsp.editor.documentation.HoverDocumentationProvider
+import slanglsp.editor.navigation.gpu.resourceProperties
 import slanglsp.editor.navigation.gpu.routeText
 import slanglsp.editor.navigation.gpu.verifiedTargets
 import slanglsp.gpu.connections.query.ResourceLinks
@@ -43,6 +48,27 @@ import slanglsp.mcp.GpuQuery
 @Tag("gpu")
 @Tag("renderdoc")
 internal class CaptureWorkspaceTest {
+    @Test
+    @EnabledIfEnvironmentVariable(named = "SLANG_RENDERDOC_EXTENDED", matches = ".+")
+    fun replacementDisablesPreviousCaptureAndPreservesSourceMapping(@TempDir temp: Path) = withDiscoveredCapture(temp) {
+        val registry = project.service<CaptureRegistry>()
+        val next = runBlocking(Dispatchers.IO) {
+            val capture = service<CaptureAnalysis>().inspect(Path.of(System.getenv("SLANG_RENDERDOC_EXTENDED")))
+            registry.associate(capture, project.shaderConfiguration(), supersedes = path)
+            capture
+        }
+        project.awaitCapture(next.revision.path)
+        runInEdtAndWait {
+            val output = captureChoices(source, source.text.indexOf("directEmission")).single()
+            assertEquals(next.revision.path, output.site.path)
+        }
+        assertTrue(path in registry.state.disabled)
+        assertFalse(registry.state.ready(path, fragment.digest))
+        registry.remove(path)
+        assertFalse(path in registry.state.captures)
+        assertTrue(next.revision.path in registry.state.captures)
+    }
+
     @Test
     fun trustedCapturePublishesLinksAndQueryResults(@TempDir temp: Path) = withDiscoveredCapture(temp) {
         val locations = service<CaptureLocations>()
@@ -69,6 +95,16 @@ internal class CaptureWorkspaceTest {
         runReadActionBlocking {
             val input = checkNotNull(target.findElementAt(target.text.indexOf("gDirectTexture")))
             val output = checkNotNull(source.findElementAt(source.text.indexOf("directEmission")))
+            val inspection = LocalInspectionEP.LOCAL_INSPECTION.extensionList.single { it.shortName == "SlangGpuUnconsumed" }
+                .instantiateTool() as UnconsumedInspection
+            val warnings = inspection.checkFile(source, InspectionManager.getInstance(project), true).orEmpty()
+            val unread = warnings.single { it.psiElement?.text == "sky" }
+            assertFalse(warnings.any { it.psiElement == output })
+            val details = checkNotNull(unread.fixes).single() as CaptureDetails
+            val preview = details.generatePreview(project, unread) as IntentionPreviewInfo.Html
+            val evidence = preview.content().toString().replace(Regex("<[^>]+>"), "")
+            assertTrue("new.rdc" in evidence && "Event: 8" in evidence && "Resolve" in evidence, evidence)
+            assertFalse("<table" in preview.content().toString())
             assertEquals(output, verifiedTargets(input).single())
             assertEquals(listOf(input), verifiedTargets(output))
             assertTrue(input.textOffset in observedUses(target))
@@ -76,13 +112,15 @@ internal class CaptureWorkspaceTest {
             assertTrue(read.before)
             assertEquals(14L, read.site.event)
             assertEquals(read.site, captureChoices(target, target.text.lastIndexOf("gDirectTexture")).single().site)
-            val docs = resourceDocumentation(target, input.textOffset)
+            val docs = checkNotNull(HoverDocumentationProvider().generateDoc(input, null))
+            assertTrue("gDirectTexture" in docs, docs)
             assertTrue("R8G8B8A8_UNORM" in docs && "8 → 14" !in docs, docs)
+            assertTrue(read.resourceProperties().any { it.value == "R8G8B8A8_UNORM" })
             val route = project.service<ResourceLinks>().targets(source).getValue(output.textOffset).single()
             assertTrue("new.rdc" in routeText(route) && "8 → 14" in routeText(route))
             val markers = mutableListOf<LineMarkerInfo<*>>()
             ResourceMarkers().collectSlowLineMarkers(listOf(output), markers)
-            assertTrue(markers.isEmpty(), "Captured connections already appear in Code Vision")
+            assertEquals(output, markers.single().element)
         }
     }
 
@@ -178,9 +216,7 @@ internal class CaptureWorkspaceTest {
             assertEquals(listOf(8L, 8L), outputs.map { it.site.event })
             assertEquals(setOf(path, extended.toString()), outputs.map { it.site.path }.toSet())
             assertTrue(outputs.none { it.before })
-            assertEquals(path, outputs.preferCapture(path).single().site.path)
-            assertEquals(extended.toString(), outputs.preferCapture(extended.toString()).single().site.path)
-            assertTrue(outputs.all { "#8" in it.label(false) && "Mip" !in it.label(false) })
+            assertTrue(outputs.all { "Resolve" in it.label(false) && "Event" !in it.label(false) && "Mip" !in it.label(false) })
             WriteCommandAction.runWriteCommandAction(project) {
                 fill.setBinaryContent(" $text".toByteArray())
                 assertSame(original, index.snapshot.fragments[path])

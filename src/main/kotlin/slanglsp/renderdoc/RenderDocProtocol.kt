@@ -25,7 +25,7 @@ internal data class ShaderReplacement(
 )
 
 internal enum class Failure {
-    UNAVAILABLE, BINDINGS, START, TIMEOUT, EXIT, PROTOCOL, OPEN, UNSUPPORTED, REPLAY, HELPER, CHANGED,
+    UNAVAILABLE, BINDINGS, ISOLATION, START, TIMEOUT, EXIT, PROTOCOL, OPEN, UNSUPPORTED, REPLAY, HELPER, CHANGED,
 }
 
 internal class RenderDocException(val reason: Failure, val detail: String = "", cause: Throwable? = null) :
@@ -36,6 +36,7 @@ internal data class ReplayCapabilities(
     val apis: Set<String>,
     val gpus: List<String>,
     val images: Boolean,
+    val vulkanDriver: String,
 )
 
 /** Each operation owns both its wire name and its result type. Only this file interprets JSON. */
@@ -131,6 +132,7 @@ internal sealed class RenderDocOperation<T>(
             return ReplayCapabilities(
                 version, data.strings("apis").toSet(), data.strings("gpus"),
                 data.has("images") && data.number("images") == IMAGE_VERSION,
+                if (data.has("vulkanDriver")) data.text("vulkanDriver") else "",
             )
         }
     }

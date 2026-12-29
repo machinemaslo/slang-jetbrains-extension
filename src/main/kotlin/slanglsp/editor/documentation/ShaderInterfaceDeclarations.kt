@@ -3,6 +3,7 @@ package slanglsp.editor.documentation
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Key
+import com.intellij.openapi.util.TextRange
 import com.intellij.openapi.editor.Document
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
@@ -76,7 +77,7 @@ private fun shaderDocumentation(name: PsiElement): ShaderInterfaceDeclaration? {
         ) {
             val definition = HoverDefinition(
                 name.text,
-                details = listOf(SlangBundle.message(key)),
+                details = listOf(ShaderProperty(SlangBundle.message(key))),
                 sourceStart = name.textOffset,
             )
             return ShaderInterfaceDeclaration(file, definition)
@@ -95,7 +96,6 @@ private fun shaderDocumentation(name: PsiElement): ShaderInterfaceDeclaration? {
             val spelling = name.text
             val definition = HoverDefinition(
                 spelling,
-                SlangBundle.message("documentation.shader.semantic"),
                 details = listOf(semanticDetail(spelling, standalone = true)),
                 sourceStart = name.textOffset,
             )
@@ -145,8 +145,21 @@ private fun shaderFunctionDeclaration(name: PsiElement, type: PsiElement): Hover
     if (returnSemantic != null) {
         details.lines.add(semanticDetail(returnSemantic.text))
     }
-    val title = if (hasShader) SlangBundle.message("documentation.shader.entry.point") else null
-    return HoverDefinition(range.subSequence(source).toString(), title, details = details.finish(), sourceStart = range.startOffset)
+    val start = signatureStart(type)
+    return HoverDefinition(
+        source.subSequence(start, range.endOffset).toString(),
+        name = name.textRange.shiftLeft(start), details = details.finish(), sourceStart = start,
+    )
+}
+
+private fun signatureStart(type: PsiElement): Int {
+    var first = type
+    while (true) {
+        val previous = first.adjacentCodeToken(forward = false) ?: break
+        if (previous.text !in shaderDeclarationModifiers && previous.text !in blockIntroducers) break
+        first = previous
+    }
+    return first.textOffset
 }
 
 private fun shaderVariableDeclaration(
@@ -156,7 +169,7 @@ private fun shaderVariableDeclaration(
     named: Boolean = false,
 ): HoverDefinition? {
     var attributes: MutableList<ShaderAttribute>? = null
-    val start = shaderDeclarationPrefix(anchor) {
+    shaderDeclarationPrefix(anchor) {
         if (!it.kind.stageAttribute) {
             val matches = attributes ?: ArrayList<ShaderAttribute>(2).also { matches -> attributes = matches }
             matches.add(it)
@@ -176,12 +189,14 @@ private fun shaderVariableDeclaration(
     val end = shaderVariableSuffix(declaratorEnd, suffix, anchor.text in blockIntroducers, source, details) ?: return null
     val lines = details.finish()
     if (lines.isEmpty() && !details.hasBinding) return null
-    val signature = source.subSequence(start.textOffset, end.textRange.endOffset).toString()
+    val start = signatureStart(anchor)
+    val signatureEnd = if (details.register && suffix.textMatches(":")) declaratorEnd else end
+    val signature = source.subSequence(start, signatureEnd.textRange.endOffset).toString()
     return HoverDefinition(
         VariableInitializer.after(end)?.appendTo(signature, source) ?: signature,
-        if (details.hasBinding) SlangBundle.message("documentation.shader.resource.binding") else null,
+        name = TextRange.from(name.textOffset - start, name.textLength),
         details = lines,
-        sourceStart = start.textOffset,
+        sourceStart = start,
     )
 }
 
@@ -221,7 +236,10 @@ private fun shaderVariableSuffix(
             }
             end = close
             if (kind == "register") details.hasBinding = true
-            suffixDetail(kind, source, open, close)?.let(details.lines::add)
+            suffixDetail(kind, source, open, close)?.let {
+                if (kind == "register") details.register = true
+                details.lines.addAll(it)
+            }
         } else {
             if (block || hasSemantic || !keyword.node.elementType.isSlangIdentifierToken()) return null
             hasSemantic = true
@@ -245,7 +263,7 @@ private fun shaderSuffixDocumentation(name: PsiElement, open: PsiElement, separa
     val detail = suffixDetail(name.text, source, open, close) ?: return null
     return HoverDefinition(
         source.subSequence(name.textOffset, close.textRange.endOffset).toString(),
-        details = listOf(detail),
+        details = detail,
         sourceStart = name.textOffset,
     )
 }
@@ -263,14 +281,14 @@ private fun firstSuffixSeparator(separator: PsiElement): PsiElement? {
     return null
 }
 
-private fun suffixDetail(kind: String, source: CharSequence, open: PsiElement, close: PsiElement): String? {
+private fun suffixDetail(kind: String, source: CharSequence, open: PsiElement, close: PsiElement): List<ShaderProperty>? {
     val args = shaderArgumentRanges(source, open.textRange.endOffset, close.textOffset).map { it.subSequence(source).toString() }
     return when (kind) {
         "register" -> describeRegister(args)
-        "packoffset" -> args.singleOrNull()?.let { SlangBundle.message("documentation.shader.packoffset", it) }
+        "packoffset" -> args.singleOrNull()?.let { listOf(ShaderProperty(SlangBundle.message("documentation.shader.packoffset"), it)) }
         "read", "write" -> args.takeIf { it.isNotEmpty() }?.let {
             val key = if (kind == "read") "documentation.shader.payload.read" else "documentation.shader.payload.write"
-            SlangBundle.message(key, it.joinToString())
+            listOf(ShaderProperty(SlangBundle.message(key), it.joinToString()))
         }
         else -> null
     }
@@ -349,15 +367,14 @@ internal fun declarationTypeStart(before: PsiElement): PsiElement? {
     return null
 }
 
-private fun describeRegister(args: List<String>): String? {
+private fun describeRegister(args: List<String>): List<ShaderProperty>? {
     val space = args.singleOrNull { registerSpace.matches(it) }?.removePrefix("space")
     val slot = args.singleOrNull { registerSlot.matches(it) }
-    return when {
-        slot != null && (args.size == 1 || args.size == 2 && space != null) ->
-            SlangBundle.message("documentation.shader.binding.directx", slot, space ?: "0")
-        args.size == 1 && space != null ->
-            SlangBundle.message("documentation.shader.binding.directx.space", space)
-        else -> null
+    if (args.isEmpty() || args.size != listOfNotNull(slot, space).size) return null
+    return buildList {
+        add(ShaderProperty(SlangBundle.message("documentation.shader.binding.directx")))
+        if (slot != null) add(ShaderProperty(SlangBundle.message("vision.register"), slot, sameLine = true))
+        add(ShaderProperty(SlangBundle.message("documentation.shader.binding.directx.space"), space ?: "0", sameLine = true))
     }
 }
 

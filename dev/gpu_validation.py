@@ -11,7 +11,6 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 
-
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build"
 SUITES = {
@@ -23,7 +22,6 @@ SUITES = {
     "gpuEngineTest": {"engineFrame"},
     "gpuSoakTest": {"soak", "footprint"},
 }
-
 
 def collect(suite, run, started):
     cases = []
@@ -49,11 +47,9 @@ def collect(suite, run, started):
             "cases": cases, "metrics": metrics, "missing": sorted(missing),
             "ok": bool(passed and not failed and not missing)}
 
-
 def digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
-
 
 def evidence_gaps(results, tier, engines):
     gaps = []
@@ -72,11 +68,10 @@ def evidence_gaps(results, tier, engines):
         gaps.append("external engine replay")
     soak = next((item for item in metrics if item["name"] == "soak"), {})
     for key, limit in {"elapsedMs": 8 * 3600_000, "projects": 100, "editRestoreCycles": 10_000,
-                       "popups": 20_000, "replacements": 5_000, "growthChecked": True}.items():
+                       "usageLookups": 20_000, "replacements": 5_000, "growthChecked": True}.items():
         if soak.get(key, 0) < limit:
             gaps.append(f"soak: {key} < {limit}")
     return gaps
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -135,7 +130,6 @@ def main():
     print("Local evidence gaps:", gaps)
     print(report)
     return 0 if ok and not (args.require_evidence and gaps) else 1
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

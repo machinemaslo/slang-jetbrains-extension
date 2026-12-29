@@ -5,9 +5,7 @@ import com.intellij.openapi.application.ApplicationInfo
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.components.service
-import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.EditorFactory
-import com.intellij.openapi.util.Disposer
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiManager
 import com.intellij.testFramework.runInEdtAndWait
@@ -24,9 +22,8 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import slanglsp.compiler.Compiler
 import slanglsp.editor.NativeServerSupport
-import slanglsp.editor.navigation.gpu.EventVision
 import slanglsp.editor.navigation.gpu.ResourceMarkers
-import slanglsp.editor.navigation.gpu.bindingPopup
+import slanglsp.editor.navigation.gpu.UsageVision
 import slanglsp.editor.navigation.gpu.bindingRows
 import slanglsp.editor.navigation.gpu.captureChoices
 import slanglsp.editor.navigation.gpu.previewTargets
@@ -45,7 +42,7 @@ internal class GpuEditorValidationTest {
         val links = project.service<ResourceLinks>()
         checkNotNull(NativeServerSupport.awaitResult { links.indexForTests.scans.takeIf { it > 0 } })
         val factory = EditorFactory.getInstance()
-        val vision = EventVision()
+        val uses = UsageVision()
         val markers = ResourceMarkers()
         metric("ide", "build" to ApplicationInfo.getInstance().build.asString())
         runInEdtAndWait {
@@ -64,9 +61,11 @@ internal class GpuEditorValidationTest {
                 measure("gutter", 5_000_000) {
                     val result = mutableListOf<LineMarkerInfo<*>>()
                     markers.collectSlowLineMarkers(listOf(leaf), result)
-                    check(result.isEmpty())
+                    check(result.single().element == leaf)
                 }
-                measure("codeVision", 5_000_000) { check(vision.computeForEditor(editor, target).isNotEmpty()) }
+                measure("codeVision", 5_000_000) {
+                    check(uses.computeForEditor(editor, target).isEmpty())
+                }
                 measure("bindingPreparation", 10_000_000) { check(choice.bindingRows().isNotEmpty()) }
                 measure("navigation", 20_000_000) { check(verifiedTargets(leaf).size == 1) }
             } finally {
@@ -118,7 +117,7 @@ internal class GpuEditorValidationTest {
 
     @Test
     @Tag("gpuSoakTest")
-    fun repeatProjectEditsPopupDisposalAndReplay(@TempDir temp: Path) {
+    fun repeatProjectEditsUsageLookupsAndReplay(@TempDir temp: Path) {
         val duration = (System.getenv("SLANG_GPU_SOAK_SECONDS") ?: "30").toLong().also {
             require(it in 1..86_400)
         }.seconds
@@ -127,7 +126,7 @@ internal class GpuEditorValidationTest {
         var projects = 0
         var edits = 0
         var replacements = 0
-        var popups = 0
+        var usageLookups = 0
         val samples = mutableListOf<Footprint>()
         var next = 0.seconds
         do {
@@ -157,8 +156,8 @@ internal class GpuEditorValidationTest {
                         val editor = factory.createEditor(doc, project)
                         try {
                             repeat(20) {
-                                openAndDispose(editor)
-                                popups++
+                                check(UsageVision().computeForEditor(editor, target).isEmpty())
+                                usageLookups++
                             }
                         } finally {
                             factory.releaseEditor(editor)
@@ -180,15 +179,8 @@ internal class GpuEditorValidationTest {
             }
         } while (start.elapsedNow() < duration)
         metric("soak", "elapsedMs" to start.elapsedNow().inWholeMilliseconds, "projects" to projects,
-            "editRestoreCycles" to edits, "popups" to popups, "replacements" to replacements,
+            "editRestoreCycles" to edits, "usageLookups" to usageLookups, "replacements" to replacements,
             "samples" to samples.size, "growthChecked" to (samples.size >= 12))
-    }
-
-    private fun DiscoveredCapture.openAndDispose(editor: Editor) {
-        val choices = captureChoices(target, target.text.indexOf("gDirectTexture"))
-        val popup = checkNotNull(bindingPopup(editor, choices))
-        Disposer.dispose(popup)
-        check(popup.isDisposed)
     }
 
     private fun replacementBatch(compiler: Path): Int {

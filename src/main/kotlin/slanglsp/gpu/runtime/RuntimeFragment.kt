@@ -62,22 +62,10 @@ internal class RuntimeFile(
     val invocations: Map<Int, Set<CapturedSite>> = emptyMap(),
     val endpoints: Map<Int, Set<Endpoint>> = emptyMap(),
     val previews: Set<Int> = emptySet(),
-    val routes: Map<Int, List<RouteGroup>> = emptyMap(),
     val contributors: Set<String> = emptySet(),
     val limitedOffsets: Set<Int> = emptySet(),
     inspect: (CapturedSite) -> Inspection?,
 ) {
-    val destinationCounts =
-        routes.mapValues { (_, values) -> values.mapNotNullTo(hashSetOf()) { it.destination?.key }.size }
-    val eventCounts = routes.mapValues { (_, groups) ->
-        groups.groupBy { it.capture }.values.sumOf { sameCapture ->
-            sameCapture.singleOrNull()?.events?.size ?: run {
-                val unique = it.unimi.dsi.fastutil.longs.LongOpenHashSet()
-                for (group in sameCapture) for (id in group.events) unique.add(id)
-                unique.size
-            }
-        }
-    }
     val choices = indexSites(sites, invocations, endpoints, inspect)
 }
 
@@ -110,6 +98,21 @@ internal data class RuntimeFragment(
     val frame = versions.capture.analysis
     val byEvent = versions.history.byEvent
     val byResource = versions.byResource
+    // Number repeated invocations once per mapping, independent of picker pages and filtering.
+    val repetitions = buildMap {
+        val first = hashMapOf<Pair<String, String>, Long>()
+        val counts = hashMapOf<Pair<String, String>, Int>()
+        for (event in frame.events) {
+            val shader = event.shaders.firstOrNull { frame.shaders[it]?.stage == "Pixel" }
+                ?: event.shaders.singleOrNull() ?: continue
+            val key = event.marker to shader
+            val earlier = first.putIfAbsent(key, event.id) ?: continue
+            put(earlier, 1)
+            val number = (counts[key] ?: 1) + 1
+            counts[key] = number
+            put(event.id, number)
+        }
+    }
     val queries = CaptureQueries(versions)
     val producers get() = queries.producers
     val consumers get() = queries.consumers
@@ -199,7 +202,6 @@ private class Rows(val source: RuntimeSource) {
     val invocations = SiteBuckets()
     val endpoints = hashMapOf<Int, MutableSet<Endpoint>>()
     val previews = hashSetOf<Int>()
-    val routes = hashMapOf<Int, RouteRows>()
     val limitedOffsets = hashSetOf<Int>()
 
     fun add(run: MappedRun, outgoing: Boolean) {
@@ -413,21 +415,13 @@ internal fun runtimeFragment(
             if (rebuildOutput) row(output.path).add(mapped, true)
             if (rebuildInput) row(input.path).add(mapped, false)
         }
-        if (!edge.exactAccess) return@forEachRun
-        if (rebuildOutput) row(output.path).routes.getOrPut(output.fact.offset) { RouteRows() }
-            .add(input.takeIf { verified }, ConnectionEvents(graph.history.connections, start, count, readers = true), outgoing = true)
-        if (rebuildInput) {
-            val last = graph.history.connections.version(start + count - 1)
-            val writers = if (last.writer?.event == writer.event) listOf(writer.event)
-                else ConnectionEvents(graph.history.connections, start, count, readers = false)
-            row(input.path).routes.getOrPut(input.fact.offset) { RouteRows() }.add(output.takeIf { verified }, writers)
-        }
     }
     for (key in shaders) {
         for (observation in recorded.shaders.getValue(key).outputs) {
             val site = declarations[observation.access] ?: continue
             report(site, ObservationGroup(1) {
-                Finding(observation.kind, references.reference(observation.event, observation.ordinal))
+                val replacement = observation.nextWrite?.let { CapturedSite(path, it, observation.nextOrdinal) }
+                Finding(observation.kind, references.reference(observation.event, observation.ordinal), replacement)
             })
         }
     }
@@ -437,7 +431,7 @@ internal fun runtimeFragment(
             r.source.file, r.links.mapValues { RecordedLinks(it.value) }, r.used,
             r.buffers.mapValues { ObservationRows(it.value) }, r.findings.mapValues { ObservationRows(it.value) },
             r.sites.build(), r.invocations.build(), r.endpoints,
-            r.previews, r.routes.mapValues { it.value.groups(path) }, r.contributors, r.limitedOffsets) { site ->
+            r.previews, r.contributors, r.limitedOffsets) { site ->
             val access = byEvent.getValue(site.event).accesses.getOrNull(site.ordinal)
             access?.let { inventory[it.resource]?.inspection(it) }
         }

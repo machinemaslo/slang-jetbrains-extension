@@ -60,10 +60,11 @@ class UnusedSymbolsAnnotator : ExternalAnnotator<UnusedSymbolsAnnotator.Input, U
         val stamp: Long = document.modificationStamp
         internal val revision = UnusedRevision(file, document, stamp, usage)
 
-        internal fun isCurrent(): Boolean =
+        internal fun isCurrent(): Boolean = runReadActionBlocking {
             document.modificationStamp == stamp && file.isValid &&
                 file.project.service<ProjectUsageCandidates>().revision() == revision.usage &&
                 revision.observed == observedUses(file)
+        }
 
         internal fun declarationsCurrent(): Boolean =
             file.isValid && document.modificationStamp == stamp &&

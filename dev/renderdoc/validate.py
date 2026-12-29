@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from replay_host import replay_command
 
 
 root = Path(__file__).resolve().parent
@@ -48,7 +49,8 @@ with tempfile.TemporaryDirectory(dir=build) as temp:
     env = dict(os.environ, XDG_DATA_HOME=temp, APPDATA=temp, QT_QPA_PLATFORM="offscreen",
                PLAYGROUND_RDC=str(basic), PLAYGROUND_EXTENDED=str(extended),
                PLAYGROUND_WORK=temp, PLAYGROUND_SOURCES=str(sources))
-    subprocess.run(["qrenderdoc", "--python", root / "replay.py"], cwd=work, env=env, check=True, timeout=120)
+    command = replay_command(work, root / "replay.py", env)
+    subprocess.run(command, cwd=work, env=env, check=True, timeout=120)
     if (work / "failure.txt").exists():
         raise SystemExit((work / "failure.txt").read_text())
     if not (work / trace).exists():

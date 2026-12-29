@@ -1,12 +1,14 @@
 package slanglsp.editor.documentation
 
+import com.intellij.lang.documentation.DocumentationMarkup
 import com.intellij.model.Pointer
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.readAction
 import com.intellij.openapi.components.service
 import com.intellij.openapi.progress.coroutineToIndicator
+import com.intellij.openapi.util.IconLoader
 import com.intellij.openapi.util.TextRange
-import com.intellij.openapi.util.text.StringUtil
+import com.intellij.openapi.util.text.HtmlChunk
 import com.intellij.platform.backend.documentation.DocumentationContent
 import com.intellij.platform.backend.documentation.DocumentationLinkHandler
 import com.intellij.platform.backend.documentation.DocumentationResult
@@ -15,7 +17,12 @@ import com.intellij.platform.backend.documentation.DocumentationTargetProvider
 import com.intellij.platform.backend.documentation.LinkResolveResult
 import com.intellij.platform.backend.presentation.TargetPresentation
 import com.intellij.psi.PsiFile
+import com.intellij.util.ui.ImageUtil
+import java.awt.image.BufferedImage
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.util.Base64
+import javax.imageio.ImageIO
 import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -23,18 +30,51 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
 import slanglsp.SlangBundle.message
 import slanglsp.editor.navigation.gpu.CaptureChoice
-import slanglsp.editor.navigation.gpu.CaptureCommand
+import slanglsp.gpu.runtime.Inspection
 import slanglsp.editor.navigation.gpu.captureChoices
 import slanglsp.editor.navigation.gpu.imageRequest
-import slanglsp.editor.navigation.gpu.inContext
 import slanglsp.editor.navigation.gpu.navigate
-import slanglsp.editor.navigation.gpu.openTexture
 import slanglsp.editor.navigation.gpu.resourceDocumentation
-import slanglsp.editor.navigation.gpu.writer
+import slanglsp.editor.navigation.gpu.verifiedWriter
+import slanglsp.language.SlangFileType
 import slanglsp.language.SlangLanguage
 import slanglsp.language.SlangLexer
 import slanglsp.language.adjacentCodeToken
 import slanglsp.renderdoc.TexturePreviews
+
+// Adaptive Quick Documentation images bypass the legacy DocumentationContent image map.
+private fun embeddedImage(image: BufferedImage): HtmlChunk.Element {
+    val bytes = ByteArrayOutputStream()
+    check(ImageIO.write(image, "png", bytes))
+    val encoded = Base64.getEncoder().encodeToString(bytes.toByteArray())
+    return HtmlChunk.tag("img").attr("src", "data:image/png;base64,$encoded")
+}
+
+private val sourceIcon by lazy {
+    val icon = SlangFileType.icon
+    IconLoader.toImage(icon)?.let {
+        embeddedImage(ImageUtil.toBufferedImage(it))
+            .attr("width", icon.iconWidth.toString()).attr("height", icon.iconHeight.toString())
+    } ?: HtmlChunk.empty()
+}
+
+internal fun textureThumbnail(image: BufferedImage): HtmlChunk {
+    // Keep the embedded PNG below JBHtmlPane's 50,000-character warning threshold.
+    val scale = 96.0 / maxOf(image.width, image.height)
+    val thumbnail = if (scale < 1) ImageUtil.toBufferedImage(ImageUtil.scaleImage(image, scale)) else image
+    return embeddedImage(thumbnail)
+}
+
+internal fun documentationFooter(filename: String): HtmlChunk {
+    // QuickDocHighlightingHelper enables inline code backgrounds in content, not in .bottom.
+    val footer = DocumentationMarkup.CONTENT_ELEMENT
+    val location = when {
+        filename.endsWith(".slangh", true) -> footer.child(HtmlChunk.tag("icon").attr("src", "AllIcons.FileTypes.H"))
+        filename.endsWith(".slang", true) -> footer.child(sourceIcon)
+        else -> footer
+    }
+    return location.child(HtmlChunk.tag("code").addText(filename))
+}
 
 internal class NativeDocumentationTargetProvider : DocumentationTargetProvider {
     override fun documentationTargets(psiFile: PsiFile, offset: Int): List<DocumentationTarget> {
@@ -71,19 +111,20 @@ internal class NativeDocumentationTargetProvider : DocumentationTargetProvider {
             return captureChoices(file, start)
         }
 
-        private fun List<CaptureChoice>.texture() = inContext(file.project).singleOrNull()
-            ?.takeIf { it.supports(CaptureCommand.TEXTURE, true) }?.selectedPhase(file.project)
+        private fun List<CaptureChoice>.texture() = singleOrNull()
+            ?.takeIf { it.supports(Inspection.TEXTURE, true) }
 
         fun link(url: String): LinkResolveResult? {
-            val choice = choices().texture() ?: return null
             val project = file.project
-            if (url != choice.link("inspect") && url != choice.link("writer")) return null
+            val available = choices()
             val pointer = createPointer()
+            val choice = available.texture() ?: return null
+            if (url != choice.link("writer")) return null
             return LinkResolveResult.asyncResult {
-                val writer = if (url == choice.link("writer")) choice.writer() else null
+                val writer = withContext(Dispatchers.Default) { choice.verifiedWriter() }
                 withContext(Dispatchers.EDT) {
+                    if (project.isDisposed || !choice.current(project)) return@withContext
                     if (writer != null) choice.navigate(project, writer)
-                    else if (url == choice.link("inspect")) openTexture(project, choice)
                 }
                 readAction { pointer.dereference()?.let { LinkResolveResult.Async.resolvedTarget(it) } }
             }
@@ -95,69 +136,57 @@ internal class NativeDocumentationTargetProvider : DocumentationTargetProvider {
             }
         }
 
-        override fun computePresentation(): TargetPresentation {
-            return TargetPresentation.builder(label).presentation()
-        }
+        override fun computePresentation() = TargetPresentation.builder(label).presentation()
 
         override fun computeDocumentation(): DocumentationResult {
-            val choices = choices()
+            val name = file.name
             val project = file.project
-            val extra = resourceDocumentation(choices.inContext(project, summarize = true))
-            val choice = choices.texture()
+            val choices = choices()
+            val resource = resourceDocumentation(file, offset, choices)
+            val texture = choices.texture()
+            fun html(page: NativeHoverDocumentation.Page, actions: HtmlChunk = HtmlChunk.empty()) =
+                page.html + resource + actions + documentationFooter(page.sourceName ?: name)
+
             fun document(
-                html: String, external: String? = null, finish: (suspend () -> String?)? = null,
+                initial: NativeHoverDocumentation.Page, finish: (suspend () -> NativeHoverDocumentation.Page?)? = null,
             ): DocumentationResult.Documentation {
-                val base = DocumentationResult.documentation(html + extra)
-                val result = external?.let(base::externalUrl) ?: base
-                if (finish == null && choice == null) return result
+                val base = DocumentationResult.documentation(html(initial))
+                val result = initial.externalUrl?.let(base::externalUrl) ?: base
+                if (finish == null && texture == null) return result
                 return result.updates(flow {
-                    val updated = finish?.invoke() ?: html
-                    val body = updated + extra
-                    if (updated != html) emit(DocumentationContent.content(body))
-                    if (choice == null) return@flow
+                    val updated = finish?.invoke() ?: initial
+                    if (updated != initial) emit(DocumentationContent.content(html(updated)))
+                    if (texture == null) return@flow
                     delay(300.milliseconds)
                     fun stillSelected(): Boolean {
-                        if (project.isDisposed || !choice.current(project)) return false
-                        val selected = choices.inContext(project).singleOrNull() ?: return false
-                        return selected.site == choice.site && selected.selectedPhase(project).before == choice.before
+                        return !project.isDisposed && texture.current(project)
                     }
                     if (!stillSelected()) return@flow
-                    val item = choice.imageRequest(false)
+                    val item = texture.imageRequest(false)
                     val image = try {
-                        project.service<TexturePreviews>().load(choice.site.path, choice.fragment.digest, listOf(item))[item]?.image
+                        project.service<TexturePreviews>().load(texture.site.path, texture.fragment.digest, listOf(item))[item]?.image
                     } catch (_: IOException) {
                         null
                     }
-                    val writer = choice.writer()
-                    if (!stillSelected()) return@flow
-                    val content = buildString {
-                        append(body)
-                        if (image != null) append("<p><img src=\"slang-preview\"></p>")
-                        append("<p><a href=\"${choice.link("inspect")}\">${message("gpu.action.texture")}</a> · #${item.event}")
-                        if (writer != null) {
-                            val name = StringUtil.escapeXmlEntities(writer.path.substringAfterLast('/'))
-                            append(" · <a href=\"${choice.link("writer")}\">${message("vision.writer", name)}</a>")
-                        }
-                        append("</p>")
-                    }
-                    emit(DocumentationContent.content(content, if (image == null) emptyMap() else mapOf("slang-preview" to image)))
+                    val actions = withContext(Dispatchers.Default) { texture.actions(image) }
+                    if (stillSelected()) emit(DocumentationContent.content(html(updated, actions)))
                 })
             }
             if (declaration != null) {
-                return document(declaration.html(project))
+                return document(NativeHoverDocumentation.Page(declaration.html(file.project)))
             }
             return DocumentationResult.asyncDocumentation {
+                fun resourceOnly() = resource.takeIf { it.isNotEmpty() }?.let { document(NativeHoverDocumentation.Page("")) }
                 val hover = withContext(Dispatchers.IO) {
                     coroutineToIndicator { NativeHoverDocumentation.prepare(file, offset) }
-                } ?: return@asyncDocumentation extra.takeIf { it.isNotEmpty() }?.let { document("") }
+                } ?: return@asyncDocumentation resourceOnly()
 
                 val preview = hover.preview
                     ?: return@asyncDocumentation withContext(Dispatchers.IO) {
                         coroutineToIndicator { hover.finish() }
-                    }?.let { document(it.html, it.externalUrl) }
-                        ?: extra.takeIf { it.isNotEmpty() }?.let { document("") }
-                document(preview.html, preview.externalUrl) {
-                    withContext(Dispatchers.IO) { coroutineToIndicator { hover.finish() } }?.html
+                    }?.let { document(it) } ?: resourceOnly()
+                document(preview) {
+                    withContext(Dispatchers.IO) { coroutineToIndicator { hover.finish() } }
                 }
             }
         }
@@ -166,7 +195,20 @@ internal class NativeDocumentationTargetProvider : DocumentationTargetProvider {
 
 private fun CaptureChoice.link(action: String) = "slang-gpu:$action/${fragment.instance}/${site.event}/${site.ordinal}/$before"
 
-internal class TextureDocumentationLinks : DocumentationLinkHandler {
+private fun CaptureChoice.actions(image: BufferedImage?): HtmlChunk {
+    var links = HtmlChunk.tag("td").attr("valign", "middle")
+        .child(HtmlChunk.text(title()).bold())
+    if (verifiedWriter() != null) {
+        links = links.child(HtmlChunk.br()).child(HtmlChunk.link(link("writer"), message("gpu.nav.writers")))
+    }
+    var row = HtmlChunk.tag("tr")
+    if (image != null) {
+        row = row.child(HtmlChunk.tag("td").child(textureThumbnail(image)).child(HtmlChunk.raw("&nbsp;&nbsp;")))
+    }
+    return DocumentationMarkup.CONTENT_ELEMENT.child(HtmlChunk.tag("table").child(row.child(links)))
+}
+
+internal class ResourceDocumentationLinks : DocumentationLinkHandler {
     override fun resolveLink(target: DocumentationTarget, url: String): LinkResolveResult? {
         if (!url.startsWith("slang-gpu:")) return null
         return (target as? NativeDocumentationTargetProvider.Target)?.link(url)

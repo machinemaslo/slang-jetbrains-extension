@@ -1,5 +1,9 @@
 package slanglsp.renderdoc
 
+import com.intellij.codeInsight.codeVision.CodeVisionAnchorKind
+import com.intellij.codeInsight.codeVision.settings.PlatformCodeVisionIds
+import com.intellij.codeInsight.hint.HintUtil
+import com.intellij.ui.SimpleColoredComponent
 import com.intellij.openapi.application.readAction
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.application.runWriteAction
@@ -8,10 +12,8 @@ import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.fileEditor.FileDocumentManager
-import com.intellij.openapi.fileEditor.FileEditor
 import com.intellij.openapi.ui.ComboBox
-import com.intellij.openapi.ui.popup.JBPopup
-import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.util.IconLoader
 import com.intellij.psi.PsiManager
 import com.intellij.testFramework.runInEdtAndWait
 import com.intellij.ui.components.JBCheckBox
@@ -21,8 +23,6 @@ import java.nio.file.Path
 import javax.swing.ImageIcon
 import javax.swing.JButton
 import javax.swing.JLabel
-import javax.swing.JSpinner
-import javax.swing.JTree
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -42,30 +42,27 @@ import slanglsp.analysis.sourceDigest
 import slanglsp.gpu.capture.SourceProbe
 import slanglsp.gpu.capture.SourceReload
 import slanglsp.gpu.capture.containsShaders
-import slanglsp.editor.inlay.SelectedEvent
 import slanglsp.editor.navigation.gpu.CaptureChoice
-import slanglsp.editor.navigation.gpu.EventVision
 import slanglsp.editor.navigation.gpu.LivePreview
 import slanglsp.editor.navigation.gpu.PreviewTarget
 import slanglsp.editor.navigation.gpu.PreviewVision
-import slanglsp.editor.navigation.gpu.TextureCanvas
-import slanglsp.editor.navigation.gpu.TextureEditorProvider
-import slanglsp.editor.navigation.gpu.TextureFile
-import slanglsp.editor.navigation.gpu.pipelinePopup
-import slanglsp.gpu.runtime.selection
-import slanglsp.editor.navigation.gpu.bindingPopup
 import slanglsp.editor.navigation.gpu.bindingRows
 import slanglsp.editor.navigation.gpu.captureChoices
-import slanglsp.editor.navigation.gpu.chooseEvent
+import slanglsp.editor.navigation.gpu.MemoryView
+import slanglsp.editor.navigation.gpu.ShowMemoryLayout
+import slanglsp.editor.documentation.HoverDocumentationProvider
+import slanglsp.editor.documentation.shaderInterfaceDeclaration
+import slanglsp.editor.navigation.gpu.UsageVision
+import slanglsp.editor.documentation.documentationFooter
+import slanglsp.editor.documentation.HoverDefinition
+import slanglsp.editor.documentation.structLayoutDetails
 import slanglsp.editor.navigation.gpu.difference
 import slanglsp.editor.navigation.gpu.history
 import slanglsp.editor.navigation.gpu.imageRequest
-import slanglsp.editor.navigation.gpu.inContext
 import slanglsp.editor.navigation.gpu.previewTargets
 import slanglsp.editor.navigation.gpu.PreviewInputs
 import slanglsp.editor.navigation.gpu.replacementFor
 import slanglsp.editor.navigation.gpu.sample
-import slanglsp.editor.navigation.gpu.selectEvent
 import slanglsp.editor.navigation.gpu.synchronizedRanges
 import slanglsp.gpu.runtime.PreviewCompiler
 import slanglsp.gpu.runtime.compilePreview
@@ -144,14 +141,10 @@ internal class LivePreviewTest {
     }
 
     @Test
-    fun editorEventsInspectCapturedRecordsAndTexturesWithoutAGraph() = withExtendedCapture(withBuild = true) {
+    fun sourceLayoutUsageAndResourceDocumentation() = withExtendedCapture(withBuild = true) {
         val fill = fragment.files.values.single { it.file.name == "fill.comp.slang" }
-        val blend = fragment.files.values.single { it.file.name == "blend.frag.slang" }
-        val selection = project.service<SelectedEvent>()
         lateinit var editor: Editor
         lateinit var buffer: CaptureChoice
-        lateinit var texture: CaptureChoice
-        lateinit var popup: JBPopup
         runInEdtAndWait {
             val document = checkNotNull(FileDocumentManager.getInstance().getDocument(fill.file))
             editor = EditorFactory.getInstance().createEditor(document, project)
@@ -159,140 +152,59 @@ internal class LivePreviewTest {
         try {
             runInEdtAndWait {
                 val file = checkNotNull(PsiManager.getInstance(project).findFile(fill.file))
-                chooseEvent(editor, captureChoices(file, fill.invocations.keys.single()))
-                assertEquals(dispatch.id, selection.eventFor(fragment))
-                assertTrue(selection.values(file).values.any { "0.25" in it })
-                assertTrue(EventVision().computeForEditor(editor, file).isNotEmpty())
+                fun layout(name: String) = structLayoutDetails(checkNotNull(file.findElementAt(file.text.indexOf(name))))
+                val tile = checkNotNull(layout("Tile"))
+                assertEquals(48L, tile.size)
+                assertEquals(24L, tile.padding)
+                assertEquals(listOf(0L, 16L, 32L), tile.members.filter { it.name != null }.map { it.offset })
+                assertEquals(24L, tile.members.filter { it.name == null }.sumOf { it.size })
+                editor.caretModel.moveToOffset(file.text.indexOf("Tile"))
+                assertTrue(ShowMemoryLayout().isAvailable(project, editor, file))
+                val memory = MemoryView()
+                memory.display(tile.members)
+                assertEquals(listOf("Field", "Offset (B)", "Size (B)"), (0..2).map(memory::getColumnName))
+                assertEquals(listOf("scale", "Padding", "tint", "weight", "Padding"), (0..4).map { memory.getValueAt(it, 0) })
+                assertEquals("36", memory.getValueAt(4, 1))
+                assertEquals("12", memory.getValueAt(4, 2))
+                memory.display(List(4) { tile.members }.flatten())
+                assertEquals(20, memory.rowCount)
+                assertEquals(8L, layout("FillSettings")?.size)
+                val usage = UsageVision()
+                assertEquals(PlatformCodeVisionIds.USAGES.key, usage.groupId)
+                assertEquals(CodeVisionAnchorKind.Default, usage.defaultAnchor)
+                val uses = usage.computeForEditor(editor, file)
+                val counts = uses.associate { (range, entry) ->
+                    range.substring(file.text).substringAfterLast(' ') to entry.longPresentation
+                }
+                // Tile and FillSettings both declare scale and weight. Each field has just one use.
+                assertEquals(mapOf("tiles" to "3 Usages", "settings" to "2 Usages"), counts)
+                assertEquals(2, uses.size)
+                // Headless IDE tests otherwise use placeholder file icons.
+                IconLoader.activate()
+                val footer = documentationFooter(file.name).toString()
+                assertTrue("class=\"content\"" in footer && "data:image/png;base64," in footer, footer)
+                assertTrue("<code>${file.name}</code>" in footer, footer)
                 buffer = captureChoices(file, file.text.indexOf("tiles;")).single()
+                val offset = file.text.indexOf("tiles;")
+                val leaf = checkNotNull(file.findElementAt(offset))
+                val declaration = checkNotNull(shaderInterfaceDeclaration(leaf))
+                val docs = checkNotNull(HoverDocumentationProvider().generateDoc(leaf, null))
+                assertTrue(docs.startsWith(declaration.html(project)), docs)
+                assertTrue(listOf("480", "Elements", ">10<", "Stride", ">48<").all { it in docs }, docs)
+                assertTrue("<b>Vulkan:</b>" in docs && "vk::binding" !in docs && "<code>" !in docs, docs)
+                renderPanel(HintUtil.createInformationLabel("<html>$docs</html>"), "tiles-properties", 390, 285)
                 val events = buffer.history(0).map { it.event.id }
                 assertTrue(events.containsAll(listOf(19L, 24L, 33L, 39L)), events.toString())
                 val read = buffer.history(0).single { it.event.id == 24L }
+                val copied = buffer.history(0).single { it.event.id == 33L }
+                assertTrue(read.title().startsWith("Blend") && copied.title() != read.title())
+                assertTrue("Mip 0" in read.context() && "Mip 1" in copied.context())
+                assertTrue("Event" !in read.label(false))
                 assertTrue("32–35" in checkNotNull(read.synchronizedRanges()))
                 assertEquals(null, buffer.synchronizedRanges())
-                popup = checkNotNull(bindingPopup(editor, listOf(buffer)))
-            }
-            try {
-                awaitCaptureUi {
-                    val file = checkNotNull(PsiManager.getInstance(project).findFile(fill.file))
-                    val values = selection.values(file).values
-                    "tiles[0]" in values && "= 0.25" in values
-                }
-                runInEdtAndWait {
-                    renderPanel(popup.content, "records", 490, 345)
-                    assertTrue(UIUtil.findComponentsOfType(popup.content, JTree::class.java).single().rowCount > 1)
-                    val spinner = UIUtil.findComponentsOfType(popup.content, JSpinner::class.java)
-                        .single()
-                    assertTrue(spinner.isVisible)
-                    spinner.value = 1L
-                }
-                awaitCaptureUi {
-                    val file = checkNotNull(PsiManager.getInstance(project).findFile(fill.file))
-                    val values = selection.values(file).values
-                    "tiles[1]" in values && "tiles[0]" !in values && values.none { it.startsWith("[1] = ") }
-                }
-            } finally {
-                runInEdtAndWait { Disposer.dispose(popup) }
-            }
-            runInEdtAndWait {
-                val file = checkNotNull(PsiManager.getInstance(project).findFile(blend.file))
-                val choices = captureChoices(file, blend.invocations.keys.single())
-                val last = choices.last()
-                val obsolete = selection.inspect(fragment, buffer.site)
-                selectEvent(editor, last)
-                obsolete(mapOf("scale" to "123"), null)
-                assertEquals(last.site, choices.inContext(project).single().site)
-                selection.measured(fragment, buffer.site, "stale")
-                assertEquals(null, selection.timing(fragment, last.event.id))
-                selection.measured(fragment, last.site, "time")
-                assertEquals("time", selection.timing(fragment, last.event.id))
-                texture = captureChoices(file, file.text.indexOf("light;")).inContext(project).single()
-                popup = checkNotNull(bindingPopup(editor, listOf(texture)))
-            }
-            try {
-                awaitCaptureUi { selection.thumbnail(fragment, texture.site) != null }
-                runInEdtAndWait {
-                    renderPanel(popup.content, "texture-popup", 490, 345)
-                    selection.clearSelection()
-                    assertEquals(null, selection.thumbnail(fragment, texture.site))
-                    assertEquals(null, selection.eventFor(fragment))
-                }
-            } finally {
-                runInEdtAndWait { Disposer.dispose(popup) }
             }
         } finally {
             runInEdtAndWait { EditorFactory.getInstance().releaseEditor(editor) }
-        }
-    }
-
-    @Test
-    fun textureEditorAndPipelineUseTheSelectedCapture() = withExtendedCapture(withBuild = true) {
-        val blend = fragment.files.values.single { it.file.name == "blend.frag.slang" }
-        lateinit var view: FileEditor
-        lateinit var editor: Editor
-        lateinit var popup: JBPopup
-        runInEdtAndWait {
-            val file = checkNotNull(PsiManager.getInstance(project).findFile(blend.file))
-            val choice = captureChoices(file, file.text.indexOf("light;")).last()
-            val tab = TextureFile("light", fragment.selection(choice.site))
-            view = TextureEditorProvider().createEditor(project, tab)
-            editor = EditorFactory.getInstance().createEditor(checkNotNull(FileDocumentManager.getInstance().getDocument(blend.file)), project)
-            popup = checkNotNull(pipelinePopup(editor, choice))
-        }
-        try {
-            awaitCaptureUi {
-                UIUtil.findComponentsOfType(view.component, TextureCanvas::class.java).single().view != null &&
-                    UIUtil.findComponentsOfType(popup.content, JTree::class.java).single().rowCount > 0
-            }
-            runInEdtAndWait {
-                val properties = UIUtil.findComponentsOfType(popup.content, JTree::class.java).single()
-                // Metal's collapsed icon requires a component, while the platform tree painter passes null.
-                for (row in properties.rowCount - 1 downTo 0) properties.expandRow(row)
-                renderPanel(popup.content, "pipeline", 640, 400)
-                renderPanel(view.component, "texture-fit", 660, 480)
-                val canvas = UIUtil.findComponentsOfType(view.component, TextureCanvas::class.java).single()
-                val center = checkNotNull(canvas.pixelAt(java.awt.Point(canvas.width / 2, canvas.height / 2)))
-                assertTrue(center.x in 127..128 && center.y in 127..128)
-                assertEquals(null, canvas.pixelAt(java.awt.Point(0, 0)))
-                UIUtil.findComponentsOfType(view.component, JButton::class.java)
-                    .single { it.text == message("vision.pick") }.doClick()
-            }
-            awaitCaptureUi {
-                UIUtil.findComponentsOfType(view.component, JLabel::class.java).any {
-                    it.text.orEmpty().contains("  ") && it.text.orEmpty().any(Char::isDigit)
-                }
-            }
-            runInEdtAndWait {
-                UIUtil.findComponentsOfType(view.component, JButton::class.java)
-                    .single { it.text == message("vision.pixelHistory") }.doClick()
-            }
-            awaitCaptureUi {
-                UIUtil.findComponentsOfType(view.component, javax.swing.JTable::class.java).single().rowCount > 0
-            }
-            runInEdtAndWait {
-                renderPanel(view.component, "pixel-history", 800, 600)
-                val zoom = UIUtil.findComponentsOfType(view.component, ComboBox::class.java)
-                    .single { it.accessibleContext.accessibleName == message("vision.zoom") }
-                zoom.selectedIndex = 1
-            }
-            awaitCaptureUi {
-                UIUtil.findComponentsOfType(view.component, TextureCanvas::class.java).single().view?.texels != null
-            }
-            runInEdtAndWait {
-                val canvas = UIUtil.findComponentsOfType(view.component, TextureCanvas::class.java).single()
-                val tile = checkNotNull(canvas.view)
-                val zoom = UIUtil.findComponentsOfType(view.component, ComboBox::class.java)
-                    .single { it.accessibleContext.accessibleName == message("vision.zoom") }
-                zoom.selectedIndex = 2
-                assertTrue(canvas.view === tile)
-                assertEquals(512, canvas.preferredSize.width)
-                renderPanel(view.component, "texture-zoom", 430, 350)
-            }
-        } finally {
-            runInEdtAndWait {
-                Disposer.dispose(popup)
-                Disposer.dispose(view)
-                EditorFactory.getInstance().releaseEditor(editor)
-            }
         }
     }
 
@@ -310,48 +222,24 @@ internal class LivePreviewTest {
         try {
             runInEdtAndWait {
                 val file = checkNotNull(PsiManager.getInstance(project).findFile(blend.file))
-                val hints = EventVision().computeForEditor(editor, file)
-                assertTrue(hints.size >= 2)
-                assertEquals(hints.size, hints.map { it.first }.distinct().size)
+                val tile = checkNotNull(file.findElementAt(file.text.indexOf("Tile")))
+                assertTrue(captureChoices(file, tile.textOffset).size > 1)
+                val layout = checkNotNull(structLayoutDetails(tile))
+                assertEquals(48L, layout.size)
+                assertEquals(16, layout.alignment)
+                val body = HoverDefinition("struct Tile", layout = layout).render(project).toString()
+                assertEquals(1, body.split("<b>Size:</b>").size - 1)
+                assertEquals(24L, layout.padding)
+                assertTrue("<b>Wasted padding space:</b>" in body, body)
+                assertFalse("ScalarDataLayout" in body || "std430" in body, body)
+                val usage = UsageVision().computeForEditor(editor, file).single()
+                assertEquals("struct Tile", usage.first.substring(file.text))
+                assertEquals("2 Usages", usage.second.longPresentation)
                 assertEquals(1, PreviewVision().computeForEditor(editor, file).size)
                 val offset = blend.invocations.keys.single()
                 val choices = captureChoices(file, offset)
                 val first = choices.first()
                 assertEquals(3, first.bindingRows().size)
-                val pages = List(129) { CaptureChoice(first.fragment, first.site) }
-                val paged = checkNotNull(bindingPopup(editor, pages))
-                try {
-                    val picker = UIUtil.findComponentsOfType(paged.content, ComboBox::class.java).single()
-                    val buttons = UIUtil.findComponentsOfType(paged.content, JButton::class.java)
-                    val next = buttons.single { it.text == message("vision.next") }
-                    val previous = buttons.single { it.text == message("vision.previous") }
-                    assertEquals(64, picker.itemCount)
-                    assertFalse(previous.isEnabled)
-                    next.doClick(0)
-                    assertTrue(picker.selectedItem === pages[64])
-                    next.doClick(0)
-                    assertEquals(1, picker.itemCount)
-                    assertTrue(picker.selectedItem === pages.last())
-                    assertFalse(next.isEnabled)
-                    previous.doClick(0)
-                    assertTrue(picker.selectedItem === pages[64])
-                } finally {
-                    Disposer.dispose(paged)
-                }
-                for (theme in Islands.entries) theme.withColors {
-                    val duplicate = CaptureChoice(first.fragment, first.site)
-                    val popup = checkNotNull(bindingPopup(editor, listOf(first, duplicate)))
-                    try {
-                        val picker = UIUtil.findComponentsOfType(
-                            popup.content, ComboBox::class.java,
-                        ).single()
-                        picker.selectedIndex = 1
-                        assertTrue(picker.selectedItem === duplicate)
-                        renderPanel(popup.content, "bindings-${theme.name}", 720, 410)
-                    } finally {
-                        Disposer.dispose(popup)
-                    }
-                }
                 val producer = checkNotNull(PsiManager.getInstance(project).findFile(fill.file))
                 buffer = captureChoices(producer, producer.text.indexOf("tiles;")).single()
                 dialog = LivePreview(project, editor, previewTargets(choices, blend.file.path, offset))
@@ -367,6 +255,11 @@ internal class LivePreviewTest {
                         dialog.panel, ComboBox::class.java,
                     )
                     val output = controls.single { it.selectedItem is PreviewTarget }
+                    val selected = output.selectedItem as PreviewTarget
+                    assertFalse("×" in selected.toString() || "Event" in selected.toString())
+                    val labels = UIUtil.findComponentsOfType(dialog.panel, SimpleColoredComponent::class.java)
+                        .map { it.getCharSequence(false).toString() }
+                    assertTrue(labels.any { selected.choice.title() in it && "Event" !in it }, labels.toString())
                     val comparison = controls.single { it.selectedItem is String }
                     val live = UIUtil.findComponentsOfType(
                         dialog.panel, JBCheckBox::class.java,

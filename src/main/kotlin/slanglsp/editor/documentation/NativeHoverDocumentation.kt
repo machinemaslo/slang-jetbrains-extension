@@ -3,6 +3,7 @@ package slanglsp.editor.documentation
 import com.intellij.lang.documentation.DocumentationMarkup
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.components.service
+import com.intellij.openapi.components.serviceIfCreated
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.project.Project
@@ -13,6 +14,8 @@ import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
+import com.intellij.psi.util.CachedValueProvider
+import com.intellij.psi.util.CachedValuesManager
 import com.intellij.psi.util.PsiTreeUtil
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
@@ -21,8 +24,16 @@ import org.eclipse.lsp4j.MarkupKind
 import slanglsp.SlangBundle
 import slanglsp.analysis.AnalysisDeadline
 import slanglsp.analysis.EditorIncludeInputs
+import slanglsp.editor.inspections.packing.BufferLayout
+import slanglsp.editor.inspections.packing.PackingFile
+import slanglsp.editor.inspections.packing.PackingTarget
+import slanglsp.editor.inspections.packing.PackingTypes
 import slanglsp.editor.navigation.NavigationTargets
+import slanglsp.editor.navigation.gpu.captureChoices
+import slanglsp.editor.navigation.gpu.examples
 import slanglsp.editor.navigation.isSlangIdentifier
+import slanglsp.gpu.runtime.RuntimeIndex
+import slanglsp.gpu.runtime.binding
 import slanglsp.language.adjacentCodeToken
 import slanglsp.language.matchingCodeDelimiter
 import slanglsp.server.BuiltinFiles
@@ -30,10 +41,82 @@ import slanglsp.server.nativeclient.NativeNavigationRequests
 import slanglsp.server.nativeclient.NativeSignatureRequests
 import slanglsp.server.nativeclient.runningSlangClient
 
+internal data class LayoutMember(val name: String?, val offset: Long, val size: Long, val alignment: Int = 1)
+
+internal data class FieldLayout(val member: LayoutMember, val padding: Long)
+
+internal data class LayoutDetails(val size: Long, val alignment: Int, val padding: Long, val members: List<LayoutMember>)
+
+private class StructLayouts(file: PsiFile) {
+    private val source = PackingFile(file.viewProvider.contents)
+    private val records = source.records.associateBy { it.name.start }
+    private val owners = buildMap {
+        for ((start, record) in records) {
+            for (member in record.members) put(member.offset, start)
+        }
+    }
+    private val names = records.values.flatMap { it.members }.associate { it.offset to file.findElementAt(it.offset)?.text }
+    private val types = PackingTypes(listOf(source), PackingTarget.AUTO)
+
+    fun field(target: PsiElement): FieldLayout? {
+        val owner = owners[target.textOffset] ?: return null
+        val declaration = target.containingFile.findElementAt(owner) ?: return null
+        val layout = structLayoutDetails(declaration) ?: return null
+        val index = layout.members.indexOfFirst { it.name != null && target.textMatches(it.name) }
+        if (index < 0) return null
+        val padding = layout.members.getOrNull(index + 1)?.takeIf { it.name == null }?.size ?: 0L
+        return FieldLayout(layout.members[index], padding)
+    }
+
+    fun describe(offset: Int, stride: Long?): LayoutDetails? {
+        val record = records[offset] ?: return null
+        val layouts = types.layouts(types.key(record)).ifEmpty { listOf(BufferLayout.STD430, BufferLayout.SCALAR) }
+        val candidates = layouts.mapNotNull { layout ->
+            val fields = types.fields(record, layout)?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val value = layout.record(fields)
+            val padding = value.extent.size - fields.sumOf { it.size }
+            if (stride != null && value.stride != stride) return@mapNotNull null
+            val members = buildList {
+                var end = 0L
+                for ((index, start) in value.offsets.withIndex()) {
+                    if (start > end) add(LayoutMember(null, end, start - end))
+                    val name = names[record.members[index].offset] ?: return@mapNotNull null
+                    add(LayoutMember(name, start, fields[index].size, fields[index].alignment))
+                    end = start + fields[index].size
+                }
+                if (value.extent.size > end) add(LayoutMember(null, end, value.extent.size - end))
+            }
+            LayoutDetails(value.extent.size, value.extent.alignment, padding, members)
+        }
+        return candidates.distinct().singleOrNull()
+    }
+}
+
+private fun layoutsFor(file: PsiFile): StructLayouts = CachedValuesManager.getCachedValue(file) {
+    CachedValueProvider.Result.create(StructLayouts(file), file)
+}
+
+internal fun structLayoutDetails(target: PsiElement): LayoutDetails? {
+    if (target.adjacentCodeToken(forward = false)?.textMatches("struct") != true) return null
+    val file = target.containingFile
+    val layouts = layoutsFor(file)
+    // Repeated draws using the same binding have the same layout even without an event selection.
+    val choices = captureChoices(file, target.textOffset).examples()
+    val strides = choices.mapNotNull { choice ->
+        val access = choice.access ?: return@mapNotNull null
+        val binding = choice.fragment.frame.shaders[access.shader]?.binding(access)
+        binding?.stride?.takeIf { it > 0 } ?: access.stride.takeIf { it > 0 }
+    }.distinct()
+    if (strides.size > 1) return null
+    return layouts.describe(target.textOffset, strides.singleOrNull())
+}
+
 internal object NativeHoverDocumentation {
     private val logger = Logger.getInstance(NativeHoverDocumentation::class.java)
 
-    data class Page(val html: String, val externalUrl: String? = null, val reusable: Boolean = true)
+    data class Page(
+        val html: String, val externalUrl: String? = null, val reusable: Boolean = true, val sourceName: String? = null,
+    )
 
     class Hover(val preview: Page?, val finish: () -> Page?)
 
@@ -86,7 +169,8 @@ internal object NativeHoverDocumentation {
             // Unrelated VFS changes retire cached pages without discarding the current reply.
             if (forReuse) pageKey == now else pageKey.matchesSourceInputs(now)
         }
-        if (pageKey != null) {
+        val cachePresentation = project.serviceIfCreated<RuntimeIndex>()?.file(virtualFile.path) == null
+        if (cachePresentation && pageKey != null) {
             pages?.get(pageKey)?.let { cached -> return Hover(null) { cached.takeIf { current(forReuse = true) } } }
         }
 
@@ -125,7 +209,7 @@ internal object NativeHoverDocumentation {
             )
             if (!current()) return@Hover null
 
-            val page = if (pageKey != null && pages != null && markup != null) {
+            val page = if (cachePresentation && pageKey != null && pages != null && markup != null) {
                 pages.render(pageKey, { current(forReuse = true) }, ::render)
             } else {
                 render()
@@ -272,7 +356,14 @@ internal object NativeHoverDocumentation {
             buildString {
                 if (presentation.signature.isNotEmpty()) {
                     val target = sourceTarget ?: file.findElementAt(hoverOffset)
-                    append(shaderInterface?.html(project, document) ?: presentation.render(project, document, target))
+                    val layout = target?.let(::structLayoutDetails)
+                    val definition = when {
+                        layout != null -> presentation.copy(layout = layout)
+                        target != null && member?.method == false ->
+                            presentation.copy(field = layoutsFor(target.containingFile).field(target))
+                        else -> presentation
+                    }
+                    append(shaderInterface?.html(project, document) ?: definition.render(project, document, target))
                 }
                 if (source != null) {
                     append(source.render(project))
@@ -284,11 +375,7 @@ internal object NativeHoverDocumentation {
                 } else if (parts.markdown.isNotBlank()) {
                     append(DocumentationMarkup.CONTENT_ELEMENT.child(HtmlChunk.raw(renderPlainDocumentation(parts.markdown))))
                 }
-                val fileName = parts.fileName ?: virtualFile.name.takeIf { local != null }
-                if (fileName != null) {
-                    append(DocumentationMarkup.BOTTOM_ELEMENT.child(HtmlChunk.tag("code").addText(fileName)))
-                }
-            }.takeIf { it.isNotBlank() }?.let { Page(it, externalUrl, reusable) }
+            }.takeIf { it.isNotBlank() }?.let { Page(it, externalUrl, reusable, parts.fileName) }
         }
     }
 
@@ -362,7 +449,6 @@ internal object NativeHoverDocumentation {
             val html = buildString {
                 append(definition.render(project, document))
                 append(content)
-                parts.fileName?.let { append(DocumentationMarkup.BOTTOM_ELEMENT.child(HtmlChunk.tag("code").addText(it))) }
             }
             val mode = if (forward) "forward" else "backward"
             Page(html, "https://docs.shader-slang.org/en/latest/auto-diff-tutorial-1.html#$mode-mode-differentiation")

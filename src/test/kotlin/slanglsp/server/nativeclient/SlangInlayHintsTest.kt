@@ -3,9 +3,25 @@ package slanglsp.server.nativeclient
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import slanglsp.editor.inlay.obviousInitializer
 import slanglsp.editor.inlay.shouldLabelArgument
 
 internal class SlangInlayHintsTest {
+    @Test
+    fun keepsTypesWhenTheInitializerDoesMoreThanConstructTheValue() {
+        fun obvious(value: String) = obviousInitializer("let x = $value;", 5, ": float4")
+        assertTrue(obvious("float4(f(1), 2, 3, 4)"))
+        assertTrue(obviousInitializer("let b = float4(0);", 5, ": vector<float,4>"))
+        assertTrue(obviousInitializer("let m = float3x4(0);", 5, ": matrix<float,3,4>"))
+        assertFalse(obviousInitializer("let b = float4(0).xyz;", 5, ": vector<float,3>"))
+        assertTrue(obvious("/* scale */ -1.0f"))
+        assertFalse(obvious("float4(0).xyz"))
+        assertFalse(obvious("float3(0)"))
+        assertFalse(obvious("1 + texture.Load(index)"))
+        assertFalse(obvious("getColor()"))
+        assertFalse(obvious("float4("))
+    }
+
     @Test
     fun hidesLabelsForMissingArgumentsOnly() {
         assertFalse(shouldLabelArgument("getMetallic()", 12, "value"))

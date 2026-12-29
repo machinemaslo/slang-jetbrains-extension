@@ -3,6 +3,55 @@ package slanglsp.editor.inlay
 import com.intellij.psi.TokenType
 import slanglsp.language.SlangLexer
 
+private val vector = Regex("""vector<(\w+),\s*([1-4])>""")
+private val matrix = Regex("""matrix<(\w+),\s*([1-4]),\s*([1-4])>""")
+
+private fun matchesConstructor(name: String, label: String?): Boolean {
+    val type = label?.trim()?.removePrefix(":")?.trimStart() ?: return false
+    if (name == type) return true
+    // slangd expands a source constructor such as float4 to vector<float,4>.
+    val shape = vector.matchEntire(type) ?: matrix.matchEntire(type) ?: return false
+    return name == shape.groupValues[1] + shape.groupValues.drop(2).joinToString("x")
+}
+
+/** A literal or matching constructor must be the entire initializer. */
+internal fun obviousInitializer(source: CharSequence, offset: Int, label: String?): Boolean {
+    if (offset !in source.indices) return false
+    val lexer = SlangLexer()
+    lexer.start(source, offset, source.length, 0)
+    fun advance() {
+        lexer.advance()
+        skipTrivia(lexer)
+    }
+    skipTrivia(lexer)
+    if (lexer.tokenType == null || lexer.tokenText != "=") return false
+    advance()
+    if (lexer.tokenType == null) return false
+    if (lexer.tokenText == "+" || lexer.tokenText == "-") advance()
+    if (lexer.tokenType == null) return false
+    when {
+        lexer.tokenType == SlangLexer.NUMBER || lexer.tokenType == SlangLexer.STRING ||
+            lexer.tokenText == "true" || lexer.tokenText == "false" -> advance()
+        matchesConstructor(lexer.tokenText, label) -> {
+            advance()
+            if (lexer.tokenType == null || lexer.tokenText != "(") return false
+            var depth = 0
+            var budget = 512
+            do {
+                if (lexer.tokenType == null || --budget == 0) return false
+                when (lexer.tokenText) {
+                    "(" -> depth++
+                    ")" -> depth--
+                    ";" -> return false
+                }
+                advance()
+            } while (depth > 0)
+        }
+        else -> return false
+    }
+    return lexer.tokenType != null && lexer.tokenText == ";"
+}
+
 /** Keep a name hint only when a positional value needs a label. */
 internal fun shouldLabelArgument(text: CharSequence, offset: Int, name: String?, checkSetter: Boolean = false): Boolean {
     val lexer = SlangLexer()

@@ -63,7 +63,7 @@ import slanglsp.language.SlangLanguage
 import slanglsp.server.nativeclient.LiveSourceRevisions
 import slanglsp.server.nativeclient.NativeInlayRequests
 import slanglsp.server.nativeclient.labelText
-import slanglsp.server.nativeclient.shouldShowSlangParameterHint
+import slanglsp.server.nativeclient.shouldDisplay
 import slanglsp.server.protocol.protocolOffset
 import slanglsp.settings.project.ProjectSettings
 
@@ -308,7 +308,7 @@ internal class PushToHint(private val project: Project, private val scope: Corou
             val text = hint.labelText() ?: return@mapNotNull null
             val label = text.lineSequence().first().takeIf(String::isNotBlank) ?: return@mapNotNull null
             val offset = document.protocolOffset(hint.position)
-            if (parameter && !shouldShowSlangParameterHint(source, offset, text)) {
+            if (!hint.shouldDisplay(source, offset, text)) {
                 return@mapNotNull null
             }
             Hint(offset, label, parameter, hint.paddingLeft == true, hint.paddingRight == true)

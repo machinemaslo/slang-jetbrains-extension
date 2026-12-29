@@ -75,7 +75,6 @@ class GraphInputs:
             event.update(bindingCoverage="unsupported", constantCoverage="unsupported")
             return
         from bindings import RootPorts, root_layout, constant_source, direct_heap, KINDS
-        from descriptors import constant_values
         c = self.controller
         roots = None
         if pipe.IsCaptureD3D12():
@@ -149,23 +148,17 @@ class GraphInputs:
                 if source != "PushConstants" and not d.byteSize:
                     event["constantCoverage"] = "unavailable"
                     continue
-                offsets = {v.name: v.byteOffset for v in block.variables}
-                values = []
-
-                def field(path, kind, value):
-                    name = path.lstrip(".")
-                    if len(name) > 128 or len(value) > 256:
+                # Source mapping needs the reflected layout, independent of the values in this draw.
+                fields = []
+                for variable in block.variables:
+                    if len(fields) >= (256 if self.expanded else 32):
                         event["constantCoverage"] = "limited"
-                    if len(values) < (256 if self.expanded else 32):
-                        values.append(dict(name=name[:128], scalar=kind, value=value[:256], offset=offsets.get(name, -1)))
-                    else:
+                        break
+                    if len(variable.name) > 128:
                         event["constantCoverage"] = "limited"
-
-                issue = constant_values(c, pipe, shader, stage, index, block, d, "", field,
-                                        1024 if self.expanded else 128)
-                if issue:
-                    event["constantCoverage"] = issue
-                item = dict(shader=key, name=block.name, size=block.byteSize, fields=values, source=source)
+                        continue
+                    fields.append(dict(name=variable.name, offset=variable.byteOffset))
+                item = dict(shader=key, name=block.name, size=block.byteSize, fields=fields, source=source)
                 if source != "PushConstants":
                     item.update(space=space, slot=slot)
                     attach(item, stage, "b", space, slot)

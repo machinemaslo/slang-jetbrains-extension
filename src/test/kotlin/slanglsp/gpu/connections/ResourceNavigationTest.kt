@@ -45,7 +45,6 @@ import slanglsp.editor.navigation.gpu.Direction
 import slanglsp.editor.navigation.gpu.ResourceMarkers
 import slanglsp.editor.navigation.gpu.ShaderConnections
 import slanglsp.editor.navigation.gpu.directionOf
-import slanglsp.editor.navigation.gpu.resourceDocumentation
 import slanglsp.editor.navigation.gpu.verifiedTargets
 import slanglsp.gpu.connections.query.ResourceLinks
 import slanglsp.renderdoc.CaptureRegistry
@@ -212,9 +211,9 @@ internal class ResourceNavigationTest : ResourceFixture() {
                 assertEquals(input, marker.createGotoRelatedItems().single().element)
                 assertEquals(output, verifiedTargets(input).single())
                 assertTrue(verifiedTargets(use).isEmpty())
-                assertTrue(resourceDocumentation(target, use.textOffset).isEmpty())
+                assertTrue(captureChoices(target, use.textOffset).isEmpty())
                 assertEquals("bloom", verifiedTargets(output).single().text)
-                assertTrue(resourceDocumentation(source, output.textOffset).isEmpty())
+                assertTrue(captureChoices(source, output.textOffset).isEmpty())
             }
             val beforeIndexing = index.scans
             DumbModeTestUtils.runInDumbModeSynchronously(fixture.project) {
@@ -297,16 +296,14 @@ internal class ResourceNavigationTest : ResourceFixture() {
                 val intentions = IntentionManagerImpl.EP_INTENTION_ACTIONS
                     .extensionList.filter { it.className.startsWith("slanglsp.editor.navigation.gpu.") }
                 assertEquals(
-                    listOf("GoToConsumers", "GoToProducer", "InspectBuffer", "InspectTexture"),
+                    listOf("GoToConsumers", "GoToProducer", "ShowMemoryLayout"),
                     intentions.map { it.className.substringAfterLast('.') }.sorted(),
                 )
                 assertTrue(intentions.all { it.language == resolve.language.id })
                 assertTrue(intentions.all { it.categories?.single() == message("gpu.links") })
-                val values = InlayHintsProviderExtensionBean.EP.extensionList.single {
+                assertTrue(InlayHintsProviderExtensionBean.EP.extensionList.none {
                     it.providerId == "slang.capture.values"
-                }
-                assertTrue(values.isEnabledByDefault)
-                assertEquals(message("gpu.values.title"), values.getProviderName())
+                })
             }
             val offset = runReadActionBlocking { tonemap.text.lastIndexOf("gDirectTexture") }
             checkNotNull(NativeServerSupport.awaitResult {
@@ -334,7 +331,6 @@ internal class ResourceNavigationTest : ResourceFixture() {
                 val output = checkNotNull(resolve.findElementAt(resolve.text.indexOf("directEmission")))
                 assertEquals(output, verifiedTargets(input).single())
                 assertEquals(listOf(input), verifiedTargets(output))
-                assertTrue(resourceDocumentation(resolve, output.textOffset).isEmpty())
                 assertTrue(captureChoices(resolve, output.textOffset).isEmpty())
                 val sky = checkNotNull(resolve.findElementAt(resolve.text.indexOf("sky")))
                 assertTrue(verifiedTargets(sky).isEmpty())

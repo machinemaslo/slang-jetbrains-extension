@@ -9,7 +9,7 @@ import slanglsp.renderdoc.ShaderModule
 
 internal enum class FindingKind { ATTACHMENT, DESCRIPTOR, UNBOUND, OVERWRITE, UNCONSUMED, LAYOUT }
 
-internal data class Finding(val kind: FindingKind, val reference: CaptureReference) {
+internal data class Finding(val kind: FindingKind, val reference: CaptureReference, val nextWrite: CapturedSite? = null) {
     val capture get() = reference.capture
     val event get() = reference.access.event
     val resource get() = reference.access.resource
@@ -55,7 +55,9 @@ internal fun mismatch(
     return null
 }
 
-internal data class OutputObservation(val event: Long, val access: ResourceAccess, val nextWrite: Long? = null, val ordinal: Int = -1) {
+internal data class OutputObservation(
+    val event: Long, val access: ResourceAccess, val nextWrite: Long? = null, val ordinal: Int = -1, val nextOrdinal: Int = -1,
+) {
     val kind get() = if (nextWrite == null) FindingKind.UNCONSUMED else FindingKind.OVERWRITE
 }
 
@@ -71,7 +73,7 @@ internal class PendingOutputs {
         if (access.partial && !access.directColor) return
         if (access.region.mips <= 0 || access.region.layers <= 0) return
         if (!access.partial && previous != null && previous.event != event && previous.access.region == access.region) {
-            overwritten.add(previous.copy(nextWrite = event))
+            overwritten.add(previous.copy(nextWrite = event, nextOrdinal = ordinal))
         }
         pending[access.resource] = OutputObservation(event, access, ordinal = ordinal)
     }

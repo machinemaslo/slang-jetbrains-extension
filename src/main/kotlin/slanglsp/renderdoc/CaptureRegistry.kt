@@ -25,7 +25,7 @@ internal class CaptureRegistry : SerializablePersistentStateComponent<CaptureReg
         var configurations: Map<String, String> = emptyMap(),
         var statuses: Map<String, String> = emptyMap(),
         var disabled: List<String> = emptyList(),
-        var discover: Boolean = true,
+        var discover: Boolean = false,
         var automatic: Boolean = true,
         var probable: Boolean = false,
         var recordedRoot: String = "",

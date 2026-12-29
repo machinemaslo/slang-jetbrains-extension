@@ -40,6 +40,7 @@ import slanglsp.editor.actions.renderdoc.CaptureDropHandler
 import slanglsp.editor.actions.renderdoc.CaptureConfiguration
 import slanglsp.editor.actions.renderdoc.CaptureConfigurationType
 import slanglsp.editor.actions.renderdoc.CaptureLaunch
+import slanglsp.editor.actions.renderdoc.CaptureProcess
 import slanglsp.gpu.capture.CaptureSession
 import slanglsp.gpu.capture.SubmissionJournal
 
@@ -283,6 +284,7 @@ internal class CaptureImportActionTest {
     @EnabledIfEnvironmentVariable(named = "SLANG_RENDERDOC_VKCUBE", matches = ".+")
     fun launchesAndRequestsOneFrame() {
         val fixture = NativeServerSupport.isolatedFixture("CaptureLaunch")
+        val process = CaptureProcess()
         runInEdtAndWait {
             fixture.setUp()
             TrustedProjects.setProjectTrusted(fixture.project, true)
@@ -292,10 +294,19 @@ internal class CaptureImportActionTest {
             val registry = project.service<CaptureRegistry>()
             val launch = project.service<CaptureLaunch>()
             val executable = Path.of(System.getenv("SLANG_RENDERDOC_VKCUBE"))
-            val args = listOf("--c", "600", "--width", "128", "--height", "128")
+            // A hidden Wayland surface can wait indefinitely for a FIFO frame callback.
+            val args = buildList {
+                addAll(listOf("--width", "128", "--height", "128"))
+                if (!System.getenv("WAYLAND_DISPLAY").isNullOrBlank()) {
+                    addAll(listOf("--present_mode", "0", "--c", "60000"))
+                } else {
+                    addAll(listOf("--c", "6000"))
+                }
+            }
             runBlocking {
                 withTimeout(30.seconds) {
-                    launch.start(executable, args, "Vulkan cube")
+                    launch.start(executable, args, "Vulkan cube", handler = process)
+                    process.startNotify()
                     while (!launch.active) delay(50.milliseconds)
                     launch.next()
                     val directory = Path.of(registry.state.launches.entries.single { it.value == "Vulkan cube" }.key)
@@ -307,6 +318,7 @@ internal class CaptureImportActionTest {
                 }
             }
         } finally {
+            if (!process.isProcessTerminated) process.destroyProcess()
             runInEdtAndWait { fixture.tearDown() }
         }
     }

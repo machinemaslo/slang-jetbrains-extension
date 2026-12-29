@@ -15,6 +15,8 @@ import tempfile
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 
+from replay_host import replay_command
+
 ROOT = Path(__file__).resolve().parents[2]
 WRITE = {"WRITE", "DESTINATION"}
 READ = {"READ", "SOURCE"}
@@ -31,7 +33,7 @@ def request(work, capture, operation, **fields):
     env = dict(os.environ, SLANG_RENDERDOC_WORK=str(work), SLANG_RENDERDOC_SESSION="0",
                QT_QPA_PLATFORM="offscreen", HOME=str(work), XDG_DATA_HOME=str(work),
                XDG_CONFIG_HOME=str(work), XDG_CACHE_HOME=str(work))
-    subprocess.run(["qrenderdoc", "--python", work / "worker.py"], env=env, cwd=work,
+    subprocess.run(replay_command(work, work / "worker.py", env), env=env, cwd=work,
                    stdout=subprocess.DEVNULL, timeout=120, check=True)
     result = json.loads(reply.read_text())
     if "error" in result:
@@ -239,11 +241,6 @@ def render(capture, data, events, rows, clears, images):
     draw.line((32, bottom + 9, width - 32, bottom + 9), RULE)
     for i, (name, ids) in enumerate(vertices.items()):
         label(32, bottom + 41 + i * 24, f"Vertex   /   {name}    × {len(ids)}", 15, BLUE, True)
-    values = [f"{p['name']}.{f['name']} = {f['value']}" for e in events
-              for p in e.get("push", []) for f in p["fields"]]
-    if values:
-        label(32, bottom + 76, "Captured inputs", 14, PURPLE, True)
-        label(32, bottom + 101, "     ".join(values), 14, TEXT, limit=width - 560)
     for i, (event, access) in enumerate(clears[:4]):
         x = width - 386 + i * 100
         preview(event, access, x, bottom + 57, 66)

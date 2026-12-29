@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from replay_host import replay_command
 
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -56,7 +57,7 @@ with tempfile.TemporaryDirectory(dir=build) as temp:
     shutil.copyfile(root / "check_bindings.py", work / "check_bindings.py")
     env = dict(os.environ, XDG_DATA_HOME=temp, QT_QPA_PLATFORM="offscreen", PLAYGROUND_RDC=str(captures[0]))
     with (build / "replay.log").open("w") as log:
-        subprocess.run(["qrenderdoc", "--python", root / "replay.py"], cwd=build, env=env,
+        subprocess.run(replay_command(work, root / "replay.py", env), cwd=build, env=env,
                        stdout=log, stderr=subprocess.STDOUT, check=True, timeout=60)
     if (work / "failure.txt").exists():
         raise SystemExit((work / "failure.txt").read_text())
@@ -83,7 +84,7 @@ with tempfile.TemporaryDirectory(dir=build) as temp:
         request = dict(protocol=1, operation="inspect", path=str(extended), standalone=False)
         (work / "request.json").write_text(json.dumps(request))
         with (build / "extended.log").open("w") as log:
-            subprocess.run(["qrenderdoc", "--python", work / "worker.py"], cwd=work, env=env,
+            subprocess.run(replay_command(work, work / "worker.py", env), cwd=work, env=env,
                            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120)
         reply = json.loads((work / "reply.json").read_text())
         if "error" in reply:
@@ -93,8 +94,8 @@ with tempfile.TemporaryDirectory(dir=build) as temp:
         blocks = {b["source"]: b for event in frame["events"] for b in event.get("push", [])}
         material = blocks.get("InlineUniform", {})
         if ("PushConstants" not in blocks or material.get("slot") != 3 or material.get("space") != 2 or
-                material["fields"][0]["value"] != "1.0, 0.0, 0.0, 1.0"):
-            raise RuntimeError(f"Unexpected inline constants: {blocks}")
+                material["fields"][0] != {"name": "color", "offset": 0}):
+            raise RuntimeError(f"Unexpected inline layout: {blocks}")
         accesses = [a for e in frame["events"] for a in e["accesses"]]
         writes = {a["resource"] for a in accesses if a["evidence"] == "CS_RWResource"}
         # Vulkan storage buffers are listed as RW even for a StructuredBuffer shader input.

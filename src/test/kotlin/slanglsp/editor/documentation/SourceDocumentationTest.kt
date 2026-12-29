@@ -24,6 +24,15 @@ import slanglsp.highlighting.syntaxHtml
 import slanglsp.server.nativeclient.runningSlangClient
 
 internal class SourceDocumentationTest {
+    private fun assertFileBadge(file: PsiFile, offset: Int, html: String) {
+        val rendered = runReadActionBlocking {
+            assertEquals(1, NativeDocumentationTargetProvider().documentationTargets(file, offset).size)
+            html + documentationFooter(file.name)
+        }
+        assertTrue("<code>${file.name}</code>" in rendered, rendered)
+        assertFalse(html.contains("<div class=\"bottom\">"), html)
+    }
+
     @Test
     fun showsDerivativeSignaturesDescriptionsAndFunctionColors() {
         val fixture = NativeServerSupport.isolatedFixture("SlangDerivativeDocumentation")
@@ -62,7 +71,7 @@ internal class SourceDocumentationTest {
             fun definition(operator: String, mode: String): String {
                 val page = checkNotNull(NativeHoverDocumentation.page(file, source.indexOf(operator) + 2))
                 val html = page.html
-                assertTrue(html.contains("<div class=\"bottom\"><code>autodiff.slang</code></div>"), html)
+                assertFileBadge(file, source.indexOf(operator) + 2, html)
                 assertTrue(html.contains(styledSpan(SyntaxColors.KEYWORD, "func")), html)
                 assertTrue(html.contains(styledSpan(SyntaxColors.KEYWORD, operator)), html)
                 assertEquals(SlangBundle.message("documentation.operator"), plainText(definitionLines(html).first()))
@@ -101,6 +110,9 @@ internal class SourceDocumentationTest {
     @Test
     fun showsSourceDeclarationForGlobalVariablesOnlyAtFileScope() {
         withVariableHovers {
+            val struct = hover("MaterialConstants")
+            assertTrue("<b>Size:</b>" in struct && "Size: 8" in plainText(struct), struct)
+            assertTrue("<b>Alignment:</b>" in struct && "Alignment: 4" in plainText(struct), struct)
             val global = "static MaterialConstants materiall"
             checkVariable("materiall", "global variable", global)
             checkVariable("materiall", "global variable", global, last = true)
@@ -128,7 +140,7 @@ internal class SourceDocumentationTest {
             checkVariable("localSize", "local variable", "const uint localSize = sizeof(MaterialConstants)", value = "8", size = 4)
             val expression = plainText(hover("sizeof", last = true))
             assertTrue(expression.contains("sizeof(MaterialConstants)"), expression)
-            assertTrue(expression.contains("size (bytes): 8"), expression)
+            assertTrue(expression.contains("Size: 8"), expression)
             checkVariable("halfSize", "local variable", "const uint halfSize = sizeof(MaterialConstants) / 2", value = "4", size = 4)
             val wrapped = definitionLines(hover("longValue")).drop(1).map { plainText(it).trim() }
             assertTrue(wrapped.size > 2, wrapped.toString())
@@ -198,8 +210,8 @@ internal class SourceDocumentationTest {
             val (heading, declaration) = lines
             assertEquals(title, plainText(heading))
             assertEquals(signature, plainText(declaration))
-            val details = lines.drop(2).map(::plainText)
-            assertEquals(listOfNotNull(value?.let { "  value: $it" }, size?.let { "  size (bytes): $it" }), details)
+            val details = lines.drop(2).map(::plainText).filter { it.isNotBlank() }
+            assertEquals(listOfNotNull(value?.let { "Value: $it" }, size?.let { "Size: $it" }), details)
             val name = probe.takeWhile { it.isLetterOrDigit() || it == '_' }
             val styledName = styledSpan(SyntaxColors.VARIABLE, name)
             assertTrue(declaration.contains("<b>$styledName</b>"), html)
@@ -259,7 +271,7 @@ internal class SourceDocumentationTest {
             val field = code.indexOf("float roughness") + "float ".length
             val fieldHover = checkMember(field, "public field", "float roughness")
             assertTrue(fieldHover.contains("Surface roughness."))
-            assertTrue(fieldHover.contains("<div class=\"bottom\"><code>members.slang</code></div>"), fieldHover)
+            assertFileBadge(file, field, fieldHover)
             checkMember(code.lastIndexOf("roughness"), "public field", "float roughness")
             val metallic = checkMember(code.indexOf("metallic"), "public field", "static float metallic = 0.5")
             assertTrue(metallic.contains(styledSpan(SyntaxColors.KEYWORD, "static")), metallic)
@@ -350,7 +362,7 @@ internal class SourceDocumentationTest {
             assertTrue(hover.startsWith("<div class=\"definition\"><pre>function<br>"), hover)
             assertFalse(hover.contains("font-family:"), hover)
             assertFalse(hover.contains("background-color"), hover)
-            assertTrue(hover.contains("<div class=\"bottom\"><code>materials.slang</code></div>"), hover)
+            assertFileBadge(file, code.lastIndexOf("getRoughness"), hover)
             assertTrue(plainText(hover).contains("float getRoughness(PlaygroundMaterial value, float scale)"), hover)
             assertFalse(plainText(hover).contains("func getRoughness"), hover)
             val modern = NativeServerSupport.awaitResult {
@@ -370,12 +382,10 @@ internal class SourceDocumentationTest {
                 NativeHoverDocumentation.html(file, code.indexOf("fragmentMain"))
             })
             val lines = definitionLines(entryPoint)
-            val header = lines.drop(1).takeWhile { it.isNotEmpty() }.joinToString(" ") { plainText(it) }
-            assertEquals("""[shader("fragment")] float4 fragmentMain(float2 uv : TEXCOORD0) : SV_Target""", header)
-            assertTrue(
-                lines.any { plainText(it) == SlangBundle.message("documentation.shader.stage", "\"fragment\"") },
-                entryPoint,
-            )
+            val header = lines.takeWhile(String::isNotBlank).joinToString(" ") { plainText(it) }
+            assertEquals("float4 fragmentMain(float2 uv : TEXCOORD0) : SV_Target", header)
+            val properties = lines.last()
+            assertTrue(SlangBundle.message("documentation.shader.stage") in properties && "fragment" in properties, entryPoint)
         } finally {
             try {
                 NativeServerSupport.stop(fixture.project)
@@ -461,7 +471,7 @@ internal class SourceDocumentationTest {
             val overload = checkDeclaration("choose;", "int choose(int x)")
             assertTrue(overload.contains("Integer choice."), overload)
             assertTrue(overload.contains("+1 overload"), overload)
-            assertTrue(overload.contains("<div class=\"bottom\"><code>previews.slang</code></div>"), overload)
+            assertFileBadge(file, source.indexOf("choose;"), overload)
             for (probe in listOf("__init", "Box<float>(inputValue)")) {
                 val constructor = checkDeclaration(probe, "__init(T item)")
                 assertTrue(definitionLines(constructor).any { plainText(it).trim() == "in struct Box" }, constructor)
@@ -473,9 +483,9 @@ internal class SourceDocumentationTest {
             checkDeclaration("inputValue +", "in float inputValue : TEXCOORD0")
             checkDeclaration("second +", "float second = 1.0")
             val globalValue = checkDeclaration("fixedValue", "let fixedValue : uint32_t = 42u")
-            assertTrue(plainText(globalValue).contains("value: 42u"), globalValue)
+            assertTrue(plainText(globalValue).contains("Value: 42u"), globalValue)
             val localValue = checkDeclaration("current +", "let current : Count = 2")
-            assertTrue(plainText(localValue).contains("value: 2"), localValue)
+            assertTrue(plainText(localValue).contains("Value: 2"), localValue)
             checkDeclaration("original +", "var original : LegacySize = 3")
             checkDeclaration("inferred", "let inferred : float = float(2.0)")
             checkDeclaration("inferred", "let inferred : float = float(2.0)", last = true)

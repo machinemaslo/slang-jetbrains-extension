@@ -15,7 +15,19 @@ def probe(handle):
     devices = handle.GetAvailableGPUs()
     apis = sorted({rd.GraphicsAPI(api).name for device in devices for api in device.apis})
     images = hasattr(rd, "CreateHeadlessWindowingData") and hasattr(rd.ReplayOutput, "DrawThumbnail")
-    return {"version": version, "apis": apis, "gpus": [device.name for device in devices],
+    # The capture's recorded driver can belong to a completely different machine.
+    # GetDriverInformation identifies an API, not a specific adapter.
+    vulkan = [device for device in devices if rd.GraphicsAPI.Vulkan in device.apis]
+    driver = ""
+    if len(vulkan) == 1 and hasattr(rd, "GetDriverInformation"):
+        try:
+            device = vulkan[0]
+            info = rd.GetDriverInformation(rd.GraphicsAPI.Vulkan).version
+            if info and info.lower() != "unknown":
+                driver = f"{device.vendor}:{device.deviceID}:{device.driver}:{info}"
+        except (AttributeError, RuntimeError):
+            pass
+    return {"version": version, "apis": apis, "gpus": [device.name for device in devices], "vulkanDriver": driver,
             "images": 1 if images else 0}
 
 
