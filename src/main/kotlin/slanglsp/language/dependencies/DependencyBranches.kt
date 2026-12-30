@@ -13,7 +13,11 @@ import slanglsp.language.sourceTokens
 internal enum class BranchState { ACTIVE, INACTIVE, UNKNOWN }
 
 /** Evaluate guards only for candidate files containing conditionals, using their current editor snapshots. */
-internal class DependencyBranches(predefined: List<String?>, private val paths: DependencyPaths) {
+internal class DependencyBranches(
+    predefined: List<String?>,
+    private val paths: DependencyPaths,
+    private val budget: DependencyBudget? = null,
+) {
     private val initial = buildMap {
         put("__SLANG__", "1")
         for (definition in predefined.filterNotNull()) {
@@ -52,6 +56,7 @@ internal class DependencyBranches(predefined: List<String?>, private val paths: 
         private fun scan(source: VirtualFile, inherited: BranchState, changes: MutableList<Boundary>?): Boolean {
             if (once[source] == ACTIVE) return true
             if (source in visiting) return false
+            if (budget?.accept(source) == false) return false
             if (changes == null && (visiting.size >= 32 || ++includes > 128 || source.length > remainingHeaderChars * 4L)) {
                 return false
             }
@@ -70,6 +75,7 @@ internal class DependencyBranches(predefined: List<String?>, private val paths: 
             var active = if (once[source] == UNKNOWN) UNKNOWN else inherited
             for (directive in directives) {
                 ProgressManager.checkCanceled()
+                if (budget?.exceeded == true) return false
                 val previous = active
                 val name = directive.name
                 fun operand() = text.substring(directive.operand, directive.end).replace("\\\n", "")

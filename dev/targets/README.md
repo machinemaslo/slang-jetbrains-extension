@@ -38,6 +38,32 @@ is available. macOS requires Metal compilation and linking. An attempted
 Metal dispatch failure fails the job. Missing runtime support remains visible
 in the manifest. The workflow uploads evidence even after a failed check.
 
+### Extended Linux collection
+
+Use a trusted checkout, Python 3.12 with `wgpu==0.33.0`, Vulkan drivers,
+Clang and LLVM `opt`. This command compiles and runs local fixtures:
+
+```sh
+python -B dev/targets/run.py --extended --ci --slangc /path/to/slangc --output build/extended-targets
+python -B dev/targets/run.py --verify build/extended-targets --ci
+```
+
+`probes.common.backendProbes` records validation and runtime separately:
+
+* `cpu`: freshly generated C++ must match the common output, pass ABI
+  assertions and compute the six expected floats without touching a guard.
+  Wrong stride, empty dispatch and invalid LLVM dominance must be rejected.
+* `wgsl`: wgpu must create a compute pipeline, reject a type error and read
+  `[7, 10, 13, 16]`. `wgsl/sequence.slang` uses a portable storage buffer.
+  The common fill shader uses `immediate_address_space`, unsupported by this
+  wgpu version. Check the adapter in `wgsl/wgpu.log` before claiming hardware.
+* [CUDA](cuda/README.md): missing tools and devices are recorded locally.
+  Hosted Linux CI provisions NVRTC and ptxas and requires Slang-generated PTX
+  to assemble. Device dispatch is opt-in.
+
+No extended probes run during offline verification. The ordinary plugin
+build and editor do not launch these test programs.
+
 Download and unpack one **Target validation** artifact per directory. Use the
 same checkout as the producer. These commands run without SDKs:
 

@@ -42,7 +42,10 @@ def validate(directory, commands, name, path, tool):
         return phase("unavailable", f"{compiler} not found on PATH")
     if not path.is_file():
         return phase("unavailable", f"No generated {path.name} for {compiler}")
-    data = read_artifact(path)
+    # NVRTC emits a terminating NUL. A control appended after it is invisible to ptxas.
+    data = read_artifact(path).removesuffix(b"\0")
+    if b"\0" in data:
+        raise ValueError(f"Embedded NUL in {path.name}")
     if cuda:
         flags = ["--ptx", "--std=c++17"]
         product = directory / "nvcc.ptx"

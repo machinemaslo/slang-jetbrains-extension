@@ -1,5 +1,6 @@
 package slanglsp.language.dependencies
 
+import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.Project
@@ -14,6 +15,23 @@ import slanglsp.settings.project.SourceAnalysisSettings
 internal data class DependencySite(val file: VirtualFile, val offset: Int, val length: Int)
 
 private fun DependencyReference.site(file: VirtualFile) = DependencySite(file, offset, length)
+
+/** Charge candidates, guard headers and forward edges once per preview, including unsaved growth. */
+internal class DependencyBudget(private val maxFiles: Int, private var bytes: Long) {
+    private val seen = hashSetOf<VirtualFile>()
+    var exceeded = false
+        private set
+
+    fun accept(file: VirtualFile): Boolean {
+        if (exceeded) return false
+        if (seen.add(file)) {
+            val document = FileDocumentManager.getInstance().getCachedDocument(file)
+            bytes -= maxOf(file.length, document?.textLength?.toLong() ?: 0L)
+            exceeded = bytes < 0 || seen.size > maxFiles
+        }
+        return !exceeded
+    }
+}
 
 /** Call under a smart read action. Each walk shares resolution results only for the duration of that read. */
 internal object ShaderDependencies {
@@ -30,25 +48,11 @@ internal object ShaderDependencies {
         traverse(file, settings, includeUnknown = true)
 
     /** A preview must discard the whole result if an index query or module walk exceeds its budget. */
-    fun boundedImporters(file: PsiFile, settings: SourceAnalysisSettings, maxFiles: Int, maxBytes: Long): Set<VirtualFile>? {
-        val budget = Budget(maxFiles, maxBytes)
-        return traverse(file, settings, includeUnknown = true, budget).takeUnless { budget.exceeded }
-    }
+    fun boundedImporters(file: PsiFile, settings: SourceAnalysisSettings, maxFiles: Int, maxBytes: Long): Set<VirtualFile>? =
+        boundedImporters(file, settings, DependencyBudget(maxFiles, maxBytes))
 
-    private class Budget(private val maxFiles: Int, private var bytes: Long) {
-        private val seen = hashSetOf<VirtualFile>()
-        var exceeded = false
-            private set
-
-        fun accept(file: VirtualFile): Boolean {
-            if (exceeded) return false
-            if (seen.add(file)) {
-                bytes -= file.length
-                exceeded = bytes < 0 || seen.size > maxFiles
-            }
-            return !exceeded
-        }
-    }
+    fun boundedImporters(file: PsiFile, settings: SourceAnalysisSettings, budget: DependencyBudget): Set<VirtualFile>? =
+        traverse(file, settings, includeUnknown = true, budget).takeUnless { budget.exceeded }
 
     fun verifiedFiles(file: PsiFile): Set<VirtualFile> =
         traverse(file, ProjectSettings.getInstance(file.project).sourceAnalysisSettings(), includeUnknown = false)
@@ -57,7 +61,7 @@ internal object ShaderDependencies {
         file: PsiFile,
         settings: SourceAnalysisSettings,
         includeUnknown: Boolean,
-        budget: Budget? = null,
+        budget: DependencyBudget? = null,
     ): Set<VirtualFile> {
         val target = target(file) ?: return emptySet()
         if (budget?.accept(target) == false) return emptySet()
@@ -84,18 +88,19 @@ internal object ShaderDependencies {
         private val project: Project,
         settings: SourceAnalysisSettings = ProjectSettings.getInstance(project).sourceAnalysisSettings(),
         private val includeUnknown: Boolean = false,
-        private val budget: Budget? = null,
+        private val budget: DependencyBudget? = null,
     ) {
         private val index = FileBasedIndex.getInstance()
         private val scope = GlobalSearchScope.projectScope(project)
         private val paths = DependencyPaths(project, settings)
-        private val branches = DependencyBranches(settings.predefinedMacros, paths)
+        private val branches = DependencyBranches(settings.predefinedMacros, paths, budget)
         private val resolved = mutableMapOf<String, Map<VirtualFile, List<DependencySite>>>()
         private val outgoing = mutableMapOf<VirtualFile, Map<String, List<DependencyReference>>>()
 
         fun importers(target: VirtualFile): List<DependencySite> = buildList {
             val key = dependencyKey(target.name)
             addAll(resolved.getOrPut(key) { resolve(key) }[target].orEmpty())
+            if (budget?.exceeded == true) return@buildList
             val references = references(target)
             if (references.values.none { group -> group.any { it.kind == DependencyKind.PART } }) return@buildList
             val headers = headers(target)
@@ -105,7 +110,10 @@ internal object ShaderDependencies {
             if (headers.isEmpty() || includeUnknown && headers.none { state(target, it) == BranchState.ACTIVE }) {
                 names.add(target.nameWithoutExtension)
             }
-            for (name in names) addAll(implementations(target, name))
+            for (name in names) {
+                if (budget?.exceeded == true) break
+                addAll(implementations(target, name))
+            }
         }
 
         private fun state(file: VirtualFile, reference: DependencyReference): BranchState =
@@ -131,6 +139,7 @@ internal object ShaderDependencies {
             for ((source, references) in candidates) {
                 for (reference in references) {
                     ProgressManager.checkCanceled()
+                    if (budget?.exceeded == true) return emptyMap()
                     if (!accepts(source, reference)) continue
                     val target = paths.resolve(source, reference) ?: continue
                     if (target != source) sites.getOrPut(target) { mutableListOf() }.add(reference.site(source))

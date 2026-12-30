@@ -143,6 +143,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang llvm spirv-tools glslang-tools mesa-vulkan-drivers
           python -m pip install --only-binary=:all: wgpu==0.33.0
+          # The CUDA 12 wheels provide NVRTC and ptxas without a device driver.
+          python -m pip install --only-binary=:all: --target "$RUNNER_TEMP/cuda" \
+            nvidia-cuda-nvrtc-cu12==12.9.86 nvidia-cuda-nvcc-cu12==12.9.86
+          nvrtc="$RUNNER_TEMP/cuda/nvidia/cuda_nvrtc/lib"
+          ln -s libnvrtc.so.12 "$nvrtc/libnvrtc.so"
+          echo "LD_LIBRARY_PATH=$nvrtc${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/cuda/nvidia/cuda_nvcc/bin" >> "$GITHUB_PATH"
           echo "XDG_RUNTIME_DIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
           command -v clang++
           command -v opt
@@ -179,6 +186,11 @@ jobs:
           python -I dev/targets/replay.py "$env:EVIDENCE" > $null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($IsLinux) {
+            $common = Get-Content "$env:EVIDENCE/common.json" -Raw | ConvertFrom-Json
+            $ptx = $common.backendProbes.cuda.checks.ptx
+            if ($ptx.status -ne 'passed' -or $ptx.input -ne 'common/fill.ptx') {
+              throw 'Required Slang NVRTC output and PTX assembly checks did not pass'
+            }
             $env:SLANGC = $slangc
             python -B dev/test_target_reflection.py -v
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -91,6 +91,27 @@ internal class ShaderDependenciesTest {
     }
 
     @Test
+    fun previewBudgetIncludesGuardHeadersAndUnsavedGrowth() {
+        withProject(
+            "config.slangh" to "#define ENABLE 1",
+            "types.slang" to "module types;",
+            "main.slang" to "#include \"config.slangh\"\n#if ENABLE\nimport types;\n#endif",
+        ) { files ->
+            val types = files.getValue("types.slang")
+            val config = files.getValue("config.slangh")
+            val settings = ProjectSettings.getInstance(project).sourceAnalysisSettings()
+            val bytes = files.values.sumOf { it.virtualFile.length }
+            fun importers(limit: Int) = runReadActionBlocking {
+                ShaderDependencies.boundedImporters(types, settings, limit, bytes)
+            }
+            assertNull(importers(2))
+            assertEquals(setOf(files.getValue("main.slang").virtualFile), importers(3))
+            edit(config, "#define ENABLE 1\n// unsaved growth")
+            assertNull(importers(3))
+        }
+    }
+
+    @Test
     fun followsOnlyActivePartsOfTheDeclaringModule() {
         val primary = """
             module materials;

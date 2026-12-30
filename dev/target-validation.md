@@ -13,7 +13,9 @@ resource documentation. Limit build diagnostics to the affected variant.
 | Linux with DXC | DXIL disassembly, stage signatures, PSV0 register spaces, overlapping ranges and optional shared descriptors | Windows driver behavior and root signatures |
 | Windows Actions | DXC/FXC identities, invalid HLSL rejection, disassembly and D3D11/12 WARP readback | Hardware execution and driver-specific behavior |
 | macOS Actions | Apple Metal compilation and linking on Intel and ARM64 | Dispatch requires `SLANG_METAL_RUN=1` and a device |
-| Other devices | No assumed coverage | NVIDIA CUDA, Apple GPU and vendor-specific Windows replay |
+| WebGPU | wgpu 0.33 pipeline creation, rejection of invalid WGSL, four-word readback on Intel Arc and CI llvmpipe | Common fill fixture needs `immediate_address_space` |
+| CUDA | Slang 2026.22 + NVRTC 12.9 PTX emission, ptxas acceptance and rejection of an invalid instruction | NVCC source path and NVIDIA device execution |
+| Linux CPU | C++ ABI assertions, guarded dispatch and LLVM IR verification with rejection tests | Other host ABIs and LLVM execution |
 
 Use the [fixture commands](targets/README.md) for collection, verification and
 comparison. The Linux compute probe with a temporary DXC library emitted nine
@@ -95,9 +97,10 @@ time and O(1) additional space because each iteration consumes a range.
 No range is expanded by its declared array count. The `sharedRegisters`
 contract is opt-in: register reuse across stages can be legal.
 
-The editor caches one layout dependency closure per declaration file. Reverse
-lookup stops at 64 distinct candidate files or 2 MiB; forward collection applies
-the same limits separately. Index lookup costs and pre-existing PSI files are
+The editor retains at most one layout dependency closure per project via a soft
+reference. Importer lookup, guard evaluation and forward dependencies share
+64 distinct files and a budget of 2,097,152 units, charging each file the larger
+of disk bytes and cached document UTF-16 length. Index lookup and existing PSI are
 outside those budgets. An exhausted budget suppresses the estimate. Changing
 the active recipe invalidates rendered pages, while unchanged LSP markup
 can be reused. Keep resource and navigation data available independently.
@@ -172,11 +175,8 @@ to compare another installation. The expectations pin observations from Slang
    inspect unavailable tools and failed targets individually. Keep the current
    compiler pins until unexpected differences are classified. Require real
    Windows disassembly and Apple linking before calling those paths verified.
-   Track two Linux test observations separately: the external-import shadowing
-   test failed its cache identity assertion once and passed on rerun; IntelliJ
-   logged a `ConcurrentModificationException` in `LspDocumentSyncManager`
-   during inlay refresh in both runs. Reproduce with document open/close
-   tracing before changing cache invalidation or notification scheduling.
+   Retain the external-import shadowing test: its cache identity assertion
+   failed once and passed on rerun.
 2. **Replay native evidence.** `RecordedTargetTest` now checks matching and
    mismatching stage pairs, stripped variants when available, SPIR-V descriptor
    addresses and buffer offsets. Verify the recorded Actions SHA and tool
@@ -189,11 +189,27 @@ to compare another installation. The expectations pin observations from Slang
    register namespaces, stage visibility and stripped binary support. Retain
    independent SPIR-V rejection tests. Keep DXBC restricted to `sm_5_0` until
    other profiles have equivalent positive and negative Windows evidence.
-5. **Expand the matrix one capability at a time.** Follow the backend priorities
+5. **Stabilize editor refreshes.** In IntelliJ 262, inlay and semantic-token
+   refreshes iterate open files while editor writes can change the set. The
+   plugin schedules each platform callback once under background read access,
+   then chains the reply outside the lock. Check null `Void` success, failure
+   propagation and bulk editor opening. The separate platform startup path
+   is outside this wrapper; saturation uses an initialized client.
+6. **WebGPU.** Keep the portable storage-buffer fixture separate from the
+   common push-constant shader. Extend to stage linking and richer layouts
+   when the selected validator supports the emitted features.
+7. **Metal.** Require generation, layout checks, invalid entry and MSL
+   rejection, compilation and linking. Record guarded readback separately.
+8. **CUDA.** Require the PTX assembler to reject a malformed program. Track
+   direct NVRTC output separately from NVCC output. Verify on NVIDIA hardware
+   before claiming device execution.
+9. **Host targets.** Check generated C++ field offsets, stride, dispatch
+   and an adjacent guard record. LLVM verification does not prove execution.
+10. **Expand the matrix one capability at a time.** Follow the backend priorities
    below. Build matching upstream `slang-test` separately, record detected APIs
    and exclusions, and run selected upstream fixtures through plugin tests.
    Keep hardware jobs opt-in. A skipped API never counts as a runtime pass.
-6. **Review before each promotion.** Run the regression and performance checks
+11. **Review before each promotion.** Run the regression and performance checks
    below. Compare cold and warm timings and allocation counts on the same runner.
    Require no extra compiler starts on cache hits or hover, no compiler work on
    the EDT, and unchanged default navigation and inspection behavior.

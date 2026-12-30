@@ -54,7 +54,7 @@ internal data class LayoutDetails(
 )
 
 private class StructLayouts(private val file: PsiFile) {
-    private val source = layoutSource(file).source
+    private val source = layoutSource(file)
     private val records = source.records.associateBy { it.name.start }
     private val owners = buildMap {
         for ((start, record) in records) {
@@ -72,7 +72,7 @@ private class StructLayouts(private val file: PsiFile) {
     }
 
     fun payload(type: String, origin: VirtualFile?): LayoutDetails? {
-        val sources = layoutSource(file).resolve(file, origin) ?: return null
+        val sources = file.project.service<LayoutCache>().resolve(file, origin) ?: return null
         val (owner, record) = sources.payload(file, type) ?: return null
         return layoutsFor(owner).describe(record.name.start, null, sources)
     }
@@ -130,10 +130,12 @@ private fun layoutsFor(file: PsiFile): StructLayouts = CachedValuesManager.getCa
 }
 
 internal fun isPlainShaderData(type: PsiElement): Boolean =
-    BufferLayout.STD430.numeric(type.text, rowMajor = false) != null || layoutsFor(type.containingFile).plainData(type.text)
+    BufferLayout.STD430.numeric(type.text, rowMajor = false) != null ||
+        type.containingFile.withinLayoutLimit() && layoutsFor(type.containingFile).plainData(type.text)
 
 internal fun HoverDefinition.withLayout(target: PsiElement, origin: VirtualFile? = null): HoverDefinition {
     if (storage?.implicitEntry?.usesDefaultPushConstants(target.project) == false) return copy(storage = null)
+    if (!target.containingFile.withinLayoutLimit()) return this
     val payload = storage?.payload
     return when {
         payload != null -> copy(layout = layoutsFor(target.containingFile).payload(payload, origin))
@@ -148,8 +150,9 @@ internal fun structLayoutDetails(target: PsiElement): LayoutDetails? = structLay
 private fun structLayoutDetails(target: PsiElement, origin: VirtualFile?): LayoutDetails? {
     if (target.adjacentCodeToken(forward = false)?.textMatches("struct") != true) return null
     val file = target.containingFile
+    if (!file.withinLayoutLimit()) return null
     val layouts = layoutsFor(file)
-    val sources = layoutSource(file).resolve(file, origin) ?: return null
+    val sources = file.project.service<LayoutCache>().resolve(file, origin) ?: return null
     if (sources.output != ShaderOutput.SPIRV.id) return layouts.describe(target.textOffset, null, sources)
     // Repeated draws using the same binding have the same layout even without an event selection.
     val choices = captureChoices(file, target.textOffset).examples()
@@ -167,6 +170,7 @@ internal object NativeHoverDocumentation {
 
     data class Page(
         val html: String, val externalUrl: String? = null, val reusable: Boolean = true, val sourceName: String? = null,
+        val layoutSourcePath: String? = null,
     )
 
     class Hover(val preview: Page?, val finish: () -> Page?)
@@ -415,7 +419,8 @@ internal object NativeHoverDocumentation {
                     append(DocumentationMarkup.CONTENT_ELEMENT.child(HtmlChunk.raw(renderPlainDocumentation(parts.markdown))))
                 }
             }.takeIf { it.isNotBlank() }?.let {
-                Page(it, externalUrl, reusable, parts.fileName)
+                val layoutPath = sourceTarget?.containingFile?.virtualFile?.path
+                Page(it, externalUrl, reusable, parts.fileName, layoutPath)
             }
         }
     }

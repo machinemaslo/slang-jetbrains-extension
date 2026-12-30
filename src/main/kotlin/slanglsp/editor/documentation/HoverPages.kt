@@ -2,6 +2,7 @@ package slanglsp.editor.documentation
 
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
+import com.intellij.openapi.components.serviceIfCreated
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
@@ -11,6 +12,7 @@ import slanglsp.analysis.LocalSourceChanges
 import slanglsp.analysis.ProjectSlangChanges
 import slanglsp.analysis.SharedAnalysis
 import slanglsp.analysis.WeightedCache
+import slanglsp.gpu.runtime.RuntimeIndex
 import slanglsp.highlighting.sourceScheme
 import slanglsp.server.nativeclient.LiveSourceRevisions
 
@@ -56,7 +58,13 @@ internal class HoverPages(private val project: Project) {
         return Key(input, layoutContext(project))
     }
 
-    operator fun get(key: Key): NativeHoverDocumentation.Page? = pages[key]
+    private fun canReuse(page: NativeHoverDocumentation.Page): Boolean {
+        if (!page.reusable) return false
+        val path = page.layoutSourcePath ?: return true
+        return project.serviceIfCreated<RuntimeIndex>()?.file(path) == null
+    }
+
+    operator fun get(key: Key): NativeHoverDocumentation.Page? = pages[key]?.takeIf(::canReuse)
 
     fun markup(key: Key, current: () -> Boolean, request: () -> MarkupContent?): MarkupContent? {
         val input = key.markup
@@ -70,7 +78,10 @@ internal class HoverPages(private val project: Project) {
     fun render(key: Key, current: () -> Boolean, build: () -> NativeHoverDocumentation.Page?): NativeHoverDocumentation.Page? {
         return get(key) ?: rendering.compute(key) {
             (get(key) ?: build())?.also {
-                if (it.reusable && current()) pages.put(key, it, 256L + 2L * (it.html.length + it.externalUrl.orEmpty().length))
+                if (canReuse(it) && current()) {
+                    val length = it.html.length + it.externalUrl.orEmpty().length + it.layoutSourcePath.orEmpty().length
+                    pages.put(key, it, 256L + 2L * length)
+                }
             }
         }
     }

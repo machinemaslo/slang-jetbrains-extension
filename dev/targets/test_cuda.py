@@ -78,6 +78,19 @@ class CudaTest(unittest.TestCase):
         self.assertEqual("passed", result["validation"]["status"])
         self.assertNotIn("dispatch", result["commands"])
 
+    def test_nvrtc_terminator_does_not_hide_the_negative_control(self):
+        self.ptx.write_bytes(PTX + b"\0")
+        result = self.probe(("ptxas",))
+        self.assertEqual("passed", result["validation"]["status"])
+        negative = (self.root / "cuda/ptxas-negative.ptx").read_bytes()
+        self.assertIn(b"invalid_slang_ptx", negative.split(b"\0")[0])
+
+    def test_truncated_ptx_is_not_dispatched(self):
+        self.ptx.write_bytes(PTX + b"\0more")
+        result = self.probe(("ptxas",))
+        self.assertEqual("failed", result["validation"]["status"])
+        self.assertFalse(result["commands"])
+
     def test_false_positive_compiler(self):
         self.negative = (0, "")
         result = self.probe()

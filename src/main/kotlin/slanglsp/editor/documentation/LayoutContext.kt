@@ -1,14 +1,19 @@
 package slanglsp.editor.documentation
 
+import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.openapi.vfs.VirtualFileManager
+import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiFile
 import com.intellij.psi.PsiManager
 import com.intellij.psi.util.CachedValueProvider
 import com.intellij.psi.util.CachedValuesManager
+import java.lang.ref.SoftReference
+import slanglsp.analysis.LocalSourceChanges
 import slanglsp.analysis.ProjectSlangChanges
 import slanglsp.build.ShaderVariant
 import slanglsp.build.discoveredTargets
@@ -22,6 +27,9 @@ import slanglsp.editor.inspections.packing.PackingTarget
 import slanglsp.editor.inspections.packing.PackingTypes
 import slanglsp.editor.inspections.packing.Record
 import slanglsp.editor.inspections.packing.packingDefaults
+import slanglsp.language.dependencies.BranchState
+import slanglsp.language.dependencies.DependencyBranches
+import slanglsp.language.dependencies.DependencyBudget
 import slanglsp.language.dependencies.DependencyPaths
 import slanglsp.language.dependencies.MODULE_HEADER
 import slanglsp.language.dependencies.ShaderDependencies
@@ -54,6 +62,9 @@ private val defaultRecipe = ShaderVariant()
 private const val MAX_LAYOUT_FILES = 64
 private const val MAX_LAYOUT_BYTES = 2L * 1024 * 1024
 
+internal fun PsiFile.withinLayoutLimit(): Boolean =
+    (virtualFile?.length ?: 0L) <= MAX_LAYOUT_BYTES && viewProvider.contents.length <= MAX_LAYOUT_BYTES
+
 internal class LayoutSources(
     val types: PackingTypes,
     val output: String?,
@@ -74,60 +85,78 @@ internal class LayoutSources(
 }
 
 private data class LayoutRequest(
+    val file: PsiFile,
+    val stamp: Long,
     val context: LayoutContext,
     val origin: VirtualFile?,
     val revision: ProjectSlangChanges.Revision,
+    val vfs: Long,
+    val edits: Long,
 )
 
-/** Keep a single dependency closure per declaration file. Switching variants reuses parsed source only. */
-internal class LayoutSource(val source: PackingFile) {
+/** Keep one closure per project; overlapping closures can otherwise retain each other's PSI and type maps. */
+@Service(Service.Level.PROJECT)
+internal class LayoutCache {
     @Volatile
-    private var previous: Pair<LayoutRequest, LayoutSources?>? = null
+    private var previous: SoftReference<Pair<LayoutRequest, LayoutSources?>>? = null
 
     fun resolve(file: PsiFile, origin: VirtualFile?): LayoutSources? {
         val project = file.project
-        val request = LayoutRequest(layoutContext(project), origin, project.service<ProjectSlangChanges>().projectRevision())
-        previous?.takeIf { it.first == request }?.let { return it.second }
-        val result = collect(file, request)
-        previous = request to result
+        val request = LayoutRequest(
+            file, file.modificationStamp, layoutContext(project), origin, project.service<ProjectSlangChanges>().projectRevision(),
+            VirtualFileManager.getInstance().modificationCount, service<LocalSourceChanges>().modificationCount,
+        )
+        previous?.get()?.takeIf { it.first == request }?.let { return it.second }
+        val result = collect(request)
+        previous = SoftReference(request to result)
         return result
     }
 }
 
-internal fun layoutSource(file: PsiFile): LayoutSource = CachedValuesManager.getCachedValue(file) {
-    CachedValueProvider.Result.create(LayoutSource(PackingFile(file.viewProvider.contents)), file)
+internal fun layoutSource(file: PsiFile): PackingFile = CachedValuesManager.getCachedValue(file) {
+    CachedValueProvider.Result.create(PackingFile(file.viewProvider.contents), file)
 }
 
-private fun collect(file: PsiFile, request: LayoutRequest): LayoutSources? {
+private fun collect(request: LayoutRequest): LayoutSources? {
+    val file = request.file
     val project = file.project
     val context = request.context
     val active = context.variant
     val defaults = active.layoutDefaults()
     if (defaults.unsupported) return null
     val manager = PsiManager.getInstance(project)
+    val documents = PsiDocumentManager.getInstance(project)
     val paths = DependencyPaths(project, context.analysis)
+    val budget = DependencyBudget(MAX_LAYOUT_FILES, MAX_LAYOUT_BYTES)
+    val branches = DependencyBranches(context.analysis.predefinedMacros, paths, budget)
     val pending = ArrayDeque<PsiFile>()
+    val queued = mutableSetOf<VirtualFile>()
     pending.add(file)
-    if (!context.indexing && file.virtualFile != null) {
+    val declaration = file.virtualFile
+    if (declaration != null) {
+        if (!budget.accept(declaration)) return null
+        queued.add(declaration)
+    }
+    if (!context.indexing && declaration != null) {
         // A use in one translation unit has a narrower context than the shared declaration.
-        val consumers = ShaderDependencies.boundedImporters(file, context.analysis, MAX_LAYOUT_FILES, MAX_LAYOUT_BYTES)
-            ?: return null
-        val roots = request.origin?.takeIf { it != file.virtualFile && it in consumers }?.let(::setOf) ?: consumers
-        if (roots.size >= MAX_LAYOUT_FILES) return null
-        for (root in roots) pending.add(manager.findFile(root) ?: return null)
+        val consumers = ShaderDependencies.boundedImporters(file, context.analysis, budget) ?: return null
+        val origin = request.origin?.takeUnless { it == declaration }
+        if (origin != null && origin !in consumers) return null
+        for (root in if (origin == null) consumers else setOf(origin)) {
+            queued.add(root)
+            pending.add(manager.findFile(root) ?: return null)
+        }
     }
     val files = linkedMapOf<PsiFile, PackingFile>()
     val recipes = mutableMapOf<PackingFile, PackingDefaults>()
     val outputs = mutableSetOf<String>()
-    var budget = MAX_LAYOUT_BYTES
     while (pending.isNotEmpty()) {
         ProgressManager.checkCanceled()
         val current = pending.removeFirst()
-        if (current in files) continue
+        val document = documents.getCachedDocument(current)
+        if (document != null && !documents.isCommitted(document)) return null
         val virtual = current.virtualFile
-        budget -= maxOf(virtual?.length ?: 0L, current.textLength.toLong())
-        if (budget < 0 || files.size >= MAX_LAYOUT_FILES) return null
-        val source = layoutSource(current).source
+        val source = layoutSource(current)
         files[current] = source
         if (active == defaultRecipe) {
             val discovered = discoveredTargets(current)
@@ -145,8 +174,16 @@ private fun collect(file: PsiFile, request: LayoutRequest): LayoutSources? {
         for ((key, references) in dependencyReferences(current.viewProvider.contents)) {
             if (key == MODULE_HEADER) continue
             for (reference in references) {
+                ProgressManager.checkCanceled()
+                if (reference.conditional) {
+                    val state = branches.state(virtual, reference.offset)
+                    if (budget.exceeded || state == BranchState.UNKNOWN) return null
+                    if (state == BranchState.INACTIVE) continue
+                }
                 val dependency = paths.resolve(virtual, reference) ?: continue
-                manager.findFile(dependency)?.let(pending::add)
+                if (!queued.add(dependency)) continue
+                if (!budget.accept(dependency)) return null
+                pending.add(manager.findFile(dependency) ?: return null)
             }
         }
     }

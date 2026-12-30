@@ -31,6 +31,39 @@ import slanglsp.settings.project.ProjectSettings
 
 internal class ShaderInterfaceHoverTest {
     @Test
+    fun payloadSkipsInactiveDefinitionsAndRefreshesAfterHeaderEdits() {
+        val fixture = NativeServerSupport.isolatedFixture("GuardedLayout")
+        runInEdtAndWait {
+            fixture.setUp()
+            try {
+                ModuleRootModificationUtil.addContentRoot(fixture.module, fixture.tempDirPath)
+                val header = fixture.addFileToProject("active.slangh", "struct Tile { float weight; };")
+                fixture.addFileToProject("disabled.slangh", "struct Tile { float2 weight; };")
+                val shader = fixture.configureByText("main.slang", """
+                    #if 0
+                    #include "disabled.slangh"
+                    #else
+                    #include "active.slangh"
+                    #endif
+                    StructuredBuffer<Tile> tiles;
+                """.trimIndent())
+                val definition = HoverDefinition("StructuredBuffer<Tile> tiles", storage = ShaderStorage("buffer", "Tile"))
+                fun payload() = definition.withLayout(checkNotNull(shader.findElementAt(shader.text.indexOf("tiles")))).layout
+                assertEquals(4L, payload()?.size)
+                val documents = PsiDocumentManager.getInstance(shader.project)
+                val document = checkNotNull(documents.getDocument(header))
+                WriteCommandAction.runWriteCommandAction(shader.project) {
+                    document.setText("struct Tile { float4 weight; };")
+                    documents.commitDocument(document)
+                }
+                assertEquals(16L, payload()?.size)
+            } finally {
+                fixture.tearDown()
+            }
+        }
+    }
+
+    @Test
     fun sharedStructAndFieldFollowVariantWithoutSourceEdits() {
         val fixture = NativeServerSupport.isolatedFixture("SharedLayout")
         runInEdtAndWait {

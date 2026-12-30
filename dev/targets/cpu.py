@@ -108,7 +108,7 @@ def dispatch(directory, commands):
         return negative
     result = check(directory, commands, "dispatch", "./check-fill")
     if result["status"] == "passed":
-        if (directory / "dispatch.log").read_bytes() != b"2 -1 3 4 5 0.5\n":
+        if (directory / "dispatch.log").read_bytes() != evidence.replay.CPU_READBACK:
             return status("failed", "unexpected readback; see dispatch.log")
         return status("passed", "six floats matched, guard intact, empty dispatch rejected")
     return result

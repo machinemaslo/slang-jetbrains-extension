@@ -1,6 +1,7 @@
 package slanglsp.server.nativeclient
 
 import com.intellij.openapi.Disposable
+import com.intellij.openapi.application.readActionBlocking
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.Logger
@@ -25,6 +26,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.future.future
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -62,7 +64,18 @@ internal class DiagnosticNotifications(private val project: Project, private val
             override fun publishDiagnostics(params: PublishDiagnosticsParams) {
                 receive(descriptor, downstream, params)
             }
+
+            override fun refreshInlayHints(): CompletableFuture<Void> =
+                refreshOpenedFiles(downstream::refreshInlayHints)
+
+            override fun refreshSemanticTokens(): CompletableFuture<Void> =
+                refreshOpenedFiles(downstream::refreshSemanticTokens)
         }
+
+    // In 262 both handlers iterate the open-file set on the RPC thread. Editor opens and closes
+    // mutate it under write actions. Run the side effects once and release read access before awaiting.
+    private fun refreshOpenedFiles(refresh: () -> CompletableFuture<Void>): CompletableFuture<Void> =
+        scope.future { readActionBlocking(refresh) }.thenCompose { it }
 
     fun stopped(descriptor: LspClientDescriptor) {
         discard { key, _ -> key.descriptor === descriptor }

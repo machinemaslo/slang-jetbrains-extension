@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import struct
 import sys
 
 
@@ -23,6 +24,8 @@ MANIFEST = "manifest.json"
 PLATFORMS = {"linux": {"common"}, "darwin": {"common", "macos"}, "win32": {"common", "windows"}}
 STAGES = ("vertex", "matching", "mismatch")
 LINUX_PROBES = ("cpu", "wgsl", "cuda")
+WGSL_WORDS = (7, 10, 13, 16)
+CPU_READBACK = b"2 -1 3 4 5 0.5\n"
 RECORDS = {"common.json", "windows.json", "macos.json", "common/version.log", "stages/report.json"}
 MAX_MANIFEST = 4 << 20
 MAX_FIXTURE = 64 << 20
@@ -119,6 +122,16 @@ def _cross_check(report, records, actual):
                     raise ValueError(f"invalid {backend}.{key} evidence")
                 if phase["status"] == "unavailable" and not str(phase.get("reason") or "").strip():
                     raise ValueError(f"missing {backend}.{key} reason")
+        if checks["wgsl"]["runtime"]["status"] == "passed":
+            for name in ("wgsl/sequence.slang", "wgsl/invalid.wgsl"):
+                if actual.get(name) != hashlib.sha256((Path(__file__).parent / name).read_bytes()).hexdigest():
+                    raise ValueError(f"stale {name}")
+            expected = hashlib.sha256(struct.pack("<4I", *WGSL_WORDS)).hexdigest()
+            if actual.get("wgsl/readback.bin") != expected or checks["wgsl"]["runtime"].get("actual") != list(WGSL_WORDS):
+                raise ValueError("inconsistent WGSL readback")
+        if checks["cpu"]["runtime"]["status"] == "passed":
+            if actual.get("cpu/dispatch.log") != hashlib.sha256(CPU_READBACK).hexdigest():
+                raise ValueError("inconsistent CPU readback")
     compiler = common.get("compiler")
     version = records.get("common/version.log", b"").decode("utf-8").strip()
     if (common.get("platform") != report["platform"] or not isinstance(compiler, dict)

@@ -7,12 +7,14 @@ import sys
 
 if __package__:
     from .commands import invoke
+    from .replay import WGSL_WORDS
 else:
     from commands import invoke
+    from replay import WGSL_WORDS
 
 
 FIXTURES = Path(__file__).resolve().with_name("wgsl")
-EXPECTED = [7, 10, 13, 16]
+EXPECTED = list(WGSL_WORDS)
 
 
 def probe(slangc: Path, output: Path, source: Path) -> dict:

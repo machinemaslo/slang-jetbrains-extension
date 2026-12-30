@@ -46,6 +46,7 @@ internal class CommitAnalysisSaturationTest {
         try {
             val parallelism = ForkJoinPool.getCommonPoolParallelism()
             val files = ArrayList<PsiFile>()
+            lateinit var namingFile: PsiFile
             runInEdtAndWait {
                 ModuleRootModificationUtil.addContentRoot(fixture.module, fixture.tempDirPath)
                 fixture.enableInspections(
@@ -60,8 +61,8 @@ internal class CommitAnalysisSaturationTest {
                     val scenario = if (i % 2 == 0) "wrapping/before.slang" else "token-preservation/switch.slang"
                     files.add(fixture.addFileToProject("copy$i/$scenario", FormattingFixtures.text(scenario)))
                 }
-                files.add(
-                    fixture.addFileToProject("naming.slang", "float BadName() { float unusedLocal; return 0; }\n"))
+                namingFile = fixture.addFileToProject("naming.slang", "float BadName() { float unusedLocal; return 0; }\n")
+                files.add(namingFile)
                 files.add(fixture.addFileToProject("diagnostics.slang", "float broken() { return missingValue; }\n"))
                 FileDocumentManager.getInstance().saveAllDocuments()
             }
@@ -70,9 +71,13 @@ internal class CommitAnalysisSaturationTest {
             for (phase in mutableListOf<String?>("cold", "warm", "open editors")) {
                 queue.awaitIdle()
                 if (phase == "open editors") {
+                    // In 262 LspClientImpl.start iterates opened files on a pooled thread after
+                    // scheduling didOpen. Establish a live client before the bulk editor opens.
+                    runInEdtAndWait { fixture.configureFromExistingVirtualFile(namingFile.virtualFile) }
+                    NativeServerSupport.awaitLiveSymbols(namingFile)
                     runInEdtAndWait {
                         // The broken source exercises the batch compiler, independent of editor diagnostics.
-                        for (file in files.filterNot { it.name == "diagnostics.slang" }) {
+                        for (file in files.filterNot { it === namingFile || it.name == "diagnostics.slang" }) {
                             fixture.configureFromExistingVirtualFile(file.virtualFile)
                         }
                     }

@@ -70,7 +70,7 @@ class TargetRunTest(unittest.TestCase):
     def test_extended_collection_is_explicit_and_replay_never_imports_helpers(self):
         def backend(name, compiler, output):
             status = {"status": "passed"} if name != "cuda" else {"status": "unavailable", "reason": "no device"}
-            return {"validation": status, "runtime": status}
+            return {"validation": status, "runtime": {"status": "unavailable", "reason": "no device"}}
 
         with patch.object(run, "collect_probe", side_effect=backend) as collect:
             manifest = self.collect(extended=True)
@@ -79,6 +79,16 @@ class TargetRunTest(unittest.TestCase):
             self.assertEqual(run.verify(self.output), manifest)
 
         common = manifest["probes"]["common"]
+        for backend in ("cpu", "wgsl"):
+            result = common["backendProbes"][backend]
+            previous = result["runtime"]
+            result["runtime"] = {"status": "passed"}
+            run.evidence.save(self.output / "common.json", common)
+            manifest["artifacts"] = run.evidence.inventory(self.output)
+            run.evidence.save(self.output / "manifest.json", manifest)
+            with self.assertRaisesRegex(ValueError, "readback|stale wgsl"):
+                run.verify(self.output)
+            result["runtime"] = previous
         del common["backendProbes"]["cuda"]
         run.evidence.save(self.output / "common.json", common)
         manifest["artifacts"] = run.evidence.inventory(self.output)
