@@ -8,6 +8,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .targets.cpu import assertions, layout
+else:
+    from targets.cpu import assertions, layout
+
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPILER = os.environ.get("SLANGC", ROOT / "vcpkg_installed/x64-linux/tools/shader-slang/slangc")
@@ -19,17 +24,6 @@ def run(*args):
     if result.returncode:
         raise AssertionError(f"{args}: {result.stderr}{result.stdout}")
     return result.stdout
-
-
-def layout(path):
-    parameters = json.loads(path.read_text())["parameters"]
-    tiles, = (item for item in parameters if item["name"] == "tiles")
-    record = tiles["type"]["resultType"]
-    size, = (item for item in record["sizes"] if item["kind"] == "uniform")
-    fields = record["fields"]
-    if [field["name"] for field in fields] != ["scale", "tint", "weight"]:
-        raise AssertionError(fields)
-    return size["value"], tuple(field["binding"]["offset"] for field in fields)
 
 
 class TargetReflection(unittest.TestCase):
@@ -172,9 +166,7 @@ RWStructuredBuffer<Probe> tiles;
         cpp = self.root / "fill.cpp"
         size, offsets = self.compile("-target", "cpp", "-o", cpp)
         with cpp.open("a") as output:
-            output.write(f"\n#include <cstddef>\nstatic_assert(sizeof(Tile_0) == {size});\n")
-            for field, offset in zip(("scale", "tint", "weight"), offsets, strict=True):
-                output.write(f"static_assert(offsetof(Tile_0, {field}_0) == {offset});\n")
+            output.write("\n" + assertions(size, offsets))
         run("clang++", "-std=c++17", "-fsyntax-only", cpp)
 
 

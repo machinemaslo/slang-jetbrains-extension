@@ -42,8 +42,8 @@ static int checkFill(NSURL *url) {
     id<MTLCommandQueue> queue = [device newCommandQueue];
     id<MTLCommandBuffer> command = [queue commandBuffer];
     id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-    if (!output || !encoder) return 1;
-    memset(output.contents, 0, output.length);
+    if (!output.contents || !encoder) return 1;
+    memset(output.contents, 0xa5, output.length);
     [encoder setComputePipelineState:pipeline];
     [encoder setBuffer:output offset:0 atIndex:0];
     [encoder setBytes:settings length:sizeof(settings) atIndex:1];
@@ -59,6 +59,13 @@ static int checkFill(NSURL *url) {
     const float *actual = output.contents;
     printf("Tile: %g %g %g %g %g %g\n", actual[0], actual[1], actual[2], actual[3], actual[4], actual[5]);
     if (memcmp(actual, expected, sizeof(expected))) return 1;
+    const unsigned char *bytes = output.contents;
+    for (NSUInteger i = sizeof(expected); i < output.length; ++i) {
+        if (bytes[i] != 0xa5) {
+            NSLog(@"Unexpected write after Tile at byte %lu", (unsigned long)i);
+            return 1;
+        }
+    }
     puts("Readback matched");
     return 0;
 }

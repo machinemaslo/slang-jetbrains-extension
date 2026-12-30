@@ -224,7 +224,14 @@ def verify(output):
     return manifest
 
 
-def collect(slangc, output):
+def collect_probe(name, slangc, output):
+    module = importlib.import_module(f".{name}", __package__) if __package__ else importlib.import_module(name)
+    return module.probe(slangc, output, evidence.SOURCE)
+
+
+def collect(slangc, output, *, extended=False):
+    if extended and sys.platform != "linux":
+        raise ValueError("--extended requires Linux")
     slangc = slangc.absolute()
     output.mkdir(parents=True, exist_ok=True)
     if output.is_symlink() or any(output.iterdir()):
@@ -233,14 +240,17 @@ def collect(slangc, output):
     source_hash = evidence.sha256(evidence.SOURCE)
     common = common_probe(slangc, output / "common")
     common["stages"] = stages.collect(slangc, output)
+    if extended:
+        common["backendProbes"] = {
+            name: collect_probe(name, slangc, output) for name in evidence.replay.LINUX_PROBES
+        }
     revision = os.environ.get("GITHUB_SHA", "")
     if re.fullmatch("[0-9a-f]{40}", revision):
         common["githubSha"] = revision
     probes = {"common": common}
     native = evidence.NATIVE.get(sys.platform)
     if native:
-        module = importlib.import_module(f".{native}", __package__) if __package__ else importlib.import_module(native)
-        probes[native] = module.probe(slangc, output, evidence.SOURCE)
+        probes[native] = collect_probe(native, slangc, output)
     for name, result in probes.items():
         path = output / f"{name}.json"
         if not path.exists():
@@ -262,6 +272,12 @@ def check_required(manifest):
     if manifest["platform"] == "linux":
         for name in ("spirv", "glsl", "cpp"):
             required[f"{name}.validation"] = targets.get(name, {}).get("validation", {})
+        for backend, result in probes["common"].get("backendProbes", {}).items():
+            for phase in ("validation", "runtime"):
+                record = result[phase]
+                if record["status"] == "unavailable" and backend == "cuda":
+                    continue
+                required[f"{backend}.{phase}"] = record
     if "windows" in probes:
         native = probes["windows"]
         required["hlsl.validation"] = targets.get("hlsl", {}).get("validation", {})
@@ -295,22 +311,28 @@ def main():
     parser.add_argument("--slangc", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--verify", type=Path, metavar="DIR")
+    parser.add_argument("--extended", action="store_true",
+                        help="Linux only: build and execute trusted CPU, WGSL and CUDA fixtures")
     parser.add_argument("--ci", action="store_true", help="enforce required platform checks after saving evidence")
     args = parser.parse_args()
     try:
         if args.verify:
-            if args.output or args.slangc:
-                parser.error("--verify takes no compiler or output")
+            if args.output or args.slangc or args.extended:
+                parser.error("--verify takes no collection options")
             manifest = verify(args.verify)
         else:
             if not args.slangc or not args.output:
                 parser.error("provide --slangc PATH --output DIR or --verify DIR")
-            manifest = collect(args.slangc, args.output)
+            manifest = collect(args.slangc, args.output, extended=args.extended)
     except (OSError, ValueError, RecursionError) as error:
         parser.error(str(error))
     print(manifest["platform"], manifest["compilerVersion"], len(manifest["artifacts"]), "files verified")
     for target, phases in manifest["probes"]["common"]["targets"].items():
         print(target, *(f"{key}={value['status']}" for key, value in phases.items()))
+    for backend, result in manifest["probes"]["common"].get("backendProbes", {}).items():
+        for phase in ("validation", "runtime"):
+            record = result[phase]
+            print(f"{backend}.{phase}", record["status"], record.get("reason", ""))
     if args.ci:
         try:
             check_required(manifest)

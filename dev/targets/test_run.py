@@ -50,7 +50,7 @@ class TargetRunTest(unittest.TestCase):
             (cwd / command[command.index("-o") + 1]).write_bytes(b"\x03\x02#\x07" + bytes(16))
         return subprocess.CompletedProcess(command, code)
 
-    def collect(self, system="linux", validator=True):
+    def collect(self, system="linux", validator=True, extended=False):
         def stages(compiler, output):
             directory = output / "stages"
             directory.mkdir()
@@ -65,7 +65,48 @@ class TargetRunTest(unittest.TestCase):
                 patch.object(run.stages, "collect", side_effect=stages), \
                 patch.object(subprocess, "run", side_effect=self.execute), \
                 patch.object(run.shutil, "which", return_value=str(self.validator) if validator else None):
-            return run.collect(self.compiler, self.output)
+            return run.collect(self.compiler, self.output, extended=extended)
+
+    def test_extended_collection_is_explicit_and_replay_never_imports_helpers(self):
+        def backend(name, compiler, output):
+            status = {"status": "passed"} if name != "cuda" else {"status": "unavailable", "reason": "no device"}
+            return {"validation": status, "runtime": status}
+
+        with patch.object(run, "collect_probe", side_effect=backend) as collect:
+            manifest = self.collect(extended=True)
+            self.assertEqual([call.args[0] for call in collect.call_args_list], ["cpu", "wgsl", "cuda"])
+        with patch.object(run.importlib, "import_module", side_effect=AssertionError("offline replay")):
+            self.assertEqual(run.verify(self.output), manifest)
+
+        common = manifest["probes"]["common"]
+        del common["backendProbes"]["cuda"]
+        run.evidence.save(self.output / "common.json", common)
+        manifest["artifacts"] = run.evidence.inventory(self.output)
+        run.evidence.save(self.output / "manifest.json", manifest)
+        with self.assertRaisesRegex(ValueError, "backend inventory"):
+            run.verify(self.output)
+
+    def test_extended_ci_distinguishes_unavailable_devices_from_failed_execution(self):
+        passed = {"status": "passed"}
+        unavailable = {"status": "unavailable", "reason": "no device"}
+        common = {
+            "targets": {name: {"artifact": passed, "validation": passed}
+                        for name in ("spirv", "glsl", "hlsl", "metal", "wgsl", "cpp")},
+            "stages": {"spirv": passed},
+            "backendProbes": {
+                "cpu": {"validation": passed, "runtime": passed},
+                "wgsl": {"validation": passed, "runtime": passed},
+                "cuda": {"validation": unavailable, "runtime": unavailable},
+            },
+        }
+        manifest = {"platform": "linux", "probes": {"common": common}}
+        run.check_required(manifest)
+        common["backendProbes"]["cuda"]["runtime"] = {"status": "failed"}
+        with self.assertRaisesRegex(ValueError, "cuda.runtime"):
+            run.check_required(manifest)
+        common["backendProbes"]["wgsl"]["validation"] = unavailable
+        with self.assertRaisesRegex(ValueError, "wgsl.validation"):
+            run.check_required(manifest)
 
     def test_round_trip_and_provenance(self):
         manifest = self.collect()

@@ -22,6 +22,7 @@ SOURCE = Path(__file__).resolve().parents[1] / "playground/renderdoc/fill.comp.s
 MANIFEST = "manifest.json"
 PLATFORMS = {"linux": {"common"}, "darwin": {"common", "macos"}, "win32": {"common", "windows"}}
 STAGES = ("vertex", "matching", "mismatch")
+LINUX_PROBES = ("cpu", "wgsl", "cuda")
 RECORDS = {"common.json", "windows.json", "macos.json", "common/version.log", "stages/report.json"}
 MAX_MANIFEST = 4 << 20
 MAX_FIXTURE = 64 << 20
@@ -104,6 +105,20 @@ def _cross_check(report, records, actual):
         if not data or json.dumps(parse_json(data), sort_keys=True) != json.dumps(result, sort_keys=True):
             raise ValueError(f"inconsistent {name} probe")
     common = report["probes"]["common"]
+    if "backendProbes" in common:
+        checks = common["backendProbes"]
+        if (report["platform"] != "linux" or not isinstance(checks, dict)
+                or checks.keys() != set(LINUX_PROBES)):
+            raise ValueError("invalid Linux backend inventory")
+        for backend, probe in checks.items():
+            if not isinstance(probe, dict):
+                raise ValueError(f"invalid {backend} probe")
+            for key in ("validation", "runtime"):
+                phase = probe.get(key)
+                if not isinstance(phase, dict) or phase.get("status") not in ("passed", "failed", "unavailable"):
+                    raise ValueError(f"invalid {backend}.{key} evidence")
+                if phase["status"] == "unavailable" and not str(phase.get("reason") or "").strip():
+                    raise ValueError(f"missing {backend}.{key} reason")
     compiler = common.get("compiler")
     version = records.get("common/version.log", b"").decode("utf-8").strip()
     if (common.get("platform") != report["platform"] or not isinstance(compiler, dict)

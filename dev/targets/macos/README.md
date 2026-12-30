@@ -5,7 +5,7 @@ Toolchain installed. Use a trusted Slang compiler and the checked-in shader.
 Check both sources first:
 
 ```sh
-python3 -m py_compile dev/targets/macos.py
+python3 -B -m unittest dev.targets.test_macos
 xcrun --sdk macosx clang -fobjc-arc -fsyntax-only dev/targets/macos/check_fill.m
 ```
 
@@ -25,13 +25,30 @@ PY
 ```
 
 Each run writes `build/metal/macos.json` with command diagnostics and stores
-artifacts under a fresh `build/metal/metal-*` directory. The runtime check expects the
-fixture's buffers at indices 0/1/2 (tiles/settings/material) and six packed
-floats `2 4 5 6 7 -3`. A compiler layout change requires review. This checks
-one record, without measuring array stride.
+artifacts under a fresh `build/metal/metal-*` directory. `compile` requires AIR,
+a linked library with the MTLB signature and all three checks below:
+
+* `layout` checks Slang Metal reflection for `main` compute (1×1×1),
+  tiles/settings/material at buffer indices 0/1/2, their record sizes
+  (24/8/16 bytes) and all field offsets and widths. `layout.buffers` summarizes
+  the results. This describes Slang's layout; it does not measure GPU memory.
+* `negative-entry` requires Slang to reject `missingMetalEntry`.
+* `negative-metal` requires Apple's compiler to reject a copy of the generated
+  MSL with a deliberately false assertion that `sizeof(float4) == 12`.
+  Both controls require a matching error diagnostic and no output artifact.
+
+Dispatch requires `SLANG_METAL_RUN=1` and a snapshot matching `FILL_SHA256`
+in `macos.py`. Review any fixture change and its bounds before updating the
+digest. Use trusted tools and a private output directory. The runner checks
+pipeline buffer indices and access, reads six packed floats `2 4 5 6 7 -3`
+and checks the remaining output bytes for unexpected writes. It exercises one
+record, without measuring array stride.
 
 For a compiler-only run, omit `SLANG_METAL_RUN=1` and remove `"runtime"` from
 the assertion. Runtime should be `unavailable`, as it should on a host without
-a default Metal device. For a negative check, pass a nonexistent compiler path:
+a default Metal device (runner exit 77) or without clang. CI can accept
+`runtime.status` of `passed` or `unavailable` while requiring `compile` to
+pass. A refused fixture, runner build failure, dispatch timeout or incorrect
+readback is `failed`. For a negative check, pass a nonexistent compiler path:
 generation, compile and runtime should be `unavailable` while Xcode detection
 still runs. Passing a file with invalid Slang syntax should fail generation.
