@@ -1,5 +1,38 @@
 # Slang playground
 
+## Try Code Vision and inspections
+
+Open `checks/` in the Project window. These files are independent of the main example and need no capture. Hover over the marked code, try the suggested edit and undo it to repeat.
+
+| File | What to look for |
+| --- | --- |
+| `usage-counts.slang` | Click **1 Usage** beside `adjust` or **2 Usages** beside `curve`. Remove one call to `curve` and watch its count change. |
+| `arithmetic.slang` | Integer division, zero normalization, an impossible `saturate` comparison and an overwritten assignment. |
+| `texture.slang` | A negative mip level in `Load`. |
+| `outputs.slang` | Two vertex outputs claim `SV_Position`. Press **Alt+Enter → Show conflicting outputs** to see both in Find. |
+| `barrier.slang` | Only lane zero reaches a group barrier. |
+| `layout.slang` | The shader expects a 32-byte stride and offset 16. Use **Alt+Enter** to visit the 16-byte stride and offset 4 assertions in `particle.hpp`. |
+| `packing.slang` | Compare the padding before and after moving `radius` immediately below `center` (48 → 32 bytes per light). |
+
+For compiler errors, temporarily misspell `adjust` at its call site and save. Check **Problems**, then undo and save. For naming and unused-symbol checks, open `main.slang` and inspect `sample_material` and `unusedLocal`.
+
+## Explore the project without a capture
+
+Open `renderdoc/fill.comp.slang` and hover over `settings` and `material`. Both declarations are global variables of type `ConstantBuffer<T>`. Compare **Storage: push constant** with **Storage: uniform buffer**. With `slangd` running, try the same hovers inside `main`.
+
+1. Press **Shift** twice and search for `previewFragment`. Open the fragment entry point in `main.slang`.
+2. Enable **Project → ⋮ → Appearance → Members** and expand `main.slang`. Compare its two entry points with the declarations in **File Structure**. Turn **Members** off and check that **File Structure** still lists both entries.
+3. Open `lighting-options.slangh` and click **1 Dependent File**. Follow the include to `lighting.slang`, then follow its dependency hint to `import lighting;` in `main.slang`.
+4. Click **Shaders Using This File** in the header. With `slangd` running, use **Find Usages** on `shadeSurface` in `lighting.slang`. Both `main` and `previewFragment` call it directly, so there is no separate **Affected Shaders** hint.
+
+## Build and validate without a capture
+
+1. In a trusted project, click the gutter icon beside `previewFragment` and choose **Compile**. Check the output path in **Build**.
+2. Open **Build → Shader Build Settings…**. Duplicate the default variant, name it `Multisample`, add `PREVIEW_QUALITY=2` under **Macros**, and apply.
+3. Open `lighting-options.slangh` and choose **Build → Compile Affected Shaders**. Check the compute and fragment results in **Build**.
+4. Leave **Automatic Validation** at **On save**. In `lighting.slang`, change `return result * 0.25;` to `return missingColor;` and save. Follow the error in **Problems**, undo the edit and save again. Check that the error clears, then restore the default variant.
+5. With `Default` active, add `#if PREVIEW_QUALITY == 2`, `return missingColor;` and `#endif` on separate lines above the return. Choose **Build → Validate All Shader Variants**. In **Build**, check which configuration failed. Use the Slang status bar selector to switch to `Multisample`, correct the error and rerun validation. Undo the temporary lines when finished.
+
 ## Try the GPU hints
 
 In the sandbox IDE, use **Find Action → Import RenderDoc Captures** and select

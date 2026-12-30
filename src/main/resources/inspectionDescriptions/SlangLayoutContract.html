@@ -1,0 +1,35 @@
+<html lang="en">
+<body>
+Reports shader field offsets and element strides that differ from C++ layout assertions.
+Link a host type and header to a buffer directly before the top-level struct and its buffer:
+<pre><code>// @host-layout app::Vertex -&gt; particles header=../include/vertex.hpp
+struct Particle { float age; float3 position; };
+StructuredBuffer&lt;Particle, Std430DataLayout&gt; particles;</code></pre>
+<p>In <code>vertex.hpp</code>, assert the host layout in bytes:</p>
+<pre><code>static_assert(sizeof(app::Vertex) == 16);
+static_assert(offsetof(app::Vertex, position) == 4);</code></pre>
+<p>Here, std430 puts <code>position</code> at byte 16 and uses a 32-byte stride.
+Use <b>Go to host layout assertion</b> to review the corresponding host value.</p>
+<!-- tooltip end -->
+<p>Paths are relative to the shader, within the same project content root. Use forward slashes,
+no spaces, and a .h, .hpp, .hh or .hxx extension. The inspection reads current editor contents,
+including unsaved changes. It trusts asserted values; compile the header to verify them.
+Only file-scope assertions with the exact host type spelling and decimal values are supported.
+The playground generator's <code>fieldOffsets</code> table is also supported.
+Headers may use includes and <code>#pragma once</code>. Other directives disable comparison.</p>
+<p>Alternatively, specify known values inline:
+<code>// @host-layout app::Vertex -&gt; particles stride=16 age=0 position=4</code>.
+All shader fields contribute to stride. Each C++ offset assertion is checked independently.
+An incomplete inline list enables only the stride check.
+Use unique offsets smaller than the stride.</p>
+<p>
+Supported fields are plain <code>float</code>, <code>int</code>, <code>uint</code> and their
+two-, three- and four-component vectors. Use a plain <code>StructuredBuffer</code> or
+<code>RWStructuredBuffer</code> with an explicit <code>Std430DataLayout</code>,
+<code>Std140DataLayout</code> or <code>ScalarDataLayout</code>.</p>
+<p>Shader directives, ambiguous declarations and unsupported syntax disable comparison.
+Limits per shader: 64 fields per struct, 32 contracts, four distinct header/type pairs,
+4096 characters per contract, 262144 characters and 32768 tokens.
+Headers are limited to 128 KiB, 16384 tokens and 256 file-scope assertions.</p>
+</body>
+</html>

@@ -22,6 +22,9 @@ internal class SourceDeclarations(
 ) {
     private val source = withoutInactiveBranches(text, directives)
 
+    /** Preserve source offsets and both sides of unresolved conditions for the native views. */
+    fun tokens(): Sequence<CodeToken> = directiveAwareTokens(source)
+
     fun entryPoints(): List<ShaderEntryPoint> {
         if (SHADER_ATTRIBUTE !in source && SHADER_ATTRIBUTE_ALIAS !in source) {
             return emptyList()

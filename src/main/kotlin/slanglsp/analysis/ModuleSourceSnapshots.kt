@@ -37,7 +37,7 @@ internal object ModuleSourceSnapshots {
         settings: ProjectSettings.State = ProjectSettings.getInstance(origin.file.project).state,
     ): Map<VirtualFile, Source>? {
         val header = ModuleDirectives.header(origin.text) ?: return null
-        return collect(origin, header, settings.additionalIncludePaths)
+        return collect(origin, header, settings.sourceAnalysisSettings().additionalIncludePaths)
     }
 
     fun collect(origin: Source, header: ModuleDirectives.Header, includePaths: List<String?>): Map<VirtualFile, Source>? {

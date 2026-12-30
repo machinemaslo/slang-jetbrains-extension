@@ -17,6 +17,7 @@ import com.intellij.psi.util.CachedValuesManager
 import slanglsp.SlangBundle.message
 import slanglsp.editor.inspections.packing.PackingFile
 import slanglsp.editor.navigation.DeclarationCounts
+import slanglsp.editor.navigation.USAGE_SEARCH_LIMIT
 import slanglsp.editor.navigation.UsageNavigationTarget
 import slanglsp.editor.navigation.isSlangIdentifier
 import slanglsp.gpu.connections.ShaderDeclarations
@@ -91,8 +92,10 @@ private fun localUsageCounts(file: PsiFile): Map<Int, Int> = CachedValuesManager
             val previous = tokens.getOrNull(index - 1)?.text
             if (token.start == globals[token.text] || previous == "." || previous == owners[token.text]) continue
             // A parameter or local declaration can shadow this binding. Avoid a speculative count.
-            if (previous in setOf(">", ":", "*", "&", "]") ||
-                previous != null && previous.isAsciiIdentifier() && previous != "return"
+            // A receiver in `color * tile.tint` cannot be a pointer declaration.
+            if (tokens.getOrNull(index + 1)?.text != "." &&
+                (previous in setOf(">", ":", "*", "&", "]") ||
+                    previous != null && previous.isAsciiIdentifier() && previous != "return")
             ) {
                 uncertain.add(token.text)
             } else {
@@ -130,7 +133,7 @@ internal abstract class CaptureVision(private val kind: String) : DaemonBoundCod
     override val id = "$GROUP.$kind"
     override val groupId = if (kind == "usage") PlatformCodeVisionIds.USAGES.key else GROUP
     override val name get() = if (kind == "usage") CodeInsightBundle.message("settings.inlay.hints.usages") else message("vision.name")
-    override val defaultAnchor = if (kind == "usage") CodeVisionAnchorKind.Default else CodeVisionAnchorKind.Top
+    override val defaultAnchor = if (kind == "usage") CodeVisionAnchorKind.Right else CodeVisionAnchorKind.Top
     override val relativeOrderings = emptyList<CodeVisionRelativeOrdering>()
 
     override fun computeForEditor(editor: Editor, file: PsiFile): List<Pair<TextRange, CodeVisionEntry>> {
@@ -146,7 +149,7 @@ internal abstract class CaptureVision(private val kind: String) : DaemonBoundCod
             if (offset !in 0 until document.textLength) return
             var line = document.getLineNumber(offset)
             // Include the contiguous shader attributes above a declaration.
-            val first = maxOf(0, line - 8)
+            val first = if (kind == "usage") line else maxOf(0, line - 8)
             while (line > first) {
                 val previous = document.getLineStartOffset(line - 1)
                 val end = document.getLineEndOffset(line - 1)
@@ -164,9 +167,14 @@ internal abstract class CaptureVision(private val kind: String) : DaemonBoundCod
         if (kind == "usage") {
             val counts = file.project.service<DeclarationCounts>().resolved(file, document) ?: localUsageCounts(file)
             for ((offset, count) in counts) {
-                if (count < 2) continue
+                if (count <= 0) continue
                 val variable = file.findElementAt(offset)?.takeIf(::isSlangIdentifier) ?: continue
-                hint(offset, message("vision.usage.count", count)) { target ->
+                val label = when (count) {
+                    1 -> message("vision.usage.single")
+                    Int.MAX_VALUE -> message("vision.usage.limit", USAGE_SEARCH_LIMIT)
+                    else -> message("vision.usage.count", count)
+                }
+                hint(offset, label) { target ->
                     if (variable.isValid) UsageNavigationTarget(variable, target).navigate(true)
                 }
             }

@@ -1,0 +1,239 @@
+package slanglsp.build
+
+import com.intellij.analysis.problemsView.ProblemsCollector
+import com.intellij.execution.configurations.ConfigurationTypeUtil
+import com.intellij.execution.configurations.RuntimeConfigurationError
+import com.intellij.ide.trustedProjects.TrustedProjects
+import com.intellij.openapi.application.runReadActionBlocking
+import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.components.service
+import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.roots.ModuleRootModificationUtil
+import com.intellij.psi.PsiDocumentManager
+import com.intellij.psi.PsiFile
+import com.intellij.testFramework.IndexingTestUtil
+import com.intellij.testFramework.runInEdtAndWait
+import java.io.IOException
+import java.nio.file.Path
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.Timeout
+import slanglsp.TestDependencies
+import slanglsp.build.validation.ShaderValidation
+import slanglsp.build.validation.ValidationCoverage
+import slanglsp.compiler.Compiler
+import slanglsp.editor.NativeServerSupport
+import slanglsp.language.dependencies.ShaderDependencies
+import slanglsp.replaceAllText
+import slanglsp.settings.project.ProjectSettings
+
+@Timeout(60)
+internal class ShaderValidationTest {
+    @Test
+    fun explicitValidationSurvivesSwitchingAndTracksEditsWithAutomaticChecksOff() {
+        val fixture = NativeServerSupport.isolatedFixture("ExplicitValidation")
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            val project = fixture.project
+            val first = ShaderVariant()
+            val second = ShaderVariant("Other", defines = listOf("OTHER=1"))
+            val options = BuildOptions(listOf(first, second), first.name, ValidationMode.OFF)
+            val settings = project.service<ShaderBuildSettings>()
+            lateinit var file: PsiFile
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                    file = fixture.addFileToProject("explicit.slang", "void main() {}\n")
+                    fixture.tempDirPath
+                }
+                settings.options = options
+            }
+            val validation = project.service<ShaderValidation>()
+            val source = file.virtualFile
+            val target = ShaderTarget(source, "main", "compute", 5)
+            validation.skipExplicit(target, first)
+            val issue = ShaderDiagnostic(source, 1, 6, "bad value", true)
+            validation.finishExplicit(validation.beginExplicit(target, second), ShaderResult(false, listOf(issue)))
+            assertEquals(ValidationCoverage(skipped = 1), validation.coverage(source))
+            assertNotNull(NativeServerSupport.awaitResult { validation.variantErrors(source).singleOrNull() })
+            assertTrue(validation.diagnostics(source).isEmpty())
+            runInEdtAndWait { settings.options = options.copy(selected = second.name) }
+            assertEquals(ValidationCoverage(failed = 1), validation.coverage(source))
+            assertNotNull(NativeServerSupport.awaitResult { validation.diagnostics(source).singleOrNull() })
+            assertTrue(validation.variantErrors(source).isEmpty())
+            runInEdtAndWait {
+                WriteCommandAction.runWriteCommandAction(project) { file.fileDocument.insertString(0, "\n") }
+            }
+            assertEquals(ValidationCoverage(stale = 1), validation.coverage(source))
+            assertEquals(2, validation.results(source).size)
+        } finally {
+            runInEdtAndWait { fixture.tearDown() }
+        }
+    }
+
+    @Test
+    fun remembersCompilerOnlyDependenciesAndSupersedesEarlierEdits() {
+        val fixture = NativeServerSupport.isolatedFixture("ValidateMacroHeader")
+        runInEdtAndWait { fixture.setUp() }
+        val project = fixture.project
+        try {
+            lateinit var header: PsiFile
+            lateinit var shader: PsiFile
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                    header = fixture.addFileToProject("data.slangh", "float shade() { return 1; }\n")
+                    shader = fixture.addFileToProject("pass.slang", """
+                        #define INPUT "data.slangh"
+                        #include INPUT
+                        [shader("fragment")] float4 illuminate() : SV_Target { return shade(); }
+                    """.trimIndent())
+                    fixture.tempDirPath
+                }
+            }
+            IndexingTestUtil.waitUntilIndexesAreReady(project)
+            val validation = project.service<ShaderValidation>()
+            val target = runReadActionBlocking {
+                assertTrue(ShaderDependencies.affectedFiles(header).isEmpty())
+                ShaderTargets.declared(shader).single()
+            }
+            val result = runBlocking(Dispatchers.IO) {
+                project.service<ShaderCompiler>().compile(target, ShaderVariant(), validation = true)
+            }
+            assertTrue(result.success && result.completeInputs) { result.toString() }
+            assertEquals(listOf(target), runReadActionBlocking { ShaderTargets.affected(header) })
+            val starts = Compiler.processStarts
+            runInEdtAndWait {
+                project.service<ShaderBuildSettings>().options = BuildOptions(validation = ValidationMode.TYPING, delayMillis = 200)
+                val document = header.fileDocument
+                for (value in listOf("obsolete", "latest")) {
+                    WriteCommandAction.runWriteCommandAction(project) {
+                        document.replaceAllText("float shade() { return $value; }\n")
+                    }
+                    PsiDocumentManager.getInstance(project).commitDocument(document)
+                }
+            }
+            val issues = NativeServerSupport.awaitResult {
+                validation.diagnostics(header.virtualFile).takeIf { list -> list.any { "latest" in it.second } }
+            }
+            assertNotNull(issues)
+            assertTrue(issues.orEmpty().none { "obsolete" in it.second })
+            assertEquals(starts + 1, Compiler.processStarts)
+            runInEdtAndWait { TrustedProjects.setProjectTrusted(project, false) }
+            assertNotNull(NativeServerSupport.awaitResult { true.takeIf { validation.diagnostics(header.virtualFile).isEmpty() } })
+        } finally {
+            runInEdtAndWait { fixture.tearDown() }
+        }
+    }
+
+    @Test
+    fun sharedHeaderRebuildsOnlyActiveStagesAndPublishesAndClearsNativeProblems() {
+        val fixture = NativeServerSupport.isolatedFixture("ValidateShaderHeader")
+        runInEdtAndWait { fixture.setUp() }
+        val project = fixture.project
+        try {
+            lateinit var header: PsiFile
+            val valid = "float shade() { return 1; }\n"
+            val invalid = "float shade() { return missingColor; }\n"
+            val source = """
+                #include "shared.slangh"
+                #if QUALITY == 2
+                [shader("fragment")] float4 high() : SV_Target { return shade(); }
+                #else
+                [shader("fragment")] float4 low() : SV_Target { return shade(); }
+                #endif
+            """.trimIndent()
+            runInEdtAndWait {
+                ModuleRootModificationUtil.addContentRoot(fixture.module, fixture.tempDirPath)
+                header = fixture.addFileToProject("shared.slangh", valid)
+                fixture.addFileToProject("scene.slang", source)
+                fixture.addFileToProject("other.slang", """[shader("compute")] void other() {}""")
+                val settings = ProjectSettings.getInstance(project)
+                settings.setState(settings.state.copy(
+                    explicitSlangdLocation = Path.of(System.getProperty("slang.test.executable")).parent.toString(),
+                    useLocalVcpkgSlangd = false,
+                ))
+                NativeServerSupport.disable(project)
+            }
+            IndexingTestUtil.waitUntilIndexesAreReady(project)
+            val validation = project.service<ShaderValidation>()
+            val settings = project.service<ShaderBuildSettings>()
+            val variant = ShaderVariant("High", defines = listOf("QUALITY=2"))
+            val options = BuildOptions(listOf(variant), "High", ValidationMode.TYPING, 200)
+            assertEquals(ValidationMode.SAVE, settings.options.validation)
+            runInEdtAndWait { settings.options = options }
+            val target = runReadActionBlocking {
+                val targets = ShaderTargets.affected(header)
+                assertEquals(listOf("high", "low"), targets.map { it.entry })
+                ShaderTargets.active(project, targets).single()
+            }
+            assertEquals("high", target.entry)
+            val compiler = project.service<ShaderCompiler>()
+            assertThrows(IOException::class.java) {
+                runBlocking(Dispatchers.IO) { compiler.compile(target, variant, validation = true) }
+            }
+            runInEdtAndWait { TrustedProjects.setProjectTrusted(project, true) }
+            val type = ConfigurationTypeUtil.findConfigurationType(ShaderRunType::class.java)
+            val run = type.configurationFactories.single().createTemplateConfiguration(project) as ShaderRunConfiguration
+            run.settings.source = target.file.path
+            run.settings.entry = "high"
+            run.settings.variant = "Deleted"
+            assertThrows(RuntimeConfigurationError::class.java) { run.checkConfiguration() }
+            run.settings.variant = "High"
+            run.checkConfiguration()
+            fun execute(): Int? {
+                val process = project.service<RunShaders>().start(target.file.toNioPath(), "high", variant)
+                process.startNotify()
+                assertTrue(process.waitFor(30.seconds.inWholeMilliseconds))
+                return process.exitCode
+            }
+            assertEquals(0, execute())
+            fun validate() = runBlocking(Dispatchers.IO) { compiler.compile(target, variant, validation = true) }
+            val first = validate()
+            assertTrue(first.success) { first.toString() }
+            assertTrue(header.virtualFile in first.inputs)
+            val starts = Compiler.processStarts
+            assertTrue(validate().success)
+            assertEquals(starts, Compiler.processStarts)
+            val documents = FileDocumentManager.getInstance()
+            val file = header.virtualFile
+            val document = runReadActionBlocking { checkNotNull(documents.getDocument(file)) }
+            fun edit(text: String) = runInEdtAndWait {
+                WriteCommandAction.runWriteCommandAction(project) { document.replaceAllText(text) }
+                PsiDocumentManager.getInstance(project).commitDocument(document)
+            }
+            val collector = ProblemsCollector.getInstance(project)
+            fun published() = validation.diagnostics(file).any { "missingColor" in it.second && "high" in it.second }
+            fun await(expected: Boolean) {
+                assertNotNull(NativeServerSupport.awaitResult {
+                    true.takeIf {
+                        published() == expected &&
+                            collector.getFileProblems(file).any { "missingColor" in it.text } == expected
+                    }
+                }) { validation.diagnostics(file).toString() }
+            }
+            edit(invalid)
+            await(true)
+            assertFalse(validate().success)
+            assertEquals(1, execute())
+            assertTrue(documents.isDocumentUnsaved(document))
+            assertFalse(validation.diagnostics(file).any { "low [" in it.second })
+            edit(valid)
+            await(false)
+            runInEdtAndWait { settings.options = options.copy(validation = ValidationMode.SAVE) }
+            edit(invalid)
+            assertFalse(published())
+            runInEdtAndWait { documents.saveDocument(document) }
+            await(true)
+            runInEdtAndWait { settings.options = options.copy(validation = ValidationMode.OFF) }
+            await(false)
+        } finally {
+            runInEdtAndWait { fixture.tearDown() }
+        }
+    }
+}

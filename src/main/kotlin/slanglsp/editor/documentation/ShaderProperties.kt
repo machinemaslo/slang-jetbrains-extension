@@ -41,8 +41,9 @@ internal fun List<ShaderProperty>.propertyText(scheme: EditorColorsScheme): Html
                 else -> result.addText(", ")
             }
         }
-        if (description && value != null) {
-            result = result.child(HtmlChunk.text("$label:").bold()).addText(" $value")
+        if (description) {
+            result = if (value == null) result.addText(label)
+            else result.child(HtmlChunk.text("$label:").bold()).addText(" $value")
             continue
         }
         val heading = value == null && getOrNull(index + 1)?.sameLine != true

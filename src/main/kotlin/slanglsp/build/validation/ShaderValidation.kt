@@ -1,0 +1,346 @@
+package slanglsp.build.validation
+
+import com.intellij.ide.trustedProjects.TrustedProjectsListener
+import com.intellij.openapi.Disposable
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.EDT
+import com.intellij.openapi.application.ReadConstraint
+import com.intellij.openapi.application.constrainedReadAction
+import com.intellij.openapi.components.Service
+import com.intellij.openapi.components.service
+import com.intellij.openapi.diagnostic.Logger
+import com.intellij.openapi.editor.Document
+import com.intellij.openapi.editor.EditorFactory
+import com.intellij.openapi.editor.event.DocumentEvent
+import com.intellij.openapi.editor.event.DocumentListener
+import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.fileEditor.FileDocumentManagerListener
+import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.roots.ProjectFileIndex
+import com.intellij.openapi.startup.ProjectActivity
+import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.openapi.vfs.VirtualFileManager
+import com.intellij.openapi.vfs.newvfs.BulkFileListener
+import com.intellij.openapi.vfs.newvfs.events.VFileContentChangeEvent
+import com.intellij.openapi.vfs.newvfs.events.VFileCopyEvent
+import com.intellij.openapi.vfs.newvfs.events.VFileCreateEvent
+import com.intellij.openapi.vfs.newvfs.events.VFileDeleteEvent
+import com.intellij.openapi.vfs.newvfs.events.VFileEvent
+import com.intellij.openapi.vfs.newvfs.events.VFileMoveEvent
+import com.intellij.openapi.vfs.newvfs.events.VFilePropertyChangeEvent
+import com.intellij.psi.PsiManager
+import java.io.IOException
+import kotlin.time.Duration.Companion.milliseconds
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import slanglsp.analysis.ProjectTrust
+import slanglsp.build.ShaderCompiler
+import slanglsp.build.ShaderResult
+import slanglsp.build.ShaderTarget
+import slanglsp.build.ShaderTargets
+import slanglsp.build.ShaderVariant
+import slanglsp.build.ValidationMode
+import slanglsp.build.discoveryChanges
+import slanglsp.build.hasStoredDependencies
+import slanglsp.language.SlangFileType
+import slanglsp.settings.project.ProjectSettings
+
+internal class ValidationStartup : ProjectActivity {
+    override suspend fun execute(project: Project) {
+        project.service<ShaderValidation>()
+        restoreDependencies(project)
+    }
+}
+
+private suspend fun restoreDependencies(project: Project) {
+    if (!ProjectTrust.isTrusted(project)) return
+    if (withContext(Dispatchers.IO) { hasStoredDependencies(project) } &&
+        !project.isDisposed && ProjectTrust.isTrusted(project)
+    ) {
+        project.service<ShaderCompiler>()
+    }
+}
+
+/** One pending set per project: cancelling a batch must not lose changes to earlier files. */
+@Service(Service.Level.PROJECT)
+internal class ShaderValidation(private val project: Project, private val scope: CoroutineScope) : Disposable {
+    private val settings = ProjectSettings.getInstance(project)
+    private val documents = FileDocumentManager.getInstance()
+    private val pending = linkedSetOf<VirtualFile>()
+    private val changes = MutableStateFlow(0L)
+    private val problems = ValidationProblems(project)
+    private val history = ValidationHistory()
+    private val publications = MutableStateFlow(0L)
+    val revision = publications.asStateFlow()
+    @Volatile private var options = settings.state.shaderBuilds
+    private var analysis = settings.state.sourceAnalysisSettings(ShaderVariant())
+    private val discovery = scope.launch(start = CoroutineStart.LAZY) {
+        discoveryChanges(project).drop(1).collect {
+            synchronized(pending) {
+                history.clear()
+                changes.value++
+                publications.value++
+            }
+            if (options.validation != ValidationMode.OFF) refreshOpenFiles()
+        }
+    }
+
+    init {
+        settings.onChange(this) {
+            val state = settings.state
+            val next = state.shaderBuilds
+            val inputs = state.sourceAnalysisSettings(ShaderVariant())
+            val refresh = synchronized(pending) {
+                if (next == options && inputs == analysis) return@onChange
+                val switched = options.active != next.active || inputs != analysis
+                if (inputs != analysis) history.clear()
+                else history.retain(next.variants, next.validation != ValidationMode.OFF)
+                options = next
+                analysis = inputs
+                pending.clear()
+                changes.value++
+                publications.value++
+                switched && next.validation != ValidationMode.OFF
+            }
+            if (refresh) refreshOpenFiles()
+        }
+        watchFiles()
+        scope.launch(Dispatchers.EDT) {
+            publications.collect {
+                if (!project.isDisposed) {
+                    val issues = synchronized(pending) { history.diagnostics() }
+                    problems.update(issues, options.active)
+                }
+            }
+        }
+        scope.launch {
+            changes.collectLatest { generation ->
+                val batch = synchronized(pending) { pending.toSet() }
+                val config = options
+                if (batch.isEmpty() || config.validation == ValidationMode.OFF || project.isDisposed || !ProjectTrust.isTrusted(project)) {
+                    return@collectLatest
+                }
+                delay(if (config.validation == ValidationMode.TYPING) config.delayMillis.milliseconds else 200.milliseconds)
+                if (project.isDisposed) return@collectLatest
+                discovery.start()
+                val compiler = project.service<ShaderCompiler>()
+                compiler.awaitDependencies()
+                val plan = constrainedReadAction(
+                    ReadConstraint.inSmartMode(project), ReadConstraint.withDocumentsCommitted(project),
+                ) {
+                    if (project.isDisposed) return@constrainedReadAction null
+                    val manager = PsiManager.getInstance(project)
+                    val affected = linkedMapOf<ShaderTarget, VirtualFile>()
+                    for (file in batch) {
+                        val psi = if (file.isValid) manager.findFile(file) else null
+                        if (psi != null) {
+                            for (target in ShaderTargets.affected(psi, config.active)) affected.putIfAbsent(target, file)
+                            continue
+                        }
+                        // Deleted files and non-PSI headers still have compiler-recorded consumers.
+                        for (source in compiler.schedulingConsumers(file)) {
+                            val targets = manager.findFile(source)?.let { ShaderTargets.declared(it) }.orEmpty()
+                            for (target in targets) affected.putIfAbsent(target, file)
+                        }
+                    }
+                    val candidates = affected.keys.sortedByDescending { it.file in batch }
+                    val selection = ShaderTargets.selection(project, candidates, config.active)
+                    val automatic = AutomaticChecks(selection, config.validation)
+                    Plan(affected, automatic)
+                } ?: return@collectLatest
+                currentCoroutineContext().ensureActive()
+                val requests = synchronized(pending) {
+                    if (generation != changes.value) return@collectLatest
+                    for (target in plan.automatic.skipped) {
+                        history.begin(target, config.active, plan.affected.getValue(target), skipped = true)
+                    }
+                    plan.automatic.checks.map {
+                        history.begin(it, config.active, plan.affected.getValue(it))
+                    }.also { publications.value++ }
+                }
+                try {
+                    validate(requests, generation)
+                    currentCoroutineContext().ensureActive()
+                    synchronized(pending) {
+                        if (generation == changes.value) pending.removeAll(batch)
+                    }
+                } finally {
+                    synchronized(pending) {
+                        for (request in requests) {
+                            if (history.finish(request, null, cancelled = true)) publications.value++
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private class Plan(
+        val affected: Map<ShaderTarget, VirtualFile>,
+        val automatic: AutomaticChecks,
+    )
+
+    private fun refreshOpenFiles() {
+        scope.launch(Dispatchers.EDT) {
+            if (project.isDisposed || !ProjectTrust.isTrusted(project)) return@launch
+            val editors = FileEditorManager.getInstance(project)
+            val files = (editors.selectedFiles.asList() + editors.openFiles).filter {
+                it.isValid && it.isInLocalFileSystem && it.fileType === SlangFileType
+            }
+            synchronized(pending) {
+                if (options.validation != ValidationMode.OFF && pending.addAll(files)) changes.value++
+            }
+        }
+    }
+
+    private suspend fun validate(requests: List<ValidationRequest>, generation: Long) {
+        if (requests.isEmpty()) return
+        val compiler = project.service<ShaderCompiler>()
+        for (pair in requests.chunked(2)) {
+            coroutineScope {
+                pair.map { request ->
+                    async {
+                        val target = request.target
+                        val result = try {
+                            compiler.compile(target, request.variant, validation = true)
+                        } catch (failure: IOException) {
+                            LOG.debug("Automatic shader validation unavailable", failure)
+                            null
+                        }
+                        currentCoroutineContext().ensureActive()
+                        if (project.isDisposed || !ProjectTrust.isTrusted(project)) return@async
+                        synchronized(pending) {
+                            if (generation == changes.value && history.finish(request, result)) publications.value++
+                        }
+                    }
+                }.awaitAll()
+            }
+        }
+    }
+
+    fun coverage(file: VirtualFile? = null) = synchronized(pending) { history.coverage(file, options.active) }
+
+    fun results(file: VirtualFile? = null) = synchronized(pending) { history.results(file) }
+
+    fun beginExplicit(target: ShaderTarget, variant: ShaderVariant) = synchronized(pending) {
+        discovery.start()
+        history.begin(target, variant).also { publications.value++ }
+    }
+
+    fun skipExplicit(target: ShaderTarget, variant: ShaderVariant) {
+        discovery.start()
+        synchronized(pending) {
+            history.begin(target, variant, skipped = true)
+            publications.value++
+        }
+    }
+
+    fun finishExplicit(request: ValidationRequest, result: ShaderResult? = null, cancelled: Boolean = false) {
+        if (project.isDisposed || !ProjectTrust.isTrusted(project)) return
+        synchronized(pending) {
+            if (history.finish(request, result, cancelled)) publications.value++
+        }
+    }
+
+    private fun consumers(file: VirtualFile) =
+        project.getServiceIfCreated(ShaderCompiler::class.java)?.schedulingConsumers(file).orEmpty()
+
+    private fun changed(file: VirtualFile, saved: Boolean, created: Boolean = false) {
+        if (project.isDisposed || !file.isInLocalFileSystem) return
+        val shadowed = if (created) consumers(file) else emptySet()
+        if (created && shadowed.isEmpty()) return
+        if (!created) {
+            val source = file.isValid && file.fileType === SlangFileType && ProjectFileIndex.getInstance(project).isInContent(file)
+            if (!source && !synchronized(pending) { history.tracks(file) } && consumers(file).isEmpty()) return
+        }
+        if (!ProjectTrust.isTrusted(project)) return
+        synchronized(pending) {
+            if (history.invalidate(file)) publications.value++
+            for (source in shadowed) {
+                if (history.invalidate(source)) publications.value++
+            }
+            val mode = options.validation
+            if (mode == ValidationMode.OFF) return
+            if (saved || mode == ValidationMode.TYPING) pending.add(file) else pending.remove(file)
+            changes.value++
+        }
+    }
+
+    private fun reset() {
+        synchronized(pending) {
+            pending.clear()
+            history.clear()
+            changes.value++
+            publications.value++
+        }
+    }
+
+    @Suppress("UnstableApiUsage") // The baseline SDK exposes project trust revocation through this topic.
+    private fun watchFiles() {
+        val bus = ApplicationManager.getApplication().messageBus.connect(this)
+        bus.subscribe(TrustedProjectsListener.TOPIC, object : TrustedProjectsListener {
+            override fun onProjectTrusted(project: Project) {
+                if (project == this@ShaderValidation.project) scope.launch { restoreDependencies(project) }
+            }
+
+            override fun onProjectUntrusted(project: Project) {
+                if (project == this@ShaderValidation.project) reset()
+            }
+        })
+        EditorFactory.getInstance().eventMulticaster.addDocumentListener(object : DocumentListener {
+            override fun documentChanged(event: DocumentEvent) {
+                documents.getFile(event.document)?.let { changed(it, saved = false) }
+            }
+        }, this)
+        bus.subscribe(FileDocumentManagerListener.TOPIC, object : FileDocumentManagerListener {
+            override fun afterDocumentSaved(document: Document) {
+                if (options.validation == ValidationMode.SAVE) documents.getFile(document)?.let { changed(it, saved = true) }
+            }
+
+            override fun unsavedDocumentDropped(document: Document) {
+                documents.getFile(document)?.let { changed(it, saved = true) }
+            }
+
+            override fun unsavedDocumentsDropped() = reset()
+        })
+        bus.subscribe(VirtualFileManager.VFS_CHANGES, object : BulkFileListener {
+            override fun after(events: List<VFileEvent>) {
+                if (project.isDisposed) return
+                for (event in events) {
+                    val file = (if (event is VFileCopyEvent) event.findCreatedFile() else event.file) ?: continue
+                    if (event is VFileCreateEvent || event is VFileCopyEvent) {
+                        if (!file.isDirectory) changed(file, saved = true, created = true)
+                    } else if (event is VFileContentChangeEvent && event.isFromRefresh || event is VFileDeleteEvent ||
+                        event is VFileMoveEvent || event is VFilePropertyChangeEvent && event.isRename
+                    ) {
+                        changed(file, saved = true)
+                    }
+                }
+            }
+        })
+    }
+
+    internal fun diagnostics(file: VirtualFile) = problems.diagnostics(file)
+
+    internal fun variantErrors(file: VirtualFile) = problems.variantErrors(file)
+
+    override fun dispose() = problems.dispose()
+
+    private companion object {
+        val LOG = Logger.getInstance(ShaderValidation::class.java)
+    }
+}

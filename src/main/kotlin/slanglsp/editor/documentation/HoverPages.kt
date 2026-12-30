@@ -49,7 +49,10 @@ internal class HoverPages(private val project: Project) {
             offset,
         )
 
-    operator fun get(key: Key): NativeHoverDocumentation.Page? = pages[key]
+    operator fun get(key: Key): NativeHoverDocumentation.Page? = pages[key]?.takeIf { page ->
+        // Recipe changes do not invalidate server markup or target-independent pages.
+        page.implicitEntry?.usesDefaultPushConstants(project)?.let { it == page.showsDefaultStorage } ?: true
+    }
 
     fun markup(key: Key, current: () -> Boolean, request: () -> MarkupContent?): MarkupContent? {
         return markup[key] ?: loading.compute(key) {
@@ -61,7 +64,7 @@ internal class HoverPages(private val project: Project) {
 
     fun render(key: Key, current: () -> Boolean, build: () -> NativeHoverDocumentation.Page?): NativeHoverDocumentation.Page? {
         return pages[key] ?: rendering.compute(key) {
-            (pages[key] ?: build())?.also {
+            (get(key) ?: build())?.also {
                 if (it.reusable && current()) pages.put(key, it, 256L + 2L * (it.html.length + it.externalUrl.orEmpty().length))
             }
         }

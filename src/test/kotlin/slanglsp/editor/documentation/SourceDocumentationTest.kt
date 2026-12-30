@@ -382,7 +382,8 @@ internal class SourceDocumentationTest {
                 NativeHoverDocumentation.html(file, code.indexOf("fragmentMain"))
             })
             val lines = definitionLines(entryPoint)
-            val header = lines.takeWhile(String::isNotBlank).joinToString(" ") { plainText(it) }
+            assertEquals("function", lines.first())
+            val header = lines.drop(1).takeWhile(String::isNotBlank).joinToString(" ") { plainText(it) }
             assertEquals("float4 fragmentMain(float2 uv : TEXCOORD0) : SV_Target", header)
             val properties = lines.last()
             assertTrue(SlangBundle.message("documentation.shader.stage") in properties && "fragment" in properties, entryPoint)

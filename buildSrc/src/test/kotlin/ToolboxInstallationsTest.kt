@@ -27,6 +27,19 @@ class ToolboxInstallationsTest {
     }
 
     @Test
+    fun resolvesProductsFromInstalledMetadataWhenToolboxOmitsProductCodes() {
+        val idea = install("IDEA", "IU", "263.9000")
+        val clion = install("CLion", "CL", "263.8311.200")
+        val inventory = inventory(
+            mapOf("toolId" to "CLion", "installLocation" to clion.toString()),
+            mapOf("toolId" to "IDEA-U", "installLocation" to idea.toString()),
+        )
+
+        assertEquals(clion.toFile(), ToolboxInstallations.find(inventory, "CLion", listOf("CL")))
+        assertEquals(idea.toFile(), ToolboxInstallations.find(inventory, "IntelliJ IDEA", listOf("IU", "IC")))
+    }
+
+    @Test
     fun reportsMissingInventoryAndMissingProduct() {
         val missingInventory =
             assertThrows(GradleException::class.java) {

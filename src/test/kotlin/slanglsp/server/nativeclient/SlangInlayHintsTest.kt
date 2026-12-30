@@ -8,6 +8,21 @@ import slanglsp.editor.inlay.shouldLabelArgument
 
 internal class SlangInlayHintsTest {
     @Test
+    fun hidesSwizzlesOnlyWhenTheirWidthMatchesTheInferredType() {
+        fun obvious(value: String, type: String) = obviousInitializer("let x = $value;", 5, ": $type")
+        assertTrue(obvious("position.xy / 256.0", "vector<float,2>"))
+        assertTrue(obvious("position.x", "float"))
+        assertTrue(obvious("input.position.xyz", "float3"))
+        assertTrue(obvious("color.rgb * 2.0 - 1.0", "half3"))
+        assertFalse(obvious("position.xy", "float4"))
+        assertFalse(obvious("position.xyz * transform", "float3"))
+        assertFalse(obvious("position.xy + getOffset()", "float2"))
+        assertFalse(obvious("position.xy", "Material"))
+        assertFalse(obvious("color.xg", "float2"))
+        assertFalse(obvious("xy", "float2"))
+    }
+
+    @Test
     fun keepsTypesWhenTheInitializerDoesMoreThanConstructTheValue() {
         fun obvious(value: String) = obviousInitializer("let x = $value;", 5, ": float4")
         assertTrue(obvious("float4(f(1), 2, 3, 4)"))

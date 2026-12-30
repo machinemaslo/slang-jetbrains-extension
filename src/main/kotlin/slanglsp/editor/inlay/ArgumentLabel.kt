@@ -2,6 +2,7 @@ package slanglsp.editor.inlay
 
 import com.intellij.psi.TokenType
 import slanglsp.language.SlangLexer
+import slanglsp.language.isSlangIdentifierToken
 
 private val vector = Regex("""vector<(\w+),\s*([1-4])>""")
 private val matrix = Regex("""matrix<(\w+),\s*([1-4]),\s*([1-4])>""")
@@ -14,7 +15,44 @@ private fun matchesConstructor(name: String, label: String?): Boolean {
     return name == shape.groupValues[1] + shape.groupValues.drop(2).joinToString("x")
 }
 
-/** A literal or matching constructor must be the entire initializer. */
+private val swizzle = Regex("[xyzw]{1,4}|[rgba]{1,4}")
+private val scalarOrVector = Regex("(?:half|float|double|bool|u?int(?:8_t|16_t|32_t|64_t)?)([1-4]?)")
+private val arithmetic = setOf("+", "-", "*", "/")
+
+private fun obviousSwizzle(lexer: SlangLexer, label: String?): Boolean {
+    val type = label?.trim()?.removePrefix(":")?.trimStart() ?: return false
+    val width = vector.matchEntire(type)?.groupValues?.get(2)?.toInt()
+        ?: scalarOrVector.matchEntire(type)?.groupValues?.get(1)?.ifEmpty { "1" }?.toInt()
+        ?: return false
+    fun advance() {
+        lexer.advance()
+        skipTrivia(lexer)
+    }
+    // Follow a simple receiver, keeping calls, indexing and mixed expressions visible.
+    repeat(16) {
+        if (lexer.tokenType?.isSlangIdentifierToken() != true) return false
+        val member = lexer.tokenText
+        advance()
+        if (lexer.tokenType == null) return false
+        if (lexer.tokenText == ".") {
+            advance()
+            return@repeat
+        }
+        if (it == 0 || member.length != width || !swizzle.matches(member)) return false
+        repeat(8) {
+            if (lexer.tokenType == null) return false
+            if (lexer.tokenText == ";") return true
+            if (lexer.tokenText !in arithmetic) return false
+            advance()
+            if (lexer.tokenType != SlangLexer.NUMBER) return false
+            advance()
+        }
+        return false
+    }
+    return false
+}
+
+/** Suppress only complete initializers whose result is apparent at the declaration. */
 internal fun obviousInitializer(source: CharSequence, offset: Int, label: String?): Boolean {
     if (offset !in source.indices) return false
     val lexer = SlangLexer()
@@ -47,7 +85,7 @@ internal fun obviousInitializer(source: CharSequence, offset: Int, label: String
                 advance()
             } while (depth > 0)
         }
-        else -> return false
+        else -> return obviousSwizzle(lexer, label)
     }
     return lexer.tokenType != null && lexer.tokenText == ";"
 }

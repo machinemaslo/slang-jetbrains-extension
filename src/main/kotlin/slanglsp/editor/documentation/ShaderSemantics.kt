@@ -1,5 +1,6 @@
 package slanglsp.editor.documentation
 
+import com.intellij.openapi.util.TextRange
 import com.intellij.psi.PsiElement
 import java.util.Locale
 import slanglsp.SlangBundle
@@ -83,13 +84,10 @@ internal fun shaderAttributeDocumentation(name: PsiElement, next: PsiElement): H
     if (name.textMatches("layout")) {
         val close = next.shaderDelimiter("(", ")") ?: return null
         ShaderAttribute(ShaderQualifier.LAYOUT, name.textOffset, argumentsBetween(next, close)).describe(file, source, details)
-        val lines = details.finish()
+        val lines = details.finish(attribute = true)
         if (lines.isEmpty()) return null
-        return HoverDefinition(
-            source.subSequence(name.textOffset, close.textRange.endOffset).toString(),
-            details = lines,
-            sourceStart = name.textOffset,
-        )
+        val range = TextRange(name.textOffset, close.textRange.endOffset)
+        return sourceDefinition(name, range, SlangBundle.message("documentation.modifier")).copy(details = lines)
     }
 
     val bracket = shaderAttributeBracket(name) ?: return null
@@ -102,21 +100,15 @@ internal fun shaderAttributeDocumentation(name: PsiElement, next: PsiElement): H
         type !== SlangLexer.BUILTIN_TYPE && type !== SlangLexer.KEYWORD
     ) return null
 
-    var title: String? = null
     shaderAttributes(outer, end) {
         if (it.offset == name.textOffset) {
             it.describe(file, source, details)
-            if (it.kind == ShaderQualifier.THREADS) title = SlangBundle.message("documentation.shader.thread.group")
         }
     }
-    val lines = details.finish()
+    val lines = details.finish(attribute = true)
     if (lines.isEmpty()) return null
-    return HoverDefinition(
-        source.subSequence(outer.textOffset, end.textRange.endOffset).toString(),
-        title,
-        details = lines,
-        sourceStart = outer.textOffset,
-    )
+    val range = TextRange(outer.textOffset, end.textRange.endOffset)
+    return sourceDefinition(name, range, SlangBundle.message("documentation.attribute")).copy(details = lines)
 }
 
 private fun shaderAttributeBracket(name: PsiElement): PsiElement? {

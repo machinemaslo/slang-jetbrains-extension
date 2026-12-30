@@ -24,13 +24,13 @@ internal fun filePresentation(file: PsiFile): SourcePresentation =
         val document = documents.getCachedDocument(file)
         val stamp = document?.modificationStamp
         val text = file.viewProvider.contents
-        val module = ModuleDirectives.header(text)
         val scan = if (document != null && stamp != null && documents.isCommitted(document) && document.modificationStamp == stamp) {
             PreprocessorDirectives.scan(document, stamp, text)
         } else {
             PreprocessorDirectives.scan(text)
         }
         val declarations = SourceDeclarations(text, scan.directives)
+        val module = ModuleDirectives.header(declarations.tokens().iterator())
         val entryPoints = declarations.entryPoints()
         val kind = if (entryPoints.isNotEmpty()) {
             DeclarationKind.ENTRY_POINT

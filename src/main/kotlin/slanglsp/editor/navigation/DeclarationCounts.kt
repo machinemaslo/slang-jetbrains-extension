@@ -1,11 +1,13 @@
 package slanglsp.editor.navigation
 
 import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer
+import com.intellij.codeInsight.hints.codeVision.ModificationStampUtil
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.readAction
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.Document
+import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.project.Project
 import com.intellij.psi.PsiFile
 import com.intellij.psi.util.CachedValueProvider
@@ -34,6 +36,16 @@ private val containers = setOf(SymbolKind.Struct, SymbolKind.Class, SymbolKind.I
 private val declarations = containers + setOf(
     SymbolKind.Field, SymbolKind.Property, SymbolKind.Function, SymbolKind.Method, SymbolKind.Constant, SymbolKind.Variable,
 )
+
+internal const val USAGE_SEARCH_LIMIT = 10
+
+/** A daemon restart alone skips Code Vision when asynchronous results arrive without a PSI edit. */
+internal fun refreshCodeVision(file: PsiFile, document: Document, reason: Any) {
+    for (editor in EditorFactory.getInstance().getEditors(document, file.project)) {
+        ModificationStampUtil.clearModificationStamp(editor)
+    }
+    DaemonCodeAnalyzer.getInstance(file.project).restart(file, reason)
+}
 
 /** Never wait for slangd inside the Code Vision read action. Each PSI revision owns its results. */
 @Service(Service.Level.PROJECT)
@@ -91,9 +103,8 @@ internal class DeclarationCounts(private val project: Project, private val scope
                             .filter { it.text in names && it.start !in offsets }
                             .groupBy { it.text }
                         for ((name, candidates) in sites) {
-                            if (candidates.size < 2) continue
                             val counts = mutableMapOf<Int, Int>()
-                            for (candidate in candidates) {
+                            for ((index, candidate) in candidates.withIndex()) {
                                 if (!readAction { current() }) return@withTimeoutOrNull
                                 val locations = requests.definitions(virtual, document, candidate.start, verify = false).await()
                                 val target = locations?.singleOrNull() ?: continue
@@ -101,7 +112,16 @@ internal class DeclarationCounts(private val project: Project, private val scope
                                     if (!current() || DocumentUris.findLocalFile(target.uri) != virtual) null
                                     else document.protocolOffset(target.range.start)
                                 } ?: continue
-                                if (offsets[start] == name) counts[start] = counts.getOrDefault(start, 0) + 1
+                                if (offsets[start] != name) continue
+                                val count = counts.getOrDefault(start, 0) + 1
+                                counts[start] = count
+                                // Stop expensive definition lookups only when no overload can lose its count.
+                                if (count == USAGE_SEARCH_LIMIT && index < candidates.lastIndex &&
+                                    offsets.values.count { it == name } == 1
+                                ) {
+                                    counts[start] = Int.MAX_VALUE
+                                    break
+                                }
                             }
                             results.putAll(counts)
                         }
@@ -117,7 +137,7 @@ internal class DeclarationCounts(private val project: Project, private val scope
                 withContext(Dispatchers.EDT) {
                     if (project.isDisposed || !current()) return@withContext
                     revision.counts = results
-                    DaemonCodeAnalyzer.getInstance(project).restart(file, this@DeclarationCounts)
+                    refreshCodeVision(file, document, this@DeclarationCounts)
                 }
             }
         }

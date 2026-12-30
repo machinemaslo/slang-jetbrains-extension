@@ -171,14 +171,17 @@ internal class LivePreviewTest {
                 assertEquals(8L, layout("FillSettings")?.size)
                 val usage = UsageVision()
                 assertEquals(PlatformCodeVisionIds.USAGES.key, usage.groupId)
-                assertEquals(CodeVisionAnchorKind.Default, usage.defaultAnchor)
+                assertEquals(CodeVisionAnchorKind.Right, usage.defaultAnchor)
                 val uses = usage.computeForEditor(editor, file)
                 val counts = uses.associate { (range, entry) ->
                     range.substring(file.text).substringAfterLast(' ') to entry.longPresentation
                 }
                 // Tile and FillSettings both declare scale and weight. Each field has just one use.
-                assertEquals(mapOf("tiles" to "3 Usages", "settings" to "2 Usages"), counts)
-                assertEquals(2, uses.size)
+                assertEquals("3 Usages", counts["tiles"])
+                assertEquals("2 Usages", counts["settings"])
+                assertEquals(4, uses.count { (range, hint) ->
+                    range.substring(file.text) in setOf("float scale", "float weight") && hint.longPresentation == "1 Usage"
+                })
                 // Headless IDE tests otherwise use placeholder file icons.
                 IconLoader.activate()
                 val footer = documentationFooter(file.name).toString()
@@ -232,9 +235,13 @@ internal class LivePreviewTest {
                 assertEquals(24L, layout.padding)
                 assertTrue("<b>Wasted padding space:</b>" in body, body)
                 assertFalse("ScalarDataLayout" in body || "std430" in body, body)
-                val usage = UsageVision().computeForEditor(editor, file).single()
-                assertEquals("struct Tile", usage.first.substring(file.text))
-                assertEquals("2 Usages", usage.second.longPresentation)
+                val usages = UsageVision().computeForEditor(editor, file).associate { (range, hint) ->
+                    range.substring(file.text).substringAfterLast(' ') to hint.longPresentation
+                }
+                assertEquals("2 Usages", usages["Tile"])
+                for (name in listOf("tiles", "light", "scale", "weight", "tint")) {
+                    assertEquals("1 Usage", usages[name], name)
+                }
                 assertEquals(1, PreviewVision().computeForEditor(editor, file).size)
                 val offset = blend.invocations.keys.single()
                 val choices = captureChoices(file, offset)

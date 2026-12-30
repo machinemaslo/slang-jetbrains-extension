@@ -2,12 +2,28 @@ package slanglsp.editor.documentation
 
 import com.intellij.openapi.util.TextRange
 import com.intellij.psi.PsiElement
+import slanglsp.SlangBundle
 import slanglsp.editor.navigation.isSlangIdentifier
 import slanglsp.language.SlangLexer
 import slanglsp.language.adjacentCodeToken
 import slanglsp.language.matchingCodeDelimiter
 
 internal data class SourceDeclarationSignature(val text: String, val nameRange: TextRange, val visibility: Int) {
+    fun global(isValue: Boolean) = HoverDefinition(
+        text,
+        SlangBundle.message(if (isValue) "documentation.global.value" else "documentation.global.variable", visibility),
+        nameRange,
+    )
+
+    fun parameter() = HoverDefinition(text, SlangBundle.message("documentation.parameter"), nameRange)
+
+    fun member(owner: String?, method: Boolean) = HoverDefinition(
+        text,
+        SlangBundle.message(if (method) "documentation.method" else "documentation.field", visibility),
+        nameRange,
+        structOwner = owner,
+    )
+
     companion object {
         fun forVariable(
             name: PsiElement,

@@ -1,0 +1,17 @@
+<html lang="en">
+<body>
+Reports compute shader barriers that only some threads in a group may reach.
+All threads in a group must reach the same synchronization point. Otherwise, behavior is undefined.
+<p>For example, keep the work for thread zero inside the branch and place the barrier after it:</p>
+<pre><code>if (index == 0) {
+    sharedValue = 0;
+}
+GroupMemoryBarrierWithGroupSync();</code></pre>
+<p>The inspection checks direct comparisons of <code>SV_GroupIndex</code>,
+<code>SV_GroupThreadID</code> or <code>SV_DispatchThreadID</code> with integer literals
+in functions marked <code>[shader("compute")]</code> with literal <code>numthreads</code> dimensions.
+It requires <code>uint</code> for the group index and <code>uint3</code> for thread IDs.
+It skips uncertain control flow, aliases and files with imports, includes or unresolved
+preprocessor branches. It does not use runtime dispatch data.</p>
+</body>
+</html>

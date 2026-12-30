@@ -114,7 +114,7 @@ internal object BatchDiagnostics {
             throw IOException(SlangBundle.message("inspection.batch.changed"))
         }
         val origin = Source(input.file, input.document, input.text, input.stamp)
-        val paths = input.settings.additionalIncludePaths
+        val paths = input.settings.sourceAnalysisSettings().additionalIncludePaths
         if (run != null) {
             run.module(origin, header, paths)
         } else {

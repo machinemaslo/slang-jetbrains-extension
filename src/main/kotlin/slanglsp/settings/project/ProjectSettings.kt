@@ -11,6 +11,10 @@ import com.intellij.util.EventDispatcher
 import java.util.Collections
 import java.util.EventListener
 import kotlin.concurrent.Volatile
+import slanglsp.build.BuildOptions
+import slanglsp.build.MatrixLayout
+import slanglsp.build.ShaderVariant
+import slanglsp.build.ValidationMode
 import slanglsp.discovery.ExecutableLocator.Source
 import slanglsp.formatting.clang.ClangFormatStyle
 
@@ -22,6 +26,8 @@ internal data class SourceAnalysisSettings(
     val explicitSlangdLocation: String,
     val serverSourceOrder: List<Source>,
     val useLocalVcpkgSlangd: Boolean,
+    val inheritProjectSettings: Boolean = true,
+    val matrixLayout: MatrixLayout = MatrixLayout.DEFAULT,
 ) {
     fun serverConfiguration(): Map<String?, Any?> =
         sourceServerConfiguration(additionalIncludePaths, predefinedMacros, enableSearchingSubDirectoriesOfWorkspace)
@@ -60,29 +66,45 @@ class ProjectSettings : PersistentStateComponent<ProjectSettings.State> {
 
         // Empty means the Slang code-style scheme; non-empty values remain explicit overrides.
         var clangFormatFallbackStyle: String = "",
-        var allowLineBreakChangesInRangeFormatting: Boolean = false
+        var allowLineBreakChangesInRangeFormatting: Boolean = false,
+        var shaderBuilds: BuildOptions = BuildOptions(),
     ) {
         internal fun snapshot(): State =
             copy(
                 additionalIncludePaths = additionalIncludePaths.toMutableList(),
                 predefinedMacros = predefinedMacros.toMutableList(),
                 serverSourceOrder = (serverSourceOrder + Source.entries).distinct(),
+                shaderBuilds = shaderBuilds.snapshot(),
             )
 
         internal fun defaultInlayVisibility(): InlayVisibility =
             inlayVisibility ?: if (inlayHintsOnControl) InlayVisibility.PUSH_TO_HINT else InlayVisibility.ALWAYS
 
-        internal fun sourceAnalysisSettings(): SourceAnalysisSettings = SourceAnalysisSettings(
-            Collections.unmodifiableList(additionalIncludePaths.toList()),
-            Collections.unmodifiableList(predefinedMacros.toList()),
-            enableSearchingSubDirectoriesOfWorkspace,
-            explicitSlangdLocation,
-            Collections.unmodifiableList(serverSourceOrder.toList()),
-            useLocalVcpkgSlangd,
-        )
+        internal fun sourceAnalysisSettings(variant: ShaderVariant = shaderBuilds.active): SourceAnalysisSettings {
+            val overridden = variant.defines.mapTo(hashSetOf()) { it.substringBefore('=') }
+            val inherit = variant.inheritProjectSettings
+            val macros = if (inherit) {
+                predefinedMacros.filterNot { it?.substringBefore('=')?.trim() in overridden } + variant.defines
+            } else {
+                variant.defines.toList()
+            }
+            return SourceAnalysisSettings(
+                Collections.unmodifiableList(variant.includePaths + if (inherit) additionalIncludePaths else emptyList()),
+                Collections.unmodifiableList(macros),
+                inherit && enableSearchingSubDirectoriesOfWorkspace,
+                explicitSlangdLocation,
+                Collections.unmodifiableList(serverSourceOrder.toList()),
+                useLocalVcpkgSlangd,
+                inherit,
+                variant.matrixLayout,
+            )
+        }
 
         fun createServerSettings(): MutableMap<String?, Any?> {
-            val settings = sourceServerConfiguration(additionalIncludePaths, predefinedMacros, enableSearchingSubDirectoriesOfWorkspace)
+            val analysis = sourceAnalysisSettings()
+            val settings = sourceServerConfiguration(
+                analysis.additionalIncludePaths, analysis.predefinedMacros, analysis.enableSearchingSubDirectoriesOfWorkspace,
+            )
             settings["slang.enableCommitCharactersInAutoCompletion"] = "membersOnly"
             settings["slang.inlayHints.deducedTypes"] = enableInlayHintsForDeducedTypes
             settings["slang.inlayHints.parameterNames"] = enableInlayHintsForParameterNames
@@ -98,6 +120,9 @@ class ProjectSettings : PersistentStateComponent<ProjectSettings.State> {
     }
 
     private class Configuration(val state: State, previousAnalysis: SourceAnalysisSettings? = null) {
+        val projectOverrides = state.additionalIncludePaths.any { !it.isNullOrBlank() } ||
+            state.predefinedMacros.any { !it.isNullOrBlank() }
+
         val analysis = state.sourceAnalysisSettings().let { next ->
             // Retain the identity across display-only changes, but not a semantic change and revert.
             previousAnalysis?.takeIf { it == next } ?: next
@@ -118,6 +143,7 @@ class ProjectSettings : PersistentStateComponent<ProjectSettings.State> {
 
     fun setState(otherState: State) {
         val next = otherState.snapshot()
+        if (!next.shaderBuilds.valid()) next.shaderBuilds = BuildOptions(validation = ValidationMode.OFF)
         synchronized(configurationLock) {
             val current = configuration
             if (current.state == next) {
@@ -132,6 +158,12 @@ class ProjectSettings : PersistentStateComponent<ProjectSettings.State> {
     override fun getState(): State = configuration.state.snapshot()
 
     internal fun sourceAnalysisSettings(): SourceAnalysisSettings = configuration.analysis
+
+    internal fun hasProjectOverrides(): Boolean = configuration.projectOverrides
+
+    internal fun isActive(variant: ShaderVariant): Boolean = configuration.state.shaderBuilds.active == variant
+
+    internal fun activeShaderVariant(): ShaderVariant = configuration.state.shaderBuilds.active.snapshot()
 
     internal fun showInlaysAlways(): Boolean {
         val current = configuration.state

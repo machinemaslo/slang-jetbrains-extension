@@ -14,12 +14,7 @@ internal object SourceStructMember {
         val owner: String,
         val method: Boolean,
     ) {
-        fun presentation(): HoverDefinition = HoverDefinition(
-            signature.text,
-            SlangBundle.message(if (method) "documentation.method" else "documentation.field", signature.visibility),
-            signature.nameRange,
-            structOwner = owner,
-        )
+        fun presentation(): HoverDefinition = signature.member(owner, method)
     }
 
     fun at(file: PsiFile, offset: Int, method: Boolean, serverSignature: String): Member? {
@@ -48,30 +43,39 @@ internal object SourceStructMember {
         )
     }
 
-    fun enclosingStruct(name: PsiElement, limit: Int = Int.MAX_VALUE): String? {
+    sealed interface Scope {
+        data object Global : Scope
+        data class Field(val struct: String?) : Scope
+    }
+
+    fun enclosingStruct(name: PsiElement, limit: Int = Int.MAX_VALUE): String? =
+        (scope(name, limit) as? Scope.Field)?.struct
+
+    /** An unrecognized block may be a function body. Leave it to the language server. */
+    fun scope(name: PsiElement, limit: Int): Scope? {
         var token = name.adjacentCodeToken(forward = false)
         repeat(limit) {
-            val current = token ?: return null
+            val current = token ?: return Scope.Global
             when (current.node.elementType) {
                 SlangLexer.RBRACE -> {
                     token = current.matchingCodeDelimiter("}", "{", forward = false, limit = limit) ?: return null
                 }
-                SlangLexer.LBRACE -> return structName(current)
+                SlangLexer.LBRACE -> return blockScope(current)
             }
             token = token.adjacentCodeToken(forward = false)
         }
         return null
     }
 
-    private fun structName(opening: PsiElement): String? {
+    private fun blockScope(opening: PsiElement): Scope? {
         var token = opening.adjacentCodeToken(forward = false)
         repeat(512) {
             val current = token ?: return null
-            if (current.text in setOf(";", "{", "}")) {
-                return null
-            }
-            if (current.textMatches("struct")) {
-                return current.adjacentCodeToken()?.takeIf(::isSlangIdentifier)?.text
+            when (current.text) {
+                ";", "{", "}" -> return null
+                "namespace" -> return Scope.Global
+                "cbuffer", "tbuffer" -> return Scope.Field(null)
+                "struct" -> return current.adjacentCodeToken()?.takeIf(::isSlangIdentifier)?.let { Scope.Field(it.text) }
             }
             token = current.adjacentCodeToken(forward = false)
         }

@@ -68,6 +68,15 @@ internal class DiagnosticNotifications(private val project: Project, private val
         discard { key, _ -> key.descriptor === descriptor }
     }
 
+    fun reports(document: Document, line: Int, column: Int, message: String): Boolean = synchronized(reported) {
+        reported.values.any { report ->
+            report.document === document && report.stamp == document.modificationStamp &&
+                report.diagnostics.any {
+                    it.range.start.line == line && it.range.start.character == column && it.message.trim() == message.trim()
+                }
+        }
+    }
+
     override fun dispose() {
         discard { _, _ -> true }
     }

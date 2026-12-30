@@ -43,7 +43,7 @@ internal enum class ShaderQualifier(
     OFFSET("documentation.shader.member.offset"),
     SHADER_RECORD("documentation.shader.record", flag = true),
     RAY_PAYLOAD("documentation.shader.ray.payload", flag = true),
-    PUSH_CONSTANT("documentation.shader.push.constant", flag = true),
+    PUSH_CONSTANT,
     NO_INTERPOLATION("documentation.shader.interpolation.flat", flag = true),
     NO_PERSPECTIVE("documentation.shader.interpolation.no.perspective", flag = true),
     LINEAR("documentation.shader.interpolation.linear", flag = true),
@@ -130,9 +130,16 @@ internal class ShaderAttribute(
     private val arguments: TextRange?,
 ) {
     fun describe(file: PsiFile, source: CharSequence, details: ShaderDetails) {
-        if (kind == ShaderQualifier.SPECIALIZATION) {
-            details.specialization = true
-            return
+        when (kind) {
+            ShaderQualifier.SPECIALIZATION -> {
+                details.specialization = true
+                return
+            }
+            ShaderQualifier.PUSH_CONSTANT -> {
+                if (arguments == null || arguments.isEmpty) details.pushConstant = true
+                return
+            }
+            else -> Unit
         }
         val key = kind.detailKey
         if (key != null && kind.flag) {
@@ -174,6 +181,7 @@ internal class ShaderDetails {
     var hasBinding = false
     var register = false
     var specialization = false
+    var pushConstant = false
     private var hasConstantId = false
 
     fun descriptorBinding(binding: String, set: String, vulkan: Boolean) {
@@ -198,7 +206,10 @@ internal class ShaderDetails {
         lines.add(ShaderProperty(SlangBundle.message("vision.threadCount"), dimensions.reduce(Long::times).toString()))
     }
 
-    fun finish(): List<ShaderProperty> {
+    fun finish(attribute: Boolean = false): List<ShaderProperty> {
+        if (pushConstant && attribute) {
+            lines.add(ShaderProperty(SlangBundle.message("documentation.shader.push.constant.description"), description = true))
+        }
         if (specialization && !hasConstantId) {
             lines.add(ShaderProperty(SlangBundle.message("documentation.shader.constant.automatic")))
         }
@@ -206,29 +217,55 @@ internal class ShaderDetails {
     }
 }
 
-/** Walk only modifiers and balanced attribute groups attached to this type. */
-internal inline fun shaderDeclarationPrefix(type: PsiElement, attribute: (ShaderAttribute) -> Unit): PsiElement? {
+internal class ShaderPrefix(type: PsiElement, private val function: Boolean) {
+    var start = type
+    var signatureStart = type.textOffset
+    private var attributes: MutableList<ShaderAttribute>? = null
+    val hasAttributes get() = attributes != null
+    val hasStage get() = attributes?.any { it.kind == ShaderQualifier.SHADER } == true
+
+    fun add(attribute: ShaderAttribute) {
+        if (attribute.kind.stageAttribute != function) return
+        val list = attributes ?: ArrayList<ShaderAttribute>(2).also { attributes = it }
+        list.add(attribute)
+    }
+
+    fun describe(file: PsiFile): ShaderDetails {
+        val details = ShaderDetails()
+        val list = attributes ?: return details
+        if (list.size > 1) list.sortBy(ShaderAttribute::offset)
+        val source = file.viewProvider.contents
+        for (attribute in list) attribute.describe(file, source, details)
+        return details
+    }
+}
+
+/** Walk the attached prefix once, retaining only contiguous modifiers in the displayed signature. */
+internal fun shaderDeclarationPrefix(type: PsiElement, function: Boolean): ShaderPrefix? {
+    val prefix = ShaderPrefix(type, function)
     var start = type
     repeat(SHADER_SCAN_LIMIT) {
-        val end = start.adjacentCodeToken(forward = false) ?: return start
+        val end = start.adjacentCodeToken(forward = false) ?: return prefix
         start = when (end.text) {
             "]" -> {
                 val open = end.shaderDelimiter("]", "[", forward = false) ?: return null
-                shaderAttributes(open, end, attribute)
+                shaderAttributes(open, end, prefix::add)
                 open
             }
             ")" -> {
-                val open = end.shaderDelimiter(")", "(", forward = false) ?: return start
-                val layout = open.adjacentCodeToken(forward = false)?.takeIf { it.textMatches("layout") } ?: return start
-                attribute(ShaderAttribute(ShaderQualifier.LAYOUT, layout.textOffset, argumentsBetween(open, end)))
+                val open = end.shaderDelimiter(")", "(", forward = false) ?: return prefix
+                val layout = open.adjacentCodeToken(forward = false)?.takeIf { it.textMatches("layout") } ?: return prefix
+                prefix.add(ShaderAttribute(ShaderQualifier.LAYOUT, layout.textOffset, argumentsBetween(open, end)))
                 layout
             }
             in shaderDeclarationModifiers -> {
-                shaderInterfaceModifiers[end.text]?.let { attribute(ShaderAttribute(it, end.textOffset, null)) }
+                if (prefix.signatureStart == start.textOffset) prefix.signatureStart = end.textOffset
+                shaderInterfaceModifiers[end.text]?.let { prefix.add(ShaderAttribute(it, end.textOffset, null)) }
                 end
             }
-            else -> return start
+            else -> return prefix
         }
+        prefix.start = start
         if (type.textOffset - start.textOffset > SHADER_SOURCE_LIMIT) return null
     }
     return null
@@ -315,7 +352,9 @@ private fun layoutDetails(file: PsiFile, source: CharSequence, ranges: List<Text
         val name = key.text
         if (key.textRange.endOffset == range.endOffset) {
             val label = layoutFlags[name]
-            if (label != null) {
+            if (name == "push_constant") {
+                details.pushConstant = true
+            } else if (label != null) {
                 details.lines.add(ShaderProperty(SlangBundle.message(label)))
             } else if (name in imageFormats) {
                 details.lines.add(ShaderProperty(SlangBundle.message("documentation.shader.image.format"), name))
@@ -342,7 +381,6 @@ private fun layoutDetails(file: PsiFile, source: CharSequence, ranges: List<Text
 }
 
 private val layoutFlags = mapOf(
-    "push_constant" to "documentation.shader.push.constant",
     "shaderRecordNV" to "documentation.shader.record",
     "shaderRecordEXT" to "documentation.shader.record",
 )

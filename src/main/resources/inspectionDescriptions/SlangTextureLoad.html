@@ -1,0 +1,9 @@
+<html lang="en">
+<body>
+Reports a negative integer literal in a texture load coordinate, array slice or mip level.
+For example, <code>tex.Load(int3(x, y, -1))</code> addresses a mip level below zero.
+The inspection checks direct loads from global textures and explicit <code>tex.mips</code> indexing.
+It skips ambiguous names, calls with a separate offset, filtered sampling and files with preprocessor directives.
+It does not assume texture dimensions or require a GPU capture.
+</body>
+</html>

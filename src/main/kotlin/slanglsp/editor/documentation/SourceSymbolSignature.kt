@@ -1,45 +1,53 @@
 package slanglsp.editor.documentation
 
+import com.intellij.openapi.util.TextRange
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
+import slanglsp.SlangBundle
 import slanglsp.editor.navigation.isSlangIdentifier
 import slanglsp.language.adjacentCodeToken
 import slanglsp.language.matchingCodeDelimiter
 
 /** Reads source headers whose spelling (including aliases, defaults, and semantics) differs from slangd's hover. */
 internal object SourceSymbolSignature {
-    fun at(file: PsiFile, offset: Int, serverSignature: String): String? {
+    fun at(file: PsiFile, offset: Int, serverSignature: String): HoverDefinition? {
         if (file.virtualFile?.isInLocalFileSystem != true) {
             return null
         }
         val name = file.findElementAt(offset) ?: return null
         if (name.textMatches("__init")) {
-            return SourceFunctionSignature.at(file, offset)
+            return SourceFunctionSignature.rangeAt(name)?.let { functionDefinition(name, it) }
         }
         if (!isSlangIdentifier(name)) {
             return null
         }
 
         val before = name.adjacentCodeToken(forward = false) ?: return null
-        return when {
-            serverSignature.startsWith("#define ") -> macro(name, before)
-            serverSignature.startsWith("(parameter) ") -> parameter(name, before)
-            before.text in nominalDeclarations -> header(name, before, headerEnds)
-            before.textMatches("typealias") -> header(name, before, aliasEnds)
-            typedef.containsMatchIn(serverSignature) && hasKeywordBefore(name, "typedef") -> header(name, before, aliasEnds)
-            property.containsMatchIn(serverSignature) && hasKeywordBefore(name, "property") -> header(name, before, headerEnds)
-            else -> enumCase(name, before)
+        if (serverSignature.startsWith("(parameter) ")) {
+            val range = parameter(name, before) ?: return null
+            return SourceDeclarationSignature.at(name, range, serverSignature).parameter()
         }
+        val (range, title) = when {
+            serverSignature.startsWith("#define ") -> macro(name, before) to SlangBundle.message("documentation.macro")
+            before.textMatches("namespace") -> header(name, before, headerEnds) to SlangBundle.message("documentation.namespace")
+            before.text in nominalDeclarations -> header(name, before, headerEnds) to SlangBundle.message("documentation.type")
+            before.textMatches("typealias") || typedef.containsMatchIn(serverSignature) && hasKeywordBefore(name, "typedef") ->
+                header(name, before, aliasEnds) to SlangBundle.message("documentation.type")
+            property.containsMatchIn(serverSignature) && hasKeywordBefore(name, "property") ->
+                header(name, before, headerEnds) to SlangBundle.message("documentation.property")
+            else -> enumCase(name, before) to SlangBundle.message("documentation.enum.case")
+        }
+        return range?.let { sourceDefinition(name, it, title) }
     }
 
     fun typeAnnotationEnd(type: PsiElement): PsiElement? =
         boundary(type, annotationEnds)?.adjacentCodeToken(forward = false)
 
-    private fun header(name: PsiElement, prefix: PsiElement, ends: Set<String>): String? {
+    private fun header(name: PsiElement, prefix: PsiElement, ends: Set<String>): TextRange? {
         val start = declarationStart(prefix) ?: return null
         val end = boundary(name.adjacentCodeToken(), ends)?.adjacentCodeToken(forward = false) ?: return null
-        return sourceText(start, end)
+        return TextRange(start.textOffset, end.textRange.endOffset)
     }
 
     private fun hasKeywordBefore(name: PsiElement, keyword: String): Boolean {
@@ -49,7 +57,7 @@ internal object SourceSymbolSignature {
             .any { it.textMatches(keyword) }
     }
 
-    private fun parameter(name: PsiElement, before: PsiElement): String? {
+    private fun parameter(name: PsiElement, before: PsiElement): TextRange? {
         val previous = boundary(before, parameterStarts, forward = false) ?: return null
         if (previous.text !in parameterSeparators) {
             return null
@@ -60,19 +68,19 @@ internal object SourceSymbolSignature {
             return null
         }
         val end = next.adjacentCodeToken(forward = false) ?: return null
-        return sourceText(start, end)
+        return TextRange(start.textOffset, end.textRange.endOffset)
     }
 
-    private fun enumCase(name: PsiElement, before: PsiElement): String? {
+    private fun enumCase(name: PsiElement, before: PsiElement): TextRange? {
         val opening = boundary(before, blockBoundaries, forward = false)?.takeIf { it.textMatches("{") } ?: return null
         if (!hasKeywordBefore(opening, "enum") || before.text !in enumCaseStarts) {
             return null
         }
         val end = boundary(name.adjacentCodeToken(), enumCaseEnds)?.adjacentCodeToken(forward = false) ?: return null
-        return sourceText(name, end)
+        return TextRange(name.textOffset, end.textRange.endOffset)
     }
 
-    private fun macro(name: PsiElement, before: PsiElement): String? {
+    private fun macro(name: PsiElement, before: PsiElement): TextRange? {
         if (!define.matches(before.text)) {
             return null
         }
@@ -85,7 +93,7 @@ internal object SourceSymbolSignature {
         while (line + 1 < document.lineCount && source.getOrNull(end - 1) == '\\') {
             end = document.getLineEndOffset(++line)
         }
-        return source.subSequence(start, end).toString()
+        return TextRange(start, end)
     }
 
     private fun boundary(first: PsiElement?, stops: Set<String>, forward: Boolean = true): PsiElement? {
@@ -103,10 +111,7 @@ internal object SourceSymbolSignature {
         return null
     }
 
-    private fun sourceText(start: PsiElement, end: PsiElement): String =
-        start.containingFile.viewProvider.contents.subSequence(start.textOffset, end.textRange.endOffset).toString()
-
-    private val nominalDeclarations = setOf("struct", "class", "interface", "enum", "namespace")
+    private val nominalDeclarations = setOf("struct", "class", "interface", "enum")
     private val headerEnds = setOf("{", ";")
     private val aliasEnds = setOf(";", "{", "}")
     private val annotationEnds = setOf("=", ",", ";", "{", "}", ")")

@@ -25,7 +25,49 @@ Prioritize slang sources by reordering them.
 - Parameter info, configurable inlay hints, and smart typing.
 - Go to Declaration, Find Usages, Go to Implementation, and Type Hierarchy.
 - Rename, unused-symbol inspections, and quick fixes.
-- Shader stage labels.
+- Shader stage labels and project-wide entry point navigation.
+
+## Explore a shader project
+
+- Press **Shift** twice for **Search Everywhere** and type an entry point, stage, module, or filename. Results show the stage and source location. Try `previewFragment` in the [playground](dev/playground/README.md).
+- Shader results appear via **Symbols** in **All**. If your IDE shows the **Shaders** tab, open it to browse all entries and modules, or combine terms such as `fragment main.slang`.
+- Enable **Project → ⋮ → Appearance → Members** to expand shader files and open their entry points. **File Structure** (Ctrl+F12 in the default Windows/Linux keymap) works independently and also lists functions, types, methods, and shader resources.
+- Click **Dependent Files** above the first line of code in a shared module or header. One reference opens directly. Multiple references open in **Find** with the matching imports and includes. The count is per direct dependent file, even when it contains several references.
+
+These features work without a capture or a running `slangd`. During indexing, shader search is limited to open and unsaved files, and dependency hints resume when indexing finishes.
+
+Search and the project tree show source declarations, including alternatives under unresolved conditions. Dependency hints use literal paths, project search paths, and simple preprocessor conditions. Ambiguous workspace matches and compiler-only expressions can leave dependencies out. A file dependency alone does not establish which entry points call a particular function.
+
+### See which shaders a change can affect
+
+Click **Shaders Using This File** on a shared header or module to browse the entry points in its direct and transitive dependents. With `slangd` running, **Affected Shaders** appears above a declaration when at least one shader entry point depends on it only indirectly. The list includes both direct and indirect dependencies. For direct references, use **Find Usages**. Choose an entry to open its declaration or expand it to follow a shortest verified path. Each step opens the reference in the caller. The analysis also follows resolved type, field and resource references. Unresolved calls are omitted. On large graphs or a server timeout you may see only the file hint.
+
+## Compile and validate shaders
+
+In a trusted project, click the **Compile** gutter icon beside a `[shader]` entry point. Choose **Compile** to use the active variant or **Compile With Configuration…** for a one-off build. From a shared module or header, use **Build → Compile Affected Shaders** or search for that action in **Find Action**. The **Build** window groups diagnostics and output paths by entry point and stage. Click a diagnostic to jump to its source. Stop the build from the progress indicator or Build window.
+
+- **Build → Shader Build Settings…** opens **Settings → Tools → Slang → Shader Builds**. Create named variants with a target, profile, optimization, debug information, matrix layout, macros and include paths. Switch between variants in the status bar while editing Slang. With project inheritance enabled, variant macros override same-named project macros and variant include paths come first. Relative paths start at the project directory.
+- **Compile Current Shader** builds the current file. **Validate All Shader Variants** checks affected entries independently in each configured variant and leaves your selection unchanged. Use the gutter action to narrow validation to one entry. Check **Build** for failures, skipped checks and missing tools. Confirmed errors in an inactive conditional branch can appear on its directive, with actions to jump to the error or switch configurations.
+- In trusted projects the plugin recognizes direct `slangc` invocations in `compile_commands.json` and supported literal Ninja commands. An unambiguous `-entry` and `-stage` can identify a shader without a `[shader]` attribute. The default build can use a matching recipe when there are no project macro or include overrides. This applies to the matching entry only. Import settings to use them across the editor.
+- **Build → Import Shader Build Settings…** copies supported fields from indexed `compile_commands.json`, literal CMake `build.ninja` commands, or verified RenderDoc builds. Review the new variant before selecting it. Import leaves the active variant unchanged and never runs recorded commands. RenderDoc live preview continues to use the captured recipe.
+- **Run → Edit Configurations… → Slang Shader** saves a source path, entry name and optional variant for repeated builds. Leave **Active configuration** selected to follow the project setting.
+- **Automatic Validation** defaults to **On save** in trusted projects. Choose **Off** to disable it or **After typing** (200–10,000 ms) for earlier feedback. Background validation checks up to eight targets per save batch or two after typing, with at most two compiler processes at once. Use an explicit build for the remaining targets. Compiler dependency records for saved files can survive a restart, including macro-generated includes. The plugin checks the compiler, settings and inputs before reusing results.
+
+Compilation uses `slangc` beside the selected `slangd`. SPIR-V is the default. DXIL requires a compatible DXC library. Unsaved buffers are staged in a temporary directory; save a modified header if an absolute include bypasses this copy. Manual builds keep binaries in the IDE system directory under `slang/build` for at least seven days. Validation discards its binaries.
+
+## Check suspicious code
+
+Under **Settings → Editor → Inspections → Slang**, configure checks for integer division assigned to a floating-point value, normalization of zero, impossible `saturate` comparisons, overwritten locals, negative texture loads, duplicate built-in stage outputs and divergent group barriers. These checks cover simple, locally resolvable cases. Complex control flow, macros, aliases and unsupported types can prevent a finding.
+
+To compare a structured buffer with existing C++ assertions, put an explicit link immediately before the record and buffer:
+
+```slang
+// @host-layout app::Vertex -> particles header=../include/vertex.hpp
+struct Particle { float age; float3 position; };
+StructuredBuffer<Particle, Std430DataLayout> particles;
+```
+
+For example, `static_assert(offsetof(app::Vertex, position) == 4);` conflicts with the shader's std430 offset of 16. The inspection links to the assertion. It reads unconditional file-scope `sizeof` and `offsetof` assertions in a project-local header, without running a C++ compiler. Use explicit `Std430DataLayout`, `Std140DataLayout` or `ScalarDataLayout` with plain 32-bit `float`, `int` or `uint` fields and vectors.
 
 ## Navigate between shaders
 
@@ -67,9 +109,11 @@ For Vulkan, verification covers direct single-invocation compute stores to const
 
 Configure the **Preview** action under **Settings → Editor → Inlay Hints → Code Vision → Slang GPU analysis**.
 
-Code Vision shows **2 Usages** or more above non-local declarations, including variables, fields, functions and types. This works without a capture. The plugin uses language-server references when available, resolves current-file references with older servers, and uses a local estimate while offline. Click the count to open **Show Usages**. The IDE’s **Code Vision → Usages** setting controls placement.
+Code Vision shows **1 Usage** or **2 Usages** and higher to the right of referenced non-local declarations, including variables, fields, functions and types. Unreferenced declarations have no count. The plugin uses language-server references when available, resolves current-file references with older servers, and uses a local estimate while offline. **10+ Usages** indicates a limited search. Click a count to open **Show Usages**. The IDE’s **Code Vision → Usages** setting controls placement. Try the [playground examples](dev/playground/README.md#try-code-vision-and-inspections) without a capture.
 
 Quick Documentation shows a declaration and its source information. When the layout is known, a struct shows size, alignment and wasted padding. A field shows size, trailing padding, alignment and offset. For a searchable list of fields and padding, place the caret on the struct name and choose **Alt+Enter → Show Memory Layout**.
+
+Hover headings use lowercase and describe the declaration, for example `global variable`, `parameter` or `field`. The signature preserves source spelling. A separate **Storage** row distinguishes a push constant from a uniform buffer. For plain `uniform` entry-point parameters, the plugin labels the SPIR-V default when it can establish the type and target. Hovering the annotation itself shows `attribute` and explains its effect. Other details include binding numbers, shader stage and layout.
 
 GPU inspections check attachment types, descriptor kinds, unbound descriptors and buffer layout conflicts. Press **Alt+Enter → Show Details** for the evidence behind a warning. Two additional inspections for overwritten and unconsumed outputs are opt-in under **Editor → Inspections → GPU Analysis**. A later frame or an external consumer may still use those outputs.
 

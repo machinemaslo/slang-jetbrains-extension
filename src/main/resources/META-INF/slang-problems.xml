@@ -1,0 +1,3 @@
+<idea-plugin>
+    <!-- The optional dependency makes the Problems View API visible to the validation service. -->
+</idea-plugin>

@@ -6,6 +6,7 @@ import com.intellij.ide.projectView.ProjectViewNodeDecorator
 import com.intellij.psi.PsiFile
 import com.intellij.ui.SimpleTextAttributes
 import slanglsp.SlangBundle
+import slanglsp.build.discoveredTargets
 import slanglsp.language.SlangFileType
 import slanglsp.language.filePresentation
 
@@ -20,23 +21,25 @@ class FilePresentationDecorator : ProjectViewNodeDecorator {
         }
 
         val source = filePresentation(file)
+        val extra = discoveredTargets(file)
+        val stages = if (extra.isEmpty()) source.stages else (source.stages + extra.map { it.stage }).distinct()
         if (data.tooltip == null) {
             data.tooltip = when {
                 SlangFileType.isHeader(file.virtualFile) -> SlangBundle.message("project.view.header")
                 source.module?.primary == true -> SlangBundle.message("project.view.primary.module")
                 source.module != null -> SlangBundle.message("project.view.module.implementation")
-                source.entryPoints.isNotEmpty() -> SlangBundle.message("project.view.shader.entry.points")
+                stages.isNotEmpty() -> SlangBundle.message("project.view.shader.entry.points")
                 else -> null
             }
         }
-        if (source.stages.isEmpty()) {
+        if (stages.isEmpty()) {
             return
         }
 
         if (data.coloredText.isEmpty()) {
             data.addText(data.presentableText ?: file.name, SimpleTextAttributes.REGULAR_ATTRIBUTES)
         }
-        val suffix = source.stages.joinToString(", ", prefix = " [", postfix = "]")
+        val suffix = stages.joinToString(", ", prefix = " [", postfix = "]")
         data.addText(suffix, SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES)
     }
 }

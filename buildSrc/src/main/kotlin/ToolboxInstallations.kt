@@ -50,8 +50,9 @@ object ToolboxInstallations {
             if (item !is Map<*, *>) {
                 continue
             }
-            val code = item["productCode"] as? String ?: continue
-            if (code !in productCodes) {
+            // Some Toolbox versions only record toolId (e.g. IDEA-U) and installLocation.
+            val inventoryCode = item["productCode"] as? String
+            if (inventoryCode != null && inventoryCode !in productCodes) {
                 continue
             }
             val location = item["installLocation"] as? String ?: continue
@@ -66,7 +67,8 @@ object ToolboxInstallations {
                 }
 
                 val product = parser.parseText(Files.readString(metadata)) as? Map<*, *> ?: continue
-                if (product["productCode"] != code) {
+                val code = product["productCode"] as? String ?: continue
+                if (code !in productCodes || inventoryCode != null && code != inventoryCode) {
                     continue
                 }
                 val version = product["buildNumber"] as? String ?: continue

@@ -1,0 +1,10 @@
+<html lang="en">
+<body>
+Reports multiple writes to a single built-in shader output in one entry point:
+<code>SV_Position</code> in a vertex shader or <code>SV_Coverage</code> in a fragment shader.
+For example, returning a position and also declaring an output parameter with the same semantic
+can cause the second value to overwrite the first.
+Checks explicit output parameters, return values and simple output structs.
+It skips files with preprocessor directives and signatures with additional attributes that could change output locations.
+</body>
+</html>

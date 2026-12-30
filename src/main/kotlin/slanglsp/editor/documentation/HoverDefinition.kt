@@ -16,6 +16,17 @@ import slanglsp.highlighting.sourceColors
 import slanglsp.highlighting.sourceScheme
 import slanglsp.highlighting.syntaxHtml
 
+internal fun sourceDefinition(name: PsiElement, range: TextRange, title: String): HoverDefinition =
+    HoverDefinition(
+        range.subSequence(name.containingFile.viewProvider.contents).toString(),
+        title,
+        name.textRange.shiftLeft(range.startOffset),
+        sourceStart = range.startOffset,
+    )
+
+internal fun functionDefinition(name: PsiElement, range: TextRange) =
+    sourceDefinition(name, range, SlangBundle.message("documentation.function"))
+
 /** Shared presentation for native hover definitions; symbol adapters supply the source details. */
 internal data class HoverDefinition(
     val signature: String,
@@ -24,12 +35,22 @@ internal data class HoverDefinition(
     val structOwner: String? = null,
     val constantValue: String? = null,
     val constantSize: String? = null,
+    val storage: ShaderStorage? = null,
     val details: List<ShaderProperty> = emptyList(),
     val sourceStart: Int = -1,
     val layout: LayoutDetails? = null,
     val field: FieldLayout? = null,
 ) {
-    fun render(project: Project, document: Document? = null, declaration: PsiElement? = null): HtmlChunk {
+    data class Prepared(val definition: HoverDefinition, val scheme: EditorColorsScheme, val spans: List<CodeSpan>) {
+        fun render(): HtmlChunk = DocumentationMarkup.DEFINITION_ELEMENT.child(
+            DocumentationMarkup.PRE_ELEMENT.child(HtmlChunk.raw(definition.lines(scheme, spans).joinToString("<br>"))),
+        )
+    }
+
+    fun render(project: Project, document: Document? = null, declaration: PsiElement? = null): HtmlChunk =
+        prepare(project, document, declaration).render()
+
+    fun prepare(project: Project, document: Document?, declaration: PsiElement?): Prepared {
         val source = declaration?.containingFile?.viewProvider?.document ?: document
         val start = when {
             declaration == null -> sourceStart
@@ -37,13 +58,9 @@ internal data class HoverDefinition(
             else -> SourceFunctionSignature.rangeAt(declaration)?.startOffset ?: sourceStart
         }
         val colors = sourceColors(project, source, start, signature)
-        val scheme = document?.let { sourceScheme(project, it) } ?: colors.scheme
-        return render(scheme, colors.spans)
+        val scheme = if (document == null || document === source) colors.scheme else sourceScheme(project, document)
+        return Prepared(declaration?.let(::withLayout) ?: this, scheme, colors.spans)
     }
-
-    fun render(scheme: EditorColorsScheme, spans: List<CodeSpan>): HtmlChunk = DocumentationMarkup.DEFINITION_ELEMENT.child(
-        DocumentationMarkup.PRE_ELEMENT.child(HtmlChunk.raw(lines(scheme, spans).joinToString("<br>"))),
-    )
 
     private fun lines(scheme: EditorColorsScheme, spans: List<CodeSpan>): List<HtmlChunk> = buildList {
         fun highlighted(code: String) = codeSpans(code).syntaxHtml(scheme)
@@ -70,7 +87,12 @@ internal data class HoverDefinition(
             }
             add(line)
         }
-        if (constantValue != null || constantSize != null || layout != null) add(HtmlChunk.empty())
+        val metrics = storage != null || constantValue != null || constantSize != null || layout != null || field != null
+        if (metrics || details.isNotEmpty()) add(HtmlChunk.empty())
+        storage?.let {
+            add(HtmlChunk.tag("span").child(HtmlChunk.text(SlangBundle.message("documentation.shader.storage")).bold())
+                .addText(" ").addText(it.label))
+        }
         constantValue?.let { metric(SlangBundle.message("documentation.constant.value"), it) }
         (layout?.size?.toString() ?: constantSize)?.let { metric(SlangBundle.message("documentation.constant.size"), it) }
         layout?.let { metric(SlangBundle.message("documentation.alignment"), it.alignment.toString()) }
@@ -78,14 +100,10 @@ internal data class HoverDefinition(
             metric(SlangBundle.message("documentation.wasted.padding"), layout.padding.toString())
         }
         field?.let {
-            add(HtmlChunk.empty())
             metric(SlangBundle.message("documentation.constant.size"), it.member.size.toString(), it.padding)
             metric(SlangBundle.message("documentation.alignment"), it.member.alignment.toString())
             metric(SlangBundle.message("documentation.shader.member.offset") + ":", it.member.offset.toString())
         }
-        if (details.isNotEmpty()) {
-            add(HtmlChunk.empty())
-            add(details.propertyText(scheme))
-        }
+        if (details.isNotEmpty()) add(details.propertyText(scheme))
     }
 }

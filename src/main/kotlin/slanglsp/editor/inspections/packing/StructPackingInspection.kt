@@ -38,12 +38,32 @@ import kotlinx.coroutines.withContext
 import slanglsp.SlangBundle
 import slanglsp.analysis.EditorAnalysisTasks
 import slanglsp.analysis.ProjectSlangChanges
+import slanglsp.build.MatrixLayout
+import slanglsp.build.ShaderVariant
 import slanglsp.editor.inspections.BatchFixSummary
 import slanglsp.editor.inspections.BatchInspectionResults
 import slanglsp.editor.inspections.InspectionSuppressions
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator.Input
 import slanglsp.editor.navigation.gpu.bufferDetails
+import slanglsp.settings.project.ProjectSettings
+
+/** Keep script detection for unconfigured projects. An explicit recipe fixes the compiler defaults. */
+internal fun ShaderVariant.packingDefaults(target: PackingTarget, rowMajor: Boolean): PackingDefaults {
+    val configured = !inheritProjectSettings || recordedFrom.isNotEmpty() ||
+        matrixLayout != MatrixLayout.DEFAULT || this.target == "dxil"
+    val layout = when {
+        target != PackingTarget.AUTO || !configured -> target
+        this.target == "dxil" -> PackingTarget.DIRECTX
+        else -> PackingTarget.VULKAN
+    }
+    val rows = when (matrixLayout) {
+        MatrixLayout.DEFAULT -> !configured && rowMajor
+        MatrixLayout.ROW_MAJOR -> true
+        MatrixLayout.COLUMN_MAJOR -> false
+    }
+    return PackingDefaults(setOf(layout), rows)
+}
 
 class StructPackingInspection : LocalInspectionTool(), ExternalAnnotatorBatchInspection {
     @JvmField
@@ -96,10 +116,12 @@ internal class StructPackingAnnotator : ExternalAnnotator<Input, StructPackingAn
         private val rowMajor: Boolean,
         private val hints: Boolean,
         private val buildStamp: Long?,
+        private val variant: ShaderVariant,
         val compiledOffsets: Map<Int, Map<BufferLayout, Map<String, Long>>>,
     ) {
         fun current(): Boolean = source.isCurrent() && usage?.dependenciesCurrent() != false &&
             tool.target == target && tool.rowMajor == rowMajor && tool.layoutHints == hints &&
+            ProjectSettings.getInstance(source.file.project).isActive(variant) &&
             (buildStamp == null || source.file.project.service<PackingBuilds>().revision == buildStamp)
     }
 
@@ -134,10 +156,13 @@ internal class StructPackingAnnotator : ExternalAnnotator<Input, StructPackingAn
         val target = tool.target
         val rowMajor = tool.rowMajor
         val hints = tool.layoutHints
-        val buildStamp = if (target == PackingTarget.AUTO) project.service<PackingBuilds>().revision else null
+        val variant = ProjectSettings.getInstance(project).state.shaderBuilds.active
+        val defaults = variant.packingDefaults(target, rowMajor)
+        val layout = defaults.targets.single()
+        val buildStamp = if (layout == PackingTarget.AUTO) project.service<PackingBuilds>().revision else null
         val snapshot = try {
             val revision = project.service<ProjectSlangChanges>().projectRevision()
-            project.service<PackingSources>().snapshot(revision, target, rowMajor, buildStamp)
+            project.service<PackingSources>().snapshot(revision, layout, defaults.rowMajor == true, buildStamp)
         } catch (_: IOException) {
             return null
         }
@@ -167,7 +192,7 @@ internal class StructPackingAnnotator : ExternalAnnotator<Input, StructPackingAn
             }
             record.name.start to layouts.toMap()
         }
-        return Result(input.source, usage, plans, tool, target, rowMajor, hints, buildStamp, offsets)
+        return Result(input.source, usage, plans, tool, target, rowMajor, hints, buildStamp, variant, offsets)
     }
 
     override fun apply(file: PsiFile, result: Result?, holder: AnnotationHolder) {

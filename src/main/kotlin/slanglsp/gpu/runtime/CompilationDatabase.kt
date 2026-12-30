@@ -9,12 +9,14 @@ import com.intellij.openapi.application.smartReadAction
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.search.FilenameIndex
 import com.intellij.psi.search.GlobalSearchScope
+import java.io.File
 import java.io.IOException
-import java.nio.file.InvalidPathException
 import java.nio.file.Files
+import java.nio.file.InvalidPathException
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.Base64
@@ -36,75 +38,132 @@ import slanglsp.settings.project.ProjectSettings
 
 internal data class Compilation(
     val source: String, val output: String, val entry: String, val stage: String?, val options: List<String>,
+    val includePaths: List<String> = emptyList(),
 )
 
 private fun JsonObject.string(name: String) =
     get(name)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
 
+private fun literalCommand(text: String): List<String>? {
+    if (text.any { it.isISOControl() || it in "$`;&|<>*?%!" }) return null
+    return arguments(text)
+}
+
 /** Parse data only. Never run the recorded program, shell, response files or output arguments. */
-internal fun compilation(record: JsonObject): Compilation? {
+internal fun compilation(record: JsonObject, settingsOnly: Boolean = false): Compilation? {
+    if (record.has("arguments") && (!record["arguments"].isJsonArray || record.has("command"))) return null
     val args = record["arguments"]?.takeIf { it.isJsonArray }?.asJsonArray?.map {
         if (!it.isJsonPrimitive || !it.asJsonPrimitive.isString) return null
         it.asString
-    } ?: arguments(record.string("command") ?: return null) ?: return null
-    if (args.size !in 8..128 || args.first().replace('\\', '/').substringAfterLast('/') !in setOf("slangc", "slangc.exe")) {
+    } ?: literalCommand(record.string("command") ?: return null) ?: return null
+    if (args.size !in 8..128 || File(args.first()).name !in setOf("slangc", "slangc.exe")) {
         return null
     }
+    if (args.any { it.isBlank() || it.startsWith('@') || it.any(Char::isISOControl) }) return null
     try {
         val directory = Path.of(record.string("directory") ?: return null)
         if (!directory.isAbsolute) return null
-        fun resolve(path: String) = directory.resolve(path).normalize().toString().replace('\\', '/')
+        fun resolve(path: String) = directory.resolve(path).normalize()
+        fun Path.portable() = toString().replace(File.separatorChar, '/')
         val source = resolve(record.string("file") ?: return null)
-        if (!source.endsWith(".slang")) return null
+        if (!source.portable().endsWith(".slang", ignoreCase = SystemInfo.isWindows)) return null
         val fields = mutableMapOf<String, String>()
         val flags = mutableListOf<String>()
+        val includes = linkedSetOf<String>()
         var input = false
         val tokens = args.listIterator(1)
         while (tokens.hasNext()) {
             val token = tokens.next()
             when {
                 token in setOf("-entry", "-stage", "-target", "-profile", "-o", "-depfile") -> {
-                    if (!tokens.hasNext() || fields.put(token, tokens.next()) != null) return null
+                    if (!tokens.hasNext()) return null
+                    val value = tokens.next()
+                    if (value.startsWith('-') || fields.put(token, value) != null) return null
+                }
+                settingsOnly && token.startsWith("-I") -> {
+                    val path = if (token == "-I" && tokens.hasNext()) tokens.next() else token.drop(2)
+                    if (path.isBlank() || path.startsWith('@') || path.startsWith('-') || path.any(Char::isISOControl)) return null
+                    includes.add(resolve(path).portable())
+                }
+                settingsOnly && token == "-D" && tokens.hasNext() -> {
+                    val flag = "-D${tokens.next()}"
+                    if (!safeSwitch(flag)) return null
+                    flags.add(flag)
                 }
                 safeSwitch(token) -> flags.add(token)
                 !input && !token.startsWith('-') && resolve(token) == source -> input = true
                 else -> return null
             }
         }
-        if (!input || fields["-target"] != "spirv" || "-g0" !in flags) return null
+        val target = fields["-target"] ?: return null
+        if (!input || target != "spirv" && !(settingsOnly && target == "dxil")) return null
+        if (!settingsOnly && "-g0" !in flags) return null
         val entry = fields["-entry"] ?: return null
         val profile = fields["-profile"] ?: return null
         val output = resolve(fields["-o"] ?: return null)
-        if (!output.endsWith(".spv") || record.string("output")?.let { resolve(it) != output } == true) return null
-        val options = listOf("-entry", entry, "-target", "spirv", "-profile", profile) + flags
-        return Compilation(source, output, entry, fields["-stage"], options)
+        if (!settingsOnly && !output.portable().endsWith(".spv")) return null
+        if (record.has("output") && record.string("output")?.let(::resolve) != output) return null
+        val options = listOf("-entry", entry, "-target", target, "-profile", profile) + flags
+        return Compilation(source.portable(), output.portable(), entry, fields["-stage"], options, includes.toList())
     } catch (_: InvalidPathException) {
         return null
     }
 }
 
 /** Recognize literal CMake custom commands. Never expand Ninja variables or shell expressions. */
-internal fun ninjaCompilation(line: String): Compilation? {
+internal fun ninjaCompilation(line: String, settingsOnly: Boolean = false): Compilation? {
+    val record = ninjaRecord(line) ?: return null
+    return compilation(record, settingsOnly)
+}
+
+private fun ninjaRecord(line: String): JsonObject? {
     val prefix = "  COMMAND = cd "
     if (!line.startsWith(prefix) || "slangc" !in line || '$' in line || '`' in line) return null
     val parts = line.substring(prefix.length).split(" && ")
     if (parts.size !in 2..3) return null
     if (parts.size == 3) {
-        val tail = arguments(parts.last()) ?: return null
+        val tail = literalCommand(parts.last()) ?: return null
         if (tail.firstOrNull()?.substringAfterLast('/') != "cmake" ||
             tail.drop(1).take(2) != listOf("-E", "cmake_transform_depfile")
         ) return null
     }
-    val directory = arguments(parts.first())?.singleOrNull() ?: return null
-    val file = arguments(parts[1])?.singleOrNull { it.endsWith(".slang") } ?: return null
-    return compilation(JsonObject().apply {
+    val directory = literalCommand(parts.first())?.singleOrNull() ?: return null
+    val file = arguments(parts[1])?.singleOrNull { it.endsWith(".slang", ignoreCase = SystemInfo.isWindows) } ?: return null
+    return JsonObject().apply {
         addProperty("directory", directory)
         addProperty("file", file)
         addProperty("command", parts[1])
-    })
+    }
 }
 
-/** Only explicit comparison requests can read build commands or start the compiler. */
+/** An unsupported direct command for the same entry makes automatic selection ambiguous. */
+private class RejectedEntries {
+    private val entries = mutableMapOf<Path, MutableSet<String>>()
+
+    fun record(row: JsonObject) {
+        val source = row.string("file") ?: return
+        if (!source.endsWith(".slang", ignoreCase = SystemInfo.isWindows)) return
+        val tokens = row["arguments"]?.takeIf { it.isJsonArray }?.asJsonArray?.map {
+            if (!it.isJsonPrimitive || !it.asJsonPrimitive.isString) return
+            it.asString
+        } ?: arguments(row.string("command") ?: return) ?: return
+        if (File(tokens.firstOrNull() ?: return).name !in setOf("slangc", "slangc.exe")) return
+        try {
+            val directory = Path.of(row.string("directory") ?: return)
+            if (!directory.isAbsolute) return
+            val path = directory.resolve(source).normalize()
+            for (i in 0 until tokens.lastIndex) {
+                if (tokens[i] == "-entry") entries.getOrPut(path) { hashSetOf() }.add(tokens[i + 1])
+            }
+        } catch (_: InvalidPathException) {
+            return
+        }
+    }
+
+    fun matches(command: Compilation): Boolean = command.entry in entries[Path.of(command.source)].orEmpty()
+}
+
+/** Trusted metadata reads are independent of captures. Only explicit comparisons reproduce a binary. */
 @Service(Service.Level.PROJECT)
 internal class CompilationDatabase(private val project: Project) {
     private val compilerLock = Mutex()
@@ -113,14 +172,31 @@ internal class CompilationDatabase(private val project: Project) {
     )
     private val verified = linkedMapOf<Recipe, Boolean>()
 
-    private suspend fun read(): Map<String, List<Compilation>> = withContext(Dispatchers.IO) {
+    suspend fun importCandidates(): List<Compilation> =
+        if (ProjectTrust.isTrusted(project)) read(settingsOnly = true).values.flatten() else emptyList()
+
+    suspend fun discoveryCandidates(): List<Compilation> {
+        if (!ProjectTrust.isTrusted(project)) return emptyList()
+        val rejected = RejectedEntries()
+        return read(settingsOnly = true, rejected).values.flatten().filterNot(rejected::matches)
+    }
+
+    private suspend fun read(
+        settingsOnly: Boolean = false,
+        rejected: RejectedEntries? = null,
+    ): Map<String, List<Compilation>> = withContext(Dispatchers.IO) {
         val databases = smartReadAction(project) {
             val scope = GlobalSearchScope.projectScope(project)
             shaderDatabases.flatMap { FilenameIndex.getVirtualFilesByName(it, scope) }
         }
         val result = mutableListOf<Compilation>()
+        fun accept(row: JsonObject) {
+            val command = compilation(row, settingsOnly)
+            if (command != null) result.add(command) else rejected?.record(row)
+        }
         var remaining = 64L * 1024 * 1024
         for (file in databases) {
+            if (!ProjectTrust.isTrusted(project)) return@withContext emptyMap()
             remaining -= file.length
             if (remaining < 0 || unsaved(file)) return@withContext emptyMap()
             try {
@@ -129,7 +205,7 @@ internal class CompilationDatabase(private val project: Project) {
                         while (true) {
                             currentCoroutineContext().ensureActive()
                             val line = reader.readLine() ?: break
-                            ninjaCompilation(line)?.let(result::add)
+                            ninjaRecord(line)?.let(::accept)
                         }
                     }
                     continue
@@ -140,7 +216,7 @@ internal class CompilationDatabase(private val project: Project) {
                         currentCoroutineContext().ensureActive()
                         val row = JsonParser.parseReader(reader)
                         if (!row.isJsonObject) return@withContext emptyMap()
-                        compilation(row.asJsonObject)?.let(result::add)
+                        accept(row.asJsonObject)
                     }
                     reader.endArray()
                     if (reader.peek() != JsonToken.END_DOCUMENT) return@withContext emptyMap()

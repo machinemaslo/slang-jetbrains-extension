@@ -23,6 +23,7 @@ import slanglsp.SlangBundle
 import slanglsp.analysis.AnalysisTiming
 import slanglsp.analysis.captureWithStreamingStdout
 import slanglsp.analysis.resolveAgainstProject
+import slanglsp.build.MatrixLayout
 import slanglsp.discovery.ExecutableLocator
 import slanglsp.settings.project.ProjectSettings
 import slanglsp.settings.project.SourceAnalysisSettings
@@ -32,12 +33,14 @@ internal class Compiler private constructor(
     val executable: Path,
     val searchPaths: List<Path>,
     val macros: List<String>,
+    private val matrixLayout: MatrixLayout,
 ) {
     fun command(workingDirectory: Path, includes: List<Path> = searchPaths): GeneralCommandLine {
         val command = GeneralCommandLine(executable.toString())
             .withCharset(StandardCharsets.UTF_8)
             .withWorkDirectory(workingDirectory.toFile())
             .withParameters("-lang", "slang")
+        if (matrixLayout != MatrixLayout.DEFAULT) command.addParameter(matrixLayout.flag)
         for (macro in macros) {
             command.addParameter("-D$macro")
         }
@@ -69,7 +72,7 @@ internal class Compiler private constructor(
 
         fun forExecutable(project: Project, executable: Path, paths: List<String>, settings: SourceAnalysisSettings): Compiler {
             val macros = settings.predefinedMacros.filterNotNull().filter(String::isNotBlank)
-            return Compiler(executable, resolveSearchPaths(project, paths), macros)
+            return Compiler(executable, resolveSearchPaths(project, paths), macros, settings.matrixLayout)
         }
 
         fun resolveSearchPaths(project: Project, paths: List<String>): List<Path> {
@@ -98,10 +101,12 @@ internal class Compiler private constructor(
             settings: SourceAnalysisSettings,
             workspace: List<String> = workspaceSearchPaths(project, settings),
         ): List<String> = buildSet {
-            add(source.parent.toString())
+            if (settings.inheritProjectSettings) add(source.parent.toString())
             addAll(settings.additionalIncludePaths.filterNotNull().filter(String::isNotBlank))
-            project.basePath?.let(::add)
-            addAll(workspace)
+            if (settings.inheritProjectSettings) {
+                project.basePath?.let(::add)
+                addAll(workspace)
+            }
         }.toList()
 
         fun workspaceSearchPaths(project: Project, settings: SourceAnalysisSettings): List<String> =

@@ -1,10 +1,14 @@
 package slanglsp.editor.navigation
 
 import com.intellij.codeInsight.TargetElementUtil
+import com.intellij.codeInsight.codeVision.CodeVisionAnchorKind
+import com.intellij.codeInsight.codeVision.CodeVisionHost
+import com.intellij.codeInsight.hints.codeVision.ModificationStampUtil
 import com.intellij.find.findUsages.FindUsagesManager
 import com.intellij.find.findUsages.FindUsagesOptions
 import com.intellij.icons.AllIcons
 import com.intellij.openapi.application.runReadActionBlocking
+import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.progress.EmptyProgressIndicator
@@ -12,6 +16,8 @@ import com.intellij.openapi.progress.ProgressManager
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
 import com.intellij.psi.search.GlobalSearchScope
+import com.intellij.testFramework.PlatformTestUtil
+import com.intellij.testFramework.TestModeFlags
 import com.intellij.testFramework.fixtures.IdeaTestFixtureFactory
 import com.intellij.testFramework.fixtures.impl.TempDirTestFixtureImpl
 import com.intellij.testFramework.runInEdtAndWait
@@ -20,6 +26,8 @@ import com.intellij.usages.Usage
 import com.intellij.util.IconUtil
 import com.intellij.util.Processor
 import java.awt.Font
+import java.nio.file.Files
+import java.nio.file.Path
 import org.junit.jupiter.api.Assertions
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
@@ -34,7 +42,48 @@ import slanglsp.language.SlangFileType
 
 internal class UsageTargetTest {
     @Test
-    fun visionResolvesNonLocalDeclarationsWithoutCapture() {
+    fun playgroundCountsIncludeSingleResourceAndFieldReferences() {
+        val source = Files.readString(Path.of("dev/playground/renderdoc/blend.frag.slang"))
+        val expected = listOf("tiles", "light", "scale", "weight", "tint").associateWith { "1 Usage" }
+        assertUsageCounts(source, expected + ("Tile" to "2 Usages"))
+    }
+
+    @Test
+    fun playgroundHelpersShowOneAndTwoUsages() {
+        val source = Files.readString(Path.of("dev/playground/checks/usage-counts.slang"))
+        Assertions.assertFalse("Usage" in source)
+        assertUsageCounts(source, mapOf("curve" to "2 Usages", "adjust" to "1 Usage"))
+    }
+
+    @Test
+    fun nativeCodeVisionResolvesRightAnchorAndRefreshesWithoutAnEdit() {
+        val source = Files.readString(Path.of("dev/playground/checks/usage-counts.slang"))
+        val fixture = NativeServerSupport.isolatedFixture("UsagePlacement")
+        runInEdtAndWait {
+            fixture.setUp()
+            try {
+                TestModeFlags.set(CodeVisionHost.isCodeVisionTestKey, true, fixture.testRootDisposable)
+                val file = fixture.configureByText("counts.slang", source)
+                val editor = fixture.editor
+                val host = fixture.project.service<CodeVisionHost>()
+                PlatformTestUtil.waitWithEventsDispatching("Code Vision initialized", { host.isInitialised }, 10)
+                val entries = UsageVision().computeForEditor(editor, file)
+                Assertions.assertEquals(2, entries.size)
+                for ((range, entry) in entries) {
+                    Assertions.assertTrue(range.substring(source).startsWith("float "))
+                    Assertions.assertEquals(CodeVisionAnchorKind.Right, host.getAnchorForEntry(entry))
+                }
+                ModificationStampUtil.putCurrentModificationStamp(editor, file)
+                Assertions.assertNotNull(ModificationStampUtil.getModificationStamp(editor))
+                refreshCodeVision(file, editor.document, this)
+                Assertions.assertNull(ModificationStampUtil.getModificationStamp(editor))
+            } finally {
+                fixture.tearDown()
+            }
+        }
+    }
+
+    private fun assertUsageCounts(source: String, expected: Map<String, String>) {
         val fixture = NativeServerSupport.isolatedFixture("DeclarationVision")
         runInEdtAndWait { fixture.setUp() }
         try {
@@ -42,17 +91,7 @@ internal class UsageTargetTest {
             lateinit var editor: Editor
             runInEdtAndWait {
                 NativeServerSupport.configure(fixture, TestDependencies.slangd())
-                file = fixture.configureByText("counts.slang", """
-                    static const float factor = 2.0;
-                    struct Params {
-                        float gain;
-                    };
-                    float scale(Params p) {
-                        float value = p.gain + p.gain;
-                        return value * factor + value * factor;
-                    }
-                    float result(Params p) { return scale(p) + scale(p); }
-                """.trimIndent())
+                file = fixture.configureByText("counts.slang", source)
                 editor = fixture.editor
             }
             NativeServerSupport.awaitLiveSymbols(file)
@@ -60,11 +99,11 @@ internal class UsageTargetTest {
             val counts = NativeServerSupport.awaitResult {
                 runReadActionBlocking {
                     provider.computeForEditor(editor, file).associate { (range, hint) ->
-                        range.substring(file.text).substringAfterLast(' ') to hint.longPresentation
+                        range.substring(source).substringAfterLast(' ') to hint.longPresentation
                     }.takeIf { it.isNotEmpty() }
                 }
             }
-            Assertions.assertEquals(listOf("factor", "Params", "gain", "scale").associateWith { "2 Usages" }, counts)
+            Assertions.assertEquals(expected, counts)
         } finally {
             try {
                 NativeServerSupport.stop(fixture.project)
@@ -72,6 +111,26 @@ internal class UsageTargetTest {
                 runInEdtAndWait { fixture.tearDown() }
             }
         }
+    }
+
+    @Test
+    fun visionResolvesNonLocalDeclarationsWithoutCapture() {
+        val source = """
+            static const float factor = 2.0;
+            struct Params {
+                float gain;
+            };
+            float scale(Params p) {
+                float value = p.gain + p.gain;
+                return value * factor + value * factor;
+            }
+            float result(Params p) { return scale(p) + scale(p); }
+            float once(Params p) { return result(p); }
+        """.trimIndent()
+        assertUsageCounts(source, mapOf(
+            "factor" to "2 Usages", "Params" to "3 Usages", "gain" to "2 Usages",
+            "scale" to "2 Usages", "result" to "1 Usage",
+        ))
     }
 
     @Test

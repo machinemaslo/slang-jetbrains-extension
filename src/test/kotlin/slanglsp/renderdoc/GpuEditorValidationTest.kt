@@ -64,7 +64,7 @@ internal class GpuEditorValidationTest {
                     check(result.single().element == leaf)
                 }
                 measure("codeVision", 5_000_000) {
-                    check(uses.computeForEditor(editor, target).isEmpty())
+                    check(uses.computeForEditor(editor, target).single().second.longPresentation == "1 Usage")
                 }
                 measure("bindingPreparation", 10_000_000) { check(choice.bindingRows().isNotEmpty()) }
                 measure("navigation", 20_000_000) { check(verifiedTargets(leaf).size == 1) }
@@ -156,7 +156,7 @@ internal class GpuEditorValidationTest {
                         val editor = factory.createEditor(doc, project)
                         try {
                             repeat(20) {
-                                check(UsageVision().computeForEditor(editor, target).isEmpty())
+                                check(UsageVision().computeForEditor(editor, target).single().second.longPresentation == "1 Usage")
                                 usageLookups++
                             }
                         } finally {

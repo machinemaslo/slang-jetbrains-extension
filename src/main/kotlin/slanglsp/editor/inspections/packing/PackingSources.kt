@@ -145,7 +145,7 @@ internal class PackingSources(private val project: Project) : Disposable {
             IndexedSourceFiles.inProject(project).associateWith(::read)
         }
         return assemble(sources, target, rowMajor, buildStamp).also { snapshot ->
-            if (base != null) snapshot.retainUnchanged(base.second)
+            if (base != null && base.first.copy(revision = revision) == key) snapshot.retainUnchanged(base.second)
         }
     }
 

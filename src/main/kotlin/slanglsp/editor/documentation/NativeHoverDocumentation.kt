@@ -19,11 +19,13 @@ import com.intellij.psi.util.CachedValuesManager
 import com.intellij.psi.util.PsiTreeUtil
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.milliseconds
 import org.eclipse.lsp4j.MarkupKind
 import slanglsp.SlangBundle
 import slanglsp.analysis.AnalysisDeadline
 import slanglsp.analysis.EditorIncludeInputs
+import slanglsp.build.ShaderTarget
 import slanglsp.editor.inspections.packing.BufferLayout
 import slanglsp.editor.inspections.packing.PackingFile
 import slanglsp.editor.inspections.packing.PackingTarget
@@ -47,7 +49,7 @@ internal data class FieldLayout(val member: LayoutMember, val padding: Long)
 
 internal data class LayoutDetails(val size: Long, val alignment: Int, val padding: Long, val members: List<LayoutMember>)
 
-private class StructLayouts(file: PsiFile) {
+private class StructLayouts(private val file: PsiFile) {
     private val source = PackingFile(file.viewProvider.contents)
     private val records = source.records.associateBy { it.name.start }
     private val owners = buildMap {
@@ -55,8 +57,22 @@ private class StructLayouts(file: PsiFile) {
             for (member in record.members) put(member.offset, start)
         }
     }
-    private val names = records.values.flatMap { it.members }.associate { it.offset to file.findElementAt(it.offset)?.text }
+    private val byName = source.records.groupBy { it.name.text }
+    private val candidates = ConcurrentHashMap<Int, List<Pair<Long, LayoutDetails>>>()
     private val types = PackingTypes(listOf(source), PackingTarget.AUTO)
+
+    private fun localRecord(type: String) = byName[type]?.singleOrNull()?.takeIf { it.qualified == type }
+
+    fun plainData(type: String): Boolean {
+        val record = localRecord(type) ?: return false
+        return record.members.isNotEmpty() && types.fields(record, BufferLayout.STD430) != null
+    }
+
+    fun payload(type: String): LayoutDetails? {
+        val record = localRecord(type) ?: return null
+        if (types.layouts(types.key(record)).isEmpty()) return null
+        return describe(record.name.start, null)
+    }
 
     fun field(target: PsiElement): FieldLayout? {
         val owner = owners[target.textOffset] ?: return null
@@ -69,31 +85,53 @@ private class StructLayouts(file: PsiFile) {
     }
 
     fun describe(offset: Int, stride: Long?): LayoutDetails? {
-        val record = records[offset] ?: return null
+        var result: LayoutDetails? = null
+        for ((candidateStride, layout) in candidates.computeIfAbsent(offset, ::calculate)) {
+            if (stride != null && candidateStride != stride) continue
+            if (result != null && result != layout) return null
+            result = layout
+        }
+        return result
+    }
+
+    private fun calculate(offset: Int): List<Pair<Long, LayoutDetails>> {
+        val record = records[offset] ?: return emptyList()
+        val names = record.members.map { file.findElementAt(it.offset)?.text ?: return emptyList() }
         val layouts = types.layouts(types.key(record)).ifEmpty { listOf(BufferLayout.STD430, BufferLayout.SCALAR) }
-        val candidates = layouts.mapNotNull { layout ->
-            val fields = types.fields(record, layout)?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+        return layouts.map { layout ->
+            val fields = types.fields(record, layout)?.takeIf { it.isNotEmpty() } ?: return emptyList()
             val value = layout.record(fields)
             val padding = value.extent.size - fields.sumOf { it.size }
-            if (stride != null && value.stride != stride) return@mapNotNull null
             val members = buildList {
                 var end = 0L
                 for ((index, start) in value.offsets.withIndex()) {
                     if (start > end) add(LayoutMember(null, end, start - end))
-                    val name = names[record.members[index].offset] ?: return@mapNotNull null
-                    add(LayoutMember(name, start, fields[index].size, fields[index].alignment))
+                    add(LayoutMember(names[index], start, fields[index].size, fields[index].alignment))
                     end = start + fields[index].size
                 }
                 if (value.extent.size > end) add(LayoutMember(null, end, value.extent.size - end))
             }
-            LayoutDetails(value.extent.size, value.extent.alignment, padding, members)
-        }
-        return candidates.distinct().singleOrNull()
+            value.stride to LayoutDetails(value.extent.size, value.extent.alignment, padding, members)
+        }.distinct()
     }
 }
 
 private fun layoutsFor(file: PsiFile): StructLayouts = CachedValuesManager.getCachedValue(file) {
     CachedValueProvider.Result.create(StructLayouts(file), file)
+}
+
+internal fun isPlainShaderData(type: PsiElement): Boolean =
+    BufferLayout.STD430.numeric(type.text, rowMajor = false) != null || layoutsFor(type.containingFile).plainData(type.text)
+
+internal fun HoverDefinition.withLayout(target: PsiElement): HoverDefinition {
+    if (storage?.implicitEntry?.usesDefaultPushConstants(target.project) == false) return copy(storage = null)
+    val payload = storage?.payload
+    return when {
+        payload != null -> copy(layout = layoutsFor(target.containingFile).payload(payload))
+        structOwner != null && target.adjacentCodeToken()?.textMatches("(") != true ->
+            copy(field = layoutsFor(target.containingFile).field(target))
+        else -> structLayoutDetails(target)?.let { copy(layout = it) } ?: this
+    }
 }
 
 internal fun structLayoutDetails(target: PsiElement): LayoutDetails? {
@@ -116,6 +154,8 @@ internal object NativeHoverDocumentation {
 
     data class Page(
         val html: String, val externalUrl: String? = null, val reusable: Boolean = true, val sourceName: String? = null,
+        val implicitEntry: ShaderTarget? = null,
+        val showsDefaultStorage: Boolean = false,
     )
 
     class Hover(val preview: Page?, val finish: () -> Page?)
@@ -240,26 +280,13 @@ internal object NativeHoverDocumentation {
         val memberName = name?.takeIf { parts.hasMemberName(it) }
         val globalSignature = parts.bindingSignature("global")
         val localSignature = parts.bindingSignature("local")
-        val roots = runningSlangClient(project)?.descriptor?.roots.orEmpty()
-        var reusable = true
-        val target = if (declarationSpelling != null && (parts.signature.isNotEmpty() || local == null && description.isBlank())) {
-            val reply = await(requests.definitions(virtualFile, document, hoverOffset, verify = false, includePaths = snapshotPaths))
-            reusable = reply != null
-            val locations = reply.orEmpty().distinct()
-            val definitions = locations.mapNotNull { NavigationTargets.toPsiElement(it, project) }
-            definitions.singleOrNull() ?: runReadActionBlocking {
-                definitions.filter { candidate ->
-                    if (!candidate.isValid) return@filter false
-                    val candidateFile = candidate.containingFile
-                    val line = candidateFile.virtualFile?.let { parts.definitionLine(it, roots) } ?: return@filter false
-                    val candidateDocument = PsiDocumentManager.getInstance(project).getDocument(candidateFile) ?: return@filter false
-                    candidate.textOffset in 0..candidateDocument.textLength &&
-                        candidateDocument.getLineNumber(candidate.textOffset) == line
-                }.singleOrNull()
-            }
+        val locations = if (declarationSpelling != null && (parts.signature.isNotEmpty() || local == null && description.isBlank())) {
+            await(requests.definitions(virtualFile, document, hoverOffset, verify = false, includePaths = snapshotPaths))
         } else {
-            null
+            emptyList()
         }
+        var reusable = locations != null
+        val definitions = locations.orEmpty().distinct().mapNotNull { NavigationTargets.toPsiElement(it, project) }
         if (document.modificationStamp != stamp || project.isDisposed) {
             return null
         }
@@ -269,6 +296,15 @@ internal object NativeHoverDocumentation {
                 return@runReadActionBlocking null
             }
             file.findElementAt(hoverOffset)?.takeIf { it.textMatches("__init") }?.let { return@runReadActionBlocking it }
+            val roots = runningSlangClient(project)?.descriptor?.roots.orEmpty()
+            val target = definitions.singleOrNull() ?: definitions.singleOrNull { candidate ->
+                if (!candidate.isValid) return@singleOrNull false
+                val candidateFile = candidate.containingFile
+                val line = candidateFile.virtualFile?.let { parts.definitionLine(it, roots) } ?: return@singleOrNull false
+                val candidateDocument = PsiDocumentManager.getInstance(project).getDocument(candidateFile) ?: return@singleOrNull false
+                candidate.textOffset in 0..candidateDocument.textLength &&
+                    candidateDocument.getLineNumber(candidate.textOffset) == line
+            }
             if (target != null && target.isValid) {
                 val targetLeaf = target.containingFile.findElementAt(target.textOffset)
                 targetLeaf?.takeIf { it.textMatches("__init") }
@@ -335,17 +371,16 @@ internal object NativeHoverDocumentation {
             val constructor = sourceTarget?.let { SourceStructMember.constructor(it, parts.signature) }
             val presentation = shaderInterface?.definition ?: constructor ?: member?.presentation() ?: variable ?: localPresentation
                 ?: if (parts.isFunction) {
-                    val signature = sourceTarget?.let { SourceFunctionSignature.at(it.containingFile, it.textOffset) }
-                        ?: local?.let { SourceFunctionSignature.at(file, hoverOffset) }
-                        ?: parts.signature
-                    HoverDefinition(signature, SlangBundle.message("documentation.function"))
+                    sourceTarget?.let(SourceFunctionSignature::definition)
+                        ?: local?.let { file.findElementAt(hoverOffset)?.let(SourceFunctionSignature::definition) }
+                        ?: HoverDefinition(parts.signature, SlangBundle.message("documentation.function"))
                 } else {
                     val sourceSignature = sourceTarget?.let {
                         SourceSymbolSignature.at(it.containingFile, it.textOffset, parts.signature)
                     } ?: file.findElementAt(hoverOffset)?.takeIf { it.textMatches("__init") }?.let {
-                        SourceFunctionSignature.at(file, hoverOffset)
+                        SourceFunctionSignature.definition(it)
                     }
-                    HoverDefinition(sourceSignature ?: parts.signature)
+                    sourceSignature ?: HoverDefinition(parts.signature)
                 }
             if (sizeExpression != null) {
                 val size = presentation.constantValue?.takeIf { it.all(Char::isDigit) } ?: return@runReadActionBlocking null
@@ -353,18 +388,10 @@ internal object NativeHoverDocumentation {
                 return@runReadActionBlocking Page(definition.render(project, document).toString())
             }
 
+            val prepared = presentation.takeIf { it.signature.isNotEmpty() }
+                ?.prepare(project, document, sourceTarget ?: file.findElementAt(hoverOffset))
             buildString {
-                if (presentation.signature.isNotEmpty()) {
-                    val target = sourceTarget ?: file.findElementAt(hoverOffset)
-                    val layout = target?.let(::structLayoutDetails)
-                    val definition = when {
-                        layout != null -> presentation.copy(layout = layout)
-                        target != null && member?.method == false ->
-                            presentation.copy(field = layoutsFor(target.containingFile).field(target))
-                        else -> presentation
-                    }
-                    append(shaderInterface?.html(project, document) ?: definition.render(project, document, target))
-                }
+                if (prepared != null) append(prepared.render())
                 if (source != null) {
                     append(source.render(project))
                     if (parts.overloadNote != null) {
@@ -375,7 +402,10 @@ internal object NativeHoverDocumentation {
                 } else if (parts.markdown.isNotBlank()) {
                     append(DocumentationMarkup.CONTENT_ELEMENT.child(HtmlChunk.raw(renderPlainDocumentation(parts.markdown))))
                 }
-            }.takeIf { it.isNotBlank() }?.let { Page(it, externalUrl, reusable, parts.fileName) }
+            }.takeIf { it.isNotBlank() }?.let {
+                Page(it, externalUrl, reusable, parts.fileName, presentation.storage?.implicitEntry,
+                    prepared?.definition?.storage?.implicitEntry != null)
+            }
         }
     }
 

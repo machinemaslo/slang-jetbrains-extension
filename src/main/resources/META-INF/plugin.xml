@@ -92,6 +92,9 @@
             <li>Hover and Quick Documentation</li>
             <li>Find Usages</li>
             <li>Native usage navigation from declarations</li>
+            <li>Shader entry point search, expandable shader files, Structure View, and navigation to dependent files</li>
+            <li>Verified shader dependency paths, configuration switching, and incremental validation on save</li>
+            <li>Inspections for suspicious expressions, divergent barriers, resource access, and host layout contracts</li>
             <li>Reference-aware, undoable rename with optional previews and reliable Windows reference matching</li>
             <li>Unused-symbol checks with safe, reference-checked, undoable removal actions</li>
             <li>Native, IDE-integrated document and selection formatting without external tools, optional <code>clang-format</code> support, and supported <code>.clang-format</code> settings import</li>
@@ -115,6 +118,9 @@
     <depends>com.intellij.modules.lsp</depends>
     <depends>com.intellij.modules.json</depends>
     <depends optional="true" config-file="slang-mcp.xml">com.intellij.mcpServer</depends>
+    <!-- Problems View was part of the platform in 262 and became a bundled plugin in 263. -->
+    <!--suppress PluginXmlValidity -->
+    <depends optional="true" config-file="slang-problems.xml">com.intellij.problemsView</depends>
 
     <extensions defaultExtensionNs="com.intellij">
         <editorFactoryListener implementation="slanglsp.highlighting.DiagnosticEditorListener"/>
@@ -152,6 +158,46 @@
                          groupBundle="messages.SlangBundle" groupKey="inspection.group.slang"
                          enabledByDefault="true" level="WEAK WARNING"
                          implementationClass="slanglsp.editor.inspections.packing.StructPackingInspection"/>
+        <localInspection language="Slang" shortName="SlangIntegerDivision"
+                         bundle="messages.SlangBundle" key="expression.division.inspection"
+                         groupBundle="messages.SlangBundle" groupKey="inspection.group.slang"
+                         enabledByDefault="true" level="WEAK WARNING"
+                         implementationClass="slanglsp.editor.inspections.expressions.IntegerDivisionInspection"/>
+        <localInspection language="Slang" shortName="SlangZeroNormalization"
+                         bundle="messages.SlangBundle" key="expression.normalize.inspection"
+                         groupBundle="messages.SlangBundle" groupKey="inspection.group.slang"
+                         enabledByDefault="true" level="WARNING"
+                         implementationClass="slanglsp.editor.inspections.expressions.ZeroNormalizationInspection"/>
+        <localInspection language="Slang" shortName="SlangSaturateComparison"
+                         bundle="messages.SlangBundle" key="expression.saturate.inspection"
+                         groupBundle="messages.SlangBundle" groupKey="inspection.group.slang"
+                         enabledByDefault="true" level="WARNING"
+                         implementationClass="slanglsp.editor.inspections.expressions.SaturateComparisonInspection"/>
+        <localInspection language="Slang" shortName="SlangOverwrittenLocal"
+                         bundle="messages.SlangBundle" key="expression.overwrite.inspection"
+                         groupBundle="messages.SlangBundle" groupKey="inspection.group.slang"
+                         enabledByDefault="true" level="WEAK WARNING"
+                         implementationClass="slanglsp.editor.inspections.expressions.OverwrittenLocalInspection"/>
+        <localInspection language="Slang" shortName="SlangTextureLoad"
+                         bundle="messages.SlangBundle" key="inspection.texture.load.name"
+                         groupBundle="messages.SlangBundle" groupKey="inspection.group.slang"
+                         enabledByDefault="true" level="WARNING"
+                         implementationClass="slanglsp.editor.inspections.resources.TextureLoadInspection"/>
+        <localInspection language="Slang" shortName="SlangStageOutput"
+                         bundle="messages.SlangBundle" key="inspection.stage.output.name"
+                         groupBundle="messages.SlangBundle" groupKey="inspection.group.slang"
+                         enabledByDefault="true" level="WARNING"
+                         implementationClass="slanglsp.editor.inspections.resources.StageOutputInspection"/>
+        <localInspection language="Slang" shortName="SlangDivergentGroupSync"
+                         bundle="messages.SlangBundle" key="sync.divergent.name"
+                         groupBundle="messages.SlangBundle" groupKey="inspection.group.slang"
+                         enabledByDefault="true" level="WARNING"
+                         implementationClass="slanglsp.editor.inspections.synchronization.DivergentGroupSyncInspection"/>
+        <localInspection language="Slang" shortName="SlangLayoutContract"
+                         bundle="messages.SlangBundle" key="layout.contract.inspection"
+                         groupBundle="messages.SlangBundle" groupKey="inspection.group.slang"
+                         enabledByDefault="true" level="WARNING"
+                         implementationClass="slanglsp.editor.inspections.contracts.LayoutContractInspection"/>
         <localInspection language="Slang" shortName="SlangGpuAttachment" bundle="messages.SlangBundle"
                          key="gpu.attachment" groupBundle="messages.SlangBundle" groupKey="gpu.title"
                          enabledByDefault="true" level="WARNING"
@@ -187,8 +233,15 @@
         <lang.parserDefinition language="Slang" implementationClass="slanglsp.language.SlangParserDefinition"/>
         <lang.foldingBuilder language="Slang" implementationClass="slanglsp.editor.folding.SourceFoldingBuilder"/>
         <projectViewNodeDecorator implementation="slanglsp.projectview.FilePresentationDecorator"/>
+        <treeStructureProvider implementation="slanglsp.projectview.EntryPointTreeProvider"/>
+        <lang.psiStructureViewFactory language="Slang"
+                                      implementationClass="slanglsp.projectview.SourceStructureViewFactory"/>
+        <gotoSymbolContributor implementation="slanglsp.editor.navigation.shaders.ShaderSymbolContributor"/>
+        <searchEverywhereContributor implementation="slanglsp.editor.navigation.shaders.ShaderSearchFactory"/>
         <fileBasedIndex implementation="slanglsp.editor.typing.GenericDeclarationsIndex"/>
         <fileBasedIndex implementation="slanglsp.editor.completion.ModuleExportFileIndex"/>
+        <fileBasedIndex implementation="slanglsp.editor.navigation.shaders.ShaderFileIndex"/>
+        <fileBasedIndex implementation="slanglsp.language.dependencies.DependencyFileIndex"/>
         <fileBasedIndex implementation="slanglsp.gpu.connections.index.ResourceIndex"/>
         <fileBasedIndex implementation="slanglsp.gpu.runtime.ShaderBuildIndex"/>
         <fileBasedIndex implementation="slanglsp.gpu.runtime.ShaderRevisionIndex"/>
@@ -248,6 +301,7 @@
         <lang.documentationProvider language="Slang"
                                     implementationClass="slanglsp.editor.documentation.HoverDocumentationProvider"/>
         <annotator language="Slang" implementationClass="slanglsp.editor.documentation.DocumentationTagAnnotator"/>
+        <annotator language="Slang" implementationClass="slanglsp.build.validation.ShaderValidationAnnotator"/>
         <codeInsight.parameterInfo language="Slang"
                                    implementationClass="slanglsp.editor.documentation.CallParameterInfo"/>
         <codeInsight.declarativeInlayProvider language="Slang" providerId="slang.initializer.fields"
@@ -276,8 +330,19 @@
             <skipBeforeAfter>true</skipBeforeAfter>
         </intentionAction>
         <postStartupActivity implementation="slanglsp.gpu.runtime.CaptureStartup"/>
+        <postStartupActivity implementation="slanglsp.build.validation.ValidationStartup"/>
         <configurationType implementation="slanglsp.editor.actions.renderdoc.CaptureConfigurationType"/>
+        <configurationType implementation="slanglsp.build.ShaderRunType"/>
+        <statusBarWidgetFactory id="Slang.ShaderConfiguration"
+                                implementation="slanglsp.build.ui.ShaderConfigurationWidgetFactory"/>
+        <projectConfigurable parentId="slanglsp.SlangConfigurable" id="slanglsp.ShaderBuilds"
+                             instance="slanglsp.build.settings.ShaderBuildConfigurable"
+                             bundle="messages.SlangBundle" key="build.settings.title" nonDefaultProject="true"/>
         <codeInsight.daemonBoundCodeVisionProvider implementation="slanglsp.editor.navigation.gpu.UsageVision"/>
+        <codeInsight.daemonBoundCodeVisionProvider implementation="slanglsp.editor.navigation.DependencyVision"/>
+        <codeInsight.daemonBoundCodeVisionProvider implementation="slanglsp.editor.navigation.impact.ImpactVision"/>
+        <codeInsight.lineMarkerProvider language="Slang"
+                                        implementationClass="slanglsp.build.ui.CompileMarkers"/>
         <codeInsight.daemonBoundCodeVisionProvider implementation="slanglsp.editor.navigation.gpu.PreviewVision"/>
         <config.codeVisionGroupSettingProvider implementation="slanglsp.editor.navigation.gpu.VisionSettings"/>
         <postStartupActivity implementation="slanglsp.editor.inlay.PushToHintStartup"/>
@@ -362,6 +427,23 @@
     </projectListeners>
 
     <actions>
+        <action id="Slang.CompileCurrentShader" class="slanglsp.build.ui.CompileCurrentShaderAction"
+                icon="AllIcons.Actions.Compile">
+            <add-to-group group-id="BuildMenu" anchor="last"/>
+        </action>
+        <action id="Slang.CompileAffectedShaders" class="slanglsp.build.ui.CompileAffectedShadersAction"
+                icon="AllIcons.Actions.Compile">
+            <add-to-group group-id="BuildMenu" anchor="last"/>
+        </action>
+        <action id="Slang.ValidateAllShaderVariants" class="slanglsp.build.ui.ValidateAllShaderVariantsAction">
+            <add-to-group group-id="BuildMenu" anchor="last"/>
+        </action>
+        <action id="Slang.ShaderBuildSettings" class="slanglsp.build.ui.ShaderBuildSettingsAction">
+            <add-to-group group-id="BuildMenu" anchor="last"/>
+        </action>
+        <action id="Slang.ImportShaderVariant" class="slanglsp.build.ImportShaderVariant">
+            <add-to-group group-id="BuildMenu" anchor="last"/>
+        </action>
         <group id="Slang.Captures" popup="true">
             <add-to-group group-id="ToolsMenu" anchor="last"/>
             <action id="Slang.OpenCapture" class="slanglsp.editor.actions.renderdoc.CaptureLaunchAction"/>

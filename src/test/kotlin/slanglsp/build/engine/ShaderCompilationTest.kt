@@ -1,0 +1,291 @@
+package slanglsp.build.engine
+
+import com.intellij.openapi.application.PathManager
+import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.testFramework.fixtures.CodeInsightTestFixture
+import com.intellij.testFramework.runInEdtAndWait
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.Path
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertArrayEquals
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.Timeout
+import org.junit.jupiter.api.condition.EnabledOnOs
+import org.junit.jupiter.api.condition.OS
+import org.junit.jupiter.api.io.TempDir
+import slanglsp.TestDependencies
+import slanglsp.build.ShaderTarget
+import slanglsp.build.ShaderVariant
+import slanglsp.build.analysisSettings
+import slanglsp.build.recordedVariant
+import slanglsp.compiler.Compiler
+import slanglsp.editor.NativeServerSupport
+import slanglsp.replaceAllText
+import slanglsp.settings.project.ProjectSettings
+
+private const val SHADER = """[shader("compute")] [numthreads(1, 1, 1)] void dispatchMain() {}"""
+
+@Timeout(45)
+internal class ShaderCompilationTest {
+    private lateinit var fixture: CodeInsightTestFixture
+    private lateinit var target: ShaderTarget
+
+    @BeforeEach
+    fun setUp() {
+        fixture = NativeServerSupport.isolatedFixture("ShaderCompilation")
+        runInEdtAndWait {
+            fixture.setUp()
+            NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                val file = fixture.addFileToProject("src/main.slang", SHADER).virtualFile
+                target = ShaderTarget(file, "dispatchMain", "compute", SHADER.indexOf("dispatchMain"))
+                fixture.tempDirPath
+            }
+            val settings = ProjectSettings.getInstance(fixture.project)
+            settings.setState(settings.state.copy(
+                enableSearchingSubDirectoriesOfWorkspace = false,
+                predefinedMacros = mutableListOf("BASE=1", "MODE=0"),
+            ))
+        }
+    }
+
+    @AfterEach
+    fun tearDown() {
+        runInEdtAndWait { fixture.tearDown() }
+    }
+
+    private fun edit(file: VirtualFile, text: String) {
+        runInEdtAndWait {
+            val document = checkNotNull(FileDocumentManager.getInstance().getDocument(file))
+            WriteCommandAction.runWriteCommandAction(fixture.project) { document.replaceAllText(text) }
+        }
+    }
+
+    @Test
+    fun exactRecipeExcludesProjectDefaultsAndAppliesMatrixLayout() = runBlocking(Dispatchers.IO) {
+        val options = listOf("-entry", target.entry, "-target", "spirv", "-profile", "spirv_1_5",
+            "-matrix-layout-column-major", "-emit-spirv-directly", "-g0", "-DMODE=2")
+        val variant = checkNotNull(recordedVariant("Recorded", options, emptyList()))
+        val source = target.file.toNioPath()
+        val settings = analysisSettings(fixture.project, variant)
+        val paths = Compiler.searchPaths(fixture.project, source, settings, listOf("unrelated"))
+        assertTrue(paths.isEmpty())
+        val compiler = Compiler.forProject(fixture.project, source, settings)
+        val parameters = compiler.command(source.parent).parametersList.list
+        assertTrue("-matrix-layout-column-major" in parameters)
+        assertEquals(listOf("MODE=2"), compiler.macros)
+        runInEdtAndWait {
+            fixture.addFileToProject("src/adjacent.slangh", "#define ADJACENT 1\n")
+            FileDocumentManager.getInstance().saveAllDocuments()
+        }
+        edit(target.file, "#include \"adjacent.slangh\"\n#if defined(BASE) || MODE != 2 || !ADJACENT\n#error wrong recipe\n#endif\n$SHADER")
+        val result = compileShader(fixture.project, target, variant, validation = true)
+        assertTrue(result.success, result.toString())
+    }
+
+    @Test
+    fun exactRecipeStagesNestedLocalHeadersWithoutRecordedIncludePaths() = runBlocking(Dispatchers.IO) {
+        val options = listOf("-entry", target.entry, "-target", "spirv", "-profile", "spirv_1_5")
+        val variant = checkNotNull(recordedVariant("Recorded", options, emptyList()))
+        val source = target.file.toNioPath()
+        val settings = analysisSettings(fixture.project, variant)
+        assertTrue(Compiler.searchPaths(fixture.project, source, settings).isEmpty())
+        lateinit var bridge: VirtualFile
+        lateinit var literal: VirtualFile
+        lateinit var expanded: VirtualFile
+        val stale = "#error stale header\n"
+        runInEdtAndWait {
+            val includes = "#include \"literal.slangh\"\n#define INNER \"expanded.slangh\"\n#include INNER\n"
+            bridge = fixture.addFileToProject("src/local/bridge.slangh", includes).virtualFile
+            literal = fixture.addFileToProject("src/local/literal.slangh", stale).virtualFile
+            expanded = fixture.addFileToProject("src/local/expanded.slangh", stale).virtualFile
+            FileDocumentManager.getInstance().saveAllDocuments()
+        }
+        edit(target.file, "#include \"local/bridge.slangh\"\n#if !FIRST || !SECOND\n#error missing headers\n#endif\n$SHADER")
+        edit(literal, "#define FIRST 1\n")
+        edit(expanded, "#define SECOND 1\n")
+        val result = compileShader(fixture.project, target, variant, validation = true)
+        assertTrue(result.success, result.toString())
+        assertTrue(result.completeInputs, result.toString())
+        assertEquals(setOf(target.file, bridge, literal, expanded), result.inputs)
+        assertEquals(SHADER, Files.readString(source))
+        assertEquals(stale, Files.readString(literal.toNioPath()))
+        assertEquals(stale, Files.readString(expanded.toNioPath()))
+    }
+
+    @Test
+    fun buildsUnsavedSourceAndNestedHeadersWithVariantAndProjectSettings() = runBlocking(Dispatchers.IO) {
+        lateinit var bridge: VirtualFile
+        lateinit var header: VirtualFile
+        val saved = "#error stale header\n"
+        runInEdtAndWait {
+            bridge = fixture.addFileToProject("shared dir/bridge.slangh", "#include \"inner.slangh\"\n").virtualFile
+            header = fixture.addFileToProject("shared dir/inner.slangh", saved).virtualFile
+            fixture.addFileToProject("shared dir/inactive.slangh", "#error inactive\n")
+            FileDocumentManager.getInstance().saveAllDocuments()
+        }
+        edit(target.file, "#include \"bridge.slangh\"\n$SHADER\n")
+        edit(header, "#if BASE != 1 || MODE != 7\n#include \"inactive.slangh\"\n#endif\n#warning live\n")
+        val variant = ShaderVariant(optimization = "-O2", defines = listOf("MODE=7"), includePaths = listOf(header.parent.path))
+        val result = compileShader(fixture.project, target, variant, validation = false)
+        val artifact = checkNotNull(result.output) { result.toString() }
+        try {
+            assertTrue(result.success, result.toString())
+            assertTrue(artifact.startsWith(PathManager.getSystemDir()))
+            assertTrue(artifact.toString().endsWith(".spv"))
+            assertArrayEquals(byteArrayOf(3, 2, 35, 7), Files.newInputStream(artifact).use { it.readNBytes(4) })
+            assertEquals(setOf(target.file, bridge, header), result.inputs)
+            assertTrue(result.diagnostics.any { !it.error && it.file == header && "live" in it.message })
+            assertEquals(SHADER, Files.readString(target.file.toNioPath()))
+            assertEquals(saved, Files.readString(header.toNioPath()))
+            val directory = target.file.toNioPath().parent
+            assertEquals(listOf(target.file.toNioPath()), Files.list(directory).use { it.toList() })
+        } finally {
+            Files.deleteIfExists(artifact)
+        }
+    }
+
+    @Test
+    fun mapsEditedHeaderDiagnosticToOriginalUtf16Column() = runBlocking(Dispatchers.IO) {
+        lateinit var header: VirtualFile
+        runInEdtAndWait {
+            header = fixture.addFileToProject("src/data.slangh", "int f() { return 1; }\n").virtualFile
+        }
+        edit(target.file, "#include \"data.slangh\"\n$SHADER\n")
+        val bad = "int f() { /* é🌿 */ return missing; }"
+        edit(header, "// header\n$bad\n")
+        val result = compileShader(fixture.project, target, ShaderVariant(), validation = true)
+        assertFalse(result.success)
+        assertNull(result.output)
+        val problem = result.diagnostics.single { it.error && "missing" in it.message }
+        assertEquals(header, problem.file)
+        assertEquals(2, problem.line)
+        assertEquals(bad.indexOf("missing") + 1, problem.column)
+        assertEquals(setOf(target.file, header), result.inputs)
+        assertTrue("${header.path}:2:${problem.column}:" in result.log)
+    }
+
+    @Test
+    fun macroIncludesUseUnsavedHeadersEvenWithSavedEntry() = runBlocking(Dispatchers.IO) {
+        lateinit var entry: VirtualFile
+        lateinit var header: VirtualFile
+        runInEdtAndWait {
+            header = fixture.addFileToProject("src/live.slangh", "#error stale\n").virtualFile
+            val source = "#define HEADER \"live.slangh\"\n#include HEADER\n$SHADER\n"
+            entry = fixture.addFileToProject("src/other.slang", source).virtualFile
+            FileDocumentManager.getInstance().saveAllDocuments()
+        }
+        edit(header, "#warning live\n")
+        val result = compileShader(fixture.project, target.copy(file = entry), ShaderVariant(), validation = true)
+        assertTrue(result.success, result.toString())
+        assertEquals(setOf(entry, header), result.inputs)
+        assertTrue(result.diagnostics.any { it.file == header && "live" in it.message })
+    }
+
+    @Test
+    fun absoluteIncludesCannotPublishStaleBinariesWhenTheyBypassTheOverlay() {
+        lateinit var header: VirtualFile
+        runInEdtAndWait {
+            header = fixture.addFileToProject("src/absolute.slangh", "#define VALUE 3\n").virtualFile
+            FileDocumentManager.getInstance().saveAllDocuments()
+        }
+        edit(target.file, "#include \"${header.path}\"\n$SHADER\n")
+        edit(header, "#error edited\n")
+        val failure = assertThrows(IOException::class.java) {
+            runBlocking(Dispatchers.IO) { compileShader(fixture.project, target, ShaderVariant(), validation = true) }
+        }
+        assertTrue(header.path in failure.message.orEmpty(), failure.message)
+    }
+
+    @Test
+    fun validationLinksTheRequestedEntryAndDiscardsTheBinary() = runBlocking(Dispatchers.IO) {
+        val result = compileShader(fixture.project, target, ShaderVariant(), validation = true)
+        assertTrue(result.success, result.toString())
+        assertNull(result.output)
+        assertEquals(setOf(target.file), result.inputs)
+
+        // -no-codegen accepts this prototype, but the SPIR-V linker needs its definition.
+        edit(target.file, "float missing();\nRWStructuredBuffer<float> data;\n" +
+            SHADER.replace("{}", "{ data[0] = missing(); }"))
+        val failed = compileShader(fixture.project, target, ShaderVariant(), validation = true)
+        assertFalse(failed.success)
+        assertNull(failed.output)
+        assertTrue(failed.diagnostics.any { it.error && "unresolved external" in it.message && it.file == target.file })
+    }
+
+    @Test
+    fun dxilBuildProducesADirectXContainerOrReportsMissingBackend() = runBlocking(Dispatchers.IO) {
+        val dxil = ShaderVariant(target = "dxil", profile = "sm_6_6")
+        val result = compileShader(fixture.project, target, dxil, validation = false)
+        if (result.success) {
+            val artifact = checkNotNull(result.output)
+            try {
+                assertTrue(artifact.toString().endsWith(".dxil"))
+                assertArrayEquals("DXBC".toByteArray(), Files.newInputStream(artifact).use { it.readNBytes(4) })
+            } finally {
+                Files.deleteIfExists(artifact)
+            }
+        } else {
+            assertNull(result.output)
+            assertTrue(result.diagnostics.any { it.error && "dxc" in it.message.lowercase() }, result.toString())
+        }
+    }
+
+    @Test
+    fun rejectsUnsafeOptionsAndUntrustedProjectsBeforeLaunchingCompiler() {
+        val starts = Compiler.processStarts
+        fun reject(candidate: ShaderTarget = target, variant: ShaderVariant = ShaderVariant()) {
+            assertThrows(IOException::class.java) {
+                runBlocking(Dispatchers.IO) { compileShader(fixture.project, candidate, variant, validation = false) }
+            }
+        }
+        reject(target.copy(entry = "@options"))
+        reject(target.copy(stage = "-o"))
+        reject(variant = ShaderVariant(optimization = "-dump-intermediates"))
+        runInEdtAndWait { NativeServerSupport.disable(fixture.project) }
+        reject()
+        assertEquals(starts, Compiler.processStarts)
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX, OS.MAC)
+    fun cancellationStopsCompilerAndDeletesScratch(@TempDir sdk: Path) = runBlocking(Dispatchers.IO) {
+        val compiler = Files.writeString(sdk.resolve("slangc"), $$$"""
+            #!/bin/sh
+            printf '%s\n%s\n' "$$" "$PWD" > "$0.started"
+            exec sleep 30
+        """.trimIndent() + "\n")
+        val server = Files.writeString(sdk.resolve("slangd"), "#!/bin/sh\nexit 1\n")
+        assertTrue(compiler.toFile().setExecutable(true))
+        assertTrue(server.toFile().setExecutable(true))
+        runInEdtAndWait {
+            val settings = ProjectSettings.getInstance(fixture.project)
+            settings.setState(settings.state.copy(explicitSlangdLocation = sdk.toString()))
+        }
+        val job = launch { compileShader(fixture.project, target, ShaderVariant(), validation = false) }
+        withTimeout(10.seconds) {
+            val marker = sdk.resolve("slangc.started")
+            while (!Files.exists(marker) || Files.readAllLines(marker).size < 2) delay(20.milliseconds)
+            val (pid, scratch) = Files.readAllLines(marker)
+            job.cancelAndJoin()
+            assertFalse(ProcessHandle.of(pid.toLong()).filter(ProcessHandle::isAlive).isPresent)
+            assertFalse(Files.exists(Path.of(scratch)))
+        }
+    }
+}

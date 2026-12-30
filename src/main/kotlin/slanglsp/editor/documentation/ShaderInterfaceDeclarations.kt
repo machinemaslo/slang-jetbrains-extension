@@ -4,7 +4,6 @@ import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Key
 import com.intellij.openapi.util.TextRange
-import com.intellij.openapi.editor.Document
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
 import com.intellij.psi.util.CachedValue
@@ -12,9 +11,6 @@ import com.intellij.psi.util.CachedValueProvider
 import com.intellij.psi.util.CachedValuesManager
 import slanglsp.SlangBundle
 import slanglsp.editor.navigation.isSlangIdentifier
-import slanglsp.highlighting.CodeSpan
-import slanglsp.highlighting.sourceColors
-import slanglsp.highlighting.sourceScheme
 import slanglsp.language.SlangLanguage
 import slanglsp.language.SlangLexer
 import slanglsp.language.adjacentCodeToken
@@ -44,19 +40,24 @@ internal class ShaderInterfaceDeclaration(
 ) {
     private var rendered: String? = null
     private var colorRevision: DocumentationColors.Revision? = null
-    private var spans: List<CodeSpan>? = null
+    private var previous: HoverDefinition.Prepared? = null
 
     @Synchronized
-    fun html(project: Project, origin: Document? = null): String {
-        val colors = sourceColors(project, file.viewProvider.document, definition.sourceStart, definition.signature)
-        val scheme = origin?.let { sourceScheme(project, it) } ?: colors.scheme
-        val revision = service<DocumentationColors>().revision().copy(scheme = scheme)
-        if (revision == colorRevision && spans == colors.spans) {
+    fun html(project: Project): String {
+        val target = definition.name?.let { file.findElementAt(definition.sourceStart + it.startOffset) }
+        val presentation = definition.prepare(project, file.viewProvider.document, target)
+        val revision = service<DocumentationColors>().revision().copy(scheme = presentation.scheme)
+        if (revision == colorRevision && previous == presentation) {
             rendered?.let { return it }
         }
-        val html = definition.render(scheme, colors.spans).toString()
+        val html = buildString {
+            append(presentation.render())
+            if (enrichesUsage && target != null) {
+                SourceDocumentation.forDeclaration(file, target.textOffset)?.let { append(it.render(project)) }
+            }
+        }
+        previous = presentation
         colorRevision = revision
-        spans = colors.spans
         rendered = html
         return html
     }
@@ -75,10 +76,8 @@ private fun shaderDocumentation(name: PsiElement): ShaderInterfaceDeclaration? {
         if (key != null && (nextType.isSlangIdentifierToken() || nextType === SlangLexer.BUILTIN_TYPE ||
                 following in shaderDeclarationModifiers)
         ) {
-            val definition = HoverDefinition(
-                name.text,
+            val definition = sourceDefinition(name, name.textRange, SlangBundle.message("documentation.modifier")).copy(
                 details = listOf(ShaderProperty(SlangBundle.message(key))),
-                sourceStart = name.textOffset,
             )
             return ShaderInterfaceDeclaration(file, definition)
         }
@@ -94,10 +93,8 @@ private fun shaderDocumentation(name: PsiElement): ShaderInterfaceDeclaration? {
     if (before.textMatches(":")) {
         if (following in semanticTerminators && hasSemanticOwner(before)) {
             val spelling = name.text
-            val definition = HoverDefinition(
-                spelling,
+            val definition = sourceDefinition(name, name.textRange, SlangBundle.message("documentation.semantic")).copy(
                 details = listOf(semanticDetail(spelling, standalone = true)),
-                sourceStart = name.textOffset,
             )
             return ShaderInterfaceDeclaration(file, definition)
         }
@@ -121,22 +118,12 @@ private fun shaderDocumentation(name: PsiElement): ShaderInterfaceDeclaration? {
 }
 
 private fun shaderFunctionDeclaration(name: PsiElement, type: PsiElement): HoverDefinition? {
-    var hasShader = false
-    var attributes: MutableList<ShaderAttribute>? = null
-    shaderDeclarationPrefix(type) {
-        if (it.kind == ShaderQualifier.SHADER) {
-            hasShader = true
-        }
-        if (it.kind.stageAttribute) {
-            val matches = attributes ?: ArrayList<ShaderAttribute>(2).also { matches -> attributes = matches }
-            matches.add(it)
-        }
-    } ?: return null
-    if (!hasShader && attributes == null) return null
+    val prefix = shaderDeclarationPrefix(type, function = true) ?: return null
+    if (!prefix.hasAttributes) return null
     val file = name.containingFile
+    val hasShader = prefix.hasStage
     if (hasShader && filePresentation(file).entryPoints.none { it.offset == name.textOffset }) return null
-    val source = file.viewProvider.contents
-    val details = describeAttributes(attributes, file, source)
+    val details = prefix.describe(file)
     if (!hasShader && details.lines.isEmpty()) return null
     val range = SourceFunctionSignature.rangeAt(name) ?: return null
     val returnSemantic = file.findElementAt(range.endOffset - 1)?.takeIf {
@@ -145,21 +132,7 @@ private fun shaderFunctionDeclaration(name: PsiElement, type: PsiElement): Hover
     if (returnSemantic != null) {
         details.lines.add(semanticDetail(returnSemantic.text))
     }
-    val start = signatureStart(type)
-    return HoverDefinition(
-        source.subSequence(start, range.endOffset).toString(),
-        name = name.textRange.shiftLeft(start), details = details.finish(), sourceStart = start,
-    )
-}
-
-private fun signatureStart(type: PsiElement): Int {
-    var first = type
-    while (true) {
-        val previous = first.adjacentCodeToken(forward = false) ?: break
-        if (previous.text !in shaderDeclarationModifiers && previous.text !in blockIntroducers) break
-        first = previous
-    }
-    return first.textOffset
+    return functionDefinition(name, TextRange(prefix.signatureStart, range.endOffset)).copy(details = details.finish())
 }
 
 private fun shaderVariableDeclaration(
@@ -168,43 +141,45 @@ private fun shaderVariableDeclaration(
     following: PsiElement,
     named: Boolean = false,
 ): HoverDefinition? {
-    var attributes: MutableList<ShaderAttribute>? = null
-    shaderDeclarationPrefix(anchor) {
-        if (!it.kind.stageAttribute) {
-            val matches = attributes ?: ArrayList<ShaderAttribute>(2).also { matches -> attributes = matches }
-            matches.add(it)
-        }
-    } ?: return null
+    val prefix = shaderDeclarationPrefix(anchor, function = false) ?: return null
     val declaratorEnd = when {
         named -> shaderTypeAnnotationEnd(following) ?: return null
         following.textMatches("[") -> shaderArrayEnd(name.textOffset, following) ?: return null
         else -> name
     }
     val suffix = if (declaratorEnd === name) following else declaratorEnd.adjacentCodeToken() ?: return null
-    if (attributes == null && !suffix.textMatches(":")) return null
+    val type = if (named) following.adjacentCodeToken() ?: return null else anchor
+    val buffer = type.textMatches("ConstantBuffer") || type.textMatches("cbuffer")
+    if (!prefix.hasAttributes && !suffix.textMatches(":") && !buffer && !prefix.start.textMatches("uniform")) return null
 
     val file = name.containingFile
     val source = file.viewProvider.contents
-    val details = describeAttributes(attributes, file, source)
+    val details = prefix.describe(file)
     val end = shaderVariableSuffix(declaratorEnd, suffix, anchor.text in blockIntroducers, source, details) ?: return null
+    val previous = prefix.start.adjacentCodeToken(forward = false)
+    val parameter = previous?.text in parameterSeparators
+    val storage = shaderStorage(type, prefix.start, parameter, buffer, details)
     val lines = details.finish()
-    if (lines.isEmpty() && !details.hasBinding) return null
-    val start = signatureStart(anchor)
+    if (lines.isEmpty() && !details.hasBinding && storage == null) return null
     val signatureEnd = if (details.register && suffix.textMatches(":")) declaratorEnd else end
-    val signature = source.subSequence(start, signatureEnd.textRange.endOffset).toString()
-    return HoverDefinition(
-        VariableInitializer.after(end)?.appendTo(signature, source) ?: signature,
-        name = TextRange.from(name.textOffset - start, name.textLength),
+    val range = TextRange(prefix.signatureStart, signatureEnd.textRange.endOffset)
+    if (anchor.text in blockIntroducers) {
+        val title = SlangBundle.message(if (anchor.textMatches("struct")) "documentation.type" else "documentation.buffer")
+        return sourceDefinition(name, range, title).copy(storage = storage, details = lines)
+    }
+    val scope = if (parameter) null else SourceStructMember.scope(prefix.start, SHADER_SCAN_LIMIT)
+    if (scope == null && !parameter && !prefix.hasAttributes && !details.hasBinding) return null
+    val signature = SourceDeclarationSignature.forVariable(name, range, "", VariableInitializer.after(end))
+    val definition = when {
+        parameter -> signature.parameter()
+        scope is SourceStructMember.Scope.Field -> signature.member(scope.struct, method = false)
+        else -> signature.global(details.specialization || anchor.textMatches("let"))
+    }
+    return definition.copy(
+        storage = storage,
         details = lines,
-        sourceStart = start,
+        sourceStart = name.textOffset - signature.nameRange.startOffset,
     )
-}
-
-private fun describeAttributes(attributes: MutableList<ShaderAttribute>?, file: PsiFile, source: CharSequence): ShaderDetails {
-    val details = ShaderDetails()
-    attributes?.takeIf { it.size > 1 }?.sortBy(ShaderAttribute::offset)
-    for (attribute in attributes.orEmpty()) attribute.describe(file, source, details)
-    return details
 }
 
 private fun shaderVariableSuffix(
@@ -261,11 +236,8 @@ private fun shaderSuffixDocumentation(name: PsiElement, open: PsiElement, separa
 
     val source = name.containingFile.viewProvider.contents
     val detail = suffixDetail(name.text, source, open, close) ?: return null
-    return HoverDefinition(
-        source.subSequence(name.textOffset, close.textRange.endOffset).toString(),
-        details = detail,
-        sourceStart = name.textOffset,
-    )
+    val range = TextRange(name.textOffset, close.textRange.endOffset)
+    return sourceDefinition(name, range, SlangBundle.message("documentation.modifier")).copy(details = detail)
 }
 
 private fun firstSuffixSeparator(separator: PsiElement): PsiElement? {
@@ -380,6 +352,7 @@ private fun describeRegister(args: List<String>): List<ShaderProperty>? {
 
 private val shaderDeclarationKey = Key.create<CachedValue<ShaderInterfaceDeclaration?>>("slang.shaderInterfaceDeclaration")
 private val blockIntroducers = setOf("cbuffer", "tbuffer", "struct")
+private val parameterSeparators = setOf("(", ",")
 private val functionSuffixes = setOf("(", "<")
 private val variableTerminators = setOf(";", "=", ",", ")")
 private val semanticTerminators = variableTerminators + "{"

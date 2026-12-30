@@ -12,10 +12,10 @@ import slanglsp.language.matchingCodeDelimiter
 
 /** Read a declaration's header without translating it to the server's canonical signature syntax. */
 internal object SourceFunctionSignature {
-    fun at(file: PsiFile, offset: Int): String? {
-        val name = file.findElementAt(offset)?.takeIf { isSlangIdentifier(it) || it.textMatches("__init") } ?: return null
+    fun definition(name: PsiElement): HoverDefinition? {
+        if (!isSlangIdentifier(name) && !name.textMatches("__init")) return null
         val range = rangeAt(name) ?: return null
-        return range.subSequence(file.viewProvider.contents).toString()
+        return functionDefinition(name, range)
     }
 
     fun rangeAt(name: PsiElement): TextRange? {
@@ -86,7 +86,7 @@ internal object SourceFunctionSignature {
         else -> null
     }
 
-    private fun parameterList(name: PsiElement): PsiElement? {
+    fun parameterList(name: PsiElement): PsiElement? {
         val next = name.adjacentCodeToken() ?: return null
         val opening = if (next.textMatches("<")) next.balancedEnd("<", ">").adjacentCodeToken() else next
         return opening?.takeIf { it.textMatches("(") }

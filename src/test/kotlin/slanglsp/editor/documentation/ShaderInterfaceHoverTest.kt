@@ -21,8 +21,11 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import slanglsp.SlangBundle
 import slanglsp.TestDependencies
+import slanglsp.build.BuildOptions
+import slanglsp.build.ShaderVariant
 import slanglsp.editor.NativeServerSupport
 import slanglsp.highlighting.SyntaxColors
+import slanglsp.settings.project.ProjectSettings
 
 internal class ShaderInterfaceHoverTest {
     @Test
@@ -37,6 +40,8 @@ internal class ShaderInterfaceHoverTest {
                 val leaf = checkNotNull(file.findElementAt(offset))
                 val declaration = checkNotNull(shaderInterfaceDeclaration(leaf))
                 val original = declaration.html(file.project)
+                assertTrue(original.startsWith("<div class=\"definition\"><pre>field<br>"), original)
+                assertTrue(original.contains("Output"), original)
                 assertFalse(original.contains("Shader interface"))
                 assertTrue(original.contains(SlangBundle.message("documentation.shader.semantic.target")))
                 val model = DocumentMarkupModel.forDocument(fixture.editor.document, file.project, true)
@@ -53,6 +58,122 @@ internal class ShaderInterfaceHoverTest {
                     model.removeHighlighter(mark)
                 }
                 assertEquals(original, declaration.html(file.project))
+            } finally {
+                fixture.tearDown()
+            }
+        }
+    }
+
+    @Test
+    fun pushConstantDeclarationAndReferenceShareTheDefinition() {
+        val source = """
+            struct FillSettings { float scale; float weight; };
+            /** Per-dispatch settings. */
+            [[vk::push_constant]]
+            ConstantBuffer<FillSettings> settings;
+            float readScale() { return settings.scale; }
+            struct Exposure { float scale; };
+            [shader("fragment")]
+            float4 shade(uniform ConstantBuffer<Exposure> extra, uniform float factor) : SV_Target {
+                return extra.scale * factor;
+            }
+        """.trimIndent()
+        val fixture = NativeServerSupport.isolatedFixture("PushConstantDocumentation")
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            lateinit var file: PsiFile
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd())
+                file = fixture.configureByText("push.slang", source)
+            }
+            NativeServerSupport.awaitLiveSymbols(file)
+            val direct = runReadActionBlocking {
+                val attribute = checkNotNull(file.findElementAt(source.indexOf("push_constant")))
+                val attributeHtml = checkNotNull(HoverDocumentationProvider().generateDoc(attribute, attribute))
+                assertTrue("<pre>attribute<br>" in attributeHtml && "Vulkan push constants" in attributeHtml, attributeHtml)
+                val name = checkNotNull(file.findElementAt(source.indexOf("settings;")))
+                checkNotNull(HoverDocumentationProvider().generateDoc(name, name))
+            }
+            val usage = checkNotNull(NativeServerSupport.awaitResult {
+                NativeHoverDocumentation.html(file, source.indexOf("settings.scale"))
+            })
+            for (html in listOf(direct, usage)) {
+                assertTrue(html.startsWith("<div class=\"definition\"><pre>global variable<br>"), html)
+                assertEquals(1, Regex("push constant").findAll(html).count(), html)
+                val plain = StringUtil.unescapeXmlEntities(html.replace(Regex("<[^>]+>"), "").replace("&#32;", " "))
+                assertTrue("ConstantBuffer<FillSettings> settings" in plain, html)
+                assertTrue("Storage: push constant" in plain, html)
+                assertTrue("Size: 8" in plain && "Alignment: 4" in plain, html)
+                assertTrue("Per-dispatch settings." in plain, html)
+            }
+            assertEquals(direct.substringBefore("</pre>"), usage.substringBefore("</pre>"))
+            val parameterUse = checkNotNull(NativeServerSupport.awaitResult {
+                NativeHoverDocumentation.html(file, source.indexOf("extra.scale"))
+            })
+            assertTrue("<pre>parameter<br>" in parameterUse, parameterUse)
+            assertTrue("<b>Storage:</b> uniform buffer" in parameterUse, parameterUse)
+            val use = source.lastIndexOf("factor")
+            fun factorPage() = checkNotNull(NativeServerSupport.awaitResult {
+                val page = NativeHoverDocumentation.page(file, use)
+                page?.takeIf { it === NativeHoverDocumentation.page(file, use) }
+            })
+            val spirv = factorPage()
+            assertTrue("push constant (SPIR-V default)" in spirv.html, spirv.html)
+            runInEdtAndWait { selectDxil(file) }
+            val dxil = factorPage()
+            assertNotSame(spirv, dxil)
+            assertTrue("<pre>parameter<br>" in dxil.html && "Storage:" !in dxil.html, dxil.html)
+        } finally {
+            try {
+                NativeServerSupport.stop(fixture.project)
+            } finally {
+                runInEdtAndWait { fixture.tearDown() }
+            }
+        }
+    }
+
+    @Test
+    fun storageIsSeparateFromScopeAndTracksTheActiveTarget() {
+        val source = """
+            struct Settings { float gain; };
+            ConstantBuffer<Settings> globals;
+            [[vk::binding(3, 1)]] public ConstantBuffer<Settings> bound;
+            [shader("fragment")]
+            float4 shade(uniform Settings values, uniform ConstantBuffer<Settings> params,
+                         uniform Texture2D<float4> image) : SV_Target { return values.gain; }
+            float helper(uniform Settings ordinary) { return ordinary.gain; }
+            float localCopy() { ConstantBuffer<Settings> local = globals; return local.gain; }
+            [shader("fragment")]
+            func modern(uniform named : ConstantBuffer<Settings>) -> float4 { return named.gain; }
+        """.trimIndent()
+        val fixture = NativeServerSupport.isolatedFixture("StorageDocumentation")
+        runInEdtAndWait {
+            fixture.setUp()
+            try {
+                val file = fixture.configureByText("storage.slang", source)
+                fun declaration(name: String) = shaderInterfaceDeclaration(checkNotNull(file.findElementAt(source.indexOf(name))))
+                fun html(name: String) = checkNotNull(declaration(name)) { name }.html(file.project)
+                fun verify(name: String, heading: String, storage: String) {
+                    val page = html(name)
+                    assertTrue("<pre>$heading<br>" in page, page)
+                    assertTrue("<b>Storage:</b> $storage" in page, page)
+                }
+                verify("globals;", "global variable", "uniform buffer")
+                verify("bound;", "public global variable", "uniform buffer")
+                assertBindingDetails(html("bound;"), "Vulkan", "3", "1")
+                verify("params,", "parameter", "uniform buffer")
+                verify("named :", "parameter", "uniform buffer")
+                verify("values,", "parameter", "push constant (SPIR-V default)")
+                assertNull(declaration("ordinary)"))
+                assertNull(declaration("local ="))
+                assertNull(declaration("image)"))
+                val settings = ProjectSettings.getInstance(file.project)
+                val original = settings.state
+                selectDxil(file)
+                assertFalse("Storage:" in html("values,"))
+                verify("params,", "parameter", "uniform buffer")
+                settings.setState(original)
+                verify("values,", "parameter", "push constant (SPIR-V default)")
             } finally {
                 fixture.tearDown()
             }
@@ -241,6 +362,19 @@ internal class ShaderInterfaceHoverTest {
 
                     val leaf = checkNotNull(file.findElementAt(offset))
                     val html = checkNotNull(hover.generateDoc(leaf, leaf))
+                    val heading = when (symbol) {
+                        "Globals" -> "buffer"
+                        "pushData", "layoutPushData" -> "global variable"
+                        "NumThreads", "numthreads(2, 1, 1)", "WaveSize" -> "attribute"
+                        "textures", "lighting_tags" -> "global variable"
+                        "automaticValue", "explicitValue" -> "global value"
+                        "firstBuffer", "finalBuffer", "namedBuffer", "uv : " -> "parameter"
+                        "main", "namedMain", "pixelMain" -> "function"
+                        "SV_DispatchThreadID", "TEXCOORD0" -> "semantic"
+                        "packedColor", "transformation", "clip : " -> "field"
+                        else -> null
+                    }
+                    if (heading != null) assertTrue("<pre>$heading<br>" in html, "$symbol: $html")
                     if (symbol == "Globals") {
                         val rows = html.substringBefore("</pre>").split(Regex("<br\\s*/?>")).takeLast(2).map {
                             it.replace(Regex("<[^>]*>"), "")
@@ -399,6 +533,12 @@ internal class ShaderInterfaceHoverTest {
                 runInEdtAndWait { fixture.tearDown() }
             }
         }
+    }
+
+    private fun selectDxil(file: PsiFile) {
+        val settings = ProjectSettings.getInstance(file.project)
+        val dxil = ShaderVariant(target = "dxil", profile = "sm_6_6")
+        settings.setState(settings.state.copy(shaderBuilds = BuildOptions(variants = listOf(dxil))))
     }
 
     private fun assertBindingDetails(html: String, vararg details: String) {

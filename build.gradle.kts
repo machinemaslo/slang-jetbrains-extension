@@ -490,6 +490,8 @@ tasks {
         inputs.file(testSlangd).withPropertyName("nativeSlangd")
         inputs.file(testClangFormat).withPropertyName("nativeClangFormat")
         inputs.file("dev/playground/implementing/same_file.slang").withPropertyName("sameFileNavigationFixture")
+        inputs.files("dev/playground/main.slang", "dev/playground/lighting.slang", "dev/playground/lighting-options.slangh")
+            .withPropertyName("shaderImpactFixtures")
         inputs.dir(layout.projectDirectory.dir("dev/playground-clion")).withPropertyName("clionPlayground")
         inputs.property("slangReflectionContractTests", providers.environmentVariable("SLANG_REFLECTION_CONTRACT_TESTS").orElse("0"))
         inputs.dir(layout.projectDirectory.dir("dev/playground-msbuild")).withPropertyName("msbuildReflectionFixture")
