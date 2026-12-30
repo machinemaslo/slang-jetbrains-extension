@@ -20,12 +20,15 @@ else:
 
 # File-producing shader targets for the compute fixture. Host programs and
 # callable targets require different inputs and a different success criterion.
-OUTPUTS = {
+BASE_OUTPUTS = {
     "spirv": "spv", "glsl": "glsl", "hlsl": "hlsl", "dxil": "dxil", "dxbc": "dxbc",
     "metal": "metal", "metallib": "metallib", "wgsl": "wgsl", "wgsl-spirv": "wgsl.spv",
     "cpp": "cpp", "cuda": "cu", "ptx": "ptx", "cuobj": "cubin", "llvm-shader-ir": "ll",
     "object-code": "o",
 }
+OUTPUTS = {**BASE_OUTPUTS, **{target: target for target in (
+    "c", "hpp", "cuh", "slangvm", "spirv-asm", "dxil-asm", "dxbc-asm", "metallib-asm", "wgsl-spirv-asm",
+)}}
 VALIDATED_OUTPUTS = {"glsl": "glsl.spv", "hlsl": "hlsl.dxil"}
 
 
@@ -44,17 +47,24 @@ def check_output(path):
     if not path.is_file() or not path.stat().st_size:
         raise ValueError("missing or empty output")
     with path.open("rb") as stream:
-        header = stream.read(20)
+        header = stream.read(32)
     if path.suffix == ".spv" and (len(header) < 20 or path.stat().st_size % 4 or header[:4] != b"\x03\x02#\x07"):
         raise ValueError("bad SPIR-V header or length")
     if path.suffix in (".dxbc", ".dxil") and header[:4] != b"DXBC":
         raise ValueError("missing DirectX container")
+    if path.suffix == ".slangvm":
+        # Slang 2026.22: this compute-only fixture has zero VM functions and a kernel blob.
+        prefix = b"SVMC" + (100).to_bytes(4, "little") + b"SVFN" + (4).to_bytes(4, "little") + bytes(4) + b"SVKN"
+        size = int.from_bytes(header[24:28], "little")
+        if header[:24] != prefix or header[28:] != b"RIFF" or size < 12 or size > path.stat().st_size - 28:
+            raise ValueError("invalid Slang VM kernel header or length")
 
 
-def recipe(slangc, target, frontend):
+def recipe(slangc, target, frontend, *, version=2):
     args = [slangc, evidence.SOURCE.name, "-entry", "main", "-stage", "compute", "-target", target]
-    if target in PROFILES:
-        args.extend(["-profile", PROFILES[target]])
+    profile = PROFILES.get(target if version == 1 else target.removesuffix("-asm"))
+    if profile:
+        args.extend(["-profile", profile])
     if frontend:
         key = f"{target}.frontend"
         output = f"{key}.json"
@@ -150,7 +160,7 @@ def common_probe(slangc, directory):
         if target in OUTPUTS:
             artifact = record["artifact"] = compile_target(directory, slangc, target, False)
             record["validation"] = validate(directory, tools, target, artifact)
-    return {"platform": sys.platform, "machine": platform.machine(), "cwd": str(directory),
+    return {"platform": sys.platform, "machine": platform.machine(), "cwd": str(directory), "recipeVersion": 2,
             "compiler": compiler, "help": help_result, "tools": tools, "targets": targets}
 
 
@@ -196,6 +206,10 @@ def verify(output):
     advertised = target_names((directory / "targets.log").read_text(encoding="utf-8", errors="replace"))
     try:
         targets = common["targets"]
+        version = common.get("recipeVersion", 1)
+        if type(version) is not int or version not in (1, 2):
+            raise ValueError("unknown target recipe version")
+        outputs = BASE_OUTPUTS if version == 1 else OUTPUTS
         compiler = common["compiler"]["command"][0]
         check_command(directory, common["compiler"], "version", [compiler, "-version"])
         check_command(directory, common["help"], "targets", [compiler, "-h", "target"])
@@ -205,13 +219,13 @@ def verify(output):
         if not isinstance(targets, dict) or sorted(targets) != advertised:
             raise ValueError("incomplete target coverage")
         for target, record in targets.items():
-            phases = {"noCodegen", "artifact", "validation"} if target in OUTPUTS else {"noCodegen"}
+            phases = {"noCodegen", "artifact", "validation"} if target in outputs else {"noCodegen"}
             if not isinstance(record, dict) or set(record) != phases:
                 raise ValueError(f"incomplete phases for {target}")
             for phase in phases - {"validation"}:
                 result = record[phase]
                 frontend = phase == "noCodegen"
-                key, filename, args = recipe(compiler, target, frontend)
+                key, filename, args = recipe(compiler, target, frontend, version=version)
                 check_command(directory, result, key, args)
                 if result["status"] == "passed":
                     if result["output"] != filename:

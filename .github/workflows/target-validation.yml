@@ -153,6 +153,21 @@ jobs:
           echo "XDG_RUNTIME_DIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
           command -v clang++
           command -v opt
+      - name: Fetch matching upstream reflection fixtures
+        if: runner.os == 'Linux'
+        uses: actions/checkout@v6
+        with:
+          repository: shader-slang/slang
+          ref: 4f66408b3dee5a1d7e6200326b48eb4603b306e7
+          path: .ci/slang
+          sparse-checkout: tests/reflection
+          persist-credentials: false
+      - name: Check installed CLI and target-indexed SDK
+        if: runner.os == 'Linux'
+        run: |
+          export SLANGC="$VCPKG_ROOT/installed/$TRIPLET/tools/shader-slang/slangc"
+          python -B -m dev.targets.upstream .ci/slang
+          python -B -m dev.targets.sdk_probe --count 12
       - name: Provision Xcode Metal tools
         if: runner.os == 'macOS'
         shell: bash
@@ -232,6 +247,7 @@ jobs:
           check_bundle x64-linux linux
           check_bundle x64-windows win32
           check_bundle x64-osx darwin
+          python3 -B -m dev.targets.matrix "$SLANG_TARGET_BUNDLES" >> "$GITHUB_STEP_SUMMARY"
           python3 -B dev/targets/kotlin_replay.py --bundles "$SLANG_TARGET_BUNDLES" --output build/target-replay
           for target in linux/spirv win32/spirv darwin/spirv win32/dxil win32/dxbc; do
             test -d "build/target-replay/$target"

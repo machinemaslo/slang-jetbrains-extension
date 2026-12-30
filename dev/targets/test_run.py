@@ -24,6 +24,8 @@ class TargetRunTest(unittest.TestCase):
         self.validator.write_bytes(b"fake validator")
         self.validation_exit = 0
         self.generate = True
+        self.extra_targets = ()
+        self.vm_output = b"SVMCd\0\0\0SVFN\4\0\0\0" + bytes(4) + b"SVKN\14\0\0\0RIFF" + bytes(8)
         self.reflection = {"parameters": [], "entryPoints": [{"name": "main", "stage": "compute"}]}
         self.commands = []
 
@@ -34,6 +36,8 @@ class TargetRunTest(unittest.TestCase):
             stdout.write(b"2026.22\n")
         elif command[1:] == ["-h", "target"]:
             stdout.write(b"Target\n  none\n  spirv: SPIR-V\n  dxil: DXIL\n  c: C\n")
+            for target in self.extra_targets:
+                stdout.write(f"  {target}\n".encode())
         elif command[1:] == ["--version"]:
             stdout.write(b"validator 1\n")
         elif command[0] == str(self.validator):
@@ -47,7 +51,8 @@ class TargetRunTest(unittest.TestCase):
             stdout.write(b"failed to load downstream compiler 'dxc'")
             code = 1
         elif self.generate:
-            (cwd / command[command.index("-o") + 1]).write_bytes(b"\x03\x02#\x07" + bytes(16))
+            data = self.vm_output if "slangvm" in command else b"\x03\x02#\x07" + bytes(16)
+            (cwd / command[command.index("-o") + 1]).write_bytes(data)
         return subprocess.CompletedProcess(command, code)
 
     def collect(self, system="linux", validator=True, extended=False):
@@ -66,6 +71,85 @@ class TargetRunTest(unittest.TestCase):
                 patch.object(subprocess, "run", side_effect=self.execute), \
                 patch.object(run.shutil, "which", return_value=str(self.validator) if validator else None):
             return run.collect(self.compiler, self.output, extended=extended)
+
+    def save_common(self, manifest):
+        run.evidence.save(self.output / "common.json", manifest["probes"]["common"])
+        manifest["artifacts"] = run.evidence.inventory(self.output)
+        run.evidence.save(self.output / "manifest.json", manifest)
+
+    def test_recipe_v2_collects_additional_artifacts_and_assembly_profiles(self):
+        self.extra_targets = ("hpp", "cuh", "slangvm", "spirv-asm", "dxil-asm", "dxbc-asm",
+                              "metallib-asm", "wgsl-spirv-asm")
+        manifest = self.collect()
+        common = manifest["probes"]["common"]
+        self.assertEqual(common["recipeVersion"], 2)
+        for target in ("c", *self.extra_targets):
+            with self.subTest(target=target):
+                record = common["targets"][target]
+                self.assertEqual(record["artifact"]["output"], f"fill.{target}")
+                self.assertEqual(record["validation"]["status"], "skipped")
+                for phase in ("noCodegen", "artifact"):
+                    command = record[phase]["command"]
+                    if target in ("dxil-asm", "dxbc-asm"):
+                        profile = "sm_6_0" if target == "dxil-asm" else "sm_5_0"
+                        self.assertEqual(command[command.index("-profile") + 1], profile)
+                    else:
+                        self.assertNotIn("-profile", command)
+
+    def test_legacy_recipe_replays_frontend_only_targets_without_assembly_profile(self):
+        self.extra_targets = ("dxil-asm",)
+        manifest = self.collect()
+        common = manifest["probes"]["common"]
+        for target in ("c", "dxil-asm"):
+            record = common["targets"][target]
+            artifact = record.pop("artifact")
+            record.pop("validation")
+            for key in ("log", "output"):
+                (self.output / "common" / artifact[key]).unlink()
+        command = common["targets"]["dxil-asm"]["noCodegen"]["command"]
+        index = command.index("-profile")
+        del command[index:index + 2]
+        self.save_common(manifest)
+        with self.assertRaisesRegex(ValueError, "incomplete phases"):
+            run.verify(self.output)
+
+        del common["recipeVersion"]
+        self.save_common(manifest)
+        self.assertEqual(run.verify(self.output), manifest)
+        common["recipeVersion"] = 1
+        self.save_common(manifest)
+        self.assertEqual(run.verify(self.output), manifest)
+
+    def test_replay_rejects_unknown_and_non_integer_recipe_versions(self):
+        manifest = self.collect()
+        for version in (0, 3, True, 2.0, "2", None):
+            with self.subTest(version=version):
+                manifest["probes"]["common"]["recipeVersion"] = version
+                self.save_common(manifest)
+                with self.assertRaisesRegex(ValueError, "recipe version"):
+                    run.verify(self.output)
+
+    def test_malformed_vm_artifact_fails_collection_phase_and_replay_of_claimed_success(self):
+        path = self.root / "truncated.slangvm"
+        for length in (4, 20, 32, len(self.vm_output) - 1):
+            path.write_bytes(self.vm_output[:length])
+            with self.assertRaisesRegex(ValueError, "Slang VM"):
+                run.check_output(path)
+        self.extra_targets = ("slangvm",)
+        self.vm_output = b"DXBC" + bytes(16)
+        manifest = self.collect()
+        record = manifest["probes"]["common"]["targets"]["slangvm"]
+        artifact = record["artifact"]
+        self.assertEqual(artifact["exitCode"], 0)
+        self.assertEqual(artifact["status"], "failed")
+        self.assertIn("Slang VM", artifact["reason"])
+        self.assertEqual(record["validation"]["status"], "skipped")
+
+        artifact.update(status="passed", output="fill.slangvm")
+        del artifact["reason"]
+        self.save_common(manifest)
+        with self.assertRaisesRegex(ValueError, "Slang VM"):
+            run.verify(self.output)
 
     def test_extended_collection_is_explicit_and_replay_never_imports_helpers(self):
         def backend(name, compiler, output):

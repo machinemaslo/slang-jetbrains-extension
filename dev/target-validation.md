@@ -214,6 +214,41 @@ to compare another installation. The expectations pin observations from Slang
    Require no extra compiler starts on cache hits or hover, no compiler work on
    the EDT, and unchanged default navigation and inspection behavior.
 
+## Wave 10, Stage A: worker feasibility and coverage
+
+See [probe instructions](targets/README.md#wave-10-capability-matrix-sdk-and-upstream-reflection).
+The pinned compute fixture exercises frontend reflection on 33 targets and attempts
+file generation on 24. Keep `exe`, `sharedlib`, `shader-sharedlib`, `host-cpp`,
+`host-object-code`, `llvm-host-ir`, `torch`, `host-callable` and `host-host-callable`
+frontend-only until dedicated host, binding or SDK fixtures exist. A failed fixture
+does not establish backend unavailability. Header emission, assembly text and
+the VM kernel header check establish generation only.
+
+**Worker decision:** prototype isolated reuse of the global session for SPIR-V
+and HLSL. Keep CLI fallback and a fresh compilation session per input revision.
+In one Linux run (100 revisions per order), the two paired processes took
+723–803 ms each including startup, writes and teardown. Global initialization took
+146–147 ms, warm median frontend plus code generation 5.4–6.3 ms per pair,
+peak RSS about 213 MiB and post-session RSS grew 152–176 KiB from first to last.
+Three separate CLI pairs took 376–380 ms each including JSON output and process
+startup. These workloads differ; repeat on representative projects before setting
+budgets. RSS samples cannot establish a memory bound.
+
+For R revisions and T compatible targets the probe creates R sessions per process,
+links R times and requests R × T artifacts. If isolated compilation costs F + Bᵢ
+per target, ideal sharing saves (T − 1)F per revision before overhead. Target-specific
+frontend work can reduce that saving. Probe disk use scales with total emitted bytes;
+the driver caps R at 100 and T at two. Before editor adoption require enforced
+worker memory and lifetime limits, import edits, divergent defines and profiles,
+cancellation, crash recovery and comparison against real project builds.
+
+The SDK preserved target order independence for the three revisions, including
+byte-identical outputs against isolated SDK sessions. Both reflection APIs missed
+the explicit Vulkan offset. Use validated emitted offsets and stride for that
+artifact; never promote a JSON or SDK estimate on disagreement. The upstream
+reflection cases check compiler consistency. Plugin decoder coverage remains a
+separate test requirement.
+
 ## Backend review checklist
 
 1. **Establish evidence boundaries first.** Give one owner the build-result contract,

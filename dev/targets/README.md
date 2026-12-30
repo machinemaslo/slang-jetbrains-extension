@@ -96,3 +96,48 @@ binding 2, stride 48 and offsets 0/16/32.
 The Kotlin test uses the production decoder and localized pipeline diagnostics:
 location 2 or `TEXCOORD2` must accept float2 and flag a float3 consumer.
 CI requires SPIR-V from all three platforms and DXIL and DXBC from Windows.
+
+## Wave 10: capability matrix, SDK and upstream reflection
+
+Run from the repository root. The matrix accepts three stable, unpacked CI bundles
+from one commit. It verifies the recipes offline and prints Markdown. Check the
+run identity separately. Recipe 2 adds nine output attempts to the original 15;
+older bundles retain their original commands and untested cells.
+
+```sh
+python3 -B -m dev.targets.matrix build/bundles
+python3 -B -m dev.targets.sdk_probe --count 100 --require-dxc
+git clone --depth 1 --branch v2026.22 https://github.com/shader-slang/slang.git build/slang
+python3 -B -m dev.targets.upstream build/slang
+```
+
+On Linux, `SLANGC` or `--slangc` selects the installed compiler. The SDK probe
+expects the vcpkg layout, clang++, SPIR-V Tools and `/proc`. Omit `--require-dxc`
+to allow a run without DXC; `dxc: null` means HLSL had no independent layout check.
+The probe builds a temporary executable, compiles the fixed shader and two edits,
+and never executes shader outputs. Four separate processes cover each target
+alone and both pair orders. Each retains one global session and recreates the
+compilation session on every iteration. Timings and Linux RSS samples are JSON.
+
+For the optional native comparison, use a trusted, clean checkout and build the
+matching upstream runner separately. A minimal Linux configuration used locally:
+
+```sh
+git -C build/slang submodule update --init --depth 1 --jobs 4 \
+  external/{miniz,lz4,unordered_dense,lua,fast_float,nlohmann-json,catch2,cmark,spirv-headers,vulkan,slang-rhi,glm,replxx,tinyobjloader,imgui}
+cmake -S build/slang -B build/slang-native -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS_RELEASE='-O1 -DNDEBUG' \
+  -DSLANG_ENABLE_TESTS=ON -DSLANG_ENABLE_GFX=OFF -DSLANG_ENABLE_EXAMPLES=OFF \
+  -DSLANG_ENABLE_DXIL=OFF -DSLANG_RHI_ENABLE_CUDA=OFF -DSLANG_RHI_ENABLE_OPTIX=OFF \
+  -DSLANG_RHI_ENABLE_VULKAN=OFF -DSLANG_ENABLE_MIMALLOC=OFF -DSLANG_ENABLE_SLANG_GLSLANG=OFF \
+  -DSLANG_ENABLE_CUDA=OFF -DSLANG_ENABLE_OPTIX=OFF -DSLANG_SLANG_LLVM_FLAVOR=DISABLE \
+  -DSLANG_ENABLE_SLANGI=OFF -DSLANG_ENABLE_AFTERMATH=OFF -DSLANG_ENABLE_XLIB=OFF
+cmake --build build/slang-native --target slang-test -j 4
+python3 -B -m dev.targets.upstream build/slang --slang-test build/slang-native/Release/bin/slang-test
+```
+
+The installed CLI reads 19 recipes and expected JSON from the pinned Git objects.
+Warnings are recorded separately. The optional runner must pass the same 19 named
+reflection tests. `-api none -skip-api-detection` excludes GPU execution; the
+extra `COMPARE_HLSL` directive in `parameter-block-explicit-space` was ignored
+in the local build. CI runs the installed CLI comparison and SDK probe only.

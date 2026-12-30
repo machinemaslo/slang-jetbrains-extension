@@ -26,6 +26,16 @@ def run(*args):
     return result.stdout
 
 
+def spirv_layout(binary, record):
+    text = run("spirv-dis", binary)
+    members = re.findall(rf"OpMemberDecorate %{re.escape(record)}\w* (\d+) Offset (\d+)", text)
+    offsets = sorted((int(i), int(n)) for i, n in members)
+    if [i for i, _ in offsets] != [0, 1, 2]:
+        raise AssertionError(f"ambiguous {record} member offsets: {offsets}")
+    stride, = re.findall(rf"OpDecorate %_runtimearr_{re.escape(record)}\w* ArrayStride (\d+)", text)
+    return int(stride), tuple(n for _, n in offsets)
+
+
 class TargetReflection(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -111,12 +121,7 @@ class TargetReflection(unittest.TestCase):
         self.assertEqual(["3", "4"], sorted(re.findall(r"OpDecorate %\w+ Binding (\d+)", stripped_text)))
 
     def spirv_layout(self, binary):
-        text = run("spirv-dis", binary)
-        members = re.findall(r"OpMemberDecorate %Probe\w* (\d+) Offset (\d+)", text)
-        offsets = sorted((int(i), int(n)) for i, n in members)
-        self.assertEqual([0, 1, 2], [i for i, _ in offsets])
-        stride, = re.findall(r"OpDecorate %_runtimearr_Probe\w* ArrayStride (\d+)", text)
-        return int(stride), tuple(n for _, n in offsets)
+        return spirv_layout(binary, "Probe")
 
     def test_explicit_offset_disagrees_with_json(self):
         source = self.root / "offset.slang"
