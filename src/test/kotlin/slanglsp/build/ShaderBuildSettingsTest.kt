@@ -56,6 +56,19 @@ internal class ShaderBuildSettingsTest {
     }
 
     @Test
+    fun recordedAliasesUseCanonicalBuildSettings() {
+        for ((alias, target) in mapOf("cu" to "cuda", "c++" to "cpp", "cxx" to "cpp")) {
+            val options = listOf("-entry", "main", "-target", alias)
+            assertEquals(target, checkNotNull(recordedVariant("Imported", options, emptyList())).target)
+        }
+        assertNull(recordedVariant("Host", listOf("-entry", "main", "-target", "callable"), emptyList()))
+        val assembly = listOf("-entry", "main", "-target", "spirv-assembly", "-profile", "spirv_1_5", "-emit-spirv-directly")
+        val direct = checkNotNull(recordedVariant("Assembly", assembly, emptyList()))
+        assertEquals("spirv-asm", direct.target)
+        assertEquals(listOf("-emit-spirv-directly"), direct.codeGenerationFlags())
+    }
+
+    @Test
     fun importedRecipePreservesFlagsAndProvenanceWithoutProjectDefaults() {
         val flags = listOf("-entry", "draw", "-target", "spirv", "-profile", "spirv_1_5",
             "-g3", "-matrix-layout-row-major", "-emit-spirv-directly", "-DUSE=1")

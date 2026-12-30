@@ -58,6 +58,20 @@ internal class ShaderBuildConfigurable(private val project: Project) : Searchabl
 private val buildTargets = ShaderOutput.entries.filter { it.profiles.isNotEmpty() }.map { it.id }
 private val delayRange = 200..10000
 
+private fun targetHelp(output: ShaderOutput) = when (output) {
+    ShaderOutput.SPIRV -> message("build.settings.target.spirv")
+    ShaderOutput.SPIRV_ASM -> message("build.settings.target.spirv.asm")
+    ShaderOutput.DXIL, ShaderOutput.DXIL_ASM -> message("build.settings.target.dxil")
+    ShaderOutput.DXBC, ShaderOutput.DXBC_ASM -> message("build.settings.target.dxbc")
+    ShaderOutput.HLSL, ShaderOutput.GLSL, ShaderOutput.METAL, ShaderOutput.WGSL ->
+        message("build.settings.target.source")
+    ShaderOutput.CPP, ShaderOutput.CUDA -> message("build.settings.target.prelude")
+    ShaderOutput.PTX -> message("build.settings.target.ptx")
+    ShaderOutput.METALLIB, ShaderOutput.METALLIB_ASM -> message("build.settings.target.metallib")
+    ShaderOutput.LLVM_SHADER_IR -> message("build.settings.target.llvm")
+    else -> error("Unsupported build target: ${output.id}")
+}
+
 // Keep each item selectable even while two variants have identical, unfinished edits.
 private class Draft(var variant: ShaderVariant)
 
@@ -120,8 +134,18 @@ private class BuildForm(private val settings: ShaderBuildSettings) {
         }
         row(message("build.settings.origin")) { cell(origin).columns(25).align(AlignX.FILL) }
         row(message("build.settings.target")) {
-            cell(target)
+            val help = checkNotNull(cell(target).comment(targetHelp(ShaderOutput.SPIRV)).comment)
             cell(direct)
+            target.addItemListener { event ->
+                if (event.stateChange == ItemEvent.SELECTED) {
+                    val output = checkNotNull(shaderOutput(event.item as String))
+                    help.text = targetHelp(output)
+                    profile.model = DefaultComboBoxModel(output.profiles.toTypedArray())
+                    profile.isEnabled = output.profiles.size > 1
+                    direct.isEnabled = output.supportsDirectSpirv
+                    if (!direct.isEnabled) direct.isSelected = false
+                }
+            }
         }
         row(message("build.settings.profile")) { cell(profile) }
         row(message("build.settings.optimization")) { cell(optimization) }
@@ -144,7 +168,7 @@ private class BuildForm(private val settings: ShaderBuildSettings) {
         active.addItemListener { event ->
             val draft = event.item as Draft
             if (event.stateChange == ItemEvent.DESELECTED) {
-                draft.variant = readVariant()
+                draft.variant = readVariant(draft)
             } else {
                 showVariant(draft.variant)
             }
@@ -152,15 +176,6 @@ private class BuildForm(private val settings: ShaderBuildSettings) {
         remove.addActionListener {
             active.removeItemAt(active.selectedIndex)
             remove.isEnabled = active.itemCount > 1
-        }
-        target.addItemListener { event ->
-            if (event.stateChange == ItemEvent.SELECTED) {
-                val output = checkNotNull(shaderOutput(event.item as String))
-                profile.model = DefaultComboBoxModel(output.profiles.toTypedArray())
-                profile.isEnabled = output.profiles.size > 1
-                direct.isEnabled = output == ShaderOutput.SPIRV
-                if (!direct.isEnabled) direct.isSelected = false
-            }
         }
         trigger.addActionListener {
             delay.isEnabled = trigger.selectedItem == ValidationMode.TYPING
@@ -188,7 +203,7 @@ private class BuildForm(private val settings: ShaderBuildSettings) {
 
     private fun showVariant(variant: ShaderVariant) {
         name.text = variant.name
-        target.selectedItem = variant.target
+        target.selectedItem = checkNotNull(shaderOutput(variant.target)).id
         profile.selectedItem = variant.profile
         optimization.selectedItem = variant.optimization
         debug.selectedItem = variant.debugInfo
@@ -201,9 +216,10 @@ private class BuildForm(private val settings: ShaderBuildSettings) {
         paths.text = variant.includePaths.joinToString("\n")
     }
 
-    private fun readVariant() = ShaderVariant(
+    private fun readVariant(draft: Draft = active.selectedItem as Draft) = ShaderVariant(
         name = name.text.trim(),
-        target = target.selectedItem as String,
+        target = draft.variant.target.takeIf { shaderOutput(it)?.id == target.selectedItem }
+            ?: target.selectedItem as String,
         profile = profile.selectedItem as String,
         optimization = optimization.selectedItem as String,
         debugInfo = debug.selectedItem as String,

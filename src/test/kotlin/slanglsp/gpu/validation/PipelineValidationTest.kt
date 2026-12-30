@@ -5,6 +5,7 @@ import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.components.service
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.psi.PsiDocumentManager
 import com.intellij.testFramework.fixtures.IdeaTestFixtureFactory
 import com.intellij.testFramework.runInEdtAndWait
 import java.nio.file.Files
@@ -25,6 +26,7 @@ import slanglsp.build.ShaderTarget
 import slanglsp.build.ShaderVariant
 import slanglsp.build.ValidationMode
 import slanglsp.build.validation.ShaderValidation
+import slanglsp.build.validation.ValidationReport
 import slanglsp.editor.NativeServerSupport
 import slanglsp.replaceAllText
 import slanglsp.settings.project.ProjectSettings
@@ -55,10 +57,17 @@ internal class PipelineValidationTest {
             fun add(name: String, text: String) = checkNotNull(
                 LocalFileSystem.getInstance().refreshAndFindFileByNioFile(Files.writeString(base.resolve(name), text)),
             )
-            val config = add(PIPELINE_FILE, """
+            val relationship = """
                 [{"name":"Tiles","writer":{"file":"a.slang","entry":"produce","buffer":"tiles"},
                   "reader":{"file":"b.slang","entry":"consume","buffer":"tiles"}}]
-            """.trimIndent())
+            """.trimIndent()
+            val config = add(PIPELINE_FILE, relationship)
+            val documents = FileDocumentManager.getInstance()
+            fun configure(text: String) = runInEdtAndWait {
+                WriteCommandAction.runWriteCommandAction(project) {
+                    checkNotNull(documents.getDocument(config)).replaceAllText(text)
+                }
+            }
             val writer = """
                 struct Tile { float scale; float weight; };
                 RWStructuredBuffer<Tile> tiles;
@@ -98,29 +107,42 @@ internal class PipelineValidationTest {
             assertNull(compiler.currentEvidence(first, variant.copy(profile = "spirv_1_4"), output))
             assertNull(compiler.currentEvidence(first, variant, output.copy(completeInputs = false)))
             assertNull(compiler.currentEvidence(first, other, output))
-            fun derived() = runReadActionBlocking { pipelineDiagnostics(project, current).size - current.size }
-            assertEquals(1, derived())
+            fun derived(builds: List<ValidationReport> = current) =
+                runReadActionBlocking { pipelineDiagnostics(project, builds).drop(builds.size) }
+            assertEquals(1, derived().size)
             fun cleared() = assertNotNull(NativeServerSupport.awaitResult {
                 true.takeIf { validation.diagnostics(second.file).isEmpty() }
             })
-            val documents = FileDocumentManager.getInstance()
+            configure(relationship.removeSuffix("}]") + ""","host":{"stride":8,"offsets":{"weight":0}}}]""")
+            // Only the writer disagrees with the host. The original pair warning still belongs to the reader.
+            assertEquals(listOf(first, second), derived().map { it.target })
+            val writers = current.filter { it.target == first }
+            val hostIssue = checkNotNull(derived(writers).single().result).diagnostics.single()
+            assertEquals(2, hostIssue.line)
+            assertTrue("weight" in hostIssue.message && "tiles" in hostIssue.message, hostIssue.message)
+            assertTrue(derived(writers + writers).isEmpty())
             runInEdtAndWait {
+                val document = checkNotNull(documents.getDocument(first.file))
                 WriteCommandAction.runWriteCommandAction(project) {
-                    checkNotNull(documents.getDocument(first.file)).insertString(0, "\n")
+                    document.insertString(0, "\n")
                 }
+                // Finish the PSI revision before recompiling the still-unsaved document.
+                PsiDocumentManager.getInstance(project).commitDocument(document)
             }
             cleared()
             // Retained copies still say PASSED. The compiler invalidation must independently reject them.
             assertNull(compiler.currentEvidence(first, variant, output))
-            assertEquals(0, derived())
+            assertTrue(derived().isEmpty())
+            configure(relationship)
             validate(first.copy(offset = first.offset + 1), variant)
-            assertNotNull(warning())
-            assertEquals(0, derived())
-            runInEdtAndWait {
-                WriteCommandAction.runWriteCommandAction(project) {
-                    checkNotNull(documents.getDocument(config)).replaceAllText("[]")
-                }
+            val refreshed = validation.results().filter { it.variant == variant }
+            for ((target, _, _, result) in refreshed) {
+                assertNotNull(compiler.currentEvidence(target, variant, checkNotNull(result)), target.entry)
             }
+            assertEquals(1, derived(refreshed).size)
+            assertNotNull(warning())
+            assertTrue(derived().isEmpty())
+            configure("[]")
             cleared()
         } finally {
             runInEdtAndWait { fixture.tearDown() }

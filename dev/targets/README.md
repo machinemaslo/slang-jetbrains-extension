@@ -96,6 +96,10 @@ binding 2, stride 48 and offsets 0/16/32.
 The Kotlin test uses the production decoder and localized pipeline diagnostics:
 location 2 or `TEXCOORD2` must accept float2 and flag a float3 consumer.
 CI requires SPIR-V from all three platforms and DXIL and DXBC from Windows.
+The same bridge extracts selected `fill` outputs under `details/` for replay of
+the manual Build log readers. Kotlin checks the Metal function name (including
+truncated and corrupted tables), WGSL directives, PTX version and architecture,
+and LLVM target triples. The replay never loads these as executable modules.
 
 ## Wave 10: capability matrix, SDK and upstream reflection
 
@@ -140,4 +144,45 @@ The installed CLI reads 19 recipes and expected JSON from the pinned Git objects
 Warnings are recorded separately. The optional runner must pass the same 19 named
 reflection tests. `-api none -skip-api-detection` excludes GPU execution; the
 extra `COMPARE_HLSL` directive in `parameter-block-explicit-space` was ignored
-in the local build. CI runs the installed CLI comparison and SDK probe only.
+in the local build. CI uses the installed CLI for upstream comparison.
+
+Two further Linux checks use the same pinned tools:
+
+```sh
+python3 -B -m dev.targets.upstream build/slang --filecheck "$(llvm-config --bindir)/FileCheck"
+python3 -B -m dev.targets.sdk_probe --callable
+```
+
+The first uses upstream FileCheck patterns for generated PyTorch bindings and
+the diagnostic for a missing Torch entry body. It needs LLVM tools; it never
+imports PyTorch. The second explicitly executes a trusted shader. It builds
+a separate native program with `wgsl/sequence.slang` embedded at compile time,
+uses Slang's LLVM JIT to obtain the compute group function, checks missing-name
+lookup, dispatches one group and verifies `[7, 10, 13, 16]` and two guard words.
+Only run it from a trusted checkout with a trusted `slang-llvm` installation.
+The regular worker build excludes the JIT dispatch code.
+
+## Isolated SDK worker
+
+On Linux, use the same SDK setup as above plus `prlimit`. Run from the repository root:
+
+```sh
+python3 -B -m dev.targets.sdk_worker
+python3 -B -m unittest dev.targets.test_sdk_worker
+```
+
+The worker accepts one trusted `fill`-schema revision at a time. It shares a global
+session, creates a compilation session per request and returns digests, provisional
+layouts and timings for SPIR-V and HLSL. A failed worker is reaped before CLI retry
+of the entire revision. Tests cover changed inputs, reversion, target order, process
+death, timeout and recycling. This process has filesystem access; never give it
+untrusted inputs or use a binary from an evidence bundle.
+
+Limits: 256 KiB source, 4096-byte reply, 4 MiB per output and 1 GiB of virtual
+address space per compiler process. The worker exits after 120 seconds or 64
+requests. The parent also recycles it at 512 MiB sampled resident memory.
+At most two SDK artifacts are retained until their digests are computed.
+The default SDK deadline is five seconds; CLI retry adds up to two separate
+ten-second compiler timeouts plus process startup, cleanup and file I/O.
+
+For headers, VM framing and assembly checks see [specialized targets](specialized/README.md).

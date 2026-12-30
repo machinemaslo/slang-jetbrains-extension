@@ -19,13 +19,13 @@ import slanglsp.build.ShaderVariant
 import slanglsp.build.discoveredTargets
 import slanglsp.build.discoveryTracker
 import slanglsp.build.effectiveVariant
-import slanglsp.build.targets.ShaderOutput
+import slanglsp.build.targets.shaderOutput
 import slanglsp.editor.inspections.packing.PackingDefaults
 import slanglsp.editor.inspections.packing.PackingFile
 import slanglsp.editor.inspections.packing.PackingGraph
-import slanglsp.editor.inspections.packing.PackingTarget
 import slanglsp.editor.inspections.packing.PackingTypes
 import slanglsp.editor.inspections.packing.Record
+import slanglsp.editor.inspections.packing.defaultPacking
 import slanglsp.editor.inspections.packing.packingDefaults
 import slanglsp.language.dependencies.BranchState
 import slanglsp.language.dependencies.DependencyBranches
@@ -52,9 +52,9 @@ internal fun layoutContext(project: Project): LayoutContext {
     )
 }
 
-private fun ShaderVariant.layoutDefaults(): PackingDefaults {
+private fun ShaderVariant.layoutDefaults(): PackingDefaults? {
     // The editor has a selected output even when the inspection is set to auto-detect build scripts.
-    val packing = if (target == ShaderOutput.SPIRV.id) PackingTarget.VULKAN else PackingTarget.AUTO
+    val packing = defaultPacking(target) ?: return null
     return packingDefaults(packing, rowMajor = false)
 }
 
@@ -122,8 +122,7 @@ private fun collect(request: LayoutRequest): LayoutSources? {
     val project = file.project
     val context = request.context
     val active = context.variant
-    val defaults = active.layoutDefaults()
-    if (defaults.unsupported) return null
+    val defaults = active.layoutDefaults() ?: return null
     val manager = PsiManager.getInstance(project)
     val documents = PsiDocumentManager.getInstance(project)
     val paths = DependencyPaths(project, context.analysis)
@@ -167,7 +166,8 @@ private fun collect(request: LayoutRequest): LayoutSources? {
             for (target in discovered) {
                 val recipe = effectiveVariant(project, target, active)
                 outputs.add(recipe.target)
-                recipes.merge(source, recipe.layoutDefaults(), PackingDefaults::merge)
+                // Even an unbound record can otherwise fall back to a plausible scalar layout.
+                recipes.merge(source, recipe.layoutDefaults() ?: return null, PackingDefaults::merge)
             }
         }
         if (virtual == null || context.indexing || source.dependencies.isEmpty()) continue
@@ -190,5 +190,6 @@ private fun collect(request: LayoutRequest): LayoutSources? {
     val graph = PackingGraph(files.mapKeys { it.key.virtualFile?.path ?: it.key.name })
     val propagated = graph.propagate(recipes)
     val types = PackingTypes(files.values, graph) { propagated[it] ?: defaults }
-    return LayoutSources(types, outputs.ifEmpty { setOf(active.target) }.singleOrNull(), files)
+    val output = outputs.ifEmpty { setOf(active.target) }.map { shaderOutput(it)?.id }.distinct().singleOrNull()
+    return LayoutSources(types, output, files)
 }

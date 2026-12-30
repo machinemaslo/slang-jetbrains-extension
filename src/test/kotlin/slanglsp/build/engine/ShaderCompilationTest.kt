@@ -16,6 +16,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertArrayEquals
@@ -305,14 +306,46 @@ internal class ShaderCompilationTest {
 
     @Test
     fun sourceBuildsUseCompilerDefaultsAndKeepTheirOwnExtensions() = runBlocking(Dispatchers.IO) {
-        for (format in listOf("glsl", "hlsl", "metal", "wgsl")) {
+        val outputs = mapOf(
+            "glsl" to "glsl", "hlsl" to "hlsl", "metal" to "metal", "wgsl" to "wgsl",
+            "cpp" to "cpp", "cuda" to "cu", "spirv-asm" to "spirv-asm",
+        )
+        for ((format, suffix) in outputs) {
             val variant = ShaderVariant(target = format, profile = "")
             val result = compileShader(fixture.project, target, variant, validation = false, reflect = true)
             val artifact = checkNotNull(result.output) { "$format: ${result.diagnostics}" }
             try {
-                assertTrue(artifact.toString().endsWith(".$format"))
+                assertTrue(artifact.toString().endsWith(".$suffix"))
                 assertTrue(Files.readString(artifact).isNotBlank())
                 assertNull(result.shaderInterface)
+            } finally {
+                Files.deleteIfExists(artifact)
+            }
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    fun downstreamComputeBuildsKeepTheirOwnOutputsAndReportMissingTools() = runBlocking(Dispatchers.IO) {
+        for ((format, suffix) in mapOf("llvm-shader-ir" to "ll", "ptx" to "ptx", "metallib" to "metallib")) {
+            val variant = ShaderVariant(target = format, profile = "")
+            val result = compileShader(fixture.project, target, variant, validation = false, reflect = true)
+            assertNull(result.shaderInterface)
+            if (!result.success) {
+                assertTrue(result.unavailable, result.log)
+                val tool = when (format) {
+                    "ptx" -> "nvrtc"
+                    "metallib" -> "metal"
+                    else -> error(result.log)
+                }
+                assertTrue(result.log.contains(slanglsp.SlangBundle.message("build.engine.missing.$tool")), result.log)
+                continue
+            }
+            val artifact = checkNotNull(result.output)
+            try {
+                assertTrue(artifact.toString().endsWith(".$suffix"))
+                assertTrue(checkNotNull(result.downstream).current())
+                assertTrue(Files.size(artifact) > 0)
             } finally {
                 Files.deleteIfExists(artifact)
             }
@@ -333,11 +366,13 @@ internal class ShaderCompilationTest {
         val result = compileShader(fixture.project, target, variant, validation = false)
         if (result.success) {
             val artifact = checkNotNull(result.output)
-            try {
-                assertTrue(artifact.toString().endsWith(".${variant.target}"))
-                assertArrayEquals("DXBC".toByteArray(), Files.newInputStream(artifact).use { it.readNBytes(4) })
-            } finally {
-                Files.deleteIfExists(artifact)
+            withContext(Dispatchers.IO) {
+                try {
+                    assertTrue(artifact.toString().endsWith(".${variant.target}"))
+                    assertArrayEquals("DXBC".toByteArray(), Files.newInputStream(artifact).use { it.readNBytes(4) })
+                } finally {
+                    Files.deleteIfExists(artifact)
+                }
             }
             suspend fun signature(stage: String, source: String): PipelineArtifact {
                 edit(target.file, source)

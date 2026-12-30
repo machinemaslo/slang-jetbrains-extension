@@ -15,6 +15,7 @@ import slanglsp.SlangBundle.message
 import slanglsp.analysis.CodePointLocations
 import slanglsp.build.ShaderDiagnostic
 import slanglsp.build.ShaderResult
+import slanglsp.build.isToolReport
 import slanglsp.compiler.CompilerSourceOverlay
 import slanglsp.language.SlangFileType
 import slanglsp.language.dependencies.DependencyKind
@@ -170,8 +171,7 @@ internal fun shaderBuildResult(
     // Downstream compilers may mix plain text into the machine-readable Slang stream.
     val (records, text) = (output.stderr.lineSequence() + output.stdout.lineSequence()).partition(machineRecord::containsMatchIn)
     // Tool probes run even when source errors prevent downstream compilation.
-    val log = StringBuilder(text.filterNot { it.startsWith("dxc path: ") || it.startsWith("fxc path: ") }
-        .joinToString("\n").trim())
+    val log = StringBuilder(text.filterNot(::isToolReport).joinToString("\n").trim())
     val diagnostics = diagnoseMissingTools(shaderDiagnostics(records, resolve))
     for (issue in diagnostics.flatMap { listOf(it) + it.notes }) {
         if (log.isNotEmpty()) log.appendLine()

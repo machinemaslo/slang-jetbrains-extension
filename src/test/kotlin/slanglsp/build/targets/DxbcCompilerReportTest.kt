@@ -8,14 +8,14 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
-import slanglsp.build.directXCompiler
+import slanglsp.build.downstreamCompiler
 
 internal class DxbcCompilerReportTest {
     @Test
-    fun onlyShaderModelFiveBinaryIsSelectable() {
+    fun shaderModelFiveIsRequiredForBinaryAndAssembly() {
         assertEquals(listOf("sm_5_0"), ShaderOutput.DXBC.profiles)
         for (id in listOf("dxbc-asm", "dxbc-assembly")) {
-            assertTrue(checkNotNull(shaderOutput(id)).profiles.isEmpty(), id)
+            assertEquals(ShaderOutput.DXBC.profiles, checkNotNull(shaderOutput(id)).profiles, id)
         }
     }
 
@@ -32,7 +32,7 @@ internal class DxbcCompilerReportTest {
             "fxc path: ${root.resolve("absent")}",
             "fxc path: $file\nfxc path: $file",
         )) {
-            assertNull(directXCompiler(trace, "dxbc"), trace)
+            assertNull(downstreamCompiler(trace, "dxbc"), trace)
         }
     }
 
@@ -40,7 +40,7 @@ internal class DxbcCompilerReportTest {
     fun tracksTheReportedFileAcrossChangesAndRemoval(@TempDir root: Path) {
         val file = Files.writeString(root.resolve("compiler candidate"), "initial")
         val trace = "fxc path: $file\r\n"
-        val report = checkNotNull(directXCompiler(trace, "dxbc"))
+        val report = checkNotNull(downstreamCompiler(trace, "dxbc"))
         assertEquals(file, report.path)
         assertTrue(report.current())
         assertFalse(report.predates(report.compiler.modified))
@@ -48,7 +48,7 @@ internal class DxbcCompilerReportTest {
 
         Files.writeString(file, "replacement")
         assertFalse(report.current())
-        val replacement = checkNotNull(directXCompiler(trace, "dxbc"))
+        val replacement = checkNotNull(downstreamCompiler(trace, "dxbc"))
         Files.delete(file)
         assertFalse(replacement.current())
     }

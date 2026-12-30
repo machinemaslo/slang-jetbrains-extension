@@ -22,32 +22,39 @@ internal enum class ShaderOutput(
     METAL("metal", "metal", listOf("")),
     WGSL("wgsl", "wgsl", listOf("")),
 
-    DXBC_ASM("dxbc-asm", aliases = listOf("dxbc-assembly")),
-    DXIL_ASM("dxil-asm", aliases = listOf("dxil-assembly")),
-    SPIRV_ASM("spirv-asm", aliases = listOf("spirv-assembly")),
+    DXBC_ASM("dxbc-asm", "dxbc-asm", listOf("sm_5_0"), listOf("dxbc-assembly"), downstream = "fxc"),
+    DXIL_ASM("dxil-asm", "dxil-asm", shaderModels, listOf("dxil-assembly"), downstream = "dxc"),
+    // Slang's direct backend warns that versions below SPIR-V 1.3 are unsupported.
+    SPIRV_ASM(
+        "spirv-asm", "spirv-asm", listOf("") + (3..6).map { "spirv_1_$it" },
+        aliases = listOf("spirv-assembly"), downstream = "spirv-dis",
+    ),
+    CPP("cpp", "cpp", listOf(""), aliases = listOf("c++", "cxx")),
+    CUDA("cuda", "cu", listOf(""), aliases = listOf("cu")),
+    PTX("ptx", "ptx", listOf(""), downstream = "nvrtc"),
+    METALLIB("metallib", "metallib", listOf(""), downstream = "metal"),
+    METALLIB_ASM("metallib-asm", "metallib-asm", listOf(""), downstream = "metal"),
+    LLVM_SHADER_IR("llvm-shader-ir", "ll", listOf(""), downstream = "llvm"),
+
     C("c"),
-    CPP("cpp", aliases = listOf("c++", "cxx")),
     HPP("hpp"),
     TORCH("torch", aliases = listOf("torch-binding", "torch-cpp", "torch-cpp-binding")),
     HOST_CPP("host-cpp", aliases = listOf("host-c++", "host-cxx")),
     EXE("exe", aliases = listOf("executable")),
     SHADER_SHAREDLIB("shader-sharedlib", aliases = listOf("shader-sharedlibrary", "shader-dll")),
     SHAREDLIB("sharedlib", aliases = listOf("sharedlibrary", "dll")),
-    CUDA("cuda", aliases = listOf("cu")),
     CUH("cuh"),
-    PTX("ptx"),
     CUOBJ("cuobj", aliases = listOf("cubin")),
     HOST_CALLABLE("host-callable", aliases = listOf("callable")),
     OBJECT_CODE("object-code", aliases = listOf("shader-object-code")),
     HOST_HOST_CALLABLE("host-host-callable"),
-    METALLIB("metallib"),
-    METALLIB_ASM("metallib-asm"),
     WGSL_SPIRV_ASM("wgsl-spirv-asm", aliases = listOf("wgsl-spirv-assembly")),
     WGSL_SPIRV("wgsl-spirv"),
     SLANG_VM("slangvm", aliases = listOf("slang-vm")),
     HOST_OBJECT_CODE("host-object-code"),
-    LLVM_HOST_IR("llvm-host-ir", aliases = listOf("llvm-ir")),
-    LLVM_SHADER_IR("llvm-shader-ir"),
+    LLVM_HOST_IR("llvm-host-ir", aliases = listOf("llvm-ir"));
+
+    val supportsDirectSpirv: Boolean get() = this == SPIRV || this == SPIRV_ASM
 }
 
 private val outputs by lazy {

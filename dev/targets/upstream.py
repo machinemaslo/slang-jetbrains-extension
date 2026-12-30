@@ -25,9 +25,27 @@ ARGUMENT = re.compile(r"-(?:profile|target|stage|entry|no-codegen|matrix-layout-
                       r"|D__SLANG__|warnings-disable)|[a-zA-Z0-9_,]+")
 
 
-def read_pinned(checkout, file):
+def read_pinned(checkout, file, suite="reflection"):
     return subprocess.check_output(
-        ["git", "-C", checkout, "show", f"{REVISION}:tests/reflection/{file}"], timeout=15)
+        ["git", "-C", checkout, "show", f"{REVISION}:tests/{suite}/{file}"], timeout=15)
+
+
+def torch_bindings(checkout, compiler, filecheck):
+    """Check generated binding declarations and diagnostic output without loading Torch or CUDA."""
+    passed = []
+    for case, prefix, code in (("autopybind-basic", "TORCH", 0), ("torch-entrypoint-bodyless", "CHECK", 255)):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / f"{case}.slang"
+            path.write_bytes(read_pinned(checkout, path.name, "autodiff"))
+            output = path.with_suffix(".cpp")
+            result = subprocess.run([compiler, path, "-target", "torch", "-line-directive-mode", "none", "-o", output],
+                                    cwd=temp, capture_output=True, timeout=30)
+            if result.returncode != code or (code and output.exists()):
+                raise ValueError(f"{case}: unexpected compiler result {result.returncode}: {result.stderr!r}")
+            subprocess.run([filecheck, f"--check-prefix={prefix}", path], cwd=temp, check=True,
+                           timeout=15, input=result.stderr if code else output.read_bytes())
+            passed.append(case)
+    return passed
 
 
 def golden(data):
@@ -93,8 +111,11 @@ if __name__ == "__main__":
     parser.add_argument("checkout", type=Path)
     parser.add_argument("--slangc", type=Path, default=Path(COMPILER))
     parser.add_argument("--slang-test", type=Path, help="also run the matching locally built upstream test runner")
+    parser.add_argument("--filecheck", type=Path, help="also check Linux Torch binding fixtures using LLVM FileCheck")
     args = parser.parse_args()
     report = replay(args.checkout, args.slangc.absolute())
     if args.slang_test:
         report["native"] = native_tests(args.checkout, args.slang_test, report["passed"])
+    if args.filecheck:
+        report["torch"] = torch_bindings(args.checkout, args.slangc.absolute(), args.filecheck.absolute())
     print(json.dumps(report, indent=2))

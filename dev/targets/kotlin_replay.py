@@ -16,6 +16,7 @@ else:
 
 
 TARGETS = ("spirv", "dxil", "dxbc")
+DETAILS = {"wgsl": "wgsl", "metallib": "metallib", "ptx": "ptx", "llvm-shader-ir": "ll"}
 STAGES = replay.STAGES
 MAX_INTERFACE_BYTES = 4 << 20
 
@@ -83,6 +84,14 @@ def fixtures(root, manifest, selected):
                 or fill.get("artifact", {}).get("output") != "fill.spv"):
             raise ValueError("missing validated SPIR-V buffer fixture")
         result["spirv/fill.bin"] = read("common/fill.spv")
+        for target, suffix in DETAILS.items():
+            artifact = common["targets"].get(target, {}).get("artifact", {})
+            if artifact.get("status") != "passed":
+                continue
+            name = f"fill.{suffix}"
+            if artifact.get("output") != name:
+                raise ValueError(f"unexpected {target} output")
+            result[f"details/{target}.bin"] = read(f"common/{name}")
     return result
 
 
@@ -96,6 +105,7 @@ def prepare(root, output):
     limits = {f"stages/{target}/{stage}{suffix}.bin": MAX_INTERFACE_BYTES
               for target in TARGETS for stage in STAGES for suffix in ("", ".stripped")}
     limits["common/fill.spv"] = MAX_INTERFACE_BYTES
+    limits.update({f"common/fill.{suffix}": MAX_INTERFACE_BYTES for suffix in DETAILS.values()})
     for bundle in bundles(root):
         manifest, selected = replay.verified_files(bundle, limits)
         platform = manifest["platform"]

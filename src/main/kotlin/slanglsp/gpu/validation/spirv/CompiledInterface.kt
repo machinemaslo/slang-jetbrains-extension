@@ -170,11 +170,9 @@ private class ModuleDeclarations(private val words: IntBuffer) {
     private fun plainOffset(key: Pair<Int, Int>): Int? =
         if (key in matrixOrders || key in matrixStrides) null else memberOffsets[key]
 
-    private fun bufferField(id: Int, name: String, offset: Int): BufferField? {
-        numeric(id)?.let { (scalar, columns) ->
-            return BufferField(name, offset, scalar, columns = columns)
-        }
+    private class FixedArray(val element: Int, val length: Int, val stride: Int)
 
+    private fun fixedArray(id: Int): FixedArray? {
         // Slang 2026.22 wraps std430 arrays in a single zero-offset "data" member.
         val wrapper = type(id, 30, 3)
         val arrayId = if (wrapper == null) id else {
@@ -184,9 +182,8 @@ private class ModuleDeclarations(private val words: IntBuffer) {
             words[wrapper + 2]
         }
         val array = type(arrayId, 28, 4) ?: return null
-        val (scalar, columns) = numeric(words[array + 2]) ?: return null
         val stride = decorations[arrayId]?.stride ?: return null
-        if (stride < columns * 4 || stride % 4 != 0) return null
+        if (stride <= 0 || stride % 4 != 0) return null
 
         val constant = constants[words[array + 3]] ?: return null
         if (words[constant] ushr 16 != 4) return null
@@ -194,8 +191,11 @@ private class ModuleDeclarations(private val words: IntBuffer) {
         if (words[integer + 2] != 32 || words[integer + 3] !in 0..1) return null
         val length = words[constant + 3]
         if (length !in 1..64) return null
-        return BufferField(name, offset, scalar, columns = columns, elements = length, arrayStride = stride)
+        return FixedArray(words[array + 2], length, stride)
     }
+
+    private fun isRecord(id: Int) =
+        types[id]?.let { words[it] and 65535 } == 30 && names[id]?.startsWith("_Array_") != true
 
     private inner class RecordLayout(private val stride: Int) {
         val fields = mutableListOf<BufferField>()
@@ -221,9 +221,8 @@ private class ModuleDeclarations(private val words: IntBuffer) {
                 val end = when {
                     matrix != null -> appendMatrix(matrix, key, name, offset)
                     key in matrixOrders || key in matrixStrides -> null
-                    types[target]?.let { words[it] and 65535 } == 30 && names[target]?.startsWith("_Array_") != true ->
-                        append(target, offset, "$name.", depth + 1)
-                    else -> appendField(target, name, offset)
+                    isRecord(target) -> append(target, offset, "$name.", depth + 1)
+                    else -> appendField(target, name, offset, depth)
                 } ?: return null
                 spans.add(offset until end)
             }
@@ -235,14 +234,30 @@ private class ModuleDeclarations(private val words: IntBuffer) {
             return end
         }
 
-        private fun appendField(id: Int, name: String, offset: Int): Int? {
-            val field = bufferField(id, name, offset) ?: return null
-            val size = if (field.arrayStride == 0) field.columns * 4L else field.arrayStride.toLong() * field.elements
-            if (size > stride - offset || fields.size >= 128) return null
+        private fun appendField(id: Int, name: String, offset: Int, depth: Int): Int? {
+            val array = fixedArray(id)
+            if (array != null && array.stride > (stride - offset) / array.length) return null
+            if (array != null && isRecord(array.element)) {
+                // Reserve each element's tail padding without marking it as occupied.
+                var base = offset
+                for (index in 0 until array.length) {
+                    val end = append(array.element, base, "$name[$index].", depth + 1) ?: return null
+                    base += array.stride
+                    if (end > base) return null
+                }
+                return base
+            }
+
+            val (scalar, columns) = numeric(array?.element ?: id) ?: return null
+            val step = array?.stride ?: (columns * 4)
+            if (step < columns * 4 || step > stride - offset || fields.size >= 128) return null
+            val field = BufferField(
+                name, offset, scalar, columns = columns, elements = array?.length ?: 1, arrayStride = array?.stride ?: 0,
+            )
             remainingWords -= field.columns * field.elements
             if (remainingWords < 0) return null
             fields.add(field)
-            return offset + size.toInt()
+            return offset + step * field.elements
         }
 
         private fun appendMatrix(matrix: Int, key: Pair<Int, Int>, name: String, offset: Int): Int? {

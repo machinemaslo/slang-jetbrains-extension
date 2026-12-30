@@ -6,7 +6,6 @@ import com.intellij.openapi.project.Project
 import com.intellij.util.xmlb.annotations.Transient
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
-import slanglsp.build.targets.ShaderOutput
 import slanglsp.build.targets.shaderOutput
 import slanglsp.server.ServerSettings
 import slanglsp.settings.project.ProjectSettings
@@ -41,7 +40,7 @@ data class ShaderVariant(
         if (name.isBlank() || name != name.trim() || name.any(Char::isISOControl)) return false
         if (optimization !in optimizationLevels || debugInfo !in debugLevels) return false
         val output = shaderOutput(target) ?: return false
-        if (profile !in output.profiles || emitSpirvDirectly && output != ShaderOutput.SPIRV) return false
+        if (profile !in output.profiles || emitSpirvDirectly && !output.supportsDirectSpirv) return false
         if (recordedFrom.any(Char::isISOControl)) return false
         if (!defines.all(macro::matches) || defines.distinctBy { it.substringBefore('=') }.size != defines.size) return false
         return includePaths.all { path ->

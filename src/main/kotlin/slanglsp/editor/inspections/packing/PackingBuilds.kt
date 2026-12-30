@@ -43,6 +43,12 @@ private val buildExtensions = setOf("cmake", "mk", "sh", "bat", "cmd", "ps1", "v
 private const val MAX_BUILD_BYTES = 2L * 1024 * 1024
 private fun VirtualFile.isBuildScript() = name in buildNames || extension in buildExtensions
 
+internal fun defaultPacking(target: String): PackingTarget? = when (shaderOutput(target)) {
+    ShaderOutput.DXIL, ShaderOutput.DXIL_ASM, ShaderOutput.DXBC, ShaderOutput.DXBC_ASM -> PackingTarget.DIRECTX
+    ShaderOutput.SPIRV, ShaderOutput.SPIRV_ASM -> PackingTarget.VULKAN
+    else -> null
+}
+
 /** Separate from shader revisions: typing in a shader must not rescan build scripts. */
 @Service(Service.Level.PROJECT)
 internal class PackingBuilds(private val project: Project, private val scope: CoroutineScope) : Disposable {
@@ -222,7 +228,7 @@ private val continuation = Regex("""[\\^`]\r?\n""")
 private val commandBoundary = Regex("""(?i)\bCOMMAND\b|\)|\b(?:DEPENDS|COMMENT|VERBATIM|WORKING_DIRECTORY)\b""")
 private val compiler = Regex("""(?i)(?:.*[/\\])?slangc(?:\.exe)?|\$\{?slangc}?|\$\(slangc\)|%slangc%""")
 private val argument = Regex(""""[^"]*"|'[^']*'|[^\s"']+""")
-private val msBuildCommand = Regex("""(?i)<Command(?:\s[^>]*)?>|<Exec\s[^>]*?\bCommand=["]""")
+private val msBuildCommand = Regex("""(?i)<Command(?:\s[^>]*)?>|<Exec\s[^>]*?\bCommand="""")
 private val xmlComment = Regex("""<!--[\s\S]*?-->""")
 private val indirectFlags = Regex("""(?i).*(?:flags|options|args|layout|opts).*""")
 private val cmakeSet = Regex("""(?i)\bset\s*\(\s*(\w+)\s+([^()]*)\)""")
@@ -283,9 +289,9 @@ internal class PackingCommands {
             return
         }
         for (output in outputs) {
-            val target = when (output?.let(::shaderOutput)) {
-                ShaderOutput.DXIL, ShaderOutput.DXIL_ASM, ShaderOutput.DXBC, ShaderOutput.DXBC_ASM -> PackingTarget.DIRECTX
-                ShaderOutput.SPIRV, ShaderOutput.SPIRV_ASM -> when (flags.singleOrNull()) {
+            val target = when (output?.let(::defaultPacking)) {
+                PackingTarget.DIRECTX -> PackingTarget.DIRECTX
+                PackingTarget.VULKAN -> when (flags.singleOrNull()) {
                     "-force-glsl-scalar-layout", "-fvk-use-scalar-layout" -> PackingTarget.SCALAR
                     "-fvk-use-c-layout" -> PackingTarget.C
                     "-fvk-use-dx-layout" -> PackingTarget.DIRECTX

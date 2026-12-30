@@ -51,7 +51,13 @@ internal data class LayoutDetails(
     val padding: Long,
     val members: List<LayoutMember>,
     val context: String? = null,
-)
+) {
+    // Captures may only reflect a subset of the fields or include nested paths.
+    fun agreesWithOffsets(offsets: Map<String, Long>): Boolean = members.all { member ->
+        val offset = member.name?.let(offsets::get)
+        offset == null || offset == member.offset
+    }
+}
 
 private class StructLayouts(private val file: PsiFile) {
     private val source = layoutSource(file)
@@ -71,8 +77,7 @@ private class StructLayouts(private val file: PsiFile) {
         return record.members.isNotEmpty() && types.fields(record, BufferLayout.STD430) != null
     }
 
-    fun payload(type: String, origin: VirtualFile?): LayoutDetails? {
-        val sources = file.project.service<LayoutCache>().resolve(file, origin) ?: return null
+    fun payload(type: String, sources: LayoutSources): LayoutDetails? {
         val (owner, record) = sources.payload(file, type) ?: return null
         return layoutsFor(owner).describe(record.name.start, null, sources)
     }
@@ -117,7 +122,7 @@ private class StructLayouts(private val file: PsiFile) {
             result = details
             labels.add(layout.label)
         }
-        // A captured stride confirms the byte positions, not the compiler's choice of layout flag.
+        // The captured stride cannot identify the compiler's layout flag.
         if (stride != null) return result
         val label = labels.singleOrNull() ?: return result
         val matrix = orders.singleOrNull()?.let { if (it) "row_major" else "column_major" }
@@ -135,10 +140,17 @@ internal fun isPlainShaderData(type: PsiElement): Boolean =
 
 internal fun HoverDefinition.withLayout(target: PsiElement, origin: VirtualFile? = null): HoverDefinition {
     if (storage?.implicitEntry?.usesDefaultPushConstants(target.project) == false) return copy(storage = null)
-    if (!target.containingFile.withinLayoutLimit()) return this
+    val file = target.containingFile
+    if (!file.withinLayoutLimit()) return if (storage?.vulkanPush == true) copy(storage = null) else this
     val payload = storage?.payload
     return when {
-        payload != null -> copy(layout = layoutsFor(target.containingFile).payload(payload, origin))
+        payload != null || storage?.vulkanPush == true -> {
+            val sources = file.project.service<LayoutCache>().resolve(file, origin)
+            copy(
+                storage = if (storage.vulkanPush) storage.forOutput(sources?.output) else storage,
+                layout = if (payload != null && sources != null) layoutsFor(file).payload(payload, sources) else null,
+            )
+        }
         structOwner != null && target.adjacentCodeToken()?.textMatches("(") != true ->
             copy(field = layoutsFor(target.containingFile).field(target, origin))
         else -> structLayoutDetails(target, origin)?.let { copy(layout = it) } ?: this
@@ -154,15 +166,20 @@ private fun structLayoutDetails(target: PsiElement, origin: VirtualFile?): Layou
     val layouts = layoutsFor(file)
     val sources = file.project.service<LayoutCache>().resolve(file, origin) ?: return null
     if (sources.output != ShaderOutput.SPIRV.id) return layouts.describe(target.textOffset, null, sources)
-    // Repeated draws using the same binding have the same layout even without an event selection.
+    // Repeated draws can agree on stride while disagreeing on member offsets.
     val choices = captureChoices(file, target.textOffset).examples()
-    val strides = choices.mapNotNull { choice ->
-        val access = choice.access ?: return@mapNotNull null
+    var stride: Long? = null
+    val offsets = mutableListOf<Map<String, Long>>()
+    for (choice in choices) {
+        val access = choice.access ?: continue
         val binding = choice.fragment.frame.shaders[access.shader]?.binding(access)
-        binding?.stride?.takeIf { it > 0 } ?: access.stride.takeIf { it > 0 }
-    }.distinct()
-    if (strides.size > 1) return null
-    return layouts.describe(target.textOffset, strides.singleOrNull(), sources)
+        if (binding != null && binding.offsets.isNotEmpty()) offsets.add(binding.offsets)
+        val captured = binding?.stride?.takeIf { it > 0 } ?: access.stride.takeIf { it > 0 } ?: continue
+        if (stride != null && stride != captured) return null
+        stride = captured
+    }
+    val layout = layouts.describe(target.textOffset, stride, sources) ?: return null
+    return layout.takeIf { offsets.all(it::agreesWithOffsets) }
 }
 
 internal object NativeHoverDocumentation {

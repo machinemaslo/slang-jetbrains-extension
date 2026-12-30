@@ -40,6 +40,16 @@ internal class BufferRecord private constructor(
         }
     }
 
+    fun fieldOffset(path: String): Int? {
+        fields[path]?.let { return it.offset }
+        // Matrix components and record arrays already have flattened names. Scalar/vector arrays retain a stride.
+        if (!path.endsWith(']')) return null
+        val field = fields[path.substringBeforeLast('[')] ?: return null
+        val index = path.substringAfterLast('[').dropLast(1).toIntOrNull() ?: return null
+        if (field.arrayStride <= 0 || index !in 0 until field.elements) return null
+        return field.offset + field.arrayStride * index
+    }
+
     private fun field(offset: Long, size: Long): BufferField? {
         val start = offset % stride
         val field = words[start] ?: return null

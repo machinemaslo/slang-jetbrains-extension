@@ -33,6 +33,24 @@ internal fun readPipelineArtifact(binary: Path, target: String, entry: String, s
     }
 }
 
+/** Each build is checked against the explicit host ABI independently of other variants and targets. */
+internal fun HostLayout.problem(link: String, buffer: String, artifact: PipelineArtifact): String? {
+    val record = when (artifact) {
+        is PipelineArtifact.Spirv -> artifact.module.record(buffer)
+        is PipelineArtifact.DirectX -> null
+    } ?: return null
+    if (stride != null && stride.toLong() != record.stride) {
+        return message("gpu.pipeline.host.stride", link, buffer, stride.toString(), record.stride.toString())
+    }
+    for ((path, expected) in offsets) {
+        val actual = record.fieldOffset(path) ?: continue
+        if (actual != expected) {
+            return message("gpu.pipeline.host.offset", link, buffer, path, expected.toString(), actual.toString())
+        }
+    }
+    return null
+}
+
 internal fun PipelineLink.problems(source: PipelineArtifact, consumer: PipelineArtifact): List<String> {
     if (source is PipelineArtifact.Spirv && consumer is PipelineArtifact.Spirv) {
         return problems(source.module, consumer.module)

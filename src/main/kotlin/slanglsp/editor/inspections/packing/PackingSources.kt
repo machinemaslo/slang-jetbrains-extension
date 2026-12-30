@@ -202,7 +202,13 @@ internal data class Record(
     val movable: Boolean,
     val qualified: String,
 )
-internal data class BufferUse(val name: String, val uniform: Boolean, val layout: String?, val namespace: String)
+internal data class BufferUse(
+    val name: String,
+    val uniform: Boolean,
+    val layout: String?,
+    val namespace: String,
+    val pushConstant: Boolean,
+)
 
 internal fun qualify(namespace: String, name: String): String = if (namespace.isEmpty()) name else "$namespace::$name"
 
@@ -350,8 +356,9 @@ internal class PackingFile(source: CharSequence) {
                     if (!cursor.take("<")) continue
                     val type = cursor.qualifiedName() ?: continue
                     val layout = if (cursor.take(",")) cursor.qualifiedName() ?: "" else null
-                    val uniform = token.text !in storageBuffers && !hasPushConstant(tokens, i)
-                    buffers.add(BufferUse(type, uniform, if (cursor.take(">")) layout else "", namespace))
+                    val uniform = token.text !in storageBuffers
+                    val explicit = if (cursor.take(">")) layout else ""
+                    buffers.add(BufferUse(type, uniform, explicit, namespace, uniform && hasPushConstant(tokens, i)))
                 }
             }
         }

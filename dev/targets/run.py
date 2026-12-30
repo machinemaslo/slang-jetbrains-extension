@@ -12,10 +12,12 @@ import sys
 if __package__:
     from . import evidence, stages
     from .commands import PROFILES, invoke
+    from .vm import kernel_size
 else:
     import evidence
     import stages
     from commands import PROFILES, invoke
+    from vm import kernel_size
 
 
 # File-producing shader targets for the compute fixture. Host programs and
@@ -53,11 +55,7 @@ def check_output(path):
     if path.suffix in (".dxbc", ".dxil") and header[:4] != b"DXBC":
         raise ValueError("missing DirectX container")
     if path.suffix == ".slangvm":
-        # Slang 2026.22: this compute-only fixture has zero VM functions and a kernel blob.
-        prefix = b"SVMC" + (100).to_bytes(4, "little") + b"SVFN" + (4).to_bytes(4, "little") + bytes(4) + b"SVKN"
-        size = int.from_bytes(header[24:28], "little")
-        if header[:24] != prefix or header[28:] != b"RIFF" or size < 12 or size > path.stat().st_size - 28:
-            raise ValueError("invalid Slang VM kernel header or length")
+        kernel_size(header, path.stat().st_size)
 
 
 def recipe(slangc, target, frontend, *, version=2):

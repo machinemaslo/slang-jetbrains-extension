@@ -128,15 +128,13 @@ internal class ShaderValidation(private val project: Project, private val scope:
             if (refresh) refreshOpenFiles()
         }
         watchFiles()
-        scope.launch {
+        scope.launch(Dispatchers.Default) {
             publications.collectLatest { revision ->
                 val (issues, config) = synchronized(pending) { history.diagnostics() to options }
                 val reports = if (issues.any { it.result?.shaderInterface != null }) {
                     readAction { pipelineDiagnostics(project, issues) }
                 } else issues
-                withContext(Dispatchers.EDT) {
-                    if (!project.isDisposed && revision == publications.value) problems.update(reports, config)
-                }
+                problems.update(reports, config) { revision == publications.value }
             }
         }
         scope.launch {
@@ -346,9 +344,11 @@ internal class ShaderValidation(private val project: Project, private val scope:
         })
     }
 
-    internal fun diagnostics(file: VirtualFile) = problems.diagnostics(file)
+    internal fun highlights(file: VirtualFile) = problems.highlights(file)
 
-    internal fun variantErrors(file: VirtualFile) = problems.variantErrors(file)
+    internal fun diagnostics(file: VirtualFile) = highlights(file)?.diagnostics.orEmpty()
+
+    internal fun variantErrors(file: VirtualFile) = highlights(file)?.errors.orEmpty()
 
     override fun dispose() = problems.dispose()
 

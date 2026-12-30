@@ -16,6 +16,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import slanglsp.SlangBundle.message
 import slanglsp.analysis.ProjectTrust
+import slanglsp.build.targets.shaderOutput
 import slanglsp.gpu.runtime.CompilationDatabase
 import slanglsp.gpu.runtime.RuntimeIndex
 import slanglsp.gpu.runtime.previewable
@@ -26,11 +27,12 @@ internal fun recordedVariant(name: String, options: List<String>, roots: List<St
     if (options.size !in 4..128 || options[0] != "-entry" || !options[1].isAsciiIdentifier() ||
         options[2] != "-target"
     ) return null
+    val output = shaderOutput(options[3]) ?: return null
     val hasProfile = options.getOrNull(4) == "-profile"
     val profile = if (hasProfile) options.getOrNull(5)?.takeIf(String::isNotEmpty) ?: return null else ""
     val defines = mutableListOf<String>()
     val variant = ShaderVariant(
-        name, options[3], profile, optimization = "", includePaths = roots.toList(),
+        name, output.id, profile, optimization = "", includePaths = roots.toList(),
         recordedFrom = name, inheritProjectSettings = false,
     )
     for (flag in options.drop(if (hasProfile) 6 else 4)) {

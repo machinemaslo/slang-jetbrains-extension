@@ -46,6 +46,15 @@ internal class MissingToolsTest {
     }
 
     @Test
+    fun hidesBackendPathProbesAndKeepsActionableFailures() {
+        for (tool in listOf("nvrtc", "metal", "llvm")) {
+            val result = build("$tool path: not found", missing(tool))
+            assertTrue(result.unavailable)
+            assertEquals("[E52002] ${message("build.engine.missing.$tool")}", result.log)
+        }
+    }
+
+    @Test
     fun retainsOtherNotesWhenCombiningErrors() {
         val result = build(
             load("fxc"), missing("fxc"),

@@ -3,7 +3,7 @@
 ## What works today
 
 The pinned Slang 2026.22 registry recognizes 33 outputs. Shader Builds exposes
-seven: SPIR-V, DXIL, DXBC (`sm_5_0`), HLSL, GLSL, Metal and WGSL. The last four emit source.
+[16 generation targets](../README.md), including source, binary and assembly variants.
 For a missing tool or an ambiguous layout, preserve editing, navigation and
 resource documentation. Limit build diagnostics to the affected variant.
 
@@ -12,19 +12,25 @@ resource documentation. Limit build diagnostics to the affected variant.
 | Linux, Intel Vulkan | Real Slang builds, SPIR-V Tools, glslang, Clang, Vulkan captures | Expanded layouts and execution tests |
 | Linux with DXC | DXIL disassembly, stage signatures, PSV0 register spaces, overlapping ranges and optional shared descriptors | Windows driver behavior and root signatures |
 | Windows Actions | DXC/FXC identities, invalid HLSL rejection, disassembly and D3D11/12 WARP readback | Hardware execution and driver-specific behavior |
-| macOS Actions | Apple Metal compilation and linking on Intel and ARM64 | Dispatch requires `SLANG_METAL_RUN=1` and a device |
+| macOS Actions | Apple Metal compilation, linking and paravirtual readback on Intel macOS | Physical Apple GPU behavior |
 | WebGPU | wgpu 0.33 pipeline creation, rejection of invalid WGSL, four-word readback on Intel Arc and CI llvmpipe | Common fill fixture needs `immediate_address_space` |
 | CUDA | Slang 2026.22 + NVRTC 12.9 PTX emission, ptxas acceptance and rejection of an invalid instruction | NVCC source path and NVIDIA device execution |
-| Linux CPU | C++ ABI assertions, guarded dispatch and LLVM IR verification with rejection tests | Other host ABIs and LLVM execution |
+| Linux CPU | C++ ABI assertions, guarded dispatch, LLVM IR verification and guarded SDK LLVM JIT readback | Other host ABIs and standalone IR execution |
+| Torch | Pinned upstream FileCheck for generated bindings and a rejected bodyless entry | PyTorch compilation, linking and execution |
 
 Use the [fixture commands](targets/README.md) for collection, verification and
-comparison. The Linux compute probe with a temporary DXC library emitted nine
-of 15 attempted artifacts. Five checks passed: SPIR-V validation, GLSL and
+comparison. The expanded Linux compute probe with temporary DXC and NVRTC libraries emitted 15
+of 24 attempted artifacts. Five common checks passed: SPIR-V validation, GLSL and
 HLSL recompilation, C++ syntax and LLVM IR verification. This is one fixture,
 not a target support percentage. The [workflow](../.github/workflows/target-validation.yml)
 is independent of release gates. It runs on selected PR changes, weekly and
 by manual dispatch once installed on the default branch. PRs run harness tests
-only. The dedicated validation branch runs the native matrix on push.
+only. Pushes to `revised-shader-analysis` trigger the native matrix.
+
+[Run 52825614949](https://github.com/machinemaslo/slang-jetbrains-extension/actions/runs/52825614949)
+produced 572 files for `8bc425e`. Nineteen targets emitted an artifact on at least one
+host. The Stage B offline replay also reads WGSL, PTX, LLVM IR and Metal library details
+from these bundles. The earlier run predates the Stage B plugin changes.
 
 [Run 52781459316](https://github.com/machinemaslo/slang-jetbrains-extension/actions/runs/52781459316)
 produced Slang 2026.22 bundles for commit `58b5788`: Linux 144 files, Windows
@@ -76,10 +82,10 @@ does not reread files or invoke a compiler. Backend rules run only after this ch
 The production decoders read emitted SPIR-V, DXIL and DXBC. They do not run `spirv-val` or
 merge frontend JSON into the emitted layout. Validation by an external tool,
 observed access in a capture and host contracts each require their own evidence.
-DirectX builds request the DXC or FXC path in the same invocation. Reuse requires a known
-library revision and tracks changes to the adjacent DXIL validator, if present.
-Its presence alone cannot prove invocation. DirectX records are session-local.
-Apply equivalent identity checks before publishing from another downstream tool.
+Downstream builds request the matching compiler path in the same invocation.
+Reusable results require a known revision of the reported file and track the
+adjacent DXIL validator for DXC. Its presence alone cannot prove invocation.
+These records are session-local. If the tool cannot be identified, rebuild.
 
 Both decoders reject artifacts larger than 4 MiB before allocating a full input.
 For B bytes, reading costs O(B) time and space. DirectX visits at most 64 parts
@@ -90,8 +96,11 @@ each occupied word once, at most min(128 × 64 × 4, 65536 / 4) = 16384 distinct
 words per accepted record. Comparison takes expected O(reader words) time.
 Nested records have a depth limit of eight. Float matrices require explicit
 major order, member offsets and stride. Each matrix contributes up to 16
-coordinate fields to the same 128-field budget. Matrix and record arrays
-are excluded. DXIL PSV0 accepts at most 4096 finite disjoint ranges per
+coordinate fields to the same 128-field budget. Fixed arrays of records share
+that budget and the module-wide 8192-member and 65536-word limits. Each array
+has at most 64 elements. Array expansion charges each repeated record against
+the member limit before walking its children. Matrix arrays are excluded.
+DXIL PSV0 accepts at most 4096 finite disjoint ranges per
 stage. Sorting costs O(R log R); merging two sorted lists costs O(R + S)
 time and O(1) additional space because each iteration consumes a range.
 No range is expanded by its declared array count. The `sharedRegisters`
@@ -248,6 +257,52 @@ the explicit Vulkan offset. Use validated emitted offsets and stride for that
 artifact; never promote a JSON or SDK estimate on disagreement. The upstream
 reflection cases check compiler consistency. Plugin decoder coverage remains a
 separate test requirement.
+
+## Wave 10, Stage B: production builds and worker prototype
+
+* Only manual builds read optional target details. At most 4096 bytes are read
+  per relevant artifact. Unknown Metal table formats and incomplete directives
+  stay quiet. No subprocess, device, or additional file read is needed for hover.
+* Binary and assembly variants share their backend packing defaults. Pipeline
+  evidence still requires a supported binary. DXIL 16-bit signatures require
+  consistent component, precision and feature flags. A precision difference
+  alone never triggers a conflict.
+* The [isolated worker](targets/README.md#isolated-sdk-worker) is a Linux experiment.
+  Test project imports, unsaved dependencies, specialization, cancellation and
+  full diagnostic parity before considering a production transport. Keep the
+  editor on the existing CLI path.
+* [Specialized checks](targets/specialized/README.md) cover C++ headers, CUDA
+  declarations, VM framing and SPIR-V assembly. Keep header and VM generation
+  out of shader variants. The separate LLVM `host-callable` probe matches the
+  WebGPU sequence and checks guard words. It does not load a saved `.ll` artifact.
+  Next steps include `host-host-callable`, PyTorch runtime integration, additional
+  host ABI coverage, VM execution and native NVIDIA readback.
+
+## Wave 10, Stage C: editor integration
+
+* Shader Builds explains each selectable target's tools or output. Direct
+  SPIR-V emission is available for binary and assembly. Test both imported
+  aliases and canonical target names across Apply and Reset.
+* The layout viewer and documentation share packing defaults. A Vulkan push
+  constant on `ConstantBuffer<T>` uses std430 for Vulkan and cbuffer packing
+  for DirectX. Skip unsupported layouts and reject conflicting captured offsets.
+* The optional [host contract](../README.md#check-linked-shaders-together)
+  checks an explicit stride or field offsets against each current SPIR-V
+  buffer independently. No target pair is presumed to share an ABI. After
+  indexing reports, each host link visits at most the reports at its two
+  endpoints, with at most 128 field lookups per visit. There are at most
+  256 links and 4096 history slots. Missing or ambiguous evidence stays quiet.
+* Validation groups and compares diagnostics off the UI thread. A single
+  snapshot supplies both active diagnostics and inactive variant errors.
+  With expected constant-time map access, grouping and comparison are linear
+  in report count, diagnostic count and processed text including variant keys.
+  UI publication touches changed rows and restarts analysis for affected files.
+  The annotator retrieves one snapshot per file and never invokes the compiler.
+* `ResourceBenchmarkTest.warmLookup` measures 101 batches of 4096 lookups
+  after 32 warm-up batches. A separate 10,000-call sample reports individual
+  percentiles including timer overhead. Neither test measures UI queueing or
+  time waiting for the read lock. Check both navigation
+  directions and ensure repeated queries do not resolve files again.
 
 ## Backend review checklist
 

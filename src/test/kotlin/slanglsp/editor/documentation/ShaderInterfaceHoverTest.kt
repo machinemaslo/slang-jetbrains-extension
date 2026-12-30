@@ -53,7 +53,7 @@ internal class ShaderInterfaceHoverTest {
                 val documents = PsiDocumentManager.getInstance(shader.project)
                 val document = checkNotNull(documents.getDocument(header))
                 WriteCommandAction.runWriteCommandAction(shader.project) {
-                    document.setText("struct Tile { float4 weight; };")
+                    document.replaceString(0, document.textLength, "struct Tile { float4 weight; };")
                     documents.commitDocument(document)
                 }
                 assertEquals(16L, payload()?.size)
@@ -73,6 +73,7 @@ internal class ShaderInterfaceHoverTest {
                 val header = fixture.addFileToProject("types.slangh", """
                     struct Tile { float scale; float4 tint; float weight; };
                     struct Basis { float2x3 axes; float tail; };
+                    struct Unbound { float value; };
                 """.trimIndent())
                 val shader = fixture.configureByText("main.slang", """
                     #include "types.slangh"
@@ -96,17 +97,31 @@ internal class ShaderInterfaceHoverTest {
                 select(ShaderVariant(matrixLayout = MatrixLayout.ROW_MAJOR))
                 assertEquals(32L, layout("Basis").members.first { it.name == "tail" }.offset)
                 assertEquals("spirv · std430 · row_major", layout("Basis").context)
-                select(ShaderVariant(target = "dxil", profile = "sm_6_6"))
-                assertEquals(24L, layout("Tile").size)
-                assertEquals(4L, tint()?.member?.offset)
-                assertEquals("dxil · ScalarDataLayout", tint()?.context)
-                select(ShaderVariant(target = "dxbc", profile = "sm_5_0"))
-                assertEquals(24L, layout("Tile").size)
-                assertEquals(4L, tint()?.member?.offset)
-                assertEquals("dxbc · ScalarDataLayout", tint()?.context)
-                select(ShaderVariant(target = "metal", profile = ""))
-                assertNull(structLayoutDetails(token("Tile")))
-                assertNull(tint())
+                // slangc spirv-asm: OpMemberDecorate Offset 0/16/32, ArrayStride 48.
+                select(ShaderVariant(target = "spirv-assembly"))
+                val tile = layout("Tile")
+                assertEquals(48L, tile.size)
+                assertEquals(listOf(0L, 16L, 32L), tile.members.filter { it.name != null }.map { it.offset })
+                assertEquals("spirv-asm · std430", tint()?.context)
+                assertTrue(tile.agreesWithOffsets(mapOf("tint" to 16L, "weight" to 32L)))
+                assertFalse(tile.agreesWithOffsets(mapOf("tint" to 4L)))
+                // DXC's dxil-asm buffer definition reports offsets 0/4/20 and an element size of 24.
+                for (target in listOf("dxil", "dxil-asm", "dxbc", "dxbc-asm")) {
+                    val profile = if (target.startsWith("dxil")) "sm_6_6" else "sm_5_0"
+                    select(ShaderVariant(target = target, profile = profile))
+                    val directX = layout("Tile")
+                    assertEquals(24L, directX.size, target)
+                    assertEquals(listOf(0L, 4L, 20L), directX.members.map { it.offset }, target)
+                    assertEquals(4L, tint()?.member?.offset, target)
+                    assertEquals("$target · ScalarDataLayout", tint()?.context)
+                }
+                for (target in listOf("metal", "metallib-asm", "cpp", "cuda", "ptx", "llvm-shader-ir")) {
+                    select(ShaderVariant(target = target, profile = ""))
+                    assertEquals(target, settings.activeShaderVariant().target)
+                    assertNull(structLayoutDetails(token("Tile")), target)
+                    assertNull(structLayoutDetails(token("Unbound")), target)
+                    assertNull(tint(), target)
+                }
                 settings.setState(original)
                 assertEquals(48L, layout("Tile").size)
             } finally {
@@ -220,6 +235,11 @@ internal class ShaderInterfaceHoverTest {
             val after = tintPage()
             assertNotSame(before, after)
             assertTrue("dxil · ScalarDataLayout" in after.html, after.html)
+            val settings = checkNotNull(NativeServerSupport.awaitResult {
+                NativeHoverDocumentation.html(file, source.indexOf("settings.scale"))
+            })
+            assertTrue("<b>Storage:</b> uniform buffer" in settings, settings)
+            assertTrue("dxil · DirectX cbuffer" in settings, settings)
             val dxil = factorPage()
             assertNotSame(spirv, dxil)
             assertTrue("<pre>parameter<br>" in dxil.html && "Storage:" !in dxil.html, dxil.html)
@@ -269,12 +289,23 @@ internal class ShaderInterfaceHoverTest {
                 assertNull(declaration("image)"))
                 val settings = ProjectSettings.getInstance(file.project)
                 val original = settings.state
-                for (target in listOf("dxil", "hlsl", "glsl", "metal", "wgsl")) {
-                    val variant = ShaderVariant(target = target, profile = if (target == "dxil") "sm_6_6" else "")
+                val assembly = ShaderVariant(target = "spirv-asm", profile = "")
+                settings.setState(original.copy(shaderBuilds = BuildOptions(variants = listOf(assembly))))
+                verify("values,", "parameter", "push constant (SPIR-V default)")
+                assertTrue("spirv-asm · std140" in html("globals;"))
+                for (target in listOf("dxil", "dxil-asm", "hlsl", "glsl", "metal", "wgsl", "metallib-asm")) {
+                    val directX = target.startsWith("dxil")
+                    val variant = ShaderVariant(target = target, profile = if (directX) "sm_6_6" else "")
                     settings.setState(original.copy(shaderBuilds = BuildOptions(variants = listOf(variant))))
                     assertEquals(target, settings.activeShaderVariant().target)
                     assertFalse("Storage:" in html("values,"), target)
                     verify("params,", "parameter", "uniform buffer")
+                    val globals = html("globals;")
+                    if (directX) {
+                        assertTrue("$target · DirectX cbuffer" in globals, globals)
+                    } else {
+                        assertFalse("Size:" in globals || "Alignment:" in globals, globals)
+                    }
                     assertBindingDetails(html("bound;"), "Vulkan", "3", "1")
                 }
                 settings.setState(original)

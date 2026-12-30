@@ -225,11 +225,11 @@ internal class StructPackingTest {
     @Test
     fun detectsCompilerCommandsWithoutMixingFlagsAcrossTargets() {
         val commands = PackingCommands()
-        commands.scan("""
+        commands.scan($$"""
             # COMMAND slangc -target spirv
             find_program(SLANGC NAMES slangc)
             add_custom_command(
-                COMMAND "${'$'}{SLANGC}"
+                COMMAND "${SLANGC}"
                     -target spirv -fvk-use-scalar-layout -matrix-layout-row-major
                     -o output.spv shader.slang
                 COMMAND slangc -target dxil -matrix-layout-row-major shader.slang
@@ -260,7 +260,10 @@ internal class StructPackingTest {
         val directX = ShaderVariant(target = "dxil", profile = "sm_6_6").defaults()
         assertEquals(setOf(PackingTarget.DIRECTX), directX.targets)
         assertTrue(plans(directX).isEmpty())
-        for (target in listOf("hlsl", "glsl", "metal", "wgsl")) {
+        assertEquals(vulkan, ShaderVariant(target = "spirv-asm").defaults())
+        assertEquals(directX, ShaderVariant(target = "dxil-asm", profile = "sm_6_6").defaults())
+        assertEquals(directX, ShaderVariant(target = "dxbc-asm", profile = "sm_5_0").defaults())
+        for (target in listOf("hlsl", "glsl", "metal", "wgsl", "metallib", "metallib-asm", "cuda", "ptx", "cpp", "llvm-shader-ir")) {
             val variant = ShaderVariant(target = target, profile = "")
             assertTrue(variant.defaults().unsupported, target)
             assertTrue(plans(variant.copy(matrixLayout = MatrixLayout.ROW_MAJOR).defaults()).isEmpty(), target)
@@ -569,6 +572,25 @@ internal class StructPackingTest {
         val layout = types.layouts("Data").single()
         assertEquals(BufferLayout.STD430, layout)
         assertEquals(listOf(32L, 24L), types.fields(file.records.single(), layout)?.map { it.size })
+    }
+
+    @Test
+    fun vulkanPushAttributePreservesDirectXConstantBufferPacking() {
+        val file = PackingFile("""
+            struct Data { float a; float3 b; float c; };
+            [[vk::push_constant]] ConstantBuffer<Data> value;
+        """.trimIndent())
+        fun record(target: PackingTarget): RecordLayout {
+            val types = PackingTypes(listOf(file), target)
+            val layout = types.layouts("Data").single()
+            return layout.record(checkNotNull(types.fields(file.records.single(), layout)))
+        }
+        // Slang 2026.22, checked with spirv-dis (1.5) and dxc -dumpbin (sm_6_6).
+        assertEquals(listOf(0L, 16L, 28L), record(PackingTarget.VULKAN).offsets)
+        val directX = record(PackingTarget.DIRECTX)
+        assertEquals(listOf(0L, 4L, 16L), directX.offsets)
+        assertEquals(20L, directX.extent.size)
+        assertEquals(16, directX.extent.alignment)
     }
 
     @Test

@@ -7,6 +7,7 @@ import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer
 import com.intellij.icons.AllIcons
 import com.intellij.lang.annotation.AnnotationHolder
 import com.intellij.lang.annotation.Annotator
+import com.intellij.openapi.application.EDT
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.TextRange
@@ -16,16 +17,29 @@ import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
 import com.intellij.psi.PsiManager
 import javax.swing.Icon
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import slanglsp.SlangBundle.message
 import slanglsp.build.BuildOptions
 import slanglsp.build.ShaderDiagnostic
 import slanglsp.build.ValidationMode
 import slanglsp.server.nativeclient.DiagnosticNotifications
 
+internal class ValidationHighlights(
+    val diagnostics: List<Pair<ShaderDiagnostic, String>>,
+    val errors: List<VariantError>,
+)
+
 /** Retain failures in other translation units when a single shader is rebuilt. */
 internal class ValidationProblems(override val project: Project) : ProblemsProvider {
-    @Volatile private var rows = emptyMap<VirtualFile, List<Row>>()
-    @Volatile private var inactive = emptyMap<VirtualFile, List<VariantError>>()
+    private class Snapshot(
+        val rows: Map<VirtualFile, List<Row>>,
+        val highlights: Map<VirtualFile, ValidationHighlights>,
+    )
+
+    @Volatile private var snapshot = Snapshot(emptyMap(), emptyMap())
 
     private inner class Row(val diagnostic: ShaderDiagnostic, entries: String, variant: String, val active: Boolean) : FileProblem {
         override val provider: ProblemsProvider get() = this@ValidationProblems
@@ -36,65 +50,87 @@ internal class ValidationProblems(override val project: Project) : ProblemsProvi
         override val icon: Icon get() = if (diagnostic.error) AllIcons.General.Error else AllIcons.General.Warning
     }
 
-    fun variantErrors(file: VirtualFile) = inactive[file].orEmpty()
+    fun highlights(file: VirtualFile) = snapshot.highlights[file]
 
-    fun diagnostics(file: VirtualFile): List<Pair<ShaderDiagnostic, String>> =
-        rows[file].orEmpty().filter { it.active }.map { it.diagnostic to it.text }
-
-    fun update(reports: List<ValidationReport>, config: BuildOptions) {
-        val previous = rows
+    /** One collectLatest producer. Group, localize and diff on its background dispatcher. */
+    suspend fun update(reports: List<ValidationReport>, config: BuildOptions, current: () -> Boolean) {
+        val previous = snapshot
+        val context = currentCoroutineContext()
         val active = config.active
         val all = config.validation == ValidationMode.SAVE_ALL
         val grouped = linkedMapOf<Pair<ShaderDiagnostic, String>, MutableSet<String>>()
-        val other = mutableMapOf<VirtualFile, MutableList<VariantError>>()
+        val other = mutableMapOf<VirtualFile, MutableSet<VariantError>>()
         for ((target, variant, state, result, _, explicit) in reports) {
+            context.ensureActive()
             if (state != ValidationState.PASSED && state != ValidationState.FAILED) continue
+            val selected = variant == active
             for (issue in result?.diagnostics.orEmpty()) {
+                context.ensureActive()
                 val file = issue.file?.takeIf { it.isValid } ?: continue
-                if (variant == active || all) {
+                if (selected || all) {
                     grouped.getOrPut(issue to variant.name) { linkedSetOf() }
                         .add("${target.file.path}: ${target.entry} [${target.stage}]")
                 }
-                if (variant != active && (explicit || all) && issue.error) {
-                    other.getOrPut(file) { mutableListOf() }.add(VariantError(variant, issue))
+                if (!selected && (explicit || all) && issue.error) {
+                    other.getOrPut(file) { linkedSetOf() }.add(VariantError(variant, issue))
                 }
             }
         }
         val next = grouped.map { (key, entries) ->
+            context.ensureActive()
             val (issue, name) = key
             Row(issue, entries.joinToString(), name, name == active.name)
         }.groupBy { it.file }.toMutableMap()
-        val markers = (inactive.keys + other.keys).filter { inactive[it] != other[it] }
-        inactive = other
-        val changed = (previous.keys + next.keys).filterTo(mutableSetOf()) { file ->
-            val before = previous[file]
+        val changed = mutableSetOf<VirtualFile>()
+        val restart = mutableSetOf<VirtualFile>()
+        val highlights = mutableMapOf<VirtualFile, ValidationHighlights>()
+        val files = buildSet {
+            addAll(previous.highlights.keys)
+            addAll(next.keys)
+            addAll(other.keys)
+        }
+        for (file in files) {
+            context.ensureActive()
+            val before = previous.rows[file]
             val after = next[file]
-            if (before != null && after != null && before.size == after.size && before.indices.all {
-                    before[it].active == after[it].active &&
-                        before[it].diagnostic == after[it].diagnostic && before[it].text == after[it].text
-                }
-            ) {
-                next[file] = before
-                false
-            } else {
-                true
+            val same = before === after || before != null && after != null && before.size == after.size && before.indices.all {
+                before[it].active == after[it].active &&
+                    before[it].diagnostic == after[it].diagnostic && before[it].text == after[it].text
             }
+            if (same && before != null) next[file] = before
+            if (!same) changed.add(file)
+            val old = previous.highlights[file]
+            val errors = other[file].orEmpty().toList()
+            if (same && old != null && old.errors == errors) {
+                highlights[file] = old
+                continue
+            }
+            restart.add(file)
+            if (after == null && errors.isEmpty()) continue
+            val diagnostics = after.orEmpty().mapNotNull { if (it.active) it.diagnostic to it.text else null }
+            highlights[file] = ValidationHighlights(diagnostics, errors)
         }
-        if (changed.isEmpty() && markers.isEmpty()) return
-        rows = next
-        val collector = ProblemsCollector.getInstance(project)
-        val daemon = DaemonCodeAnalyzer.getInstance(project)
-        val manager = PsiManager.getInstance(project)
-        for (file in changed) {
-            previous[file]?.forEach(collector::problemDisappeared)
-            next[file]?.forEach(collector::problemAppeared)
-        }
-        for (file in changed + markers) {
-            if (file.isValid) manager.findFile(file)?.let { daemon.restart(it, this) }
+        if (restart.isEmpty()) return
+        withContext(Dispatchers.EDT) {
+            currentCoroutineContext().ensureActive()
+            if (project.isDisposed || !current()) return@withContext
+            snapshot = Snapshot(next, highlights)
+            val collector = ProblemsCollector.getInstance(project)
+            val daemon = DaemonCodeAnalyzer.getInstance(project)
+            val manager = PsiManager.getInstance(project)
+            for (file in changed) {
+                previous.rows[file]?.forEach(collector::problemDisappeared)
+                next[file]?.forEach(collector::problemAppeared)
+            }
+            for (file in restart) {
+                if (file.isValid) manager.findFile(file)?.let { daemon.restart(it, this@ValidationProblems) }
+            }
         }
     }
 
     override fun dispose() {
+        val rows = snapshot.rows
+        snapshot = Snapshot(emptyMap(), emptyMap())
         if (!project.isDisposed && rows.isNotEmpty()) {
             val collector = ProblemsCollector.getInstance(project)
             for (list in rows.values) list.forEach(collector::problemDisappeared)
@@ -126,8 +162,9 @@ internal class ShaderValidationAnnotator : Annotator {
         val project = file.project
         val validation = project.getServiceIfCreated(ShaderValidation::class.java) ?: return
         val source = file.virtualFile ?: return
-        val issues = validation.diagnostics(source)
-        val errors = validation.variantErrors(source)
+        val highlights = validation.highlights(source) ?: return
+        val issues = highlights.diagnostics
+        val errors = highlights.errors
         if (issues.isEmpty() && errors.isEmpty()) return
         val document = PsiDocumentManager.getInstance(project).getDocument(file) ?: return
         if (errors.isNotEmpty()) annotateVariantErrors(file, document, errors, holder)

@@ -24,15 +24,29 @@ internal class CompilationEvidenceTest {
     fun downstreamIdentityRequiresOneAbsolutePathAndTracksChanges(@TempDir root: Path) {
         val library = Files.writeString(root.resolve(System.mapLibraryName("dxcompiler")), "first")
         val trace = "dxc path: $library"
-        assertNull(directXCompiler("dxc path: not found"))
-        assertNull(directXCompiler("$trace\n$trace"))
-        val initial = checkNotNull(directXCompiler(trace))
+        assertNull(downstreamCompiler("dxc path: not found", "dxil"))
+        assertNull(downstreamCompiler("$trace\n$trace", "dxil"))
+        val initial = checkNotNull(downstreamCompiler(trace, "dxil"))
         assertTrue(initial.current())
         Files.writeString(checkNotNull(initial.validatorPath), "validator")
         assertFalse(initial.current())
-        val paired = checkNotNull(directXCompiler(trace))
+        val paired = checkNotNull(downstreamCompiler(trace, "dxil"))
         Files.writeString(library, "replacement")
         assertFalse(paired.current())
+    }
+
+    @Test
+    fun downstreamReportsMustBelongToTheSelectedBackend(@TempDir root: Path) {
+        val file = Files.writeString(root.resolve("compiler"), "original")
+        for ((target, tool) in mapOf("ptx" to "nvrtc", "llvm-shader-ir" to "llvm", "metallib" to "metal", "spirv-asm" to "spirv-dis")) {
+            val trace = "$tool path: $file"
+            assertNull(downstreamCompiler(trace, "cpp"))
+            assertNull(downstreamCompiler("$trace\n$trace", target))
+            val identity = checkNotNull(downstreamCompiler(trace, target))
+            assertTrue(identity.current())
+            Files.writeString(file, "changed: $target")
+            assertFalse(identity.current())
+        }
     }
 
     @Test

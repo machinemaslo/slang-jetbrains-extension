@@ -115,11 +115,14 @@ internal class PackingTypes(
             val defaults = if (unknown) PackingTarget.entries - PackingTarget.AUTO else targets
             val uniform = defaults.mapTo(mutableSetOf()) { it.defaultLayout(true) }
             val storage = defaults.mapTo(mutableSetOf()) { it.defaultLayout(false) }
-            for ((typeName, isUniform, layout, namespace) in file.buffers) {
+            // vk::push_constant changes Vulkan packing only. DXIL still uses a constant buffer.
+            val push = defaults.mapTo(mutableSetOf()) { it.defaultLayout(it != PackingTarget.VULKAN) }
+            for ((typeName, isUniform, layout, namespace, pushConstant) in file.buffers) {
                 val name = layoutName(layout?.let { symbols.resolve(file, namespace, it) })
                 val implicit = name == null || name == "DefaultDataLayout"
                 val layouts = when {
                     unsupported -> setOf(null)
+                    implicit && pushConstant -> push
                     implicit -> if (isUniform) uniform else storage
                     name == "Std430DataLayout" -> setOf(BufferLayout.STD430)
                     name == "Std140DataLayout" -> setOf(BufferLayout.STD140)

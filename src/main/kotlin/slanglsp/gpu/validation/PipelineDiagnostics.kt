@@ -48,30 +48,47 @@ internal fun pipelineDiagnostics(project: Project, reports: List<ValidationRepor
     }
     val diagnostics = mutableListOf<ValidationReport>()
     val declarations = hashMapOf<VirtualFile, ShaderDeclarations>()
+    fun report(build: EndpointBuild, buffer: String?, problems: List<String>, requireDeclaration: Boolean = false) {
+        if (problems.isEmpty()) return
+        val shader = build.report.target
+        val text = documents.getDocument(shader.file) ?: return
+        val contents = text.immutableCharSequence
+        if (!contents.hasSourceName(shader.offset, shader.entry)) return
+        val declaration = buffer?.let { name ->
+            declarations.getOrPut(shader.file) {
+                ShaderDeclarations(directiveAwareTokens(contents).toList())
+            }.unique(name)
+        }
+        if (requireDeclaration && declaration == null) return
+        val offset = declaration?.offset ?: shader.offset
+        val line = text.getLineNumber(offset)
+        val column = offset - text.getLineStartOffset(line) + 1
+        val issues = problems.map { ShaderDiagnostic(shader.file, line + 1, column, it, false) }
+        diagnostics.add(build.report.copy(result = build.result.copy(diagnostics = issues)))
+    }
+
     for (link in links) {
         val producers = indexed.getValue(link.producer)
         val consumers = indexed.getValue(link.consumer)
+        if (link.host != null && link.written != null && link.read != null) {
+            fun checkHost(builds: Collection<EndpointBuild?>, buffer: String) {
+                for (build in builds) {
+                    ProgressManager.checkCanceled()
+                    if (build == null) continue
+                    val issue = link.host.problem(link.name, buffer, build.evidence.artifact) ?: continue
+                    report(build, buffer, listOf(issue), requireDeclaration = true)
+                }
+            }
+            checkHost(producers.values, link.written)
+            if (producers !== consumers || link.written != link.read) checkHost(consumers.values, link.read)
+        }
         for (variant in (if (consumers.size <= producers.size) consumers else producers).keys) {
             ProgressManager.checkCanceled()
             val writer = producers[variant] ?: continue
             val endpoint = consumers[variant] ?: continue
             val reader = endpoint.report
             if (reader.variant != writer.report.variant || !writer.evidence.compatibleWith(endpoint.evidence)) continue
-            val problems = link.problems(writer.evidence.artifact, endpoint.evidence.artifact)
-            if (problems.isEmpty()) continue
-            val shader = reader.target
-            val text = documents.getDocument(shader.file) ?: continue
-            val contents = text.immutableCharSequence
-            if (!contents.hasSourceName(shader.offset, shader.entry)) continue
-            val offset = link.read?.let { name ->
-                declarations.getOrPut(shader.file) {
-                    ShaderDeclarations(directiveAwareTokens(contents).toList())
-                }.unique(name)?.offset
-            } ?: shader.offset
-            val line = text.getLineNumber(offset)
-            val column = offset - text.getLineStartOffset(line) + 1
-            val issues = problems.map { ShaderDiagnostic(shader.file, line + 1, column, it, false) }
-            diagnostics.add(reader.copy(result = endpoint.result.copy(diagnostics = issues)))
+            report(endpoint, link.read, link.problems(writer.evidence.artifact, endpoint.evidence.artifact))
         }
     }
     return if (diagnostics.isEmpty()) reports else reports + diagnostics

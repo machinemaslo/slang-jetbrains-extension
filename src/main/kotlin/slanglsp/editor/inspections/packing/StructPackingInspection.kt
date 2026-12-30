@@ -53,11 +53,10 @@ import slanglsp.settings.project.ProjectSettings
 internal fun ShaderVariant.packingDefaults(target: PackingTarget, rowMajor: Boolean): PackingDefaults {
     val configured = !inheritProjectSettings || recordedFrom.isNotEmpty() ||
         matrixLayout != MatrixLayout.DEFAULT || this.target != ShaderOutput.SPIRV.id
-    val layout = when {
-        target != PackingTarget.AUTO || !configured -> target
-        this.target == ShaderOutput.DXIL.id || this.target == ShaderOutput.DXBC.id -> PackingTarget.DIRECTX
-        this.target == ShaderOutput.SPIRV.id -> PackingTarget.VULKAN
-        else -> return unsupportedPacking
+    val layout = if (target == PackingTarget.AUTO && configured) {
+        defaultPacking(this.target) ?: return unsupportedPacking
+    } else {
+        target
     }
     val rows = when (matrixLayout) {
         MatrixLayout.DEFAULT -> !configured && rowMajor

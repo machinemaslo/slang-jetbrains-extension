@@ -52,7 +52,94 @@ internal class DirectXInterfaceTest {
         return data.array()
     }
 
-    private fun program(version: Int) = words(version, 7, 0x4c495844, 0x100, 16, 4, 0xDEC04342.toInt())
+    private fun program(version: Int) = words(version, 7, 0x4c495844, 0x100 + (version and 15), 16, 4, 0xDEC04342.toInt())
+
+    // Linux DXC 1.10, -Qstrip_reflect. vs_6_2 -enable-16bit-types writes
+    // float16_t2, int16_t, uint16_t and float. ps_6_2 reads the corresponding
+    // min16 types and float. DXC packs AUX differently in the two signatures.
+    private val names = "SV_Position\u0000TEXCOORD\u0000COLOR\u0000UV\u0000AUX\u0000\u0000\u0000".encodeToByteArray()
+    private val nativeOutputs = words(
+        5, 8,
+        0, 168, 0, 1, 3, 0, 15, 0,
+        0, 180, 1, 0, 6, 1, 0xc03, 0,
+        0, 189, 0, 0, 5, 2, 0xe01, 0,
+        0, 195, 0, 0, 4, 2, 0xd02, 0,
+        0, 198, 0, 0, 3, 3, 0xe01, 0,
+    ) + names
+    private val minimumInputs = words(
+        5, 8,
+        0, 168, 0, 1, 3, 0, 15, 0,
+        0, 180, 1, 0, 6, 1, 0x103, 1,
+        0, 198, 0, 0, 3, 1, 0x404, 0,
+        0, 189, 0, 0, 5, 2, 0x101, 4,
+        0, 195, 0, 0, 4, 2, 0x202, 5,
+    ) + names
+
+    private fun nativeVertex() = checkNotNull(
+        directXInterface(
+            container("SFI0" to words(0x40000, 0), "OSG1" to nativeOutputs, "DXIL" to program(0x10062)),
+            "vertex",
+        )
+    )
+
+    private fun minimumPixel() = checkNotNull(
+        directXInterface(
+            container("SFI0" to words(0x10, 0), "ISG1" to minimumInputs, "DXIL" to program(0x62)),
+            "pixel",
+        )
+    )
+
+    @Test
+    fun distinguishesNativeAndMinimumPrecisionWithoutWarningAboutPrecisionAlone() {
+        val source = nativeVertex()
+        val target = minimumPixel()
+        assertEquals(
+            listOf("float16_t.xy", "int16_t.x", "uint16_t.y", "float.x"),
+            source.fields.values.map { it.describe() },
+        )
+        assertEquals(
+            listOf("min16float.x", "float.z", "min16int.x", "min16uint.y"),
+            target.fields.values.map { it.describe() },
+        )
+        assertNull(source.firstConflict(target))
+        minimumInputs[56] = 3 // Full-precision float
+        minimumInputs[68] = 0
+        assertNull(source.firstConflict(minimumPixel()))
+    }
+
+    @Test
+    fun checksSixteenBitLanesAndNumericFamiliesOnlyForUsedInputs() {
+        nativeOutputs[65] = 13 // TEXCOORD1.x never written
+        val source = nativeVertex()
+        val conflict = checkNotNull(source.firstConflict(minimumPixel()))
+        assertEquals("float16_t.y", conflict.provided)
+        assertEquals("min16float.x", conflict.required)
+        minimumInputs[65] = 2
+        assertNull(source.firstConflict(minimumPixel()))
+        minimumInputs[120] = 4 // COLOR now reads min16uint
+        minimumInputs[132] = 5
+        val mismatch = checkNotNull(source.firstConflict(minimumPixel()))
+        assertEquals("int16_t.x", mismatch.provided)
+        assertEquals("min16uint.x", mismatch.required)
+        minimumInputs[129] = 0
+        assertNull(source.firstConflict(minimumPixel()))
+    }
+
+    @Test
+    fun requiresConsistentShaderModelFeatureFlagsAndPrecisionCodes() {
+        val signature = "OSG1" to nativeOutputs
+        val code = "DXIL" to program(0x10062)
+        val native = "SFI0" to words(0x40000, 0)
+        assertNull(directXInterface(container(signature, code), "vertex"))
+        assertNull(directXInterface(container(signature, code, native, native), "vertex"))
+        assertNull(directXInterface(container(signature, "DXIL" to program(0x10061), native), "vertex"))
+        for (flags in listOf(words(0x40000), words(0x40010, 0), words(0x10, 0))) {
+            assertNull(directXInterface(container(signature, code, "SFI0" to flags), "vertex"))
+        }
+        minimumInputs[68] = 5 // uint precision on a float field
+        val invalid = container("ISG1" to minimumInputs, "DXIL" to program(0x62), "SFI0" to words(0x10, 0))
+        assertNull(directXInterface(invalid, "pixel"))
+    }
 
     private fun vertex() = checkNotNull(
         directXInterface(container("OSG1" to outputs, "DXIL" to program(0x10060)), "vertex")
@@ -139,7 +226,7 @@ internal class DirectXInterfaceTest {
         assertNull(source.descriptorConflict(consumer(raw, raw)))
         assertNull(producer(vertexPsv, vertexPsv).descriptorConflict(target))
         assertNull(vertex().descriptorConflict(target))
-        for (length in 0 until vertexPsv.size step 4) {
+        for (length in vertexPsv.indices step 4) {
             assertNull(producer(vertexPsv.copyOf(length)).descriptorConflict(target))
         }
         for ((word, value) in listOf(0 to 36, 7 to 0, 16 to Int.MAX_VALUE, 17 to 16, 26 to 3, 27 to -1, 28 to 12)) {

@@ -33,6 +33,7 @@ internal fun diagnoseMissingTools(diagnostics: List<ShaderDiagnostic>): List<Sha
             "dxc" -> message("build.engine.missing.dxc")
             "fxc" -> message("build.engine.missing.fxc")
             "nvrtc" -> message("build.engine.missing.nvrtc")
+            "llvm" -> message("build.engine.missing.llvm")
             "metal" -> message("build.engine.missing.metal")
             "tint" -> message("build.engine.missing.tint")
             "glslang" -> message("build.engine.missing.glslang", group.map { it.second }.distinct().joinToString())

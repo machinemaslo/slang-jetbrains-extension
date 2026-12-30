@@ -1,6 +1,5 @@
 package slanglsp.gpu.connections
 
-import slanglsp.gpu.connections.query.ResourceLinks
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.components.service
 import com.intellij.openapi.roots.ModuleRootModificationUtil
@@ -9,41 +8,85 @@ import com.intellij.testFramework.runInEdtAndWait
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.system.measureNanoTime
-import slanglsp.analysis.sourceDigest
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
+import slanglsp.analysis.sourceDigest
 import slanglsp.editor.NativeServerSupport
+import slanglsp.gpu.connections.query.ResourceLinks
 
 @Tag("benchmark")
 @Tag("gpu")
 internal class ResourceBenchmarkTest : ResourceFixture() {
+    /**
+     * Wall time for ResourceLinks.targets on one indexed PSI file, consuming the returned map size.
+     * Report throughput using batch means and sample individual calls separately with timer overhead.
+     * Fixture setup, index publication, service resolution and read lock acquisition are untimed.
+     */
     @Test
     fun warmLookup() {
         val fixture = NativeServerSupport.isolatedFixture("ResourceLinks")
         runInEdtAndWait { fixture.setUp() }
         try {
             lateinit var source: PsiFile
+            lateinit var destination: PsiFile
             runInEdtAndWait {
                 ModuleRootModificationUtil.addContentRoot(fixture.module, fixture.tempDirPath)
                 source = fixture.addFileToProject("shade.slang", producer)
-                fixture.addFileToProject("post.slang", consumer)
+                destination = fixture.addFileToProject("post.slang", consumer)
                 fixture.addFileToProject("frame.slang-gpu.tsv", trace())
             }
+            val service = fixture.project.service<ResourceLinks>()
+            val output = producer.indexOf("glow")
+            val input = consumer.indexOf("bloom")
             checkNotNull(NativeServerSupport.awaitResult {
-                runReadActionBlocking { fixture.project.service<ResourceLinks>().targets(source).takeIf { it.isNotEmpty() } }
+                runReadActionBlocking {
+                    service.targets(source)[output]?.takeIf { it.isNotEmpty() }
+                }
             })
-            runReadActionBlocking {
-                val service = fixture.project.service<ResourceLinks>()
+
+            val batchSize = 4_096
+            fun batch() = runReadActionBlocking {
                 var hits = 0
-                val times = LongArray(101) {
-                    measureNanoTime {
-                        repeat(100) { hits += service.targets(source).size }
-                    } / 100
-                }.sorted()
-                assertEquals(10100, hits)
-                println("GPU IDE warm lookup median=${times[50]} p95=${times[95]} ns")
+                val elapsed = measureNanoTime {
+                    repeat(batchSize) { hits += service.targets(source).size }
+                }
+                assertEquals(batchSize, hits)
+                elapsed
+            }
+
+            // Exercise the same loop through JIT warm-up, then retain every measured batch.
+            val warmups = 32
+            repeat(warmups) { batch() }
+            val times = LongArray(101) { batch() }.sorted()
+            val median = times[times.size / 2] / batchSize
+            val p95 = times[(95 * times.size - 1) / 100] / batchSize
+            println("GPU IDE warm lookup median=$median p95=$p95 ns/lookup (batch means, " +
+                "warmups=$warmups samples=${times.size} batch=$batchSize)")
+
+            // Batch means hide isolated pauses. Keep the timer and result array outside the throughput loop.
+            val samples = LongArray(10_000)
+            runReadActionBlocking {
+                var hits = 0
+                for (index in samples.indices) {
+                    samples[index] = measureNanoTime { hits += service.targets(source).size }
+                }
+                assertEquals(samples.size, hits)
+            }
+            samples.sort()
+            fun percentile(rank: Int) = samples[(rank * samples.size - 1) / 100]
+            println("GPU IDE individual lookup median=${percentile(50)} p95=${percentile(95)} " +
+                "p99=${percentile(99)} max=${samples.last()} ns (samples=${samples.size})")
+
+            // Alternate both ends of the trace to exercise cache reuse across editor switches.
+            runReadActionBlocking {
+                val resolutions = service.destinationLookups
+                repeat(1_024) {
+                    assertEquals("bloom", service.targets(source).getValue(output).single().target.fact.name)
+                    assertEquals("glow", service.targets(destination).getValue(input).single().target.fact.name)
+                }
+                assertEquals(resolutions, service.destinationLookups)
             }
         } finally {
             runInEdtAndWait { fixture.tearDown() }

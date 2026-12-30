@@ -21,6 +21,8 @@ internal class StructuredArrayTest {
         element: Int = 3,
         decoration: Int = 6,
         offset: Int = 0,
+        innerOffset: Int = 0,
+        innerType: Int = 3,
     ): BufferRecord? {
         val words = intArrayOf(
             0x07230203, 0x10500, 0, 15, 0,
@@ -28,6 +30,8 @@ internal class StructuredArrayTest {
             0x70005, 9, 0x75727453, 0x72757463, 0x75426465, 0x72656666, 0, // StructuredBuffer
             0x30005, 11, 0x62, // b
             0x40006, 7, 0, 0x78, // x
+            0x40006, 14, 0, 0x79, // y
+            0x50048, 14, 0, 35, innerOffset,
             0x40047, 11, 33, 0,
             0x40047, 11, 34, 0,
             0x50048, 9, 0, 35, 0,
@@ -38,6 +42,7 @@ internal class StructuredArrayTest {
             0x30016, 3, 32, // float
             (4 shl 16) or constant, lengthType, 4, length,
             0x4001c, 6, 3, 4, // nested array candidate
+            0x3001e, 14, innerType,
             0x4001c, 5, element, 4,
             0x3001e, 7, 5, // record
             0x3001d, 8, 7, // runtime array
@@ -64,6 +69,18 @@ internal class StructuredArrayTest {
         assertNull(record(length = 2, stride = 12))
         assertNull(record(stride = 1 shl 30))
         assertNull(record(offset = 4))
+    }
+
+    @Test
+    fun checksRecordArrayElementBoundariesAndPadding() {
+        val packed = checkNotNull(record(element = 14))
+        val spaced = checkNotNull(record(element = 14, stride = 8, length = 2))
+        val padding = spaced.difference(packed) as BufferDifference.Padding
+        assertEquals("x[1].y", padding.field)
+        assertEquals(4L, padding.offset)
+        assertNull(record(element = 14, length = 2, innerOffset = 4))
+        assertNull(record(element = 14, length = 1, innerType = 5)) // array/record cycle
+        assertNull(record(element = 14, length = 2, stride = 1 shl 30))
     }
 
     @Test

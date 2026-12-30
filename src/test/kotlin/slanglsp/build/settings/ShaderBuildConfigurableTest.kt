@@ -8,6 +8,7 @@ import com.intellij.util.ui.UIUtil
 import javax.swing.JButton
 import javax.swing.JCheckBox
 import javax.swing.JComboBox
+import javax.swing.JEditorPane
 import javax.swing.JLabel
 import javax.swing.JTextArea
 import javax.swing.JTextField
@@ -22,17 +23,83 @@ import slanglsp.build.MatrixLayout
 import slanglsp.build.ShaderBuildSettings
 import slanglsp.build.ShaderVariant
 import slanglsp.build.ValidationMode
+import slanglsp.build.targets.ShaderOutput
+import slanglsp.build.targets.shaderOutput
 import slanglsp.editor.NativeServerSupport
 
 internal class ShaderBuildConfigurableTest {
     @Test
+    fun targetGuidanceFollowsSelectionAndReset() = withSettings {
+        val comment = UIUtil.findComponentsOfType(panel, JEditorPane::class.java).single {
+            it.plainText() == message("build.settings.target.spirv")
+        }
+        val guidance = mapOf(
+            message("build.settings.target.spirv") to listOf("spirv"),
+            message("build.settings.target.spirv.asm") to listOf("spirv-asm"),
+            message("build.settings.target.dxil") to listOf("dxil", "dxil-asm"),
+            message("build.settings.target.dxbc") to listOf("dxbc", "dxbc-asm"),
+            message("build.settings.target.source") to listOf("hlsl", "glsl", "metal", "wgsl"),
+            message("build.settings.target.prelude") to listOf("cpp", "cuda"),
+            message("build.settings.target.ptx") to listOf("ptx"),
+            message("build.settings.target.metallib") to listOf("metallib", "metallib-asm"),
+            message("build.settings.target.llvm") to listOf("llvm-shader-ir"),
+        )
+        assertEquals(target.items().toSet(), guidance.values.flatten().toSet())
+        for ((help, targets) in guidance) {
+            for (id in targets) {
+                target.selectedItem = id
+                assertEquals(help, comment.plainText(), id)
+            }
+        }
+        configurable.reset()
+        assertEquals(message("build.settings.target.spirv"), comment.plainText())
+        assertFalse(configurable.isModified)
+    }
+
+    @Test
+    fun aliasesDisplayCanonicalTargetsAndSurviveUnrelatedEdits() = withSettings {
+        val variants = ShaderOutput.entries.filter { it.profiles.isNotEmpty() }.flatMap { output ->
+            output.aliases.map { alias ->
+                ShaderVariant(name = alias, target = alias, profile = output.profiles.last())
+            }
+        }
+        val first = variants.first()
+        settings.options = BuildOptions(variants, first.name)
+        configurable.reset()
+        assertFalse(configurable.isModified)
+        for ((index, variant) in variants.withIndex()) {
+            active.selectedIndex = index
+            assertEquals(checkNotNull(shaderOutput(variant.target)).id, target.selectedItem)
+            assertEquals(variant.profile, profile.selectedItem)
+        }
+        active.selectedIndex = 0
+        assertFalse(configurable.isModified)
+        optimization.selectedItem = "-O3"
+        configurable.apply()
+        assertEquals(first.copy(optimization = "-O3"), settings.options.active)
+        target.selectedItem = "ptx"
+        configurable.apply()
+        assertEquals("ptx", settings.options.active.target)
+    }
+
+    @Test
     fun sourceTargetsOfferCompilerDefaultsAndClearBinaryOptions() = withSettings {
-        assertEquals(listOf("spirv", "dxil", "dxbc", "hlsl", "glsl", "metal", "wgsl"), target.items())
+        val outputs = ShaderOutput.entries.filter { it.profiles.isNotEmpty() }
+        assertEquals(outputs.map { it.id }, target.items())
+        for (output in outputs) {
+            target.selectedItem = output.id
+            assertEquals(output.profiles, profile.items())
+            assertEquals(output.profiles.size > 1, profile.isEnabled)
+            assertEquals(output.supportsDirectSpirv, direct.isEnabled)
+        }
         target.selectedItem = "dxbc"
         assertEquals(listOf("sm_5_0"), profile.items())
         assertFalse(direct.isEnabled)
         target.selectedItem = "spirv"
         direct.isSelected = true
+        target.selectedItem = "spirv-asm"
+        assertTrue(direct.isEnabled)
+        assertTrue(direct.isSelected)
         target.selectedItem = "hlsl"
         assertFalse(direct.isSelected)
         assertFalse(direct.isEnabled)
@@ -221,12 +288,14 @@ internal class ShaderBuildConfigurableTest {
 
     private fun JComboBox<*>.items() = List(itemCount) { getItemAt(it) }
 
+    private fun JEditorPane.plainText() = document.run { getText(0, length).trim() }
+
     private class Form(
         val configurable: ShaderBuildConfigurable,
         val settings: ShaderBuildSettings,
         val directory: String,
     ) {
-        private val panel = configurable.createComponent()
+        val panel = configurable.createComponent()
         private val labels = UIUtil.findComponentsOfType(panel, JLabel::class.java)
         private val buttons = UIUtil.findComponentsOfType(panel, JButton::class.java)
         private val checks = UIUtil.findComponentsOfType(panel, JCheckBox::class.java)

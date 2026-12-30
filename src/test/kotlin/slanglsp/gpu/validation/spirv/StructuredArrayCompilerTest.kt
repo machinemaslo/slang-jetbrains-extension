@@ -13,6 +13,7 @@ import slanglsp.TestDependencies
 import slanglsp.compiler.Compiler
 import slanglsp.gpu.validation.buffers.BufferDifference
 import slanglsp.renderdoc.BufferField
+import slanglsp.renderdoc.Region
 
 internal class StructuredArrayCompilerTest {
     private fun compile(directory: Path, name: String, declarations: String): CompiledInterface {
@@ -81,13 +82,29 @@ internal class StructuredArrayCompilerTest {
     }
 
     @Test
-    fun skipsArraysOfNestedRecords(@TempDir directory: Path) = runBlocking(Dispatchers.IO) {
-        val module = compile(directory, "unsupported", """
-            struct Inner { float x; };
-            struct Data { Inner i[2]; uint id; };
+    fun resolvesIndexedFieldsAndNestedArraysWithinRecordArrays(@TempDir directory: Path) = runBlocking(Dispatchers.IO) {
+        fun layout(name: String, fields: String) = compile(directory, name, """
+            struct Inner { $fields float2 a[2]; };
+            struct Data { uint id; Inner i[2]; uint tail; };
         """.trimIndent())
-        assertNull(module.record("src"))
-        assertNull(module.record("dst"))
+
+        val module = layout("forward", "float x; float y;")
+        val writer = checkNotNull(module.record("dst"))
+        assertEquals(64L, writer.stride)
+        assertNull(writer.difference(checkNotNull(module.record("src"))))
+        val binding = module.descriptors.values.filterNotNull().single { it.name == "src" }
+        assertEquals(8L, binding.offsets["i[0].x"])
+        assertEquals(56L, binding.offsets["tail"])
+        assertEquals(
+            BufferField("i[1].a", 40, "Float", columns = 2, elements = 2, arrayStride = 8),
+            binding.fields.single { it.name == "i[1].a" },
+        )
+
+        val reader = checkNotNull(layout("reverse", "float y; float x;").record("src"))
+        val mismatch = writer.difference(reader, Region(offset = 32, size = 4)) as BufferDifference.Offset
+        assertEquals("i[1].y", mismatch.reader.name)
+        assertEquals(36, mismatch.writer.offset)
+        assertEquals("i[1].x", mismatch.actual)
     }
 
     @Test

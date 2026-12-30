@@ -53,7 +53,19 @@ In a trusted project, click the **Compile** gutter icon beside a `[shader]` entr
 - **Run → Edit Configurations… → Slang Shader** saves a source path, entry name and optional variant for repeated builds. Leave **Active configuration** selected to follow the project setting.
 - **Automatic Validation** defaults to **On save** in trusted projects. **On save (all configured variants)** checks the active variant first and shows other variants’ diagnostics in **Problems**. Eight entry/variant checks share each save batch. The active variant can use all eight. Use **Validate All Shader Variants** for full coverage. **After typing** checks up to two active targets after 200–10,000 ms. **Off** disables automatic validation. The compiler runs at most two processes at once. Compiler dependency records for saved files can survive a restart, including macro-generated includes.
 
-Compilation uses `slangc` beside the selected `slangd`. SPIR-V is the default. DXIL requires a compatible DXC library. DXBC supports `sm_5_0` and requires Windows with FXC (`d3dcompiler_47.dll`). HLSL, GLSL, Metal and WGSL builds emit source; **Compiler default** omits the profile argument. Successful source generation does not establish acceptance by a downstream compiler or device. Unsaved buffers are staged in a temporary directory; save a modified header if an absolute include bypasses this copy. Manual builds keep outputs in the IDE system directory under `slang/build` for at least seven days. Validation discards its output files.
+Compilation uses `slangc` beside the selected `slangd`. SPIR-V is the default. **Compiler default** omits the profile argument. Choose an output supported by your shader stage and toolchain:
+
+| Output | Requirements |
+|---|---|
+| `spirv`, `spirv-asm` | Assembly requires Slang’s SPIR-V disassembler. |
+| `dxil`, `dxil-asm` | Compatible DXC library. |
+| `dxbc`, `dxbc-asm` | `sm_5_0` on Windows with FXC (`d3dcompiler_47.dll`). |
+| `hlsl`, `glsl`, `metal`, `wgsl`, `cpp`, `cuda` | Source generation. C++ and CUDA output can reference the installed Slang preludes. |
+| `metallib`, `metallib-asm` | Xcode Metal toolchain on macOS. |
+| `ptx` | NVIDIA NVRTC library. |
+| `llvm-shader-ir` | Slang distribution with compatible LLVM support. |
+
+Manual builds keep outputs under `slang/build` in the IDE system directory for at least seven days. When available, the Build log shows WGSL directives, the Metal library function name, the PTX target or the LLVM target triple. Compilation does not run generated programs or prove device compatibility. Validation discards its output files. Unsaved buffers are staged in a temporary directory; save a modified header if an absolute include bypasses this copy.
 
 ### Check linked shaders together
 
@@ -76,7 +88,9 @@ In a trusted project, put `slang-pipelines.json` at the project root. Use projec
 
 Build or validate **both** entries after adding the file. The plugin compares current SPIR-V results from the same variant. For example, swapping `scale` and `weight` in the reader produces a warning at `tiles`. Editing either shader clears the warning until both results are current. A pipeline warning leaves each shader’s compilation status unchanged. The file describes relationships only; it never runs commands.
 
-Vulkan checks cover flat 32-bit scalar/vector locations, conflicting single descriptor types and named structured buffers. Buffer comparisons support 32-bit scalar/vector fields, fixed arrays of up to 64 such elements, nested records and explicitly laid out float matrices up to 4×4. Use SPIR-V 1.4 or newer for resource checks and retain names for buffer comparisons.
+To check `Tile` against your host code, add `"host": {"stride": 48, "offsets": {"scale": 0, "tint": 16, "weight": 32}}` alongside `"name": "Tiles"`. Specify stride, field offsets or both in bytes. Each current SPIR-V endpoint is checked independently, even when only one has been built. Up to 128 field paths are supported, including `items[1].weight`. The plugin reports the first confirmed mismatch per endpoint. It does not infer a shared host layout from different target variants.
+
+Vulkan checks cover flat 32-bit scalar/vector locations, conflicting single descriptor types and named structured buffers. Buffer comparisons support 32-bit scalar/vector fields, fixed arrays of up to 64 elements, nested records and explicitly laid out float matrices up to 4×4. Use SPIR-V 1.4 or newer for resource checks and retain names for buffer comparisons.
 
 For DXIL and DXBC, use the `vertex`/`fragment` form above. The plugin checks used pixel inputs against vertex outputs by semantic, index, type and component mask when it can identify the compiler and read both signatures. For DXIL, add `"sharedRegisters": true` alongside `"name"` only if both stages share the same descriptor slots. This enables comparisons of view types at overlapping registers in the same namespace and space. Leave it out when the root signature uses separate stage visibility. Unsupported or ambiguous interfaces are skipped. The configuration accepts up to 256 links in 64 KiB; invalid configurations disable these comparisons.
 

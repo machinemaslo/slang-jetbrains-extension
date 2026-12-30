@@ -17,9 +17,21 @@ internal class DirectXInterface(
     val fields: Map<Pair<String, Int>, Components>,
     val descriptors: List<DirectXDescriptor>,
 ) {
-    internal class Components(val type: String, val mask: Int, val used: Int) {
-        fun describe() = "$type.${"xyzw".filterIndexed { index, _ -> used and (1 shl index) != 0 }}"
+    internal class Components(val type: Scalar, val mask: Int, val used: Int) {
+        fun describe() = "${type.label}.${"xyzw".filterIndexed { index, _ -> used and (1 shl index) != 0 }}"
     }
+}
+
+internal enum class Scalar(val label: String, val family: String) {
+    UINT("uint", "uint"),
+    INT("int", "int"),
+    FLOAT("float", "float"),
+    UINT16("uint16_t", "uint"),
+    INT16("int16_t", "int"),
+    FLOAT16("float16_t", "float"),
+    MIN_UINT("min16uint", "uint"),
+    MIN_INT("min16int", "int"),
+    MIN_FLOAT("min16float", "float"),
 }
 
 internal fun DirectXInterface.firstConflict(consumer: DirectXInterface): DirectXConflict? {
@@ -27,7 +39,8 @@ internal fun DirectXInterface.firstConflict(consumer: DirectXInterface): DirectX
     for ((key, input) in consumer.fields) {
         if (input.used == 0) continue
         val output = fields[key]
-        if (output != null && output.type == input.type) {
+        // Precision alone does not establish an incompatible linkage.
+        if (output != null && output.type.family == input.type.family) {
             // Different packing origins would require reasoning about register remapping.
             if (output.mask.countTrailingZeroBits() != input.mask.countTrailingZeroBits()) continue
             if (output.used and input.used == input.used) continue
@@ -53,6 +66,8 @@ internal fun directXInterface(bytes: ByteArray, stage: String): DirectXInterface
 
     var end = 32 + count * 4
     var program: String? = null
+    var shaderModel = 0
+    val features = mutableListOf<ByteBuffer>()
     var signature: String? = null
     var payload: ByteBuffer? = null
     val validationParts = mutableListOf<ByteBuffer>()
@@ -66,10 +81,12 @@ internal fun directXInterface(bytes: ByteArray, stage: String): DirectXInterface
         val tag = data.tag(offset)
         val part = data.slice(offset + 8, size).order(ByteOrder.LITTLE_ENDIAN)
         when {
+            tag == "SFI0" -> features.add(part)
             tag == "PSV0" -> validationParts.add(part)
             tag == "DXIL" || tag == "SHDR" || tag == "SHEX" -> {
                 if (program != null || !part.matchesProgram(tag, vertex)) return null
                 program = tag
+                shaderModel = part.getInt(0) and 0xffff
             }
             tag.startsWith(prefix) -> {
                 if (signature != null) return null
@@ -86,9 +103,39 @@ internal fun directXInterface(bytes: ByteArray, stage: String): DirectXInterface
         program == "SHEX" && signature == "OSG5" -> 28
         else -> return null
     }
-    val fields = payload?.signatureFields(stride, vertex) ?: return null
+    val flags = features.singleOrNull()?.takeIf { it.limit() == 8 }?.getInt(0) ?: 0
+    val precision = when (flags and (NATIVE_16_BIT or MINIMUM_PRECISION)) {
+        NATIVE_16_BIT if shaderModel >= 0x62 -> NATIVE_16_BIT
+        MINIMUM_PRECISION if dxil -> MINIMUM_PRECISION
+        else -> 0
+    }
+    val fields = payload?.signatureFields(stride, vertex, precision) ?: return null
     val descriptors = if (dxil) validationParts.singleOrNull()?.descriptors(vertex) else null
     return DirectXInterface(vertex, dxil, fields, descriptors.orEmpty())
+}
+
+// DXC DxilShaderFlags: SFI0 distinguishes native 16-bit types from minimum
+// precision. Both use signature component codes 4..6, in uint/int/float order.
+private const val NATIVE_16_BIT = 0x40000
+private const val MINIMUM_PRECISION = 0x10
+
+private fun scalar(component: Int, minimum: Int, precision: Int): Scalar? = when {
+    minimum == 0 && component == 1 -> Scalar.UINT
+    minimum == 0 && component == 2 -> Scalar.INT
+    minimum == 0 && component == 3 -> Scalar.FLOAT
+    minimum == 0 && precision == NATIVE_16_BIT -> when (component) {
+        4 -> Scalar.UINT16
+        5 -> Scalar.INT16
+        6 -> Scalar.FLOAT16
+        else -> null
+    }
+    precision == MINIMUM_PRECISION -> when (component) {
+        4 if minimum == 5 -> Scalar.MIN_UINT
+        5 if minimum == 4 -> Scalar.MIN_INT
+        6 if minimum == 1 -> Scalar.MIN_FLOAT
+        else -> null
+    }
+    else -> null
 }
 
 private fun ByteBuffer.tag(offset: Int) = String(array(), arrayOffset() + offset, 4, Charsets.US_ASCII)
@@ -112,6 +159,7 @@ private fun ByteBuffer.matchesProgram(tag: String, vertex: Boolean): Boolean {
 private fun ByteBuffer.signatureFields(
     stride: Int,
     vertex: Boolean,
+    precision: Int,
 ): Map<Pair<String, Int>, DirectXInterface.Components>? {
     if (limit() < 8 || getInt(4) != 8) return null
     val count = getInt(0)
@@ -124,7 +172,7 @@ private fun ByteBuffer.signatureFields(
     for (i in 0 until count) {
         val start = 8 + i * stride
         if (stride > 24 && getInt(start) != 0) return null
-        if (stride == 32 && getInt(start + 28) != 0) return null
+        val minimum = if (stride == 32) getInt(start + 28) else 0
         val base = if (stride == 24) start else start + 4
         val offset = getInt(base)
         if (offset !in strings until limit()) return null
@@ -142,14 +190,12 @@ private fun ByteBuffer.signatureFields(
         } else if (row != -1 || !name.startsWith("SV_")) {
             return null
         }
-        if (name.startsWith("SV_")) continue
-        if (system != 0 || (!vertex && (exclusive and mask) != exclusive)) return null
-        val type = when (getInt(base + 12)) {
-            1 -> "uint"
-            2 -> "int"
-            3 -> "float"
-            else -> return null
+        if (name.startsWith("SV_")) {
+            if (minimum != 0) return null
+            continue
         }
+        if (system != 0 || (!vertex && (exclusive and mask) != exclusive)) return null
+        val type = scalar(getInt(base + 12), minimum, precision) ?: return null
         // Output ExclusiveMask marks never-written lanes; input ExclusiveMask marks reads.
         val used = if (vertex) mask and exclusive.inv() else exclusive
         val field = DirectXInterface.Components(type, mask, used)

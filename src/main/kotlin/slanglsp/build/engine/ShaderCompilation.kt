@@ -26,8 +26,9 @@ import slanglsp.build.ShaderResult
 import slanglsp.build.ShaderTarget
 import slanglsp.build.ShaderVariant
 import slanglsp.build.analysisSettings
-import slanglsp.build.directXCompiler
+import slanglsp.build.downstreamCompiler
 import slanglsp.build.targets.ShaderOutput
+import slanglsp.build.targets.artifactDetails
 import slanglsp.build.targets.shaderOutput
 import slanglsp.compiler.Compiler
 import slanglsp.gpu.validation.readPipelineArtifact
@@ -83,7 +84,14 @@ internal suspend fun compileShader(
                     if (destination != null) expireArtifacts(directory)
                     val binary = scratch.toRealPath().resolve("shader.$suffix")
                     val result = compile(project, compiler, target, options, binary, reflect)
-                    if (result.success && destination != null) result.copy(output = Files.move(binary, destination)) else result
+                    if (!result.success || destination == null) return@coroutineToIndicator result
+                    val details = artifactDetails(binary, options.target)
+                    val log = when {
+                        details == null -> result.log
+                        result.log.isBlank() -> details
+                        else -> "${result.log}\n$details"
+                    }
+                    result.copy(output = Files.move(binary, destination), log = log)
                 } finally {
                     FileUtil.delete(scratch.toFile())
                 }
@@ -164,7 +172,7 @@ private fun compile(
         throw IOException(message("build.engine.no.output"))
     }
     if (!result.success) return result
-    val downstream = directXCompiler(output.stderr, variant.target)
+    val downstream = downstreamCompiler(output.stderr, variant.target)
     if (!reflect && downstream == null) return result
     return result.copy(
         downstream = downstream,

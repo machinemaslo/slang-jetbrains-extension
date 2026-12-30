@@ -5,18 +5,30 @@ import com.intellij.psi.PsiElement
 import slanglsp.SlangBundle.message
 import slanglsp.build.ShaderTarget
 import slanglsp.build.effectiveVariant
-import slanglsp.build.targets.ShaderOutput
+import slanglsp.editor.inspections.packing.PackingTarget
+import slanglsp.editor.inspections.packing.defaultPacking
 import slanglsp.editor.navigation.isSlangIdentifier
 import slanglsp.language.adjacentCodeToken
 import slanglsp.language.filePresentation
 import slanglsp.settings.project.ProjectSettings
 
-/** Source facts are cached with the declaration. Only implicit storage depends on the active recipe. */
-internal data class ShaderStorage(val label: String, val payload: String? = null, val implicitEntry: ShaderTarget? = null)
+/** Cache source facts with the declaration; resolve target-specific storage when rendering. */
+internal data class ShaderStorage(
+    val label: String,
+    val payload: String? = null,
+    val implicitEntry: ShaderTarget? = null,
+    val vulkanPush: Boolean = false,
+) {
+    fun forOutput(output: String?): ShaderStorage? = when (output?.let(::defaultPacking)) {
+        PackingTarget.VULKAN -> this
+        PackingTarget.DIRECTX -> copy(label = message("documentation.shader.uniform.buffer"))
+        else -> null
+    }
+}
 
 internal fun ShaderTarget.usesDefaultPushConstants(project: Project): Boolean {
     val active = ProjectSettings.getInstance(project).activeShaderVariant()
-    return effectiveVariant(project, this, active).target == ShaderOutput.SPIRV.id
+    return defaultPacking(effectiveVariant(project, this, active).target) == PackingTarget.VULKAN
 }
 
 internal fun shaderStorage(
@@ -28,7 +40,7 @@ internal fun shaderStorage(
 ): ShaderStorage? {
     // slangc ignores vk::push_constant on entry parameters. Their storage follows the parameter type.
     if (details.pushConstant && !parameter) {
-        return ShaderStorage(message("documentation.shader.push.constant"), bufferPayload(type))
+        return ShaderStorage(message("documentation.shader.push.constant"), bufferPayload(type), vulkanPush = true)
     }
     if (buffer) {
         if (parameter && !details.hasBinding && entryForParameter(prefix) == null) return null
