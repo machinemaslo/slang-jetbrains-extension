@@ -86,7 +86,7 @@ internal class ShaderBuildSettingsTest {
         val release = ShaderVariant(
             "Release", "dxil", "sm_6_5", "-O3", listOf("QUALITY=2", "DYNAMIC"), listOf("release"),
         )
-        val options = BuildOptions(listOf(ShaderVariant(), release), "Release", ValidationMode.SAVE, 350)
+        val options = BuildOptions(listOf(ShaderVariant(), release), "Release", ValidationMode.SAVE_ALL, 350)
         val original = ProjectSettings.State(
             additionalIncludePaths = mutableListOf("base"),
             predefinedMacros = mutableListOf("KEEP=1", "QUALITY=0"),

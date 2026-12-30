@@ -91,6 +91,7 @@ private class BuildForm(private val settings: ShaderBuildSettings) {
             when (it) {
                 ValidationMode.OFF -> message("build.settings.off")
                 ValidationMode.SAVE -> message("build.settings.save")
+                ValidationMode.SAVE_ALL -> message("build.settings.save.all.variants")
                 ValidationMode.TYPING -> message("build.settings.typing")
             }
         }

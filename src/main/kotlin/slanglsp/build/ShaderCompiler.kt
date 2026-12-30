@@ -49,6 +49,7 @@ import slanglsp.analysis.sha256
 import slanglsp.build.engine.compileShader
 import slanglsp.compiler.Compiler
 import slanglsp.gpu.runtime.PreviewToolchain
+import slanglsp.gpu.validation.pipelineFile
 import slanglsp.gpu.runtime.previewToolchain
 import slanglsp.settings.project.ProjectSettings
 import slanglsp.settings.project.SourceAnalysisSettings
@@ -135,6 +136,7 @@ internal class ShaderCompiler(private val project: Project, scope: CoroutineScop
         val paths: List<Path>,
         val contentRoots: List<String>,
         val roots: Long,
+        val reflect: Boolean,
     ) {
         val tools = listOf(
             compiler.executable, compiler.executable.resolveSibling(System.mapLibraryName("slang-compiler")),
@@ -204,14 +206,28 @@ internal class ShaderCompiler(private val project: Project, scope: CoroutineScop
                 }
             } ?: return emptySet()
         }
-        if (!ProjectTrust.isTrusted(project)) return emptySet()
+        if (candidates.isEmpty() || !ProjectTrust.isTrusted(project)) return emptySet()
         val state = settings.state
+        val builds = state.shaderBuilds
+        val configured = if (scheduling && variant == null && builds.validation == ValidationMode.SAVE_ALL) {
+            builds.variants.toHashSet()
+        } else emptySet()
+        val fallback = when {
+            variant != null -> null
+            configured.isEmpty() -> builds.active
+            else -> ShaderVariant().takeIf { it in configured }
+        }
         return buildSet {
             for (checked in candidates) {
                 val key = checked.key
                 val target = checked.target
                 if (!target.file.isValid || target.file.path != key.entry.source || roots.modificationCount != key.roots) continue
-                val recipe = variant ?: effectiveVariant(project, target, state.shaderBuilds.active)
+                val recipe = when {
+                    variant != null -> variant
+                    key.entry.variant in configured -> effectiveVariant(project, target, key.entry.variant)
+                    fallback != null -> effectiveVariant(project, target, fallback)
+                    else -> continue
+                }
                 if (recipe != key.entry.variant || state.sourceAnalysisSettings(recipe) != key.settings) continue
                 add(target.file)
             }
@@ -267,7 +283,7 @@ internal class ShaderCompiler(private val project: Project, scope: CoroutineScop
         ) return cached.result
 
         val started = FileTime.from(Instant.now())
-        val result = compileShader(project, target, snapshot, validation)
+        val result = compileShader(project, target, snapshot, validation, reflect = key.reflect)
         val complete = result.success && result.completeInputs && target.file in result.inputs
         val files = if (complete) result.inputs else result.inputs + cached?.files.orEmpty()
         val inputs = if (complete && files.size <= 512) fingerprints(files, started) else null
@@ -330,6 +346,7 @@ internal class ShaderCompiler(private val project: Project, scope: CoroutineScop
             compiler.searchPaths.map { source.parent.resolve(it).normalize() }.distinct(),
             readAction { ProjectRootManager.getInstance(project).contentRoots.map { it.url } },
             roots.modificationCount,
+            variant.target == "spirv" && pipelineFile(project) != null,
         )
     }
 

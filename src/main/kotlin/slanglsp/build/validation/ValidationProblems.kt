@@ -17,8 +17,9 @@ import com.intellij.psi.PsiFile
 import com.intellij.psi.PsiManager
 import javax.swing.Icon
 import slanglsp.SlangBundle.message
+import slanglsp.build.BuildOptions
 import slanglsp.build.ShaderDiagnostic
-import slanglsp.build.ShaderVariant
+import slanglsp.build.ValidationMode
 import slanglsp.server.nativeclient.DiagnosticNotifications
 
 /** Retain failures in other translation units when a single shader is rebuilt. */
@@ -26,7 +27,7 @@ internal class ValidationProblems(override val project: Project) : ProblemsProvi
     @Volatile private var rows = emptyMap<VirtualFile, List<Row>>()
     @Volatile private var inactive = emptyMap<VirtualFile, List<VariantError>>()
 
-    private inner class Row(val diagnostic: ShaderDiagnostic, entries: String, variant: String) : FileProblem {
+    private inner class Row(val diagnostic: ShaderDiagnostic, entries: String, variant: String, val active: Boolean) : FileProblem {
         override val provider: ProblemsProvider get() = this@ValidationProblems
         override val file: VirtualFile = checkNotNull(diagnostic.file)
         override val line = diagnostic.line - 1
@@ -38,32 +39,39 @@ internal class ValidationProblems(override val project: Project) : ProblemsProvi
     fun variantErrors(file: VirtualFile) = inactive[file].orEmpty()
 
     fun diagnostics(file: VirtualFile): List<Pair<ShaderDiagnostic, String>> =
-        rows[file].orEmpty().map { it.diagnostic to it.text }
+        rows[file].orEmpty().filter { it.active }.map { it.diagnostic to it.text }
 
-    fun update(reports: List<ValidationReport>, active: ShaderVariant) {
+    fun update(reports: List<ValidationReport>, config: BuildOptions) {
         val previous = rows
-        val grouped = linkedMapOf<ShaderDiagnostic, MutableSet<String>>()
+        val active = config.active
+        val all = config.validation == ValidationMode.SAVE_ALL
+        val grouped = linkedMapOf<Pair<ShaderDiagnostic, String>, MutableSet<String>>()
         val other = mutableMapOf<VirtualFile, MutableList<VariantError>>()
         for ((target, variant, state, result, _, explicit) in reports) {
             if (state != ValidationState.PASSED && state != ValidationState.FAILED) continue
             for (issue in result?.diagnostics.orEmpty()) {
                 val file = issue.file?.takeIf { it.isValid } ?: continue
-                if (variant == active) {
-                    grouped.getOrPut(issue) { linkedSetOf() }.add("${target.file.path}: ${target.entry} [${target.stage}]")
-                } else if (explicit && issue.error) {
+                if (variant == active || all) {
+                    grouped.getOrPut(issue to variant.name) { linkedSetOf() }
+                        .add("${target.file.path}: ${target.entry} [${target.stage}]")
+                }
+                if (variant != active && (explicit || all) && issue.error) {
                     other.getOrPut(file) { mutableListOf() }.add(VariantError(variant, issue))
                 }
             }
         }
-        val next = grouped.map { (issue, entries) -> Row(issue, entries.joinToString(), active.name) }
-            .groupBy { it.file }.toMutableMap()
+        val next = grouped.map { (key, entries) ->
+            val (issue, name) = key
+            Row(issue, entries.joinToString(), name, name == active.name)
+        }.groupBy { it.file }.toMutableMap()
         val markers = (inactive.keys + other.keys).filter { inactive[it] != other[it] }
         inactive = other
         val changed = (previous.keys + next.keys).filterTo(mutableSetOf()) { file ->
             val before = previous[file]
             val after = next[file]
             if (before != null && after != null && before.size == after.size && before.indices.all {
-                    before[it].diagnostic == after[it].diagnostic && before[it].text == after[it].text
+                    before[it].active == after[it].active &&
+                        before[it].diagnostic == after[it].diagnostic && before[it].text == after[it].text
                 }
             ) {
                 next[file] = before

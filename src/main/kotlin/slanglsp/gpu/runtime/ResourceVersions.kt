@@ -18,7 +18,6 @@ internal data class RuntimeConnection(
     val version get() = recorded.version
     val access get() = recorded.access
     val consumer get() = recorded.consumer
-    val exactAccess get() = recorded.exactAccess
     val synchronizedBytes get() = recorded.synchronizedBytes
 }
 
@@ -106,6 +105,10 @@ internal class ResourceVersions(
         val changed = changedShaders(previous)
         if (changed.isEmpty()) return emptySet()
         val affected = changed.toMutableSet()
+        for (id in changed) {
+            affected.addAll(history.observations.stageInterfaces.consumers(id))
+            affected.addAll(history.observations.pipelineDescriptors.peers(id))
+        }
         val edges = history.connections
         history.observations.forEachRun(changed) { start, _ ->
             val writer = checkNotNull(edges.version(start).writer).access.shader

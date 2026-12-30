@@ -40,7 +40,7 @@ Search and the project tree show source declarations, including alternatives und
 
 ### See which shaders a change can affect
 
-Click **Shaders Using This File** on a shared header or module to browse the entry points in its direct and transitive dependents. With `slangd` running, **Affected Shaders** appears above a declaration when at least one shader entry point depends on it only indirectly. The list includes both direct and indirect dependencies. For direct references, use **Find Usages**. Choose an entry to open its declaration or expand it to follow a shortest verified path. Each step opens the reference in the caller. The analysis also follows resolved type, field and resource references. Unresolved calls are omitted. On large graphs or a server timeout you may see only the file hint.
+Click **Shaders Using This File** on a shared header or module to browse entry points in files that depend on it directly or transitively. Choose an entry to open its declaration. If the list includes dependencies known only from the compiler, the hint reads **Shader Compilation Dependencies** and marks those entries. To find direct references to a particular declaration, use **Find Usages** with `slangd` running.
 
 ## Compile and validate shaders
 
@@ -51,9 +51,34 @@ In a trusted project, click the **Compile** gutter icon beside a `[shader]` entr
 - In trusted projects the plugin recognizes direct `slangc` invocations in `compile_commands.json` and supported literal Ninja commands. An unambiguous `-entry` and `-stage` can identify a shader without a `[shader]` attribute. The default build can use a matching recipe when there are no project macro or include overrides. This applies to the matching entry only. Import settings to use them across the editor.
 - **Build → Import Shader Build Settings…** copies supported fields from indexed `compile_commands.json`, literal CMake `build.ninja` commands, or verified RenderDoc builds. Review the new variant before selecting it. Import leaves the active variant unchanged and never runs recorded commands. RenderDoc live preview continues to use the captured recipe.
 - **Run → Edit Configurations… → Slang Shader** saves a source path, entry name and optional variant for repeated builds. Leave **Active configuration** selected to follow the project setting.
-- **Automatic Validation** defaults to **On save** in trusted projects. Choose **Off** to disable it or **After typing** (200–10,000 ms) for earlier feedback. Background validation checks up to eight targets per save batch or two after typing, with at most two compiler processes at once. Use an explicit build for the remaining targets. Compiler dependency records for saved files can survive a restart, including macro-generated includes. The plugin checks the compiler, settings and inputs before reusing results.
+- **Automatic Validation** defaults to **On save** in trusted projects. **On save (all configured variants)** checks the active variant first and shows other variants’ diagnostics in **Problems**. Eight entry/variant checks share each save batch. The active variant can use all eight. Use **Validate All Shader Variants** for full coverage. **After typing** checks up to two active targets after 200–10,000 ms. **Off** disables automatic validation. The compiler runs at most two processes at once. Compiler dependency records for saved files can survive a restart, including macro-generated includes.
 
 Compilation uses `slangc` beside the selected `slangd`. SPIR-V is the default. DXIL requires a compatible DXC library. Unsaved buffers are staged in a temporary directory; save a modified header if an absolute include bypasses this copy. Manual builds keep binaries in the IDE system directory under `slang/build` for at least seven days. Validation discards its binaries.
+
+### Check Vulkan shaders together
+
+In a trusted project, put `slang-pipelines.json` at the project root. Use project-relative paths and unique names. For example, in `dev/playground`:
+
+```json
+[
+  {
+    "name": "Tiles",
+    "writer": {"file": "renderdoc/fill.comp.slang", "entry": "main", "buffer": "tiles"},
+    "reader": {"file": "renderdoc/blend.frag.slang", "entry": "main", "buffer": "tiles"}
+  },
+  {
+    "name": "Blend",
+    "vertex": {"file": "renderdoc/fullscreen.vert.slang", "entry": "main"},
+    "fragment": {"file": "renderdoc/blend.frag.slang", "entry": "main"}
+  }
+]
+```
+
+Build or validate **both** entries after adding the file. The plugin compares current SPIR-V results from the same variant. For example, swapping `scale` and `weight` in the reader produces a warning at `tiles`. Editing either shader clears the warning until both results are current. A pipeline warning leaves each shader’s compilation status unchanged. The file describes relationships only; it never runs commands.
+
+The checks cover flat 32-bit scalar/vector locations, conflicting single descriptor types and named structured buffers with flat 32-bit scalar/vector fields. Use SPIR-V 1.4 or newer for resource checks and retain names for buffer comparisons. Unsupported or ambiguous interfaces are skipped. The configuration accepts up to 256 links in 64 KiB; invalid configurations disable these comparisons.
+
+Without configuration, an imported Vulkan capture can supply the relationships. Under **Settings → Editor → Inspections → Slang**, the capture checks cover vertex and fragment interfaces, conflicting texture and buffer reads in one draw, and synchronized structured-buffer accesses. Both endpoints must match current sources. Intentional reinterpretation can trigger a weak warning.
 
 ## Check suspicious code
 

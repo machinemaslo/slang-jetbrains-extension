@@ -222,6 +222,18 @@
                          key="gpu.layout" groupBundle="messages.SlangBundle" groupKey="gpu.title"
                          enabledByDefault="true" level="WARNING"
                          implementationClass="slanglsp.editor.inspections.LayoutInspection"/>
+        <localInspection language="Slang" shortName="SlangBufferCompatibility" bundle="messages.SlangBundle"
+                         key="gpu.bufferPair.name" groupBundle="messages.SlangBundle" groupKey="gpu.title"
+                         enabledByDefault="true" level="WEAK WARNING"
+                         implementationClass="slanglsp.editor.inspections.BufferCompatibilityInspection"/>
+        <localInspection language="Slang" shortName="SlangStageInterface" bundle="messages.SlangBundle"
+                         key="gpu.stage.interface.name" groupBundle="messages.SlangBundle" groupKey="gpu.title"
+                         enabledByDefault="true" level="WEAK WARNING"
+                         implementationClass="slanglsp.editor.inspections.StageInterfaceInspection"/>
+        <localInspection language="Slang" shortName="SlangPipelineDescriptor" bundle="messages.SlangBundle"
+                         key="gpu.pipeline.descriptor.name" groupBundle="messages.SlangBundle" groupKey="gpu.title"
+                         enabledByDefault="true" level="WARNING"
+                         implementationClass="slanglsp.editor.inspections.PipelineDescriptorInspection"/>
         <localInspection language="Slang" shortName="SlangUnusedSymbols"
                          bundle="messages.SlangBundle" key="inspection.unused.name"
                          groupBundle="messages.SlangBundle" groupKey="inspection.group.slang"

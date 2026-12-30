@@ -164,7 +164,8 @@ internal class ShaderValidationTest {
             val validation = project.service<ShaderValidation>()
             val settings = project.service<ShaderBuildSettings>()
             val variant = ShaderVariant("High", defines = listOf("QUALITY=2"))
-            val options = BuildOptions(listOf(variant), "High", ValidationMode.TYPING, 200)
+            val low = ShaderVariant("Low", defines = listOf("QUALITY=1"))
+            val options = BuildOptions(listOf(low, variant), "High", ValidationMode.TYPING, 200)
             assertEquals(ValidationMode.SAVE, settings.options.validation)
             runInEdtAndWait { settings.options = options }
             val target = runReadActionBlocking {
@@ -209,13 +210,15 @@ internal class ShaderValidationTest {
             }
             val collector = ProblemsCollector.getInstance(project)
             fun published() = validation.diagnostics(file).any { "missingColor" in it.second && "high" in it.second }
-            fun await(expected: Boolean) {
+            fun await(expected: Boolean, recipe: ShaderVariant = variant) {
                 assertNotNull(NativeServerSupport.awaitResult {
+                    val visible = if (recipe == variant) published() else validation.variantErrors(file).any { it.variant == recipe }
                     true.takeIf {
-                        published() == expected &&
-                            collector.getFileProblems(file).any { "missingColor" in it.text } == expected
+                        visible == expected && collector.getFileProblems(file).any {
+                            "missingColor" in it.text && recipe.name in it.text
+                        } == expected
                     }
-                }) { validation.diagnostics(file).toString() }
+                }) { validation.results(file).toString() }
             }
             edit(invalid)
             await(true)
@@ -229,6 +232,22 @@ internal class ShaderValidationTest {
             edit(invalid)
             assertFalse(published())
             runInEdtAndWait { documents.saveDocument(document) }
+            await(true)
+            assertEquals(listOf(variant), validation.results(file).map { it.variant })
+
+            val all = options.copy(validation = ValidationMode.SAVE_ALL)
+            runInEdtAndWait { settings.options = all }
+            edit("\n$invalid")
+            await(false)
+            runInEdtAndWait { documents.saveDocument(document) }
+            await(true)
+            await(true, low)
+            assertEquals(all, settings.options)
+            val entries = validation.results(file).map { it.target.entry to it.variant }.toSet()
+            assertEquals(setOf("high" to variant, "low" to low), entries)
+            assertTrue(validation.diagnostics(file).none { "Low" in it.second })
+            runInEdtAndWait { settings.options = options.copy(validation = ValidationMode.SAVE) }
+            await(false, low)
             await(true)
             runInEdtAndWait { settings.options = options.copy(validation = ValidationMode.OFF) }
             await(false)

@@ -130,6 +130,14 @@ internal class CompilerDependencyTest {
                     WriteCommandAction.runWriteCommandAction(project) { second.delete(this) }
                 }
                 assertEquals(setOf(source), restored.schedulingConsumers(second))
+                val other = ShaderVariant("Other")
+                val options = BuildOptions(listOf(other, variant), other.name)
+                val settings = project.service<ShaderBuildSettings>()
+                runInEdtAndWait { settings.options = options }
+                assertTrue(restored.schedulingConsumers(second).isEmpty())
+                runInEdtAndWait { settings.options = options.copy(validation = ValidationMode.SAVE_ALL) }
+                assertEquals(setOf(source), restored.schedulingConsumers(second))
+                assertTrue(restored.schedulingConsumers(second, other).isEmpty())
             } finally {
                 Disposer.dispose(restored)
             }

@@ -6,6 +6,7 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.ReadConstraint
 import com.intellij.openapi.application.constrainedReadAction
+import com.intellij.openapi.application.readAction
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.Logger
@@ -35,8 +36,6 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -48,6 +47,7 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import slanglsp.analysis.ProjectTrust
+import slanglsp.build.BuildOptions
 import slanglsp.build.ShaderCompiler
 import slanglsp.build.ShaderResult
 import slanglsp.build.ShaderTarget
@@ -56,6 +56,8 @@ import slanglsp.build.ShaderVariant
 import slanglsp.build.ValidationMode
 import slanglsp.build.discoveryChanges
 import slanglsp.build.hasStoredDependencies
+import slanglsp.gpu.validation.PIPELINE_FILE
+import slanglsp.gpu.validation.pipelineDiagnostics
 import slanglsp.language.SlangFileType
 import slanglsp.settings.project.ProjectSettings
 
@@ -108,7 +110,7 @@ internal class ShaderValidation(private val project: Project, private val scope:
                 if (next == options && inputs == analysis) return@onChange
                 val switched = options.active != next.active || inputs != analysis
                 if (inputs != analysis) history.clear()
-                else history.retain(next.variants, next.validation != ValidationMode.OFF)
+                else history.retain(next, options.validation)
                 options = next
                 analysis = inputs
                 pending.clear()
@@ -119,11 +121,14 @@ internal class ShaderValidation(private val project: Project, private val scope:
             if (refresh) refreshOpenFiles()
         }
         watchFiles()
-        scope.launch(Dispatchers.EDT) {
-            publications.collect {
-                if (!project.isDisposed) {
-                    val issues = synchronized(pending) { history.diagnostics() }
-                    problems.update(issues, options.active)
+        scope.launch {
+            publications.collectLatest { revision ->
+                val (issues, config) = synchronized(pending) { history.diagnostics() to options }
+                val reports = if (issues.any { it.result?.shaderInterface != null }) {
+                    readAction { pipelineDiagnostics(project, issues) }
+                } else issues
+                withContext(Dispatchers.EDT) {
+                    if (!project.isDisposed && revision == publications.value) problems.update(reports, config)
                 }
             }
         }
@@ -143,33 +148,16 @@ internal class ShaderValidation(private val project: Project, private val scope:
                     ReadConstraint.inSmartMode(project), ReadConstraint.withDocumentsCommitted(project),
                 ) {
                     if (project.isDisposed) return@constrainedReadAction null
-                    val manager = PsiManager.getInstance(project)
-                    val affected = linkedMapOf<ShaderTarget, VirtualFile>()
-                    for (file in batch) {
-                        val psi = if (file.isValid) manager.findFile(file) else null
-                        if (psi != null) {
-                            for (target in ShaderTargets.affected(psi, config.active)) affected.putIfAbsent(target, file)
-                            continue
-                        }
-                        // Deleted files and non-PSI headers still have compiler-recorded consumers.
-                        for (source in compiler.schedulingConsumers(file)) {
-                            val targets = manager.findFile(source)?.let { ShaderTargets.declared(it) }.orEmpty()
-                            for (target in targets) affected.putIfAbsent(target, file)
-                        }
-                    }
-                    val candidates = affected.keys.sortedByDescending { it.file in batch }
-                    val selection = ShaderTargets.selection(project, candidates, config.active)
-                    val automatic = AutomaticChecks(selection, config.validation)
-                    Plan(affected, automatic)
+                    plan(batch, config)
                 } ?: return@collectLatest
                 currentCoroutineContext().ensureActive()
                 val requests = synchronized(pending) {
                     if (generation != changes.value) return@collectLatest
-                    for (target in plan.automatic.skipped) {
-                        history.begin(target, config.active, plan.affected.getValue(target), skipped = true)
+                    for (check in plan.skipped) {
+                        history.begin(check.target, check.variant, check.trigger, skipped = true)
                     }
-                    plan.automatic.checks.map {
-                        history.begin(it, config.active, plan.affected.getValue(it))
+                    plan.checks.map {
+                        history.begin(it.target, it.variant, it.trigger)
                     }.also { publications.value++ }
                 }
                 try {
@@ -189,10 +177,21 @@ internal class ShaderValidation(private val project: Project, private val scope:
         }
     }
 
-    private class Plan(
-        val affected: Map<ShaderTarget, VirtualFile>,
-        val automatic: AutomaticChecks,
-    )
+    private fun plan(batch: Set<VirtualFile>, config: BuildOptions): AutomaticChecks {
+        val manager = PsiManager.getInstance(project)
+        val files = batch.associateWith { if (it.isValid) manager.findFile(it) else null }
+        val plan = AutomaticChecks(config.validation)
+        for (variant in config.automaticVariants()) {
+            if (plan.full) break
+            val affected = linkedMapOf<ShaderTarget, VirtualFile>()
+            for ((file, psi) in files) {
+                for (target in ShaderTargets.affected(project, file, psi, variant)) affected.putIfAbsent(target, file)
+            }
+            val (direct, dependent) = affected.keys.partition { it.file in batch }
+            plan.add(variant, ShaderTargets.selection(project, direct + dependent, variant), affected)
+        }
+        return plan
+    }
 
     private fun refreshOpenFiles() {
         scope.launch(Dispatchers.EDT) {
@@ -210,24 +209,20 @@ internal class ShaderValidation(private val project: Project, private val scope:
     private suspend fun validate(requests: List<ValidationRequest>, generation: Long) {
         if (requests.isEmpty()) return
         val compiler = project.service<ShaderCompiler>()
-        for (pair in requests.chunked(2)) {
-            coroutineScope {
-                pair.map { request ->
-                    async {
-                        val target = request.target
-                        val result = try {
-                            compiler.compile(target, request.variant, validation = true)
-                        } catch (failure: IOException) {
-                            LOG.debug("Automatic shader validation unavailable", failure)
-                            null
-                        }
-                        currentCoroutineContext().ensureActive()
-                        if (project.isDisposed || !ProjectTrust.isTrusted(project)) return@async
-                        synchronized(pending) {
-                            if (generation == changes.value && history.finish(request, result)) publications.value++
-                        }
-                    }
-                }.awaitAll()
+        // The compiler's FIFO semaphore owns the two process slots, including manual builds.
+        coroutineScope {
+            for (request in requests) launch(start = CoroutineStart.UNDISPATCHED) {
+                val result = try {
+                    compiler.compile(request.target, request.variant, validation = true)
+                } catch (failure: IOException) {
+                    LOG.debug("Automatic shader validation unavailable", failure)
+                    null
+                }
+                currentCoroutineContext().ensureActive()
+                if (project.isDisposed || !ProjectTrust.isTrusted(project)) return@launch
+                synchronized(pending) {
+                    if (generation == changes.value && history.finish(request, result)) publications.value++
+                }
             }
         }
     }
@@ -261,6 +256,10 @@ internal class ShaderValidation(private val project: Project, private val scope:
 
     private fun changed(file: VirtualFile, saved: Boolean, created: Boolean = false) {
         if (project.isDisposed || !file.isInLocalFileSystem) return
+        if (file.name == PIPELINE_FILE && file.parent?.path == project.basePath) {
+            synchronized(pending) { publications.value++ }
+            return
+        }
         val shadowed = if (created) consumers(file) else emptySet()
         if (created && shadowed.isEmpty()) return
         if (!created) {
@@ -308,7 +307,10 @@ internal class ShaderValidation(private val project: Project, private val scope:
         }, this)
         bus.subscribe(FileDocumentManagerListener.TOPIC, object : FileDocumentManagerListener {
             override fun afterDocumentSaved(document: Document) {
-                if (options.validation == ValidationMode.SAVE) documents.getFile(document)?.let { changed(it, saved = true) }
+                val mode = options.validation
+                if (mode == ValidationMode.SAVE || mode == ValidationMode.SAVE_ALL) {
+                    documents.getFile(document)?.let { changed(it, saved = true) }
+                }
             }
 
             override fun unsavedDocumentDropped(document: Document) {
@@ -321,6 +323,9 @@ internal class ShaderValidation(private val project: Project, private val scope:
             override fun after(events: List<VFileEvent>) {
                 if (project.isDisposed) return
                 for (event in events) {
+                    if ((event is VFileMoveEvent && event.oldPath == "${project.basePath}/$PIPELINE_FILE") ||
+                        (event is VFilePropertyChangeEvent && event.isRename && event.oldPath == "${project.basePath}/$PIPELINE_FILE")
+                    ) synchronized(pending) { publications.value++ }
                     val file = (if (event is VFileCopyEvent) event.findCreatedFile() else event.file) ?: continue
                     if (event is VFileCreateEvent || event is VFileCopyEvent) {
                         if (!file.isDirectory) changed(file, saved = true, created = true)

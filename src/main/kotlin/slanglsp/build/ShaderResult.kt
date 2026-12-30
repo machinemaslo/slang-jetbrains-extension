@@ -3,6 +3,7 @@ package slanglsp.build
 import com.intellij.lang.annotation.HighlightSeverity
 import com.intellij.openapi.vfs.VirtualFile
 import java.nio.file.Path
+import slanglsp.gpu.validation.CompiledInterface
 
 /** One-based UTF-16 positions, with an exclusive end when supplied by the compiler. */
 internal data class ShaderDiagnostic(
@@ -26,4 +27,5 @@ internal data class ShaderResult(
     val inputs: Set<VirtualFile> = emptySet(),
     val completeInputs: Boolean = false,
     val unavailable: Boolean = false,
+    val shaderInterface: CompiledInterface? = null,
 )

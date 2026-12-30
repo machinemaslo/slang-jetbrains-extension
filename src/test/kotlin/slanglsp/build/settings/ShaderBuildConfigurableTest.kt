@@ -146,6 +146,21 @@ internal class ShaderBuildConfigurableTest {
     }
 
     @Test
+    fun allVariantsOnSaveIsOptInAndSurvivesApplyAndReset() = withSettings {
+        trigger.selectedItem = ValidationMode.SAVE_ALL
+        assertFalse(delay.isEnabled)
+        assertTrue(configurable.isModified)
+        assertEquals(BuildOptions(), settings.options)
+        configurable.apply()
+        assertEquals(BuildOptions(validation = ValidationMode.SAVE_ALL), settings.options)
+        trigger.selectedItem = ValidationMode.TYPING
+        configurable.reset()
+        assertEquals(ValidationMode.SAVE_ALL, trigger.selectedItem)
+        assertFalse(delay.isEnabled)
+        assertFalse(configurable.isModified)
+    }
+
+    @Test
     fun validationDelayIsEditableOnlyAfterTypingAndEnforcesBothBounds() = withSettings {
         assertEquals(ValidationMode.SAVE, trigger.selectedItem)
         assertFalse(delay.isEnabled)

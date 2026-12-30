@@ -102,19 +102,21 @@ internal object ShaderTargets {
     fun builds(project: Project, candidates: Collection<ShaderTarget>, variant: ShaderVariant = activeVariant(project)) =
         selection(project, candidates, variant).builds
 
-    fun affected(file: PsiFile, variant: ShaderVariant = activeVariant(file.project)): List<ShaderTarget> {
-        val project = file.project
+    fun affected(file: PsiFile, variant: ShaderVariant = activeVariant(file.project)): List<ShaderTarget> =
+        affected(file.project, file.virtualFile, file, variant)
+
+    /** Deleted files and non-PSI headers still have compiler-recorded consumers. */
+    fun affected(project: Project, source: VirtualFile?, file: PsiFile?, variant: ShaderVariant): List<ShaderTarget> {
         val manager = PsiManager.getInstance(project)
         val compiler = project.getServiceIfCreated(ShaderCompiler::class.java)
         val variants = if (variant == defaultVariant) discoveredVariants(project) + variant else setOf(variant)
         val declarations = mutableMapOf<VirtualFile, List<ShaderTarget>>()
-        val result = declared(file).toMutableList()
+        val result = file?.let(::declared).orEmpty().toMutableList()
         val state = ProjectSettings.getInstance(project).state
         for ((settings, recipes) in variants.groupBy { state.sourceAnalysisSettings(it) }) {
             ProgressManager.checkCanceled()
             val matching = recipes.toHashSet()
-            val sources = ShaderDependencies.affectedFiles(file, settings).toMutableSet()
-            val source = file.virtualFile
+            val sources = file?.let { ShaderDependencies.affectedFiles(it, settings) }.orEmpty().toMutableSet()
             if (compiler != null && source != null) {
                 for (recipe in recipes) sources.addAll(compiler.schedulingConsumers(source, recipe))
             }

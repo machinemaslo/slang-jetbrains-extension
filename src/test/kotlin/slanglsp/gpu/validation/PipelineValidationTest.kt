@@ -1,0 +1,113 @@
+package slanglsp.gpu.validation
+
+import com.intellij.openapi.application.runReadActionBlocking
+import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.components.service
+import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.testFramework.fixtures.IdeaTestFixtureFactory
+import com.intellij.testFramework.runInEdtAndWait
+import java.nio.file.Files
+import java.nio.file.Path
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Tag
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.Timeout
+import org.junit.jupiter.api.io.TempDir
+import slanglsp.TestDependencies
+import slanglsp.build.ShaderCompiler
+import slanglsp.build.ShaderTarget
+import slanglsp.build.ShaderVariant
+import slanglsp.build.ValidationMode
+import slanglsp.build.validation.ShaderValidation
+import slanglsp.editor.NativeServerSupport
+import slanglsp.replaceAllText
+import slanglsp.settings.project.ProjectSettings
+
+@Tag("platform")
+@Timeout(60)
+internal class PipelineValidationTest {
+    @Test
+    fun publishesOnlyCurrentSameVariantPairs(@TempDir temporary: Path) {
+        val fixture = IdeaTestFixtureFactory.getFixtureFactory()
+            .createFixtureBuilder("PipelineValidation", temporary.toRealPath(), false).getFixture()
+        runInEdtAndWait { fixture.setUp() }
+        val project = fixture.project
+        try {
+            val base = Path.of(checkNotNull(project.basePath))
+            val settings = ProjectSettings.getInstance(project)
+            val variant = ShaderVariant()
+            val other = ShaderVariant(name = "Other")
+            runInEdtAndWait {
+                NativeServerSupport.enable(project)
+                val state = settings.state
+                settings.setState(state.copy(
+                    explicitSlangdLocation = Path.of(TestDependencies.slangd()).parent.toString(),
+                    enableSearchingSubDirectoriesOfWorkspace = false,
+                    shaderBuilds = state.shaderBuilds.copy(variants = listOf(variant, other), validation = ValidationMode.OFF),
+                ))
+            }
+            fun add(name: String, text: String) = checkNotNull(
+                LocalFileSystem.getInstance().refreshAndFindFileByNioFile(Files.writeString(base.resolve(name), text)),
+            )
+            val config = add(PIPELINE_FILE, """
+                [{"name":"Tiles","writer":{"file":"a.slang","entry":"produce","buffer":"tiles"},
+                  "reader":{"file":"b.slang","entry":"consume","buffer":"tiles"}}]
+            """.trimIndent())
+            val writer = """
+                struct Tile { float scale; float weight; };
+                RWStructuredBuffer<Tile> tiles;
+                [shader("compute")] [numthreads(1,1,1)] void produce() { tiles[0].weight = 1; }
+            """.trimIndent()
+            val reader = """
+                struct Tile { float weight; float scale; };
+                StructuredBuffer<Tile> tiles;
+                [shader("fragment")] float consume() : SV_Target { return tiles[0].weight; }
+            """.trimIndent()
+            val first = ShaderTarget(add("a.slang", writer), "produce", "compute", writer.indexOf("produce"))
+            val second = ShaderTarget(add("b.slang", reader), "consume", "fragment", reader.indexOf("consume"))
+            val validation = project.service<ShaderValidation>()
+            val compiler = project.service<ShaderCompiler>()
+            fun validate(target: ShaderTarget, options: ShaderVariant) {
+                val request = validation.beginExplicit(target, options)
+                val result = runBlocking(Dispatchers.IO) { compiler.compile(target, options, validation = true) }
+                assertTrue(result.success, result.toString())
+                assertNotNull(result.shaderInterface)
+                validation.finishExplicit(request, result)
+            }
+            validate(first, other)
+            validate(second, variant)
+            val reports = validation.results()
+            assertEquals(reports, runReadActionBlocking { pipelineDiagnostics(project, reports) })
+            validate(first, variant)
+            fun warning() = NativeServerSupport.awaitResult { validation.diagnostics(second.file).singleOrNull() }
+            val issue = checkNotNull(warning()).first
+            assertEquals(2, issue.line)
+            assertTrue("Tiles" in issue.message && "weight" in issue.message, issue.message)
+            fun cleared() = assertNotNull(NativeServerSupport.awaitResult {
+                true.takeIf { validation.diagnostics(second.file).isEmpty() }
+            })
+            val documents = FileDocumentManager.getInstance()
+            runInEdtAndWait {
+                WriteCommandAction.runWriteCommandAction(project) {
+                    checkNotNull(documents.getDocument(first.file)).insertString(0, "\n")
+                }
+            }
+            cleared()
+            validate(first.copy(offset = first.offset + 1), variant)
+            assertNotNull(warning())
+            runInEdtAndWait {
+                WriteCommandAction.runWriteCommandAction(project) {
+                    checkNotNull(documents.getDocument(config)).replaceAllText("[]")
+                }
+            }
+            cleared()
+        } finally {
+            runInEdtAndWait { fixture.tearDown() }
+        }
+    }
+}

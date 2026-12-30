@@ -50,6 +50,9 @@ internal class ShaderObservations(val order: Int) {
 
 /** Group by recorded shader, independently of which project files currently resolve. */
 internal class RecordedObservations(history: CaptureHistory) {
+    val stageInterfaces = StageInterfaces()
+    val pipelineDescriptors = PipelineDescriptors()
+    val bufferConflicts = hashMapOf<String, MutableList<BufferConflict>>()
     val shaders = linkedMapOf<String, ShaderObservations>()
     private val edges = history.connections
     private val boundaries = BitSet()
@@ -86,8 +89,15 @@ internal class RecordedObservations(history: CaptureHistory) {
         val pending = PendingOutputs()
         val uses = EventUses(ignoreBarriers = true)
         if (!history.capture.degraded) {
+            val vulkan = history.capture.header.api == "Vulkan"
+            val stages = stageInterfaces.Builder(history.capture.analysis)
+            val descriptors = pipelineDescriptors.Builder(history.capture.analysis)
             for ((position, event) in events.withIndex()) {
                 if (position % 1024 == 0) ProgressManager.checkCanceled()
+                if (vulkan && event.shaders.size >= 2) {
+                    stages.record(event)
+                    descriptors.record(event)
+                }
                 for (block in event.push) {
                     val pushes = group(block.shader).pushes
                     pushes.getOrPut(block.name) { RecordedPush(block, RecordedSites(events)) }.calls.append(position, -1)
@@ -109,9 +119,13 @@ internal class RecordedObservations(history: CaptureHistory) {
             }
         }
         for (output in pending.finish()) group(output.access.shader).outputs.add(output)
+        val buffers = BufferComparisons(history)
         // Runs share binding identities and confidence. Writers are either fixed or strictly increasing.
         for (i in edges.indices) {
             if (i % 4096 == 0) ProgressManager.checkCanceled()
+            buffers.conflict(i)?.let { conflict ->
+                bufferConflicts.getOrPut(edges.access(i).shader) { arrayListOf() }.add(conflict)
+            }
             if (i > 0 && edges.exact(i) == edges.exact(i - 1) &&
                 edges.event(i).id > edges.event(i - 1).id &&
                 edges.access(i) == edges.access(i - 1)

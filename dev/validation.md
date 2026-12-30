@@ -28,6 +28,43 @@ edit took 1.9 s for `fastCheck` and 14.9 s for the subsequent `gpuTest` (wall ti
 each, warm configuration cache). `VCPKG_ROOT` was unset and the native tools and RenderDoc
 were excluded from `PATH`. These measurements are local observations, not CI thresholds.
 
+## Shader validation costs
+
+Run `./gradlew benchmarkGpu --tests '*GpuScaleTest.repeatedPipelineDraws'` to measure
+observation construction and cached stage-conflict lookup separately. The fixture repeats
+one incompatible vertex/fragment pair for 10,000 and 100,000 draws and checks that the
+index retains one witness at the first draw. Construction starts with an existing
+`CaptureHistory`. Lookup excludes source verification, PSI and rendering.
+
+The following bounds count word operations, assume expected constant-time hash table
+access, and treat names and shader stages as bounded. Long strings add their actual
+hashing, comparison and formatting costs. Lower bounds are worst-case input arguments
+for exact checks on unsorted inputs, without a precomputed answer.
+
+| Operation | Expected upper bound | Lower bound argument |
+|---|---|---|
+| Read a compiled module of W words with F expanded fields | O(W + F) | A sequence of constant-size declarations can encode an essential final decoration. Reading the binary and emitting the field data takes Ω(W + F) in the worst case. The parser stops at the first function. |
+| Index a buffer with F occupied scalar words and check R synchronized ranges | O(F + R) | Any unchecked word can overlap another field; any unchecked range can contain the sole mismatch. This gives Ω(F + R) for a fresh record and independent ranges. Widths are bounded by four words per access. Padding consumes no index entries. |
+| Compare two indexed descriptor maps of sizes A and B | O(min(A,B) + K) for K reports | A single collision can occur at any unexamined key of the smaller map. Probing each such key and emitting the reports requires Ω(min(A,B) + K) in the worst case. |
+| Check a stage pair with I indexed fragment inputs | O(I) | Only the last input may differ. With no cached comparison, all I inputs may be necessary. Repeated draws reuse the recorded pair. |
+| Look up the first cached stage conflict by shader ID | O(1) | Returning a result needs Ω(1) work. A full inspection also checks source freshness and traverses relevant contributors and witnesses. |
+
+For E captured events, A accesses, B reflected bindings, S signatures, and Q input
+locations visited across distinct stage pairs, stage and descriptor indexing takes
+O(E + A + B + S + Q) expected work. The existing observation pass visits each event
+once. An adversary can put the sole conflicting draw last; the scan is linear in E even
+when every draw uses the same pair. Source remapping reuses the capture index. Comparing
+an editor buffer with its recorded source can cost Θ(T) for T characters.
+
+For V configured variants, P visited variants, D changed files, and C candidate
+occurrences, automatic scheduling adds O(V + P·D + C) work on top of dependency
+discovery and branch evaluation. The scheduler retains skipped results up to the
+history limit. It shares a two-permit compiler semaphore with manual builds. For
+independent uncached compiler jobs of durations tᵢ, even an ideal two-worker schedule
+takes at least max(max tᵢ, Σtᵢ/2). FIFO priority cannot guarantee this optimum for
+unknown job durations. Neither the model nor the benchmark establishes a minimum
+wall-clock time for the entire IDE, compiler, or validation pipeline.
+
 ## Local production workload checks
 
 Use Python 3.11+ and the project's Gradle JDK. The six opt-in tasks below use separate

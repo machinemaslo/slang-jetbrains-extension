@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import slanglsp.build.BuildOptions
 import slanglsp.build.ShaderDiagnostic
 import slanglsp.build.ShaderResult
 import slanglsp.build.ShaderTarget
@@ -44,7 +45,7 @@ internal class ValidationHistoryTest {
         assertFalse(history.invalidate(header))
         assertEquals(ValidationCoverage(stale = 2), history.coverage(header, variant))
         assertEquals(ValidationCoverage(passed = 1), history.coverage(main, other))
-        history.retain(listOf(variant), automatic = true)
+        history.retain(BuildOptions(), ValidationMode.SAVE)
         assertEquals(0, history.coverage(main, other).total)
     }
 
@@ -73,17 +74,69 @@ internal class ValidationHistoryTest {
         val unknown = target.copy(entry = "unknown")
         val selection = TargetSelection(active + active.first().copy(offset = 50), listOf(unknown))
         for ((mode, limit) in listOf(ValidationMode.SAVE to 8, ValidationMode.TYPING to 2, ValidationMode.OFF to 0)) {
-            val plan = AutomaticChecks(selection, mode)
-            assertEquals(active.take(limit), plan.checks)
+            val plan = AutomaticChecks(mode)
+            plan.add(variant, selection, (active + unknown).associateWith { header })
+            assertEquals(active.take(limit), plan.checks.map { it.target })
             assertEquals(1201 - limit, plan.skipped.size)
-            assertTrue(unknown in plan.skipped)
-            for (entry in plan.skipped) history.begin(entry, variant, header, skipped = true)
-            for (entry in plan.checks) history.finish(history.begin(entry, variant, header), passed)
+            assertTrue(plan.skipped.any { it.target == unknown })
+            for (check in plan.skipped) history.begin(check.target, check.variant, check.trigger, skipped = true)
+            for (check in plan.checks) history.finish(history.begin(check.target, check.variant, check.trigger), passed)
             assertEquals(ValidationCoverage(passed = limit, skipped = 1201 - limit), history.coverage(header, variant))
         }
         repeat(100) { history.begin(unknown, variant, LightVirtualFile("input$it.slangh"), skipped = true) }
         assertEquals(2, history.results().single { it.target == unknown }.sources.size)
         assertEquals(1200, history.coverage(header, variant).total)
+    }
+
+    @Test
+    fun allVariantsShareOneSaveBudgetWithActiveFirstAndIndependentUnknowns() {
+        val variants = listOf(ShaderVariant("First"), variant, ShaderVariant("Last"))
+        val options = BuildOptions(variants)
+        assertEquals(listOf(variant), options.automaticVariants())
+        assertEquals(listOf(variant), options.copy(validation = ValidationMode.TYPING).automaticVariants())
+        assertTrue(options.copy(validation = ValidationMode.OFF).automaticVariants().isEmpty())
+
+        val all = options.copy(validation = ValidationMode.SAVE_ALL)
+        val plan = AutomaticChecks(all.validation)
+        val entries = List(5) { target.copy(entry = "entry$it") }
+        val selection = TargetSelection(entries, listOf(target))
+        val affected = (entries + target).associateWith { header }
+        for (recipe in all.automaticVariants()) plan.add(recipe, selection, affected)
+        assertEquals(List(5) { variant } + List(3) { variants.first() }, plan.checks.map { it.variant })
+        assertEquals(entries + entries.take(3), plan.checks.map { it.target })
+        assertEquals(10, plan.skipped.size)
+        assertEquals(all.automaticVariants(), plan.skipped.filter { it.target == target }.map { it.variant })
+    }
+
+    @Test
+    fun skippedHistoryCannotExhaustCompilerBudget() {
+        val unknown = List(5000) { target.copy(entry = "unknown$it") }
+        val plan = AutomaticChecks(ValidationMode.SAVE_ALL)
+        val affected = unknown.associateWith { main }
+        plan.add(variant, TargetSelection(emptyList(), unknown), affected)
+        assertEquals(4096, plan.skipped.size)
+        assertFalse(plan.full)
+        plan.add(ShaderVariant("Other"), TargetSelection(unknown, emptyList()), affected)
+        assertEquals(8, plan.checks.size)
+        assertEquals(4096, plan.skipped.size)
+        assertTrue(plan.full)
+    }
+
+    @Test
+    fun narrowingSaveScopeDropsInactiveAutomaticResultsAndRejectsLateCompletions() {
+        val other = ShaderVariant("Other")
+        val options = BuildOptions(listOf(variant, other))
+        val pending = history.begin(target, other, header)
+        history.finish(history.begin(target, variant, header), passed)
+        history.finish(history.begin(target.copy(entry = "manual"), other), failed)
+        history.retain(options.copy(validation = ValidationMode.SAVE_ALL), ValidationMode.SAVE_ALL)
+        assertEquals(3, history.results().size)
+        history.retain(options, ValidationMode.SAVE_ALL)
+        assertFalse(history.finish(pending, failed))
+        assertEquals(ValidationCoverage(passed = 1), history.coverage(null, variant))
+        assertEquals(ValidationCoverage(failed = 1), history.coverage(null, other))
+        history.retain(options.copy(validation = ValidationMode.OFF), ValidationMode.SAVE)
+        assertTrue(history.results().single().explicit)
     }
 
     @Test

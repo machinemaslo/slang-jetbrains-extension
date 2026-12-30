@@ -1,6 +1,7 @@
 package slanglsp.build.validation
 
 import com.intellij.openapi.vfs.VirtualFile
+import slanglsp.build.BuildOptions
 import slanglsp.build.ShaderResult
 import slanglsp.build.ShaderTarget
 import slanglsp.build.ShaderVariant
@@ -35,17 +36,30 @@ internal class ValidationRequest(val target: ShaderTarget, val variant: ShaderVa
     val changed = mutableSetOf<VirtualFile>()
 }
 
-internal class AutomaticChecks(selection: TargetSelection, mode: ValidationMode) {
+private const val MAX_HISTORY = 4096
+
+/** One budget across variants, in priority order. Bound pending skip records by history capacity. */
+internal class AutomaticChecks(mode: ValidationMode) {
+    class Check(val target: ShaderTarget, val variant: ShaderVariant, val trigger: VirtualFile)
+
     private val limit = when (mode) {
         ValidationMode.OFF -> 0
         ValidationMode.TYPING -> 2
-        ValidationMode.SAVE -> 8
+        ValidationMode.SAVE, ValidationMode.SAVE_ALL -> 8
     }
-    val checks = selection.builds.take(limit)
-    val skipped = selection.builds.drop(limit) + selection.unresolved
-}
+    val checks = mutableListOf<Check>()
+    val skipped = mutableListOf<Check>()
+    val full: Boolean get() = checks.size == limit && skipped.size == MAX_HISTORY
 
-private const val MAX_HISTORY = 4096
+    fun add(variant: ShaderVariant, selection: TargetSelection, affected: Map<ShaderTarget, VirtualFile>) {
+        fun record(target: ShaderTarget) = Check(target, variant, affected.getValue(target))
+
+        val count = minOf(limit - checks.size, selection.builds.size)
+        selection.builds.take(count).mapTo(checks, ::record)
+        (selection.builds.asSequence().drop(count) + selection.unresolved.asSequence())
+            .take(MAX_HISTORY - skipped.size).mapTo(skipped, ::record)
+    }
+}
 
 /** Owned by ShaderValidation's pending-set lock. Only the latest request for a key can commit. */
 internal class ValidationHistory {
@@ -86,7 +100,7 @@ internal class ValidationHistory {
             invalidated.remove(file)
         }
         if (report.state == ValidationState.RUNNING) running.add(request)
-        if (!report.result?.diagnostics.isNullOrEmpty()) issues[key] = report
+        if (!report.result?.diagnostics.isNullOrEmpty() || report.result?.shaderInterface != null) issues[key] = report
         if (slots.size > MAX_HISTORY) {
             slots.entries.firstOrNull { it.value.report.state != ValidationState.RUNNING }?.let { remove(it.key) }
         }
@@ -178,10 +192,16 @@ internal class ValidationHistory {
         return updated
     }
 
-    fun retain(variants: List<ShaderVariant>, automatic: Boolean) {
-        val configured = variants.toSet()
+    fun retain(options: BuildOptions, previous: ValidationMode) {
+        val configured = options.variants.toSet()
+        val automatic = when {
+            options.validation == ValidationMode.OFF -> emptySet()
+            previous == ValidationMode.SAVE_ALL -> options.automaticVariants().toSet()
+            else -> configured
+        }
         slots.filterValues {
-            !it.report.target.file.isValid || it.report.variant !in configured || !automatic && !it.report.explicit
+            val report = it.report
+            !report.target.file.isValid || report.variant !in (if (report.explicit) configured else automatic)
         }.keys.forEach(::remove)
     }
 

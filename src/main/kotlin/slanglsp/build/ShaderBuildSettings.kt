@@ -67,7 +67,7 @@ data class ShaderVariant(
     }
 }
 
-enum class ValidationMode { OFF, SAVE, TYPING }
+enum class ValidationMode { OFF, SAVE, SAVE_ALL, TYPING }
 
 data class BuildOptions(
     var variants: List<ShaderVariant> = listOf(ShaderVariant()),
@@ -77,6 +77,12 @@ data class BuildOptions(
 ) {
     @get:Transient
     val active: ShaderVariant get() = variants.first { it.name == selected }
+
+    internal fun automaticVariants(): List<ShaderVariant> = when (validation) {
+        ValidationMode.OFF -> emptyList()
+        ValidationMode.SAVE_ALL -> listOf(active) + variants.filterNot { it.name == selected }
+        ValidationMode.SAVE, ValidationMode.TYPING -> listOf(active)
+    }
 
     internal fun valid() = delayMillis in 200..10000 && variants.any { it.name == selected } &&
         variants.all(ShaderVariant::isValid) && variants.distinctBy { it.name.lowercase() }.size == variants.size

@@ -96,6 +96,7 @@ internal data class RuntimeFragment(
     // A new mapping of the same capture must invalidate offsets without retaining the old frame.
     val instance = java.util.UUID.randomUUID().toString()
     val frame = versions.capture.analysis
+    val descriptorConflicts = versions.history.observations.pipelineDescriptors.project(this)
     val byEvent = versions.history.byEvent
     val byResource = versions.byResource
     // Number repeated invocations once per mapping, independent of picker pages and filtering.

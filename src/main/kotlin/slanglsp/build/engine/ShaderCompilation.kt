@@ -27,6 +27,8 @@ import slanglsp.build.ShaderTarget
 import slanglsp.build.ShaderVariant
 import slanglsp.build.analysisSettings
 import slanglsp.compiler.Compiler
+import slanglsp.gpu.validation.MAX_INTERFACE_BYTES
+import slanglsp.gpu.validation.compiledInterface
 import slanglsp.language.isAsciiIdentifier
 
 private val compileTimeout = 30.seconds
@@ -58,6 +60,7 @@ internal suspend fun compileShader(
     target: ShaderTarget,
     variant: ShaderVariant,
     validation: Boolean,
+    reflect: Boolean = false,
 ): ShaderResult {
     val options = variant.snapshot()
     val directory = PathManager.getSystemDir().resolve("slang/build")
@@ -72,7 +75,7 @@ internal suspend fun compileShader(
                 try {
                     if (destination != null) expireArtifacts(directory)
                     val binary = scratch.toRealPath().resolve("shader.$suffix")
-                    val result = compile(project, compiler, target, options, binary)
+                    val result = compile(project, compiler, target, options, binary, reflect)
                     if (result.success && destination != null) result.copy(output = Files.move(binary, destination)) else result
                 } finally {
                     FileUtil.delete(scratch.toFile())
@@ -114,6 +117,7 @@ private fun compile(
     target: ShaderTarget,
     variant: ShaderVariant,
     binary: Path,
+    reflect: Boolean,
 ): ShaderResult {
     val scratch = binary.parent
     val source = target.file.toNioPath()
@@ -149,5 +153,9 @@ private fun compile(
     if (result.success && (!Files.isRegularFile(binary) || Files.size(binary) == 0L)) {
         throw IOException(message("build.engine.no.output"))
     }
-    return result
+    if (!result.success || !reflect || Files.size(binary) > MAX_INTERFACE_BYTES) {
+        return result
+    }
+    val reflected = compiledInterface(Files.readAllBytes(binary), target.entry, target.stage)
+    return result.copy(shaderInterface = reflected)
 }

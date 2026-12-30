@@ -26,6 +26,7 @@ import slanglsp.gpu.runtime.CaptureQueries
 import slanglsp.gpu.runtime.ResourceVersions
 import slanglsp.gpu.runtime.RuntimeFragment
 import slanglsp.gpu.runtime.ShaderWorkspace
+import slanglsp.gpu.runtime.stageCapture
 
 @EnabledIfEnvironmentVariable(named = "SLANG_GPU_SCALE", matches = "1")
 @Tag("gpu")
@@ -51,6 +52,25 @@ internal class GpuScaleTest : ResourceFixture() {
         val peak = pools.sumOf { it.peakUsage.used }
         report("$label allocatedBytes=$allocated peakPoolBytes=$peak", times)
         sink = null
+    }
+
+    @Test
+    fun repeatedPipelineDraws() {
+        val output = Signature(slot = 0, system = "Undefined", type = "Float", components = 2)
+        val fixture = stageCapture(
+            ShaderModule(stage = "Vertex", encoding = "SPIRV", outputs = listOf(output)),
+            ShaderModule(stage = "Pixel", encoding = "SPIRV", inputs = listOf(output.copy(components = 3))),
+        )
+        val draw = fixture.analysis.events.last()
+        for (count in listOf(10_000, 100_000)) {
+            val events = List(count) { draw.copy(id = it + 1L) }
+            val capture = fixture.copy(analysis = fixture.analysis.copy(events = events))
+            val history = CaptureHistory(capture)
+            val index = history.observations.stageInterfaces
+            check(index.conflicts("f").single().event == 1L)
+            measure("pipeline=$count observations", 11) { slanglsp.gpu.runtime.RecordedObservations(history) }
+            measure("pipeline=$count cachedConflict", 1001) { index.conflicts("f").single() }
+        }
     }
 
     @Test

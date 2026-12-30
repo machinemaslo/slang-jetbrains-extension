@@ -6,8 +6,8 @@ import com.intellij.openapi.application.constrainedReadAction
 import com.intellij.openapi.application.readAction
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
-import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Document
+import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.Project
@@ -23,7 +23,6 @@ import com.intellij.usages.UsageTarget
 import com.intellij.usages.UsageViewManager
 import com.intellij.usages.UsageViewPresentation
 import kotlin.time.Duration.Companion.milliseconds
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -48,19 +47,16 @@ import slanglsp.editor.navigation.shaders.ShaderNavigationItem
 import slanglsp.editor.navigation.shaders.ShaderSymbol
 import slanglsp.language.dependencies.ShaderDependencies
 import slanglsp.language.directiveAwareTokens
-import slanglsp.server.ServerSettings
-import slanglsp.server.nativeclient.runningSlangClient
 import slanglsp.settings.project.ProjectSettings
 import slanglsp.settings.project.SourceAnalysisSettings
 
 internal class ImpactHint(
     val range: TextRange,
-    val declaration: String?,
     val items: List<ShaderNavigationItem>,
-    val paths: Map<ShaderNavigationItem, ImpactPath> = emptyMap(),
-    val compilationOnly: Set<VirtualFile> = emptySet(),
-    val isFunction: Boolean = false,
-)
+    val compilationOnly: Set<VirtualFile>,
+) {
+    val hasCompilerDependencies = items.any { it.file in compilationOnly }
+}
 
 private val impactKey = Key.create<ImpactAnalysis.Snapshot>("slang.shader.impact")
 
@@ -68,7 +64,7 @@ private val impactKey = Key.create<ImpactAnalysis.Snapshot>("slang.shader.impact
 internal fun SourceAnalysisSettings.sameSourceInputs(other: SourceAnalysisSettings): Boolean =
     copy(inheritProjectSettings = other.inheritProjectSettings) == other
 
-/** The daemon only requests a snapshot. Never wait for indexing or slangd inside the highlighting pass. */
+/** The daemon only requests a snapshot. Never wait for indexing or compiler dependencies inside the highlighting pass. */
 @Service(Service.Level.PROJECT)
 internal class ImpactAnalysis(private val project: Project, private val scope: CoroutineScope) {
     internal data class Revision(
@@ -78,14 +74,12 @@ internal class ImpactAnalysis(private val project: Project, private val scope: C
         val indexing: Long,
         val discovery: Long,
         val dependencies: Long,
-        val server: Long,
-        val running: Boolean,
     )
 
     internal class Snapshot(@Volatile var revision: Revision) {
         var job: Job? = null
         @Volatile
-        var hints: List<ImpactHint> = emptyList()
+        var hint: ImpactHint? = null
     }
 
     private val changes = project.service<ProjectSlangChanges>()
@@ -98,7 +92,6 @@ internal class ImpactAnalysis(private val project: Project, private val scope: C
         document.modificationStamp, changes.indexRevision(), settings.sourceAnalysisSettings(),
         dumb.modificationTracker.modificationCount, discovery.modificationCount,
         project.getServiceIfCreated(ShaderCompiler::class.java)?.dependencyRevision ?: 0L,
-        ServerSettings.analysisGeneration(project), runningSlangClient(project) != null,
     )
 
     fun current(file: PsiFile, document: Document, snapshot: Snapshot): Boolean =
@@ -119,40 +112,19 @@ internal class ImpactAnalysis(private val project: Project, private val scope: C
             val compiler = project.service<ShaderCompiler>()
             compiler.awaitDependencies()
             fun valid() = current(file, document, snapshot)
-            val inputs = constrainedReadAction(
+            val hint = constrainedReadAction(
                 ReadConstraint.inSmartMode(project), ReadConstraint.withDocumentsCommitted(project),
             ) {
                 // Restoration may advance the evidence revision while this request is waiting.
                 // Adopt it before scanning, without accepting edits or a replaced snapshot.
                 snapshot.revision = revision.copy(dependencies = compiler.dependencyRevision)
-                if (valid()) inputs(file, document, compiler.consumers(file.virtualFile)) else null
+                if (valid()) fileHint(file, document, compiler.consumers(file.virtualFile)) else null
             } ?: return@launch
 
-            val declarations = if (revision.running && inputs.items.isNotEmpty()) {
-                try {
-                    verifiedDeclarations(inputs.files, inputs.items, ::valid)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    LOG.debug("Shader source paths unavailable", failure)
-                    emptyList()
-                }
-            } else {
-                emptyList()
-            }
-            val hints = readAction {
-                if (!valid()) return@readAction emptyList()
-                val fileHint = inputs.fileHint ?: return@readAction declarations
-                val line = document.getLineNumber(fileHint.range.startOffset)
-                // A declaration at the very top of a file should get the more specific action.
-                if (declarations.any { document.getLineNumber(it.range.startOffset) == line }) declarations
-                else listOf(fileHint) + declarations
-            }
-            if (hints.isEmpty()) return@launch
             withContext(Dispatchers.EDT) {
                 currentCoroutineContext().ensureActive()
                 if (valid()) {
-                    snapshot.hints = hints
+                    snapshot.hint = hint
                     refreshCodeVision(file, document, this@ImpactAnalysis)
                 }
             }
@@ -160,36 +132,34 @@ internal class ImpactAnalysis(private val project: Project, private val scope: C
         return snapshot
     }
 
-    private class Inputs(val files: List<PsiFile>, val items: List<ShaderNavigationItem>, val fileHint: ImpactHint?)
-
-    private fun inputs(file: PsiFile, document: Document, consumers: Set<VirtualFile>): Inputs? {
-        val first = directiveAwareTokens(document.immutableCharSequence).firstOrNull() ?: return null
-        val manager = PsiManager.getInstance(project)
-        // Derive roots and intermediate modules from the same verified walk. A depfile alone
-        // identifies a compilation unit, never a semantic edge or a particular entry point.
+    private fun fileHint(file: PsiFile, document: Document, consumers: Set<VirtualFile>): ImpactHint? {
         val verified = ShaderDependencies.verifiedFiles(file)
         val extra = consumers.filterTo(hashSetOf()) {
             it != file.virtualFile && it !in verified
         }
-        val files = listOf(file) + verified.sortedBy { it.path }.mapNotNull(manager::findFile)
-        val candidates = files + extra.sortedBy { it.path }.mapNotNull(manager::findFile)
+        if (verified.isEmpty() && extra.isEmpty()) return null
+        val first = directiveAwareTokens(document.immutableCharSequence).firstOrNull() ?: return null
+        val manager = PsiManager.getInstance(project)
         val state = settings.state
         val variant = state.shaderBuilds.active
         val analysis = settings.sourceAnalysisSettings()
         val compatible = mutableMapOf<ShaderVariant, Boolean>()
-        val targets = ShaderTargets.active(project, candidates.flatMap { source ->
+        fun candidates(files: Set<VirtualFile>) = files.flatMap { candidate ->
             ProgressManager.checkCanceled()
-            // Both the dependency walk and slangd use the current project configuration.
+            val source = manager.findFile(candidate) ?: return@flatMap emptyList()
             ShaderTargets.declared(source).filter { target ->
                 val recipe = effectiveVariant(project, target, variant)
                 recipe == variant || compatible.getOrPut(recipe) {
                     state.sourceAnalysisSettings(recipe).sameSourceInputs(analysis)
                 }
             }
-        }, variant).groupBy(ShaderTarget::file)
-        val items = candidates.flatMap { source ->
-            val entries = targets[source.virtualFile] ?: return@flatMap emptyList()
-            val text = documents.getDocument(source) ?: return null
+        }
+        val targets = ShaderTargets.active(project, candidates(verified) + candidates(extra), variant)
+            .groupBy(ShaderTarget::file)
+        // Only files with visible entry points need ordering. Most importers can be libraries.
+        val items = targets.keys.sortedWith(compareBy({ it in extra }, { it.path })).flatMap { source ->
+            val entries = targets.getValue(source)
+            val text = FileDocumentManager.getInstance().getDocument(source) ?: return null
             entries.groupBy(ShaderTarget::offset).map { (offset, stages) ->
                 val target = stages.first()
                 val symbol = ShaderSymbol(
@@ -199,15 +169,11 @@ internal class ImpactAnalysis(private val project: Project, private val scope: C
             }
         }
         if (items.isEmpty()) return null
-        val external = items.filter { it.file != file.virtualFile }
-        val hint = if (external.isEmpty()) null else ImpactHint(
-            TextRange(first.start, first.end), null, external, compilationOnly = extra,
-        )
-        return Inputs(files, items.filterNot { it.file in extra }, hint)
+        return ImpactHint(TextRange(first.start, first.end), items, extra)
     }
 
-    /** One source range per shader, including shaders sharing the same final call site. */
-    fun showUsages(file: PsiFile, document: Document, snapshot: Snapshot, hint: ImpactHint) {
+    fun showUsages(file: PsiFile, document: Document, snapshot: Snapshot) {
+        val hint = snapshot.hint ?: return
         scope.launch {
             val rows = readAction {
                 if (!current(file, document, snapshot)) return@readAction null
@@ -226,7 +192,7 @@ internal class ImpactAnalysis(private val project: Project, private val scope: C
                 currentCoroutineContext().ensureActive()
                 if (!current(file, document, snapshot)) return@withContext
                 val presentation = UsageViewPresentation().apply {
-                    searchString = hint.declaration ?: file.name
+                    searchString = file.name
                     tabText = message("vision.impact.results", searchString)
                     tabName = tabText
                     isMergeDupLinesAvailable = false
@@ -235,9 +201,5 @@ internal class ImpactAnalysis(private val project: Project, private val scope: C
                 UsageViewManager.getInstance(project).showUsages(UsageTarget.EMPTY_ARRAY, rows, presentation)
             }
         }
-    }
-
-    private companion object {
-        val LOG = Logger.getInstance(ImpactAnalysis::class.java)
     }
 }

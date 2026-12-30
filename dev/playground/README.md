@@ -23,7 +23,7 @@ Open `renderdoc/fill.comp.slang` and hover over `settings` and `material`. Both 
 1. Press **Shift** twice and search for `previewFragment`. Open the fragment entry point in `main.slang`.
 2. Enable **Project → ⋮ → Appearance → Members** and expand `main.slang`. Compare its two entry points with the declarations in **File Structure**. Turn **Members** off and check that **File Structure** still lists both entries.
 3. Open `lighting-options.slangh` and click **1 Dependent File**. Follow the include to `lighting.slang`, then follow its dependency hint to `import lighting;` in `main.slang`.
-4. Click **Shaders Using This File** in the header. With `slangd` running, use **Find Usages** on `shadeSurface` in `lighting.slang`. Both `main` and `previewFragment` call it directly, so there is no separate **Affected Shaders** hint.
+4. Click **Shaders Using This File** in the header and choose `main` or `previewFragment` to open its declaration. With `slangd` running, use **Find Usages** on `shadeSurface` in `lighting.slang` to see both calls.
 
 ## Build and validate without a capture
 

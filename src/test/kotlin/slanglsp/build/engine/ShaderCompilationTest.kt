@@ -37,6 +37,10 @@ import slanglsp.build.analysisSettings
 import slanglsp.build.recordedVariant
 import slanglsp.compiler.Compiler
 import slanglsp.editor.NativeServerSupport
+import slanglsp.gpu.validation.CompiledInterface
+import slanglsp.gpu.validation.compiledInterface
+import slanglsp.gpu.validation.pipelineLinks
+import slanglsp.gpu.validation.problems
 import slanglsp.replaceAllText
 import slanglsp.settings.project.ProjectSettings
 
@@ -211,6 +215,58 @@ internal class ShaderCompilationTest {
             runBlocking(Dispatchers.IO) { compileShader(fixture.project, target, ShaderVariant(), validation = true) }
         }
         assertTrue(header.path in failure.message.orEmpty(), failure.message)
+    }
+
+    @Test
+    fun compiledPipelineUsesRealLocationsDescriptorsAndBufferOffsets() = runBlocking(Dispatchers.IO) {
+        suspend fun reflect(stage: String, text: String): CompiledInterface {
+            edit(target.file, text)
+            val result = compileShader(fixture.project, target.copy(stage = stage), ShaderVariant(), validation = true, reflect = true)
+            assertTrue(result.success, result.toString())
+            assertNull(result.output)
+            return checkNotNull(result.shaderInterface)
+        }
+        val links = pipelineLinks("""
+            [
+              {"name":"Draw","vertex":{"file":"a.slang","entry":"dispatchMain"},
+               "fragment":{"file":"b.slang","entry":"dispatchMain"}},
+              {"name":"Tiles","writer":{"file":"a.slang","entry":"dispatchMain","buffer":"tiles"},
+               "reader":{"file":"b.slang","entry":"dispatchMain","buffer":"tiles"}}
+            ]
+        """.trimIndent())
+        val vertex = reflect("vertex", """
+            struct Camera { float4 position; };
+            [[vk::binding(0,1)]] ConstantBuffer<Camera> camera;
+            struct Out { float4 position : SV_Position; float2 uv : TEXCOORD0; };
+            [shader("vertex")] Out dispatchMain() { return {camera.position, float2(0,1)}; }
+        """.trimIndent())
+        val pixel = reflect("fragment", """
+            [[vk::binding(0,1)]] Texture2D<float4> image;
+            [shader("fragment")] float4 dispatchMain(float3 uv : TEXCOORD0) : SV_Target {
+                return image.Load(int3(uv));
+            }
+        """.trimIndent())
+        val issues = links.first().problems(vertex, pixel)
+        assertEquals(2, issues.size, issues.toString())
+        assertTrue(issues.any { "VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER" in it && "VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE" in it })
+        assertTrue(issues.any { "float2" in it && "float3" in it })
+        val record = "struct Tile { float scale; float4 tint; float weight; };"
+        val writer = reflect("compute", """
+            $record
+            RWStructuredBuffer<Tile> tiles;
+            [shader("compute")] [numthreads(1,1,1)] void dispatchMain() { tiles[0].weight = 1; }
+        """.trimIndent())
+        val read = """
+            StructuredBuffer<Tile> tiles;
+            [shader("fragment")] float dispatchMain() : SV_Target { return tiles[0].weight; }
+        """.trimIndent()
+        val reader = reflect("fragment", "$record\n$read")
+        assertTrue(links.last().problems(writer, reader).isEmpty())
+        assertEquals(32L, checkNotNull(writer.descriptors.values.single()).offsets["weight"])
+        val reordered = reflect("fragment", "struct Tile { float weight; float4 tint; float scale; };\n$read")
+        assertEquals(1, links.last().problems(writer, reordered).size)
+        assertTrue(pipelineLinks("""[{"name":"unresolved"}]""").isEmpty())
+        assertNull(compiledInterface(ByteArray(24), "main", "vertex"))
     }
 
     @Test
