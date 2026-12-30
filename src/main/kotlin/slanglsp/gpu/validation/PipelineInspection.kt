@@ -1,4 +1,4 @@
-package slanglsp.editor.inspections
+package slanglsp.gpu.validation
 
 import com.intellij.codeInspection.InspectionManager
 import com.intellij.codeInspection.LocalInspectionTool

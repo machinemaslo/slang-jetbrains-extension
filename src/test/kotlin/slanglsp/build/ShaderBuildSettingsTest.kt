@@ -34,6 +34,13 @@ internal class ShaderBuildSettingsTest {
             addProperty("command", command)
         }
         assertNull(compilation(record(cli)))
+        val source = record("slangc scene.slang -entry high -target wgsl -O2 -o scene.wgsl")
+        assertNull(compilation(source))
+        val options = checkNotNull(compilation(source, settingsOnly = true)).options
+        val wgsl = checkNotNull(recordedVariant("Web", options, emptyList()))
+        assertEquals("wgsl", wgsl.target)
+        assertEquals("", wgsl.profile)
+        assertEquals("-O2", wgsl.optimization)
         val parsed = checkNotNull(compilation(record(cli), settingsOnly = true))
         val imported = recordedVariant("High", parsed.options, parsed.includePaths)
         assertEquals(

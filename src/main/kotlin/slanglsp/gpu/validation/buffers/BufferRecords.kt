@@ -1,6 +1,7 @@
-package slanglsp.gpu.validation
+package slanglsp.gpu.validation.buffers
 
 import slanglsp.SlangBundle.message
+import slanglsp.gpu.validation.shaderType
 import slanglsp.renderdoc.Binding
 import slanglsp.renderdoc.BufferField
 import slanglsp.renderdoc.Region
@@ -54,24 +55,33 @@ internal class BufferRecord private constructor(
             val offset = range.offset - origin
             val from = field(offset, range.size) ?: return null
             val to = reader.field(offset, range.size) ?: return null
-            return difference(reader, from, to)
+            return difference(reader, from, to, offset % reader.stride)
         }
         for ((offset, to) in reader.words) {
             val from = words[offset] ?: return BufferDifference.Padding(to.name, offset)
-            difference(reader, from, to)?.let { return it }
+            difference(reader, from, to, offset)?.let { return it }
         }
         return null
     }
 
-    private fun difference(reader: BufferRecord, from: BufferField, to: BufferField): BufferDifference? {
-        val original = fields[to.name]
-        return when {
-            stride != reader.stride -> BufferDifference.Stride(stride, reader.stride)
-            from.scalar != to.scalar -> BufferDifference.Type(from, to)
-            original != null && original.offset != to.offset -> BufferDifference.Offset(original, to, from.name)
-            else -> null
+    private fun difference(reader: BufferRecord, from: BufferField, to: BufferField, offset: Long): BufferDifference? {
+        if (stride != reader.stride) return BufferDifference.Stride(stride, reader.stride)
+        if (from.scalar != to.scalar) return BufferDifference.Type(from, to)
+        val original = fields[to.name] ?: return null
+        if (original.offset != to.offset) return BufferDifference.Offset(original, to, from.name)
+        if (to.elements == 1 || original.arrayStride == to.arrayStride) return null
+
+        // A different stride can land on another occupied word of the same scalar type.
+        val index = (offset.toInt() - to.offset) / to.arrayStride
+        if (index == 0 || index >= original.elements) return null
+        val actual = if (from.elements == 1) from.name else {
+            "${from.name}[${(offset.toInt() - from.offset) / from.arrayStride}]"
         }
+        return BufferDifference.Offset(original.element(index), to.element(index), actual)
     }
+
+    private fun BufferField.element(index: Int) =
+        copy(name = "$name[$index]", offset = offset + index * arrayStride, elements = 1, arrayStride = 0)
 }
 
 internal sealed interface BufferDifference {
@@ -79,16 +89,6 @@ internal sealed interface BufferDifference {
     class Type(val writer: BufferField, val reader: BufferField) : BufferDifference
     class Offset(val writer: BufferField, val reader: BufferField, val actual: String) : BufferDifference
     class Padding(val field: String, val offset: Long) : BufferDifference
-}
-
-internal fun shaderType(scalar: String, columns: Int): String {
-    val type = when (scalar) {
-        "Float" -> "float"
-        "SInt" -> "int"
-        "UInt" -> "uint"
-        else -> scalar
-    }
-    return if (columns == 1) type else "$type$columns"
 }
 
 internal fun BufferDifference.description() = when (this) {

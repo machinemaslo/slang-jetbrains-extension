@@ -30,6 +30,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import slanglsp.analysis.ProjectTrust
 import slanglsp.analysis.sha256
+import slanglsp.build.targets.shaderOutput
 import slanglsp.compiler.Compiler
 import slanglsp.language.SlangLexer
 import slanglsp.renderdoc.ShaderModule
@@ -96,14 +97,22 @@ internal fun compilation(record: JsonObject, settingsOnly: Boolean = false): Com
             }
         }
         val target = fields["-target"] ?: return null
-        if (!input || target != "spirv" && !(settingsOnly && target == "dxil")) return null
+        if (!input || !settingsOnly && target != "spirv") return null
+        val format = shaderOutput(target) ?: return null
         if (!settingsOnly && "-g0" !in flags) return null
         val entry = fields["-entry"] ?: return null
-        val profile = fields["-profile"] ?: return null
+        val profile = fields["-profile"]
+        if (settingsOnly) {
+            if (profile.orEmpty() !in format.profiles) return null
+        } else if (profile == null) return null
         val output = resolve(fields["-o"] ?: return null)
         if (!settingsOnly && !output.portable().endsWith(".spv")) return null
         if (record.has("output") && record.string("output")?.let(::resolve) != output) return null
-        val options = listOf("-entry", entry, "-target", target, "-profile", profile) + flags
+        val options = buildList {
+            addAll(listOf("-entry", entry, "-target", target))
+            if (profile != null) addAll(listOf("-profile", profile))
+            addAll(flags)
+        }
         return Compilation(source.portable(), output.portable(), entry, fields["-stage"], options, includes.toList())
     } catch (_: InvalidPathException) {
         return null

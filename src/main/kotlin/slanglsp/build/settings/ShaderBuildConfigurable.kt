@@ -24,6 +24,8 @@ import slanglsp.build.ShaderVariant
 import slanglsp.build.ValidationMode
 import slanglsp.build.debugLevels
 import slanglsp.build.optimizationLevels
+import slanglsp.build.targets.ShaderOutput
+import slanglsp.build.targets.shaderOutput
 
 internal class ShaderBuildConfigurable(private val project: Project) : SearchableConfigurable {
     private var form: BuildForm? = null
@@ -53,8 +55,7 @@ internal class ShaderBuildConfigurable(private val project: Project) : Searchabl
     }
 }
 
-private val spirvProfiles = (0..6).map { "spirv_1_$it" }
-private val dxilProfiles = (0..9).map { "sm_6_$it" }
+private val buildTargets = ShaderOutput.entries.filter { it.profiles.isNotEmpty() }.map { it.id }
 private val delayRange = 200..10000
 
 // Keep each item selectable even while two variants have identical, unfinished edits.
@@ -71,8 +72,8 @@ private class BuildForm(private val settings: ShaderBuildSettings) {
     }
     private val remove = JButton(message("build.settings.remove"))
     private val name = JBTextField()
-    private val target = ComboBox(arrayOf("spirv", "dxil"))
-    private val profile = ComboBox(spirvProfiles.toTypedArray())
+    private val target = ComboBox(buildTargets.toTypedArray())
+    private val profile = levels(ShaderOutput.SPIRV.profiles)
     private val optimization = levels(optimizationLevels)
     private val debug = levels(debugLevels)
     private val matrix = ComboBox(MatrixLayout.entries.toTypedArray()).apply {
@@ -154,9 +155,10 @@ private class BuildForm(private val settings: ShaderBuildSettings) {
         }
         target.addItemListener { event ->
             if (event.stateChange == ItemEvent.SELECTED) {
-                val profiles = if (event.item == "spirv") spirvProfiles else dxilProfiles
-                profile.model = DefaultComboBoxModel(profiles.toTypedArray())
-                direct.isEnabled = event.item == "spirv"
+                val output = checkNotNull(shaderOutput(event.item as String))
+                profile.model = DefaultComboBoxModel(output.profiles.toTypedArray())
+                profile.isEnabled = output.profiles.size > 1
+                direct.isEnabled = output == ShaderOutput.SPIRV
                 if (!direct.isEnabled) direct.isSelected = false
             }
         }

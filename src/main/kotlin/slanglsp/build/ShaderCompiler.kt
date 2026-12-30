@@ -47,10 +47,12 @@ import slanglsp.analysis.ProjectSlangChanges
 import slanglsp.analysis.ProjectTrust
 import slanglsp.analysis.sha256
 import slanglsp.build.engine.compileShader
+import slanglsp.build.validation.ShaderValidation
 import slanglsp.compiler.Compiler
 import slanglsp.gpu.runtime.PreviewToolchain
-import slanglsp.gpu.validation.pipelineFile
 import slanglsp.gpu.runtime.previewToolchain
+import slanglsp.gpu.validation.hasPipelineDecoder
+import slanglsp.gpu.validation.pipelineFile
 import slanglsp.settings.project.ProjectSettings
 import slanglsp.settings.project.SourceAnalysisSettings
 
@@ -93,7 +95,7 @@ internal class ShaderCompiler(private val project: Project, scope: CoroutineScop
                                 changed(event.file)
                                 for (entry in watched[event.path].orEmpty()) {
                                     val checked = dependencies[entry] ?: continue
-                                    if (checked.key.tools.any { it.equals(event.path, ignoreCase = true) }) checked.invalidate()
+                                    if (checked.tools.any { it.equals(event.path, ignoreCase = true) }) checked.invalidate()
                                 }
                                 continue
                             }
@@ -138,10 +140,6 @@ internal class ShaderCompiler(private val project: Project, scope: CoroutineScop
         val roots: Long,
         val reflect: Boolean,
     ) {
-        val tools = listOf(
-            compiler.executable, compiler.executable.resolveSibling(System.mapLibraryName("slang-compiler")),
-        ).map { it.toString().replace('\\', '/') }
-
         fun environment(search: String) =
             dependencyDigest(listOf(settings, compiler.toString(), contentRoots, paths.map(Path::toString), search))
     }
@@ -156,8 +154,20 @@ internal class ShaderCompiler(private val project: Project, scope: CoroutineScop
         val result: ShaderResult?,
     ) {
         var verified = searchRevision != null && inputs != null
+        val evidence = if (inputs != null && searchRevision != null && result?.shaderInterface != null) {
+            CompilationEvidence(key.entry, key.settings, key.compiler, inputs, result.shaderInterface, result.downstream)
+        } else null
+
+        val tools = buildList {
+            add(key.compiler.executable)
+            add(key.compiler.executable.resolveSibling(System.mapLibraryName("slang-compiler")))
+            result?.downstream?.let {
+                add(it.path)
+                it.validatorPath?.let(::add)
+            }
+        }.map { it.toString().replace('\\', '/') }
         val paths = buildList {
-            addAll(key.tools)
+            addAll(tools)
             files.mapTo(this) { it.path }
             addAll(search?.paths.orEmpty())
         }
@@ -167,6 +177,23 @@ internal class ShaderCompiler(private val project: Project, scope: CoroutineScop
         if (!verified) return
         verified = false
         revision.incrementAndGet()
+        if (evidence != null) project.getServiceIfCreated(ShaderValidation::class.java)?.refreshDiagnostics()
+    }
+
+    /** No disk reads or process launches during publication. A report alone cannot prove freshness. */
+    fun currentEvidence(target: ShaderTarget, variant: ShaderVariant, result: ShaderResult): CompilationEvidence? {
+        val artifact = result.shaderInterface ?: return null
+        if (!result.success || !result.completeInputs || !target.file.isValid) return null
+        val recipe = effectiveVariant(project, target, variant)
+        val entry = CompilerEntry(target.file.path, target.entry, target.stage, recipe)
+        val checked = synchronized(dependencies) {
+            dependencies[entry]?.takeIf { it.verified && it.result?.shaderInterface === artifact }
+        } ?: return null
+        val key = checked.key
+        if (checked.target.file != target.file || key.roots != roots.modificationCount ||
+            key.settings != settings.sourceAnalysisSettings(recipe)
+        ) return null
+        return checked.evidence
     }
 
     private fun invalidate(path: String, directory: Boolean) {
@@ -236,7 +263,7 @@ internal class ShaderCompiler(private val project: Project, scope: CoroutineScop
 
     private fun remove(entry: CompilerEntry) {
         val previous = dependencies.remove(entry) ?: return
-        revision.incrementAndGet()
+        if (previous.verified) previous.invalidate() else revision.incrementAndGet()
         for (path in previous.paths) {
             val entries = watched[path] ?: continue
             entries.remove(entry)
@@ -277,6 +304,7 @@ internal class ShaderCompiler(private val project: Project, scope: CoroutineScop
         val cached = synchronized(dependencies) { dependencies[key.entry] }?.takeIf { it.key == key }
         if (validation && cached?.result != null && cached.inputs != null && cached.search != null &&
             synchronized(dependencies) { cached.verified } &&
+            cached.result.downstream?.current() != false &&
             cached.inputs == fingerprints(cached.inputs.keys) && cached.searchRevision == cached.search.revision() &&
             revision == revisions.projectRevision() && structure == VirtualFileManager.VFS_STRUCTURE_MODIFICATIONS.modificationCount &&
             key == key(target, snapshot) && ProjectTrust.isTrusted(project)
@@ -290,12 +318,15 @@ internal class ShaderCompiler(private val project: Project, scope: CoroutineScop
         val search = if (cached != null && files == cached.files) cached.search else if (files.size <= 512) {
             dependencySearch(key.paths, target.file.toNioPath(), files.mapTo(hashSetOf()) { it.toNioPath() })
         } else null
-        val searchRevision = if (inputs != null) search?.revision(started) else null
+        val knownTools = snapshot.target != "dxil" && snapshot.target != "dxbc" || result.downstream?.predates(started) == true
+        val searchRevision = if (inputs != null && knownTools) search?.revision(started) else null
         val checked = if (files.size <= 512) {
             val reusable = if (searchRevision != null) result.copy(output = null, log = "") else null
             Checked(key, target, files, inputs, search, searchRevision, reusable)
         } else null
-        val record = if (inputs != null && searchRevision != null && files.none(FileDocumentManager.getInstance()::isFileModified)) {
+        val record = if (inputs != null && searchRevision != null && result.downstream == null &&
+            files.none(FileDocumentManager.getInstance()::isFileModified)
+        ) {
             DependencyRecord(key.entry, key.environment(searchRevision), inputs.mapKeys { it.key.path })
         } else null
         writes.withLock {
@@ -313,6 +344,7 @@ internal class ShaderCompiler(private val project: Project, scope: CoroutineScop
 
     private suspend fun restore(record: DependencyRecord) {
         val entry = record.entry
+        if (entry.variant.target == "dxil" || entry.variant.target == "dxbc") return
         val local = LocalFileSystem.getInstance()
         val files = record.inputs.keys.associate { path ->
             val file = local.findFileByPath(path) ?: return
@@ -346,7 +378,7 @@ internal class ShaderCompiler(private val project: Project, scope: CoroutineScop
             compiler.searchPaths.map { source.parent.resolve(it).normalize() }.distinct(),
             readAction { ProjectRootManager.getInstance(project).contentRoots.map { it.url } },
             roots.modificationCount,
-            variant.target == "spirv" && pipelineFile(project) != null,
+            hasPipelineDecoder(variant.target) && pipelineFile(project) != null,
         )
     }
 

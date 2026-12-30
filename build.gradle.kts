@@ -473,6 +473,9 @@ tasks {
     test {
         dependsOn(installTestDependencies)
         configureIdeSuite()
+        providers.environmentVariable("SLANG_TARGET_REPLAY").orNull?.let { directory ->
+            inputs.dir(directory).withPropertyName("recordedTargetFixtures").withPathSensitivity(PathSensitivity.RELATIVE)
+        }
         useJUnitPlatform {
             excludeTags("renderdoc", "benchmark", "gpuValidation")
         }

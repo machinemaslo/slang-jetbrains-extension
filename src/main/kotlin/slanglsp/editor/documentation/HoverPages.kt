@@ -22,11 +22,11 @@ internal class HoverPages(private val project: Project) {
     private val localSources = service<LocalSourceChanges>()
     private val colors = service<DocumentationColors>()
     private val pages = WeightedCache<Key, NativeHoverDocumentation.Page>(256 * 1024L, maxEntries = 32)
-    private val markup = WeightedCache<Key, MarkupContent>(128 * 1024L, maxEntries = 32)
-    private val loading = SharedAnalysis<Key, MarkupContent?>()
+    private val markup = WeightedCache<MarkupKey, MarkupContent>(128 * 1024L, maxEntries = 32)
+    private val loading = SharedAnalysis<MarkupKey, MarkupContent?>()
     private val rendering = SharedAnalysis<Key, NativeHoverDocumentation.Page?>()
 
-    data class Key(
+    data class MarkupKey(
         val source: LiveSourceRevisions.Revision,
         val slangPsi: Long,
         val localEdits: Long,
@@ -34,13 +34,18 @@ internal class HoverPages(private val project: Project) {
         val colors: DocumentationColors.Revision,
         val offset: Int,
     ) {
-        fun matchesSourceInputs(current: Key): Boolean =
+        fun matchesSourceInputs(current: MarkupKey): Boolean =
             source.copy(source = source.source.copy(vfs = current.source.source.vfs)) == current.source &&
                 localEdits == current.localEdits && includes == current.includes
     }
 
-    fun key(file: VirtualFile, document: Document, client: LspClient, offset: Int, includes: Long): Key =
-        Key(
+    data class Key(val markup: MarkupKey, val layout: LayoutContext) {
+        fun matchesSourceInputs(current: Key): Boolean =
+            layout == current.layout && markup.matchesSourceInputs(current.markup)
+    }
+
+    fun key(file: VirtualFile, document: Document, client: LspClient, offset: Int, includes: Long): Key {
+        val input = MarkupKey(
             sources.capture(file, document, client),
             projectSources.slangPsiRevision,
             localSources.modificationCount,
@@ -48,22 +53,22 @@ internal class HoverPages(private val project: Project) {
             colors.revision().copy(scheme = sourceScheme(project, document)),
             offset,
         )
-
-    operator fun get(key: Key): NativeHoverDocumentation.Page? = pages[key]?.takeIf { page ->
-        // Recipe changes do not invalidate server markup or target-independent pages.
-        page.implicitEntry?.usesDefaultPushConstants(project)?.let { it == page.showsDefaultStorage } ?: true
+        return Key(input, layoutContext(project))
     }
 
+    operator fun get(key: Key): NativeHoverDocumentation.Page? = pages[key]
+
     fun markup(key: Key, current: () -> Boolean, request: () -> MarkupContent?): MarkupContent? {
-        return markup[key] ?: loading.compute(key) {
-            (markup[key] ?: request())?.also {
-                if (current()) markup.put(key, it, 256L + 2L * it.value.orEmpty().length)
+        val input = key.markup
+        return markup[input] ?: loading.compute(input) {
+            (markup[input] ?: request())?.also {
+                if (current()) markup.put(input, it, 256L + 2L * it.value.orEmpty().length)
             }
         }
     }
 
     fun render(key: Key, current: () -> Boolean, build: () -> NativeHoverDocumentation.Page?): NativeHoverDocumentation.Page? {
-        return pages[key] ?: rendering.compute(key) {
+        return get(key) ?: rendering.compute(key) {
             (get(key) ?: build())?.also {
                 if (it.reusable && current()) pages.put(key, it, 256L + 2L * (it.html.length + it.externalUrl.orEmpty().length))
             }

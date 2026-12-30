@@ -19,15 +19,13 @@ import com.intellij.psi.util.CachedValuesManager
 import com.intellij.psi.util.PsiTreeUtil
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.milliseconds
 import org.eclipse.lsp4j.MarkupKind
 import slanglsp.SlangBundle
 import slanglsp.analysis.AnalysisDeadline
 import slanglsp.analysis.EditorIncludeInputs
-import slanglsp.build.ShaderTarget
+import slanglsp.build.targets.ShaderOutput
 import slanglsp.editor.inspections.packing.BufferLayout
-import slanglsp.editor.inspections.packing.PackingFile
 import slanglsp.editor.inspections.packing.PackingTarget
 import slanglsp.editor.inspections.packing.PackingTypes
 import slanglsp.editor.navigation.NavigationTargets
@@ -45,12 +43,18 @@ import slanglsp.server.nativeclient.runningSlangClient
 
 internal data class LayoutMember(val name: String?, val offset: Long, val size: Long, val alignment: Int = 1)
 
-internal data class FieldLayout(val member: LayoutMember, val padding: Long)
+internal data class FieldLayout(val member: LayoutMember, val padding: Long, val context: String? = null)
 
-internal data class LayoutDetails(val size: Long, val alignment: Int, val padding: Long, val members: List<LayoutMember>)
+internal data class LayoutDetails(
+    val size: Long,
+    val alignment: Int,
+    val padding: Long,
+    val members: List<LayoutMember>,
+    val context: String? = null,
+)
 
 private class StructLayouts(private val file: PsiFile) {
-    private val source = PackingFile(file.viewProvider.contents)
+    private val source = layoutSource(file).source
     private val records = source.records.associateBy { it.name.start }
     private val owners = buildMap {
         for ((start, record) in records) {
@@ -58,8 +62,7 @@ private class StructLayouts(private val file: PsiFile) {
         }
     }
     private val byName = source.records.groupBy { it.name.text }
-    private val candidates = ConcurrentHashMap<Int, List<Pair<Long, LayoutDetails>>>()
-    private val types = PackingTypes(listOf(source), PackingTarget.AUTO)
+    private val types by lazy { PackingTypes(listOf(source), PackingTarget.AUTO) }
 
     private fun localRecord(type: String) = byName[type]?.singleOrNull()?.takeIf { it.qualified == type }
 
@@ -68,39 +71,37 @@ private class StructLayouts(private val file: PsiFile) {
         return record.members.isNotEmpty() && types.fields(record, BufferLayout.STD430) != null
     }
 
-    fun payload(type: String): LayoutDetails? {
-        val record = localRecord(type) ?: return null
-        if (types.layouts(types.key(record)).isEmpty()) return null
-        return describe(record.name.start, null)
+    fun payload(type: String, origin: VirtualFile?): LayoutDetails? {
+        val sources = layoutSource(file).resolve(file, origin) ?: return null
+        val (owner, record) = sources.payload(file, type) ?: return null
+        return layoutsFor(owner).describe(record.name.start, null, sources)
     }
 
-    fun field(target: PsiElement): FieldLayout? {
+    fun field(target: PsiElement, origin: VirtualFile?): FieldLayout? {
         val owner = owners[target.textOffset] ?: return null
         val declaration = target.containingFile.findElementAt(owner) ?: return null
-        val layout = structLayoutDetails(declaration) ?: return null
+        val layout = structLayoutDetails(declaration, origin) ?: return null
         val index = layout.members.indexOfFirst { it.name != null && target.textMatches(it.name) }
         if (index < 0) return null
         val padding = layout.members.getOrNull(index + 1)?.takeIf { it.name == null }?.size ?: 0L
-        return FieldLayout(layout.members[index], padding)
+        return FieldLayout(layout.members[index], padding, layout.context)
     }
 
-    fun describe(offset: Int, stride: Long?): LayoutDetails? {
+    fun describe(offset: Int, stride: Long?, sources: LayoutSources): LayoutDetails? {
         var result: LayoutDetails? = null
-        for ((candidateStride, layout) in candidates.computeIfAbsent(offset, ::calculate)) {
-            if (stride != null && candidateStride != stride) continue
-            if (result != null && result != layout) return null
-            result = layout
+        val record = sources.record(file, offset) ?: return null
+        val names = record.members.map { file.findElementAt(it.offset)?.text ?: return null }
+        val types = sources.types
+        val layouts = types.layouts(types.key(record)).ifEmpty {
+            if (types.hasBufferUse(record)) return null
+            listOf(BufferLayout.STD430, BufferLayout.SCALAR)
         }
-        return result
-    }
-
-    private fun calculate(offset: Int): List<Pair<Long, LayoutDetails>> {
-        val record = records[offset] ?: return emptyList()
-        val names = record.members.map { file.findElementAt(it.offset)?.text ?: return emptyList() }
-        val layouts = types.layouts(types.key(record)).ifEmpty { listOf(BufferLayout.STD430, BufferLayout.SCALAR) }
-        return layouts.map { layout ->
-            val fields = types.fields(record, layout)?.takeIf { it.isNotEmpty() } ?: return emptyList()
+        val labels = mutableListOf<String>()
+        val orders = mutableSetOf<Boolean>()
+        for (layout in layouts) {
+            val fields = types.fields(record, layout, orders)?.takeIf { it.isNotEmpty() } ?: return null
             val value = layout.record(fields)
+            if (stride != null && value.stride != stride) continue
             val padding = value.extent.size - fields.sumOf { it.size }
             val members = buildList {
                 var end = 0L
@@ -111,8 +112,14 @@ private class StructLayouts(private val file: PsiFile) {
                 }
                 if (value.extent.size > end) add(LayoutMember(null, end, value.extent.size - end))
             }
-            value.stride to LayoutDetails(value.extent.size, value.extent.alignment, padding, members)
-        }.distinct()
+            val details = LayoutDetails(value.extent.size, value.extent.alignment, padding, members)
+            if (result != null && result != details) return null
+            result = details
+            labels.add(layout.label)
+        }
+        val label = labels.singleOrNull() ?: return result
+        val matrix = orders.singleOrNull()?.let { if (it) "row_major" else "column_major" }
+        return result?.copy(context = listOfNotNull(sources.output, label, matrix).joinToString(" · "))
     }
 }
 
@@ -123,21 +130,25 @@ private fun layoutsFor(file: PsiFile): StructLayouts = CachedValuesManager.getCa
 internal fun isPlainShaderData(type: PsiElement): Boolean =
     BufferLayout.STD430.numeric(type.text, rowMajor = false) != null || layoutsFor(type.containingFile).plainData(type.text)
 
-internal fun HoverDefinition.withLayout(target: PsiElement): HoverDefinition {
+internal fun HoverDefinition.withLayout(target: PsiElement, origin: VirtualFile? = null): HoverDefinition {
     if (storage?.implicitEntry?.usesDefaultPushConstants(target.project) == false) return copy(storage = null)
     val payload = storage?.payload
     return when {
-        payload != null -> copy(layout = layoutsFor(target.containingFile).payload(payload))
+        payload != null -> copy(layout = layoutsFor(target.containingFile).payload(payload, origin))
         structOwner != null && target.adjacentCodeToken()?.textMatches("(") != true ->
-            copy(field = layoutsFor(target.containingFile).field(target))
-        else -> structLayoutDetails(target)?.let { copy(layout = it) } ?: this
+            copy(field = layoutsFor(target.containingFile).field(target, origin))
+        else -> structLayoutDetails(target, origin)?.let { copy(layout = it) } ?: this
     }
 }
 
-internal fun structLayoutDetails(target: PsiElement): LayoutDetails? {
+internal fun structLayoutDetails(target: PsiElement): LayoutDetails? = structLayoutDetails(target, null)
+
+private fun structLayoutDetails(target: PsiElement, origin: VirtualFile?): LayoutDetails? {
     if (target.adjacentCodeToken(forward = false)?.textMatches("struct") != true) return null
     val file = target.containingFile
     val layouts = layoutsFor(file)
+    val sources = layoutSource(file).resolve(file, origin) ?: return null
+    if (sources.output != ShaderOutput.SPIRV.id) return layouts.describe(target.textOffset, null, sources)
     // Repeated draws using the same binding have the same layout even without an event selection.
     val choices = captureChoices(file, target.textOffset).examples()
     val strides = choices.mapNotNull { choice ->
@@ -146,7 +157,7 @@ internal fun structLayoutDetails(target: PsiElement): LayoutDetails? {
         binding?.stride?.takeIf { it > 0 } ?: access.stride.takeIf { it > 0 }
     }.distinct()
     if (strides.size > 1) return null
-    return layouts.describe(target.textOffset, strides.singleOrNull())
+    return layouts.describe(target.textOffset, strides.singleOrNull(), sources)
 }
 
 internal object NativeHoverDocumentation {
@@ -154,8 +165,6 @@ internal object NativeHoverDocumentation {
 
     data class Page(
         val html: String, val externalUrl: String? = null, val reusable: Boolean = true, val sourceName: String? = null,
-        val implicitEntry: ShaderTarget? = null,
-        val showsDefaultStorage: Boolean = false,
     )
 
     class Hover(val preview: Page?, val finish: () -> Page?)
@@ -205,7 +214,8 @@ internal object NativeHoverDocumentation {
             if (pageKey == null || pages == null) return@runReadActionBlocking true
             if (runningSlangClient(project) !== client) return@runReadActionBlocking false
 
-            val now = pages.key(virtualFile, document, pageKey.source.client, tokenOffset, pageKey.includes)
+            val input = pageKey.markup
+            val now = pages.key(virtualFile, document, input.source.client, tokenOffset, input.includes)
             // Unrelated VFS changes retire cached pages without discarding the current reply.
             if (forReuse) pageKey == now else pageKey.matchesSourceInputs(now)
         }
@@ -403,8 +413,7 @@ internal object NativeHoverDocumentation {
                     append(DocumentationMarkup.CONTENT_ELEMENT.child(HtmlChunk.raw(renderPlainDocumentation(parts.markdown))))
                 }
             }.takeIf { it.isNotBlank() }?.let {
-                Page(it, externalUrl, reusable, parts.fileName, presentation.storage?.implicitEntry,
-                    prepared?.definition?.storage?.implicitEntry != null)
+                Page(it, externalUrl, reusable, parts.fileName)
             }
         }
     }

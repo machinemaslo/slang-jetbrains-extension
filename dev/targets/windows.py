@@ -6,8 +6,12 @@ import os
 from pathlib import Path
 import shutil
 import struct
-import subprocess
 import tempfile
+
+if __package__:
+    from .commands import invoke
+else:
+    from commands import invoke
 
 
 def _inspect(path: Path, target: str) -> dict:
@@ -62,22 +66,9 @@ def probe(slangc: Path, output: Path, source: Path) -> dict:
     results = {"directory": output.name}
 
     def run(key, *args):
-        command = list(map(str, args))
-        log = output / f"{key}.log"
-        result = results[key] = {"command": command, "log": log.name, "status": "failed"}
-        with log.open("wb") as stream:
-            try:
-                proc = subprocess.run(command, cwd=output, stdout=stream, stderr=subprocess.STDOUT, timeout=90)
-                result["exit_code"] = proc.returncode
-                if proc.returncode == 0:
-                    result["status"] = "passed"
-                elif proc.returncode == 0xC0000135:
-                    result.update(status="missing", reason="required DLL unavailable")
-            except FileNotFoundError as error:
-                result.update(status="missing", reason=str(error))
-            except (OSError, subprocess.TimeoutExpired) as error:
-                result["reason"] = str(error)
-        return result, log.read_text(encoding="utf-8", errors="replace")
+        result, text = invoke(output, key, *args)
+        results[key] = result
+        return result, text
 
     run("slang_version", slangc, "-version")
     helper = output / "warp.exe"
@@ -88,7 +79,7 @@ def probe(slangc: Path, output: Path, source: Path) -> dict:
                                            ("dxil", "sm_6_0", "d3d12", "dxc")):
         binary = output / f"fill.{target}"
         compilation, text = run(f"{target}_compile", slangc, source, "-entry", "main", "-stage", "compute",
-                                "-target", target, "-profile", profile, "-o", binary)
+                                "-target", target, "-profile", profile, f"-get-{compiler}-path", "-o", binary)
         compilation["downstream"] = compiler
         if compilation["status"] == "failed" and any(message in text.lower() for message in (
                 "pass-through compiler not found", "failed to load downstream compiler", "could not load downstream compiler",
@@ -128,7 +119,7 @@ def probe(slangc: Path, output: Path, source: Path) -> dict:
                 results[dispatch] = execution
                 if "READBACK_OK" not in text.splitlines():
                     execution.update(status="failed", reason="no verified readback")
-        elif execution.get("exit_code") == 2:
+        elif execution.get("exitCode") == 2:
             execution["status"] = "missing"
         elif execution["status"] != "missing":
             execution["status"] = "failed"

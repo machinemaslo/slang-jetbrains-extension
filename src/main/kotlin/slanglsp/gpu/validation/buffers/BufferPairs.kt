@@ -1,11 +1,13 @@
-package slanglsp.gpu.runtime
+package slanglsp.gpu.validation.buffers
 
 import com.intellij.openapi.progress.ProgressManager
 import java.util.IdentityHashMap
 import slanglsp.gpu.model.Confidence
 import slanglsp.gpu.model.Endpoint
-import slanglsp.gpu.validation.BufferDifference
-import slanglsp.gpu.validation.BufferRecord
+import slanglsp.gpu.runtime.CaptureHistory
+import slanglsp.gpu.runtime.Observation
+import slanglsp.gpu.runtime.RuntimeSnapshot
+import slanglsp.gpu.runtime.binding
 import slanglsp.renderdoc.Binding
 import slanglsp.renderdoc.Region
 import slanglsp.renderdoc.ResourceAccess

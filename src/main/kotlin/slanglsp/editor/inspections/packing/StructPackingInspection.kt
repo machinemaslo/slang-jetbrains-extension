@@ -40,6 +40,7 @@ import slanglsp.analysis.EditorAnalysisTasks
 import slanglsp.analysis.ProjectSlangChanges
 import slanglsp.build.MatrixLayout
 import slanglsp.build.ShaderVariant
+import slanglsp.build.targets.ShaderOutput
 import slanglsp.editor.inspections.BatchFixSummary
 import slanglsp.editor.inspections.BatchInspectionResults
 import slanglsp.editor.inspections.InspectionSuppressions
@@ -51,11 +52,12 @@ import slanglsp.settings.project.ProjectSettings
 /** Keep script detection for unconfigured projects. An explicit recipe fixes the compiler defaults. */
 internal fun ShaderVariant.packingDefaults(target: PackingTarget, rowMajor: Boolean): PackingDefaults {
     val configured = !inheritProjectSettings || recordedFrom.isNotEmpty() ||
-        matrixLayout != MatrixLayout.DEFAULT || this.target == "dxil"
+        matrixLayout != MatrixLayout.DEFAULT || this.target != ShaderOutput.SPIRV.id
     val layout = when {
         target != PackingTarget.AUTO || !configured -> target
-        this.target == "dxil" -> PackingTarget.DIRECTX
-        else -> PackingTarget.VULKAN
+        this.target == ShaderOutput.DXIL.id -> PackingTarget.DIRECTX
+        this.target == ShaderOutput.SPIRV.id -> PackingTarget.VULKAN
+        else -> return unsupportedPacking
     }
     val rows = when (matrixLayout) {
         MatrixLayout.DEFAULT -> !configured && rowMajor
@@ -156,8 +158,9 @@ internal class StructPackingAnnotator : ExternalAnnotator<Input, StructPackingAn
         val target = tool.target
         val rowMajor = tool.rowMajor
         val hints = tool.layoutHints
-        val variant = ProjectSettings.getInstance(project).state.shaderBuilds.active
+        val variant = ProjectSettings.getInstance(project).activeShaderVariant()
         val defaults = variant.packingDefaults(target, rowMajor)
+        if (defaults.unsupported) return null
         val layout = defaults.targets.single()
         val buildStamp = if (layout == PackingTarget.AUTO) project.service<PackingBuilds>().revision else null
         val snapshot = try {

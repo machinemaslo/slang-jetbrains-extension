@@ -1,0 +1,335 @@
+package slanglsp.gpu.validation.spirv
+
+import com.intellij.openapi.progress.ProgressManager
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.IntBuffer
+import slanglsp.gpu.validation.MAX_INTERFACE_BYTES
+import slanglsp.gpu.validation.buffers.BufferRecord
+import slanglsp.gpu.validation.descriptors.singleDescriptors
+import slanglsp.gpu.validation.interfaces.locations
+import slanglsp.renderdoc.Binding
+import slanglsp.renderdoc.BufferField
+import slanglsp.renderdoc.ShaderModule
+import slanglsp.renderdoc.Signature
+
+/** Reuse a build's indices across variants' publication cycles and multiple configured links. */
+internal class CompiledInterface(module: ShaderModule) {
+    val stage = module.stage
+    val inputs = module.inputs.locations()
+    val outputs = module.outputs.locations()
+    val descriptors = module.singleDescriptors()
+    private val records: Map<String, BufferRecord?> by lazy {
+        buildMap {
+            for (binding in descriptors.values) {
+                if (binding == null || binding.name.isEmpty() || binding.resourceKind != "Buffer") continue
+                put(binding.name, if (binding.name in this) null else BufferRecord.create(binding))
+            }
+        }
+    }
+
+    fun record(name: String) = records[name]
+}
+
+/** Read only the declarations of one compiler-produced SPIR-V entry. Never infer locations from semantics. */
+internal fun compiledInterface(bytes: ByteArray, entry: String, stage: String): CompiledInterface? {
+    if (bytes.size !in 20..MAX_INTERFACE_BYTES || bytes.size % 4 != 0) return null
+    val words = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asIntBuffer()
+    if (words[0] != 0x07230203 || words[1] !in 0x10000..0x10600 ||
+        words[1] and 255 != 0 || words[3] <= 0 || words[4] != 0
+    ) return null
+    val execution = when (stage) {
+        "vertex" -> 0
+        "fragment" -> 4
+        "compute" -> 5
+        else -> return null
+    }
+    return ModuleDeclarations(words).read(entry, execution)?.let(::CompiledInterface)
+}
+
+private class ModuleDeclarations(private val words: IntBuffer) {
+    private class Decorations {
+        var location = -1
+        var set = -1
+        var slot = -1
+        var stride = -1
+        var builtIn = false
+
+        /** A duplicate decoration cannot establish a unique location, binding or stride. */
+        fun record(kind: Int, value: Int): Boolean {
+            if (value < 0) return false
+            when (kind) {
+                6 -> if (stride < 0 && value > 0) stride = value else return false
+                11 -> builtIn = true
+                30 -> if (location < 0) location = value else return false
+                31 -> return false // Component packing needs component-level matching.
+                33 -> if (slot < 0) slot = value else return false
+                34 -> if (set < 0) set = value else return false
+            }
+            return true
+        }
+    }
+
+    private val decorations = hashMapOf<Int, Decorations>()
+    private val memberOffsets = hashMapOf<Pair<Int, Int>, Int>()
+    private val matrixStrides = hashMapOf<Pair<Int, Int>, Int>()
+    private val matrixOrders = hashMapOf<Pair<Int, Int>, Int>()
+    // Type DAGs and repeated descriptors can expand far beyond the declaration stream.
+    private var remainingMembers = 8192
+    private var remainingWords = 65536
+    private val names = hashMapOf<Int, String>()
+    private val members = hashMapOf<Pair<Int, Int>, String>()
+    private val types = hashMapOf<Int, Int>()
+    private val constants = hashMapOf<Int, Int>()
+    private val variables = mutableListOf<Int>()
+    private val active = hashSetOf<Int>()
+
+    private fun name(start: Int, end: Int): String {
+        val text = StringBuilder()
+        for (index in start until end) {
+            val word = words[index]
+            for (shift in 0..24 step 8) {
+                val char = word ushr shift and 255
+                if (char == 0) return text.toString()
+                if (char !in 32..126 || text.length >= 256) return ""
+                text.append(char.toChar())
+            }
+        }
+        return ""
+    }
+
+    fun read(entry: String, execution: Int): ShaderModule? {
+        var cursor = 5
+        var matched = false
+        while (cursor < words.limit()) {
+            ProgressManager.checkCanceled()
+            val i = cursor
+            val size = words[i] ushr 16
+            val op = words[i] and 65535
+            if (size == 0 || i + size > words.limit()) return null
+            cursor += size
+            when (op) {
+                5 -> if (size < 3 || names.put(words[i + 1], name(i + 2, cursor)) != null) return null
+                6 -> if (size < 4 || members.put(words[i + 1] to words[i + 2], name(i + 3, cursor)) != null) return null
+                15 -> {
+                    if (matched || size < 4 || words[i + 1] != execution) return null
+                    // SPIR-V 1.4 and later also list the statically used descriptor variables.
+                    val end = (i + 3 until cursor).firstOrNull { words[it] ushr 24 == 0 } ?: return null
+                    // Slang normally renames the sole exported entry to main.
+                    val exported = name(i + 3, end + 1)
+                    if (exported != "main" && exported != entry) return null
+                    for (index in end + 1 until cursor) {
+                        if (!active.add(words[index])) return null
+                    }
+                    matched = true
+                }
+                21, 22, 23, 24, 25, 26, 28, 29, 30, 32 -> if (size < 2 || types.put(words[i + 1], i) != null) return null
+                43 -> if (size < 4 || constants.put(words[i + 2], i) != null) return null // OpConstant
+                54 -> return if (matched && size == 5) reflect(entry, execution) else null
+                59 -> if (size >= 4) {
+                    if (variables.size >= 1024) return null
+                    variables.add(i)
+                }
+                71 -> if (size == 4) {
+                    val target = decorations.getOrPut(words[i + 1]) { Decorations() }
+                    if (!target.record(words[i + 2], words[i + 3])) return null
+                }
+                72 -> {
+                    if (size < 4) return null
+                    val key = words[i + 1] to words[i + 2]
+                    when (val decoration = words[i + 3]) {
+                        4, 5 -> if (size != 4 || matrixOrders.put(key, decoration) != null) return null
+                        7 -> if (size != 5 || matrixStrides.put(key, words[i + 4]) != null) return null
+                        35 -> if (size != 5 || memberOffsets.put(key, words[i + 4]) != null) return null
+                    }
+                }
+                73, 74, 75 -> return null // Decoration groups
+            }
+        }
+        return null
+    }
+
+    private fun type(id: Int, op: Int, size: Int): Int? =
+        types[id]?.takeIf { words[it] == (size shl 16 or op) }
+
+    private fun numeric(id: Int): Pair<String, Int>? {
+        val vector = type(id, 23, 4)
+        val scalar = if (vector == null) id else words[vector + 2]
+        val count = if (vector == null) 1 else words[vector + 3]
+        if (vector != null && count !in 2..4) return null
+        val integer = type(scalar, 21, 4)
+        val kind = when {
+            integer != null && words[integer + 2] == 32 && words[integer + 3] in 0..1 ->
+                if (words[integer + 3] == 1) "SInt" else "UInt"
+            type(scalar, 22, 3)?.let { words[it + 2] } == 32 -> "Float"
+            else -> return null
+        }
+        return kind to count
+    }
+
+    private fun plainOffset(key: Pair<Int, Int>): Int? =
+        if (key in matrixOrders || key in matrixStrides) null else memberOffsets[key]
+
+    private fun bufferField(id: Int, name: String, offset: Int): BufferField? {
+        numeric(id)?.let { (scalar, columns) ->
+            return BufferField(name, offset, scalar, columns = columns)
+        }
+
+        // Slang 2026.22 wraps std430 arrays in a single zero-offset "data" member.
+        val wrapper = type(id, 30, 3)
+        val arrayId = if (wrapper == null) id else {
+            if (names[id]?.startsWith("_Array_") != true ||
+                members[id to 0] != "data" || plainOffset(id to 0) != 0
+            ) return null
+            words[wrapper + 2]
+        }
+        val array = type(arrayId, 28, 4) ?: return null
+        val (scalar, columns) = numeric(words[array + 2]) ?: return null
+        val stride = decorations[arrayId]?.stride ?: return null
+        if (stride < columns * 4 || stride % 4 != 0) return null
+
+        val constant = constants[words[array + 3]] ?: return null
+        if (words[constant] ushr 16 != 4) return null
+        val integer = type(words[constant + 1], 21, 4) ?: return null
+        if (words[integer + 2] != 32 || words[integer + 3] !in 0..1) return null
+        val length = words[constant + 3]
+        if (length !in 1..64) return null
+        return BufferField(name, offset, scalar, columns = columns, elements = length, arrayStride = stride)
+    }
+
+    private inner class RecordLayout(private val stride: Int) {
+        val fields = mutableListOf<BufferField>()
+
+        /** Return the exclusive end, including reserved array and matrix padding. */
+        fun append(id: Int, base: Int = 0, prefix: String = "", depth: Int = 0): Int? {
+            val struct = types[id] ?: return null
+            val count = (words[struct] ushr 16) - 2
+            if (depth >= 8 || words[struct] and 65535 != 30 || count !in 1..128 || count > remainingMembers) return null
+            remainingMembers -= count
+            val namesSeen = hashSetOf<String>()
+            val spans = mutableListOf<IntRange>()
+            for (index in 0 until count) {
+                val key = id to index
+                val member = members[key] ?: return null
+                if (member.isBlank() || member.any { it in ".[]" } || !namesSeen.add(member)) return null
+                val name = prefix + member
+                val relative = memberOffsets[key] ?: return null
+                if (name.length > 256 || relative !in 0 until (stride - base) || relative % 4 != 0) return null
+                val offset = base + relative
+                val target = words[struct + 2 + index]
+                val matrix = type(target, 24, 4)
+                val end = when {
+                    matrix != null -> appendMatrix(matrix, key, name, offset)
+                    key in matrixOrders || key in matrixStrides -> null
+                    types[target]?.let { words[it] and 65535 } == 30 && names[target]?.startsWith("_Array_") != true ->
+                        append(target, offset, "$name.", depth + 1)
+                    else -> appendField(target, name, offset)
+                } ?: return null
+                spans.add(offset until end)
+            }
+            var end = base
+            for (span in spans.sortedBy { it.first }) {
+                if (span.first < end) return null
+                end = span.last + 1
+            }
+            return end
+        }
+
+        private fun appendField(id: Int, name: String, offset: Int): Int? {
+            val field = bufferField(id, name, offset) ?: return null
+            val size = if (field.arrayStride == 0) field.columns * 4L else field.arrayStride.toLong() * field.elements
+            if (size > stride - offset || fields.size >= 128) return null
+            remainingWords -= field.columns * field.elements
+            if (remainingWords < 0) return null
+            fields.add(field)
+            return offset + size.toInt()
+        }
+
+        private fun appendMatrix(matrix: Int, key: Pair<Int, Int>, name: String, offset: Int): Int? {
+            val order = matrixOrders[key] ?: return null
+            val step = matrixStrides[key] ?: return null
+            val (scalar, columns) = numeric(words[matrix + 2]) ?: return null
+            val rows = words[matrix + 3]
+            if (scalar != "Float" || rows !in 2..4 || columns !in 2..4 || fields.size + rows * columns > 128) return null
+            // Slang lowers each logical row to a SPIR-V column. Keep logical coordinates
+            // in field names so even a square transpose has a precise offset witness.
+            val rowMajor = order == 5
+            val vectors = if (rowMajor) rows else columns
+            val lanes = if (rowMajor) columns else rows
+            if (step < lanes * 4 || step % 4 != 0 || step > (stride - offset) / vectors) return null
+            remainingWords -= rows * columns
+            if (remainingWords < 0) return null
+            for (row in 0 until rows) {
+                for (column in 0 until columns) {
+                    val delta = if (rowMajor) row * step + column * 4 else column * step + row * 4
+                    fields.add(BufferField("$name[$row][$column]", offset + delta, scalar))
+                }
+            }
+            return offset + step * vectors
+        }
+    }
+
+    private fun reflect(entry: String, execution: Int): ShaderModule? {
+        val inputs = mutableListOf<Signature>()
+        val outputs = mutableListOf<Signature>()
+        val bindings = mutableListOf<Binding>()
+        for (i in variables) {
+            val storage = words[i + 3]
+            val id = words[i + 2]
+            if (!active.remove(id)) continue
+            val attrs = decorations[id]
+            val pointer = type(words[i + 1], 32, 4) ?: return null
+            val target = words[pointer + 3]
+            val name = names[id].orEmpty()
+            if (storage == 1 && execution == 4 || storage == 3 && execution == 0) {
+                if (attrs?.builtIn == true) continue
+                if (attrs == null || attrs.location < 0) return null
+                val (kind, count) = numeric(target) ?: return null
+                val list = if (storage == 1) inputs else outputs
+                list.add(Signature(name, slot = attrs.location.toLong(), system = "Undefined", components = count, type = kind))
+            } else if (words[1] >= 0x10400 && attrs != null && attrs.set >= 0 && attrs.slot >= 0) {
+                // Preserve unsupported aliases so a second declaration cannot appear unique.
+                val binding = descriptor(storage, target) ?: Binding(count = 0)
+                bindings.add(binding.copy(name = name, space = attrs.set.toLong(), slot = attrs.slot.toLong()))
+            }
+        }
+        if (active.isNotEmpty()) return null
+        val stage = when (execution) {
+            0 -> "Vertex"
+            4 -> "Pixel"
+            else -> "Compute"
+        }
+        return ShaderModule(encoding = "SPIRV", stage = stage, entry = entry, inputs = inputs, outputs = outputs, bindings = bindings)
+    }
+
+    private fun descriptor(storage: Int, target: Int): Binding? {
+        if (storage == 2) return Binding(kind = "constant")
+        if (storage == 0) {
+            if (type(target, 26, 2) != null) return Binding(kind = "sampler")
+            val image = type(target, 25, 9) ?: return null
+            if (words[image + 3] !in 0..3) return null
+            val kind = when (words[image + 7]) {
+                1 -> "read"
+                2 -> "storage"
+                else -> return null
+            }
+            return Binding(kind = kind, resourceKind = "Texture")
+        }
+        if (storage != 12) return null
+        val block = type(target, 30, 3) ?: return null
+        if (plainOffset(target to 0) != 0) return null
+        val arrayId = words[block + 2]
+        val array = type(arrayId, 29, 3) ?: return null
+        val stride = decorations[arrayId]?.stride?.takeIf { it > 0 } ?: return null
+        val record = words[array + 2]
+        val buffer = Binding(kind = "storage", resourceKind = "Buffer", resourceType = names[target].orEmpty())
+        val struct = types[record] ?: return null
+        if (words[struct] and 65535 != 30 || stride > 65536 || stride % 4 != 0) return buffer
+        val layout = RecordLayout(stride)
+        layout.append(record) ?: return null
+        val fields = layout.fields
+        return buffer.copy(
+            record = names[record].orEmpty(), stride = stride.toLong(), fields = fields,
+            offsets = fields.associate { it.name to it.offset.toLong() })
+    }
+}

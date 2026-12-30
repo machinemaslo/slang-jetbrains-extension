@@ -1,0 +1,70 @@
+package slanglsp.build
+
+import com.intellij.testFramework.LightVirtualFile
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.attribute.FileTime
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Tag
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import slanglsp.analysis.DiskRevision
+import slanglsp.gpu.runtime.PreviewToolchain
+import slanglsp.gpu.validation.PipelineArtifact
+import slanglsp.gpu.validation.spirv.CompiledInterface
+import slanglsp.renderdoc.ShaderModule
+import slanglsp.settings.project.ProjectSettings
+
+@Tag("fast")
+@Tag("gpu")
+internal class CompilationEvidenceTest {
+    @Test
+    fun downstreamIdentityRequiresOneAbsolutePathAndTracksChanges(@TempDir root: Path) {
+        val library = Files.writeString(root.resolve(System.mapLibraryName("dxcompiler")), "first")
+        val trace = "dxc path: $library"
+        assertNull(directXCompiler("dxc path: not found"))
+        assertNull(directXCompiler("$trace\n$trace"))
+        val initial = checkNotNull(directXCompiler(trace))
+        assertTrue(initial.current())
+        Files.writeString(checkNotNull(initial.validatorPath), "validator")
+        assertFalse(initial.current())
+        val paired = checkNotNull(directXCompiler(trace))
+        Files.writeString(library, "replacement")
+        assertFalse(paired.current())
+    }
+
+    @Test
+    fun comparesDistinctTranslationUnitsOnlyWhenTheirSharedInputsAndEnvironmentAgree() {
+        val header = LightVirtualFile("common.slangh")
+        val vertex = LightVirtualFile("vertex.slang")
+        val pixel = LightVirtualFile("pixel.slang")
+        val time = FileTime.fromMillis(1)
+        val revision = DiskRevision(DiskRevision.Kind.FILE, null, 10, time, time, null)
+        val compiler = PreviewToolchain(Path.of("slangc"), revision, revision)
+        val variant = ShaderVariant()
+        val settings = ProjectSettings.State().sourceAnalysisSettings()
+        val producer = CompilationEvidence(
+            CompilerEntry(vertex.path, "vs", "vertex", variant), settings, compiler,
+            mapOf(vertex to "vertex", header to "old"),
+            PipelineArtifact.Spirv(CompiledInterface(ShaderModule(stage = "Vertex"))),
+        )
+        val fragment = PipelineArtifact.Spirv(CompiledInterface(ShaderModule(stage = "Pixel")))
+        fun compare(
+            shared: String = "old",
+            tools: PreviewToolchain = compiler,
+            recipe: ShaderVariant = variant,
+            macros: List<String> = emptyList(),
+        ) = producer.compatibleWith(CompilationEvidence(
+            CompilerEntry(pixel.path, "fs", "fragment", recipe), settings.copy(predefinedMacros = macros), tools,
+            mapOf(pixel to "pixel", header to shared), fragment,
+        ))
+
+        assertTrue(compare())
+        assertFalse(compare(shared = "new"))
+        assertFalse(compare(tools = compiler.copy(library = revision.copy(size = 11))))
+        assertFalse(compare(recipe = variant.copy(matrixLayout = MatrixLayout.ROW_MAJOR)))
+        assertFalse(compare(macros = listOf("QUALITY=1")))
+    }
+}

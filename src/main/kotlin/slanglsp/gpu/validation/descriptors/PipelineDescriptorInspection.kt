@@ -1,8 +1,11 @@
-package slanglsp.editor.inspections
+package slanglsp.gpu.validation.descriptors
 
 import com.intellij.codeInspection.ProblemsHolder
 import slanglsp.SlangBundle.message
 import slanglsp.gpu.runtime.RuntimeSnapshot
+import slanglsp.gpu.validation.PipelineInspection
+import slanglsp.gpu.validation.currentText
+import slanglsp.gpu.validation.reportAt
 
 internal class PipelineDescriptorInspection : PipelineInspection() {
     override fun getShortName() = "SlangPipelineDescriptor"

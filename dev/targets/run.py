@@ -7,13 +7,15 @@ from pathlib import Path
 import platform
 import re
 import shutil
-import subprocess
 import sys
 
 if __package__:
-    from . import evidence
+    from . import evidence, stages
+    from .commands import PROFILES, invoke
 else:
     import evidence
+    import stages
+    from commands import PROFILES, invoke
 
 
 # File-producing shader targets for the compute fixture. Host programs and
@@ -24,25 +26,7 @@ OUTPUTS = {
     "cpp": "cpp", "cuda": "cu", "ptx": "ptx", "cuobj": "cubin", "llvm-shader-ir": "ll",
     "object-code": "o",
 }
-PROFILES = {"dxil": "sm_6_0", "dxbc": "sm_5_0"}
 VALIDATED_OUTPUTS = {"glsl": "glsl.spv", "hlsl": "hlsl.dxil"}
-
-
-def invoke(directory, key, *args):
-    command = list(map(str, args))
-    log = directory / f"{key}.log"
-    result = {"command": command, "log": log.name, "status": "failed"}
-    with log.open("xb") as stream:
-        try:
-            proc = subprocess.run(command, cwd=directory, timeout=90, stdout=stream, stderr=subprocess.STDOUT)
-            result["exitCode"] = proc.returncode
-            if proc.returncode == 0:
-                result["status"] = "passed"
-        except FileNotFoundError as error:
-            result.update(status="missing", reason=str(error))
-        except (OSError, subprocess.TimeoutExpired) as error:
-            result["reason"] = str(error)
-    return result, log.read_text(encoding="utf-8", errors="replace").strip()
 
 
 def check_reflection(path):
@@ -248,6 +232,7 @@ def collect(slangc, output):
     output = output.resolve()
     source_hash = evidence.sha256(evidence.SOURCE)
     common = common_probe(slangc, output / "common")
+    common["stages"] = stages.collect(slangc, output)
     revision = os.environ.get("GITHUB_SHA", "")
     if re.fullmatch("[0-9a-f]{40}", revision):
         common["githubSha"] = revision
@@ -270,6 +255,10 @@ def check_required(manifest):
     probes = manifest["probes"]
     targets = probes["common"]["targets"]
     required = {name: targets.get(name, {}).get("artifact", {}) for name in ("spirv", "glsl", "hlsl", "metal", "wgsl")}
+    stage_reports = probes["common"].get("stages", {})
+    for target in ("spirv", "dxil", "dxbc"):
+        if target == "spirv" or "windows" in probes or targets.get(target, {}).get("artifact", {}).get("status") == "passed":
+            required[f"{target}.stages"] = stage_reports.get(target, {})
     if manifest["platform"] == "linux":
         for name in ("spirv", "glsl", "cpp"):
             required[f"{name}.validation"] = targets.get(name, {}).get("validation", {})

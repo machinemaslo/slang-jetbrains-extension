@@ -26,6 +26,8 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import slanglsp.TestDependencies
+import slanglsp.build.MatrixLayout
+import slanglsp.build.ShaderVariant
 import slanglsp.editor.NativeServerSupport
 import slanglsp.editor.inspections.unused.UnusedSymbolsInspection
 import slanglsp.server.ServerSettings
@@ -241,6 +243,37 @@ internal class StructPackingTest {
     }
 
     @Test
+    fun sourceOutputsDoNotInheritBinaryPackingDefaults() {
+        val tile = "struct Tile { float scale; float4 tint; float weight; }; StructuredBuffer<Tile> tiles;"
+        val file = PackingFile(tile)
+        fun plans(defaults: PackingDefaults): List<StructPacking.Plan> {
+            val types = PackingTypes(listOf(file)) { defaults }
+            return StructPacking.plans(tile, emptySet(), file, types, hints = true)
+        }
+        fun ShaderVariant.defaults() = packingDefaults(PackingTarget.AUTO, rowMajor = false)
+
+        val automatic = ShaderVariant().defaults()
+        assertEquals(PackingDefaults(setOf(PackingTarget.AUTO)), automatic)
+        assertTrue(plans(automatic).single().hint)
+        val vulkan = ShaderVariant(inheritProjectSettings = false).defaults()
+        assertEquals(listOf(StructPacking.Saving(BufferLayout.STD430, 48, 32)), plans(vulkan).single().savings)
+        val directX = ShaderVariant(target = "dxil", profile = "sm_6_6").defaults()
+        assertEquals(setOf(PackingTarget.DIRECTX), directX.targets)
+        assertTrue(plans(directX).isEmpty())
+        for (target in listOf("hlsl", "glsl", "metal", "wgsl")) {
+            val variant = ShaderVariant(target = target, profile = "")
+            assertTrue(variant.defaults().unsupported, target)
+            assertTrue(plans(variant.copy(matrixLayout = MatrixLayout.ROW_MAJOR).defaults()).isEmpty(), target)
+            assertEquals(vulkan, variant.packingDefaults(PackingTarget.VULKAN, rowMajor = false))
+            val commands = PackingCommands()
+            commands.scan("slangc -target $target shader.slang", cmake = false)
+            assertTrue(plans(vulkan.merge(commands.defaults())).isEmpty(), target)
+            commands.scan("slangc -target spirv shader.slang", cmake = false)
+            assertTrue(plans(commands.defaults()).isEmpty(), target)
+        }
+    }
+
+    @Test
     fun treatsDynamicOrConflictingFlagsAsUnknown() {
         for (command in listOf(
             "slangc -target spirv @flags.rsp",
@@ -250,7 +283,7 @@ internal class StructPackingTest {
         )) {
             val commands = PackingCommands()
             commands.scan(command, cmake = false)
-            assertEquals(setOf(PackingTarget.AUTO), commands.defaults().targets, command)
+            assertTrue(commands.defaults().unsupported, command)
         }
         val commands = PackingCommands()
         commands.scan("echo slangc -target spirv\n# slangc -target spirv", cmake = false)
@@ -290,7 +323,30 @@ internal class StructPackingTest {
         }
         assertEquals(listOf(BufferLayout.STD430, BufferLayout.DX), types.layouts("S"))
         assertEquals(null, types.fields(source.records.first(), BufferLayout.DX))
-        assertEquals(28L, types.fields(source.records.last(), BufferLayout.DX)?.single()?.size)
+        val orders = mutableSetOf<Boolean>()
+        assertEquals(28L, types.fields(source.records.last(), BufferLayout.DX, orders)?.single()?.size)
+        assertEquals(setOf(true), orders)
+    }
+
+    @Test
+    fun sharedHeaderMatrixOrderFollowsBothImportersThroughAliases() {
+        val header = PackingFile("""
+            typedef float2x3 Basis;
+            struct Record { Basis transform; float tail; };
+            StructuredBuffer<Record> records;
+        """.trimIndent())
+        val first = PackingFile("#include \"shared.slangh\"")
+        val second = PackingFile("#include \"shared.slangh\"")
+        val files = mapOf("/shared.slangh" to header, "/a.slang" to first, "/b.slang" to second)
+        val graph = PackingGraph(files)
+        val rows = PackingDefaults(setOf(PackingTarget.VULKAN), rowMajor = true)
+        fun resolve(other: PackingDefaults): List<Extent>? {
+            val propagated = graph.propagate(mapOf(first to rows, second to other))
+            val types = PackingTypes(files.values, graph, propagated::getValue)
+            return types.fields(header.records.single(), BufferLayout.STD430)
+        }
+        assertEquals(32L, resolve(rows)?.first()?.size)
+        assertEquals(null, resolve(rows.copy(rowMajor = false)))
     }
 
     @Test

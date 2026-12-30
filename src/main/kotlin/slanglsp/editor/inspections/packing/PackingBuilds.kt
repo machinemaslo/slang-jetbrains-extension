@@ -33,6 +33,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import slanglsp.build.targets.ShaderOutput
+import slanglsp.build.targets.shaderOutput
 import slanglsp.language.SlangFileType
 
 private const val DATABASE = "compile_commands.json"
@@ -138,7 +140,7 @@ internal class PackingBuilds(private val project: Project, private val scope: Co
                 FileDocumentManager.getInstance().getCachedDocument(file)?.immutableCharSequence
             }
             budget -= overlay?.length?.toLong() ?: file.length
-            if (budget < 0) return DirectoryBuild(PackingDefaults(setOf(PackingTarget.AUTO)))
+            if (budget < 0) return DirectoryBuild(unsupportedPacking)
             val text = overlay ?: VfsUtilCore.loadText(file)
             if (!text.contains("slangc", ignoreCase = true)) continue
             when {
@@ -153,11 +155,16 @@ internal class PackingBuilds(private val project: Project, private val scope: Co
     override fun dispose() = Unit
 }
 
+internal val unsupportedPacking = PackingDefaults(setOf(PackingTarget.AUTO), rowMajor = null, unsupported = true)
+
 internal data class PackingDefaults(
     val targets: Set<PackingTarget> = emptySet(),
     val rowMajor: Boolean? = false,
+    // AUTO can compare candidate layouts for an unconfigured project. An unsupported output cannot.
+    val unsupported: Boolean = false,
 ) {
     fun merge(other: PackingDefaults): PackingDefaults = when {
+        unsupported || other.unsupported -> unsupportedPacking
         targets.isEmpty() -> other
         other.targets.isEmpty() || this == other -> this
         else -> PackingDefaults(targets + other.targets, rowMajor.takeIf { it == other.rowMajor })
@@ -276,9 +283,9 @@ internal class PackingCommands {
             return
         }
         for (output in outputs) {
-            val target = when (output) {
-                "dxil", "dxil-asm", "dxbc", "dxbc-asm" -> PackingTarget.DIRECTX
-                "spirv", "spirv-asm" -> when (flags.singleOrNull()) {
+            val target = when (output?.let(::shaderOutput)) {
+                ShaderOutput.DXIL, ShaderOutput.DXIL_ASM, ShaderOutput.DXBC, ShaderOutput.DXBC_ASM -> PackingTarget.DIRECTX
+                ShaderOutput.SPIRV, ShaderOutput.SPIRV_ASM -> when (flags.singleOrNull()) {
                     "-force-glsl-scalar-layout", "-fvk-use-scalar-layout" -> PackingTarget.SCALAR
                     "-fvk-use-c-layout" -> PackingTarget.C
                     "-fvk-use-dx-layout" -> PackingTarget.DIRECTX
@@ -296,5 +303,8 @@ internal class PackingCommands {
         arg.startsWith('@') || arg.startsWith("$<") ||
             (arg.startsWith('$') || arg.startsWith('%')) && indirectFlags.matches(arg)
 
-    fun defaults() = PackingDefaults(targets.toSet(), if (orders.isEmpty()) false else orders.singleOrNull())
+    fun defaults(): PackingDefaults {
+        if (PackingTarget.AUTO in targets) return unsupportedPacking
+        return PackingDefaults(targets.toSet(), if (orders.isEmpty()) false else orders.singleOrNull())
+    }
 }

@@ -53,9 +53,9 @@ In a trusted project, click the **Compile** gutter icon beside a `[shader]` entr
 - **Run → Edit Configurations… → Slang Shader** saves a source path, entry name and optional variant for repeated builds. Leave **Active configuration** selected to follow the project setting.
 - **Automatic Validation** defaults to **On save** in trusted projects. **On save (all configured variants)** checks the active variant first and shows other variants’ diagnostics in **Problems**. Eight entry/variant checks share each save batch. The active variant can use all eight. Use **Validate All Shader Variants** for full coverage. **After typing** checks up to two active targets after 200–10,000 ms. **Off** disables automatic validation. The compiler runs at most two processes at once. Compiler dependency records for saved files can survive a restart, including macro-generated includes.
 
-Compilation uses `slangc` beside the selected `slangd`. SPIR-V is the default. DXIL requires a compatible DXC library. Unsaved buffers are staged in a temporary directory; save a modified header if an absolute include bypasses this copy. Manual builds keep binaries in the IDE system directory under `slang/build` for at least seven days. Validation discards its binaries.
+Compilation uses `slangc` beside the selected `slangd`. SPIR-V is the default. DXIL requires a compatible DXC library. HLSL, GLSL, Metal and WGSL builds emit source; **Compiler default** omits the profile argument. Successful source generation does not establish acceptance by a downstream compiler or device. Unsaved buffers are staged in a temporary directory; save a modified header if an absolute include bypasses this copy. Manual builds keep outputs in the IDE system directory under `slang/build` for at least seven days. Validation discards its output files.
 
-### Check Vulkan shaders together
+### Check linked shaders together
 
 In a trusted project, put `slang-pipelines.json` at the project root. Use project-relative paths and unique names. For example, in `dev/playground`:
 
@@ -76,7 +76,9 @@ In a trusted project, put `slang-pipelines.json` at the project root. Use projec
 
 Build or validate **both** entries after adding the file. The plugin compares current SPIR-V results from the same variant. For example, swapping `scale` and `weight` in the reader produces a warning at `tiles`. Editing either shader clears the warning until both results are current. A pipeline warning leaves each shader’s compilation status unchanged. The file describes relationships only; it never runs commands.
 
-The checks cover flat 32-bit scalar/vector locations, conflicting single descriptor types and named structured buffers with flat 32-bit scalar/vector fields. Use SPIR-V 1.4 or newer for resource checks and retain names for buffer comparisons. Unsupported or ambiguous interfaces are skipped. The configuration accepts up to 256 links in 64 KiB; invalid configurations disable these comparisons.
+Vulkan checks cover flat 32-bit scalar/vector locations, conflicting single descriptor types and named structured buffers. Buffer comparisons support 32-bit scalar/vector fields, fixed arrays of up to 64 such elements, nested records and explicitly laid out float matrices up to 4×4. Use SPIR-V 1.4 or newer for resource checks and retain names for buffer comparisons.
+
+For DXIL, use the `vertex`/`fragment` form above. The plugin checks used pixel inputs against vertex outputs by semantic, index, type and component mask when it can identify DXC and read both signatures. Add `"sharedRegisters": true` alongside `"name"` only if both stages share the same descriptor slots. This enables comparisons of DXIL view types at overlapping registers in the same namespace and space. Leave it out when the root signature uses separate stage visibility. Unsupported or ambiguous interfaces are skipped. The configuration accepts up to 256 links in 64 KiB; invalid configurations disable these comparisons.
 
 Without configuration, an imported Vulkan capture can supply the relationships. Under **Settings → Editor → Inspections → Slang**, the capture checks cover vertex and fragment interfaces, conflicting texture and buffer reads in one draw, and synchronized structured-buffer accesses. Both endpoints must match current sources. Intentional reinterpretation can trigger a weak warning.
 
@@ -199,6 +201,8 @@ zero-based within their event. `limitedReadOrdinals` marks reads with more than
 mappings only; recorded edges also report whether their source mapping is current.
 
 ## Development
+
+See the [target validation guide](dev/target-validation.md) for backend coverage, local fixture replay and implementation order.
 
 | Task | Command |
 | --- | --- |

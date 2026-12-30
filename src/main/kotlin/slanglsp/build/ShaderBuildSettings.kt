@@ -6,13 +6,13 @@ import com.intellij.openapi.project.Project
 import com.intellij.util.xmlb.annotations.Transient
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
+import slanglsp.build.targets.ShaderOutput
+import slanglsp.build.targets.shaderOutput
 import slanglsp.server.ServerSettings
 import slanglsp.settings.project.ProjectSettings
 import slanglsp.settings.project.SourceAnalysisSettings
 
 private val macro = Regex("""[A-Za-z_][A-Za-z_0-9]*(=[A-Za-z_0-9.+-]+)?""")
-private val spirv = Regex("spirv_1_[0-6]")
-private val dxil = Regex("sm_6_[0-9]")
 internal val optimizationLevels = listOf("", "-O0", "-O1", "-O2", "-O3")
 internal val debugLevels = listOf("", "-g0", "-g1", "-g2", "-g3")
 
@@ -40,9 +40,9 @@ data class ShaderVariant(
     fun isValid(): Boolean {
         if (name.isBlank() || name != name.trim() || name.any(Char::isISOControl)) return false
         if (optimization !in optimizationLevels || debugInfo !in debugLevels) return false
-        if (emitSpirvDirectly && target != "spirv" || recordedFrom.any(Char::isISOControl)) return false
-        if (target == "spirv" && !spirv.matches(profile) || target == "dxil" && !dxil.matches(profile)) return false
-        if (target != "spirv" && target != "dxil") return false
+        val output = shaderOutput(target) ?: return false
+        if (profile !in output.profiles || emitSpirvDirectly && output != ShaderOutput.SPIRV) return false
+        if (recordedFrom.any(Char::isISOControl)) return false
         if (!defines.all(macro::matches) || defines.distinctBy { it.substringBefore('=') }.size != defines.size) return false
         return includePaths.all { path ->
             path.isNotBlank() && !path.startsWith('@') && !path.startsWith('-') && !path.any(Char::isISOControl) &&
@@ -109,4 +109,4 @@ internal class ShaderBuildSettings(private val project: Project) {
 
 /** Explicit builds use the chosen variant, never a merge of two different variants. */
 internal fun analysisSettings(project: Project, variant: ShaderVariant): SourceAnalysisSettings =
-    ProjectSettings.getInstance(project).state.sourceAnalysisSettings(variant)
+    ProjectSettings.getInstance(project).sourceAnalysisSettings(variant)

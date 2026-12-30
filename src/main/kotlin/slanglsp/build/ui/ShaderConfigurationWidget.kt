@@ -55,7 +55,7 @@ private class ShaderConfigurationWidget(project: Project, scope: CoroutineScope)
         val coverage = validation.coverage(file)
         val label = configurationLabel(options, coverage) ?: return WidgetState.HIDDEN
         val active = options.active
-        val details = message("build.ui.variant", active.name, active.target, active.profile)
+        val details = active.displayName()
         if (coverage.total == 0) return WidgetState(details, label, true)
         val tooltip = message(
             "build.ui.coverage", details, coverage.passed, coverage.failed, coverage.unavailable,
@@ -93,8 +93,11 @@ internal fun configurationLabel(options: BuildOptions, coverage: ValidationCover
     }
 }
 
-internal class SelectConfiguration(private val variant: ShaderVariant) :
-    ToggleAction(message("build.ui.variant", variant.name, variant.target, variant.profile)) {
+internal fun ShaderVariant.displayName() = if (profile.isEmpty()) {
+    message("build.ui.variant.source", name, target)
+} else message("build.ui.variant", name, target, profile)
+
+internal class SelectConfiguration(private val variant: ShaderVariant) : ToggleAction(variant.displayName()) {
     override fun getActionUpdateThread() = ActionUpdateThread.BGT
 
     override fun isSelected(event: AnActionEvent) =

@@ -124,7 +124,7 @@ private fun compileAction(@Nls text: String, @Nls description: String? = null, r
     }
 
 private class VariantChoice(val variant: ShaderVariant) {
-    override fun toString() = message("build.ui.variant", variant.name, variant.target, variant.profile)
+    override fun toString() = variant.displayName()
 }
 
 private fun chooseVariant(project: Project, entry: SelectedEntry) {

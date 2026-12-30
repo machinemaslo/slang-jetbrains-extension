@@ -159,6 +159,13 @@ class ProjectSettings : PersistentStateComponent<ProjectSettings.State> {
 
     internal fun sourceAnalysisSettings(): SourceAnalysisSettings = configuration.analysis
 
+    internal fun sourceAnalysisSettings(variant: ShaderVariant): SourceAnalysisSettings {
+        val current = configuration
+        val builds = current.state.shaderBuilds
+        if (variant.name == builds.selected && variant == builds.active) return current.analysis
+        return current.state.sourceAnalysisSettings(variant)
+    }
+
     internal fun hasProjectOverrides(): Boolean = configuration.projectOverrides
 
     internal fun isActive(variant: ShaderVariant): Boolean = configuration.state.shaderBuilds.active == variant

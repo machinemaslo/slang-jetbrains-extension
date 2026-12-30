@@ -1,6 +1,8 @@
-package slanglsp.gpu.runtime
+package slanglsp.gpu.validation.interfaces
 
 import com.intellij.openapi.progress.ProgressManager
+import slanglsp.gpu.runtime.RuntimeSnapshot
+import slanglsp.gpu.runtime.entryName
 import slanglsp.renderdoc.FrameAnalysis
 import slanglsp.renderdoc.FrameEvent
 import slanglsp.renderdoc.Signature

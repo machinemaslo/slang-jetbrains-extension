@@ -60,7 +60,7 @@ internal class PackingGraph(sources: Map<String, PackingFile>) {
     /** A monotone union handles diamonds, cycles, and shared modules built for several targets. */
     fun propagate(seeds: Map<PackingFile, PackingDefaults>): Map<PackingFile, PackingDefaults> {
         val result = seeds.toMutableMap()
-        for (file in ambiguous) result[file] = PackingDefaults(setOf(PackingTarget.AUTO), null)
+        for (file in ambiguous) result[file] = unsupportedPacking
         val pending = ArrayDeque(result.keys)
         while (pending.isNotEmpty()) {
             ProgressManager.checkCanceled()

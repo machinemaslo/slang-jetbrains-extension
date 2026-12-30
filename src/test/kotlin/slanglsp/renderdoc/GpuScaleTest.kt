@@ -26,7 +26,7 @@ import slanglsp.gpu.runtime.CaptureQueries
 import slanglsp.gpu.runtime.ResourceVersions
 import slanglsp.gpu.runtime.RuntimeFragment
 import slanglsp.gpu.runtime.ShaderWorkspace
-import slanglsp.gpu.runtime.stageCapture
+import slanglsp.gpu.validation.interfaces.stageCapture
 
 @EnabledIfEnvironmentVariable(named = "SLANG_GPU_SCALE", matches = "1")
 @Tag("gpu")

@@ -1,10 +1,11 @@
-package slanglsp.gpu.runtime
+package slanglsp.gpu.validation.interfaces
 
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
+import slanglsp.gpu.runtime.CaptureHistory
 import slanglsp.renderdoc.CaptureHeader
 import slanglsp.renderdoc.CaptureMetadata
 import slanglsp.renderdoc.FrameAnalysis

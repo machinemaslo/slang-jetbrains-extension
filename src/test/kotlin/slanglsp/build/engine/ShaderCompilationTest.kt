@@ -37,10 +37,12 @@ import slanglsp.build.analysisSettings
 import slanglsp.build.recordedVariant
 import slanglsp.compiler.Compiler
 import slanglsp.editor.NativeServerSupport
-import slanglsp.gpu.validation.CompiledInterface
-import slanglsp.gpu.validation.compiledInterface
+import slanglsp.gpu.validation.PipelineArtifact
 import slanglsp.gpu.validation.pipelineLinks
 import slanglsp.gpu.validation.problems
+import slanglsp.gpu.validation.spirv.CompiledInterface
+import slanglsp.gpu.validation.spirv.compiledInterface
+import slanglsp.gpu.validation.spirv.problems
 import slanglsp.replaceAllText
 import slanglsp.settings.project.ProjectSettings
 
@@ -224,7 +226,7 @@ internal class ShaderCompilationTest {
             val result = compileShader(fixture.project, target.copy(stage = stage), ShaderVariant(), validation = true, reflect = true)
             assertTrue(result.success, result.toString())
             assertNull(result.output)
-            return checkNotNull(result.shaderInterface)
+            return (result.shaderInterface as PipelineArtifact.Spirv).module
         }
         val links = pipelineLinks("""
             [
@@ -263,6 +265,22 @@ internal class ShaderCompilationTest {
         val reader = reflect("fragment", "$record\n$read")
         assertTrue(links.last().problems(writer, reader).isEmpty())
         assertEquals(32L, checkNotNull(writer.descriptors.values.single()).offsets["weight"])
+        // Slang 2026.22 JSON omits this explicit offset. The emitted decorations are authoritative.
+        val explicit = reflect("fragment", """
+            struct Tile { float scale; [[vk::offset(64)]] float4 tint; float weight; };
+            $read
+        """.trimIndent())
+        val binding = checkNotNull(explicit.descriptors.values.single())
+        assertEquals(64L, binding.offsets["tint"])
+        assertEquals(80L, binding.offsets["weight"])
+        assertEquals(96L, binding.stride)
+        assertEquals(1, links.last().problems(writer, explicit).size)
+        val overlap = reflect("fragment", """
+            struct Tile { float scale; [[vk::offset(0)]] float4 tint; float weight; };
+            $read
+        """.trimIndent())
+        assertNull(overlap.record("tiles"))
+        assertTrue(links.last().problems(writer, overlap).isEmpty())
         val reordered = reflect("fragment", "struct Tile { float weight; float4 tint; float scale; };\n$read")
         assertEquals(1, links.last().problems(writer, reordered).size)
         assertTrue(pipelineLinks("""[{"name":"unresolved"}]""").isEmpty())
@@ -286,6 +304,22 @@ internal class ShaderCompilationTest {
     }
 
     @Test
+    fun sourceBuildsUseCompilerDefaultsAndKeepTheirOwnExtensions() = runBlocking(Dispatchers.IO) {
+        for (format in listOf("glsl", "hlsl", "metal", "wgsl")) {
+            val variant = ShaderVariant(target = format, profile = "")
+            val result = compileShader(fixture.project, target, variant, validation = false, reflect = true)
+            val artifact = checkNotNull(result.output) { "$format: ${result.diagnostics}" }
+            try {
+                assertTrue(artifact.toString().endsWith(".$format"))
+                assertTrue(Files.readString(artifact).isNotBlank())
+                assertNull(result.shaderInterface)
+            } finally {
+                Files.deleteIfExists(artifact)
+            }
+        }
+    }
+
+    @Test
     fun dxilBuildProducesADirectXContainerOrReportsMissingBackend() = runBlocking(Dispatchers.IO) {
         val dxil = ShaderVariant(target = "dxil", profile = "sm_6_6")
         val result = compileShader(fixture.project, target, dxil, validation = false)
@@ -297,6 +331,25 @@ internal class ShaderCompilationTest {
             } finally {
                 Files.deleteIfExists(artifact)
             }
+            suspend fun signature(stage: String, source: String): PipelineArtifact {
+                edit(target.file, source)
+                val compiled = compileShader(fixture.project, target.copy(stage = stage), dxil, validation = true, reflect = true)
+                assertTrue(compiled.success, compiled.toString())
+                assertEquals(result.downstream, compiled.downstream)
+                return checkNotNull(compiled.shaderInterface)
+            }
+            val link = pipelineLinks("""
+                [{"name":"Draw","vertex":{"file":"a.slang","entry":"dispatchMain"},
+                  "fragment":{"file":"b.slang","entry":"dispatchMain"}}]
+            """.trimIndent()).single()
+            val vertex = signature("vertex", """
+                struct Out { float4 position : SV_Position; float2 uv : TEXCOORD2; };
+                [shader("vertex")] Out dispatchMain() { return {float4(0,0,0,1),float2(1,0)}; }
+            """.trimIndent())
+            val pixel = signature("fragment", """
+                [shader("fragment")] float4 dispatchMain(float3 uv : TEXCOORD2) : SV_Target { return float4(uv,1); }
+            """.trimIndent())
+            assertTrue("TEXCOORD2" in link.problems(vertex, pixel).single())
         } else {
             assertNull(result.output)
             assertTrue(result.diagnostics.any { it.error && "dxc" in it.message.lowercase() }, result.toString())

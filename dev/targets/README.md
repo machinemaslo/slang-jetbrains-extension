@@ -50,3 +50,21 @@ Comparison is exact. Compiler paths, temporary directories and log messages
 can differ between equivalent builds. Exit status 1 means differences, 2 a
 verification error. Only use `run.py --verify` for deeper recipe checks on
 a stable local copy. Never launch programs from downloaded bundles.
+
+## Replay the stage pairs in IntelliJ tests
+
+Use a fresh output directory. `--bundles` accepts one unpacked run or a
+directory containing an unpacked run for each platform. For downloaded
+bundles, check the Actions run and `probes.common.githubSha` first.
+
+```sh
+python3 -I dev/targets/kotlin_replay.py --bundles build/bundles --output build/target-replay
+SLANG_TARGET_REPLAY="$PWD/build/target-replay" ./gradlew test --tests '*RecordedTargetTest'
+```
+
+The bridge hashes each inventory once, checks the stage sources against this
+checkout, and extracts only complete vertex/matching/mismatching triples.
+Stripped triples are included when all three passed disassembly checks.
+The Kotlin test uses the production decoder and localized pipeline diagnostics:
+location 2 or `TEXCOORD2` must accept float2 and flag a float3 consumer.
+CI requires SPIR-V from all three platforms and DXIL and DXBC from Windows.

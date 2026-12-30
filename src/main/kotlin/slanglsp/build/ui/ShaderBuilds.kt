@@ -142,7 +142,7 @@ internal class ShaderBuild(private val project: Project, private val listener: B
                     currentCoroutineContext().ensureActive()
                     if (!batch.current()) break
                     val group = Any()
-                    val label = message("build.ui.variant", variant.name, variant.target, variant.profile)
+                    val label = variant.displayName()
                     send(StartEvent.builder(group, label).withParentId(id).build())
                     output(id, label)
                     var skipped = false

@@ -1,11 +1,11 @@
-package slanglsp.editor.inspections
+package slanglsp.gpu.validation.buffers
 
 import com.intellij.codeInspection.ProblemsHolder
 import slanglsp.SlangBundle.message
-import slanglsp.gpu.runtime.BufferPair
 import slanglsp.gpu.runtime.RuntimeSnapshot
-import slanglsp.gpu.runtime.bufferPairs
-import slanglsp.gpu.validation.description
+import slanglsp.gpu.validation.PipelineInspection
+import slanglsp.gpu.validation.currentText
+import slanglsp.gpu.validation.reportAt
 
 internal class BufferCompatibilityInspection : PipelineInspection() {
     override fun getShortName() = "SlangBufferCompatibility"

@@ -13,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
@@ -88,6 +89,17 @@ internal class PipelineValidationTest {
             val issue = checkNotNull(warning()).first
             assertEquals(2, issue.line)
             assertTrue("Tiles" in issue.message && "weight" in issue.message, issue.message)
+            val current = validation.results().filter { it.variant == variant }
+            val output = checkNotNull(current.single { it.target == first }.result)
+            val input = checkNotNull(current.single { it.target == second }.result)
+            assertNotNull(compiler.currentEvidence(first, variant, output))
+            assertNull(compiler.currentEvidence(first, variant, input))
+            assertNull(compiler.currentEvidence(first.copy(stage = "fragment"), variant, output))
+            assertNull(compiler.currentEvidence(first, variant.copy(profile = "spirv_1_4"), output))
+            assertNull(compiler.currentEvidence(first, variant, output.copy(completeInputs = false)))
+            assertNull(compiler.currentEvidence(first, other, output))
+            fun derived() = runReadActionBlocking { pipelineDiagnostics(project, current).size - current.size }
+            assertEquals(1, derived())
             fun cleared() = assertNotNull(NativeServerSupport.awaitResult {
                 true.takeIf { validation.diagnostics(second.file).isEmpty() }
             })
@@ -98,8 +110,12 @@ internal class PipelineValidationTest {
                 }
             }
             cleared()
+            // Retained copies still say PASSED. The compiler invalidation must independently reject them.
+            assertNull(compiler.currentEvidence(first, variant, output))
+            assertEquals(0, derived())
             validate(first.copy(offset = first.offset + 1), variant)
             assertNotNull(warning())
+            assertEquals(0, derived())
             runInEdtAndWait {
                 WriteCommandAction.runWriteCommandAction(project) {
                     checkNotNull(documents.getDocument(config)).replaceAllText("[]")

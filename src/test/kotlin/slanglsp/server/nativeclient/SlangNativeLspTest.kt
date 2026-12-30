@@ -729,7 +729,13 @@ internal class SlangNativeLspTest {
                 "Native client states: ${clients.map { it.state }}",
             )
             assertEquals(listOf("roughness"), symbols?.first()?.children?.map { it.name })
-            assertStructure(file, listOf("Material", "evaluate", "importedOnly", "shade"), "roughness")
+            assertStructure(
+                file,
+                listOf(
+                    "Material", "evaluate(Material material, float weight = 1.0)",
+                    "importedOnly()", "shade(Material material)",
+                ),
+            )
 
             val editors = FileEditorManager.getInstance(fixture.project)
             val editor = runReadActionBlocking { checkNotNull(editors.selectedTextEditor) }
@@ -905,7 +911,7 @@ internal class SlangNativeLspTest {
             }
 
             assertEquals(listOf("Updated"), requestSymbols().get(12, TimeUnit.SECONDS)?.map { it.name })
-            assertStructure(file, listOf("Updated"), "value")
+            assertStructure(file, listOf("Updated"))
 
             val unresolved = "void unresolvedCall() { unknown(1.0, par); }\n"
             var unresolvedOffset = -1
@@ -937,7 +943,7 @@ internal class SlangNativeLspTest {
         }
     }
 
-    private fun assertStructure(file: PsiFile, declarations: List<String>, member: String) {
+    private fun assertStructure(file: PsiFile, declarations: List<String>) {
         runReadActionBlocking {
             val builder = LanguageStructureViewBuilder.getInstance().getStructureViewBuilder(file)
             check(builder is TreeBasedStructureViewBuilder) { "No Structure view for ${file.name}" }
@@ -945,7 +951,8 @@ internal class SlangNativeLspTest {
             try {
                 val children = model.root.children
                 assertEquals(declarations, children.map { it.presentation.presentableText })
-                assertEquals(listOf(member), children.first().children.map { it.presentation.presentableText })
+                // The source outline shows methods; the server's document symbols also include fields.
+                assertTrue(children.first().children.isEmpty())
             } finally {
                 Disposer.dispose(model)
             }

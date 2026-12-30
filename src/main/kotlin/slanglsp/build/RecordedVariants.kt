@@ -23,15 +23,17 @@ import slanglsp.language.isAsciiIdentifier
 
 /** Import only fields modeled by the settings editor. Never reuse a recorded executable or output. */
 internal fun recordedVariant(name: String, options: List<String>, roots: List<String>): ShaderVariant? {
-    if (options.size !in 6..128 || options[0] != "-entry" || !options[1].isAsciiIdentifier() ||
-        options[2] != "-target" || options[4] != "-profile"
+    if (options.size !in 4..128 || options[0] != "-entry" || !options[1].isAsciiIdentifier() ||
+        options[2] != "-target"
     ) return null
+    val hasProfile = options.getOrNull(4) == "-profile"
+    val profile = if (hasProfile) options.getOrNull(5)?.takeIf(String::isNotEmpty) ?: return null else ""
     val defines = mutableListOf<String>()
     val variant = ShaderVariant(
-        name, options[3], options[5], optimization = "", includePaths = roots.toList(),
+        name, options[3], profile, optimization = "", includePaths = roots.toList(),
         recordedFrom = name, inheritProjectSettings = false,
     )
-    for (flag in options.drop(6)) {
+    for (flag in options.drop(if (hasProfile) 6 else 4)) {
         when {
             flag.isEmpty() -> return null
             flag.startsWith("-D") -> defines.add(flag.drop(2))

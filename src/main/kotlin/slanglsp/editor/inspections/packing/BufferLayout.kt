@@ -110,7 +110,7 @@ internal class PackingTypes(
         }
         for (file in files) {
             if (file.buffers.isEmpty()) continue
-            val (targets, rowMajor) = defaultsFor(file)
+            val (targets, rowMajor, unsupported) = defaultsFor(file)
             val unknown = targets.isEmpty() || PackingTarget.AUTO in targets
             val defaults = if (unknown) PackingTarget.entries - PackingTarget.AUTO else targets
             val uniform = defaults.mapTo(mutableSetOf()) { it.defaultLayout(true) }
@@ -118,12 +118,13 @@ internal class PackingTypes(
             for ((typeName, isUniform, layout, namespace) in file.buffers) {
                 val name = layoutName(layout?.let { symbols.resolve(file, namespace, it) })
                 val implicit = name == null || name == "DefaultDataLayout"
-                val layouts = when (name) {
-                    "Std430DataLayout" -> setOf(BufferLayout.STD430)
-                    "Std140DataLayout" -> setOf(BufferLayout.STD140)
-                    "ScalarDataLayout" -> setOf(BufferLayout.SCALAR)
-                    "CDataLayout" -> setOf(BufferLayout.C)
-                    null, "DefaultDataLayout" -> if (isUniform) uniform else storage
+                val layouts = when {
+                    unsupported -> setOf(null)
+                    implicit -> if (isUniform) uniform else storage
+                    name == "Std430DataLayout" -> setOf(BufferLayout.STD430)
+                    name == "Std140DataLayout" -> setOf(BufferLayout.STD140)
+                    name == "ScalarDataLayout" -> setOf(BufferLayout.SCALAR)
+                    name == "CDataLayout" -> setOf(BufferLayout.C)
                     else -> setOf(null)
                 }
                 val pending = ArrayDeque<String>()
@@ -219,11 +220,18 @@ internal class PackingTypes(
         return layouts.filterNotNull().sorted()
     }
 
-    fun fields(record: Record, layout: BufferLayout): List<Extent>? {
+    /** An unsupported buffer use must never be treated as an unbound value type. */
+    fun hasBufferUse(record: Record): Boolean = key(record) in uses
+
+    fun payloadKey(file: PackingFile, name: String): String = symbols.resolve(file, "", name)
+
+    fun fields(record: Record, layout: BufferLayout): List<Extent>? = fields(record, layout, null)
+
+    fun fields(record: Record, layout: BufferLayout, matrixOrdersUsed: MutableSet<Boolean>?): List<Extent>? {
         val resolved = mutableMapOf<MemberType, Extent?>()
         val key = key(record)
         val order = matrixOrders[key]
-        return records[key]?.members?.map { resolve(it.type, layout, order, 0, resolved) ?: return null }
+        return records[key]?.members?.map { resolve(it.type, layout, order, 0, resolved, matrixOrdersUsed) ?: return null }
     }
 
     private fun resolve(
@@ -232,6 +240,7 @@ internal class PackingTypes(
         rowMajor: Boolean?,
         depth: Int,
         resolved: MutableMap<MemberType, Extent?>,
+        matrixOrdersUsed: MutableSet<Boolean>?,
     ): Extent? {
         if (depth > 64) return null
         if (type in resolved) return resolved[type]
@@ -245,16 +254,19 @@ internal class PackingTypes(
                     rowMajor = type.rowMajor ?: alias.rowMajor,
                     shape = type.shape.ifEmpty { alias.shape },
                 )
-                resolve(base, layout, rowMajor, depth + 1, resolved)
+                resolve(base, layout, rowMajor, depth + 1, resolved, matrixOrdersUsed)
             }
             record != null && type.shape.isNotEmpty() -> null
             record != null -> layout.record(record.members.map {
-                resolve(it.type, layout, rowMajor, depth + 1, resolved) ?: return null
+                resolve(it.type, layout, rowMajor, depth + 1, resolved, matrixOrdersUsed) ?: return null
             }).extent
             else -> {
                 val order = type.rowMajor ?: rowMajor
                 val numeric = type.name + type.shape
-                if (order == null && 'x' in numeric) return null
+                if ('x' in numeric) {
+                    if (order == null) return null
+                    matrixOrdersUsed?.add(order)
+                }
                 layout.numeric(numeric, order ?: false)
             }
         } ?: return null

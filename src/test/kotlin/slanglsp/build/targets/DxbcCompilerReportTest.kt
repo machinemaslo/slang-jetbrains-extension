@@ -1,0 +1,54 @@
+package slanglsp.build.targets
+
+import java.nio.file.Files
+import java.nio.file.Path
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import slanglsp.build.directXCompiler
+
+internal class DxbcCompilerReportTest {
+    @Test
+    fun dxbcRemainsDisabledPendingNativePositiveAndNegativeFixtures() {
+        for (id in listOf("dxbc", "dxbc-asm", "dxbc-assembly")) {
+            assertTrue(checkNotNull(shaderOutput(id)).profiles.isEmpty(), id)
+        }
+    }
+
+    @Test
+    fun rejectsMissingAmbiguousAndUnusableReports(@TempDir root: Path) {
+        val file = Files.createFile(root.resolve("candidate"))
+        for (trace in listOf(
+            "dxc path: $file",
+            "fxc path: not found",
+            "fxc path: not available",
+            "fxc path: relative",
+            "fxc path: $file\u0000",
+            "fxc path: $root",
+            "fxc path: ${root.resolve("absent")}",
+            "fxc path: $file\nfxc path: $file",
+        )) {
+            assertNull(directXCompiler(trace, "dxbc"), trace)
+        }
+    }
+
+    @Test
+    fun tracksTheReportedFileAcrossChangesAndRemoval(@TempDir root: Path) {
+        val file = Files.writeString(root.resolve("compiler candidate"), "initial")
+        val trace = "fxc path: $file\r\n"
+        val report = checkNotNull(directXCompiler(trace, "dxbc"))
+        assertEquals(file, report.path)
+        assertTrue(report.current())
+        assertFalse(report.predates(report.compiler.modified))
+        assertNull(report.validatorPath)
+
+        Files.writeString(file, "replacement")
+        assertFalse(report.current())
+        val replacement = checkNotNull(directXCompiler(trace, "dxbc"))
+        Files.delete(file)
+        assertFalse(replacement.current())
+    }
+}

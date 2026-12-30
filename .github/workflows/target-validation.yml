@@ -5,7 +5,7 @@ on:
   schedule:
     - cron: '37 5 * * 2'
   push:
-    branches: [validation/native-slang-targets]
+    branches: ['validation/native-slang-targets']
   pull_request:
     paths:
       - .github/workflows/target-validation.yml
@@ -66,6 +66,9 @@ jobs:
       TRIPLET: ${{ matrix.triplet }}
       EVIDENCE: build/target-validation
     steps:
+      - name: Preserve fixture bytes for Linux replay
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
@@ -73,7 +76,8 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Read vcpkg baseline
+      - &baseline
+        name: Read vcpkg baseline
         id: vcpkg
         shell: pwsh
         run: |
@@ -83,7 +87,8 @@ jobs:
           }
           "baseline=$baseline" >> $env:GITHUB_OUTPUT
           New-Item -ItemType Directory -Force $env:VCPKG_DOWNLOADS, $env:VCPKG_DEFAULT_BINARY_CACHE
-      - name: Check out pinned vcpkg
+      - &checkout-vcpkg
+        name: Check out pinned vcpkg
         uses: actions/checkout@v6
         with:
           repository: microsoft/vcpkg
@@ -99,7 +104,8 @@ jobs:
             ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
           key: target-tools-${{ matrix.triplet }}-${{ steps.vcpkg.outputs.baseline }}
 
-      - name: Bootstrap vcpkg
+      - &bootstrap
+        name: Bootstrap vcpkg
         shell: pwsh
         working-directory: .ci/vcpkg
         run: |
@@ -175,3 +181,63 @@ jobs:
           path: ${{ env.EVIDENCE }}/
           if-no-files-found: error
           retention-days: 14
+
+  replay:
+    needs: [harness, fixtures]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}/.ci/vcpkg
+      VCPKG_DOWNLOADS: ${{ github.workspace }}/.ci/vcpkg-downloads
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.ci/vcpkg-binaries
+      VCPKG_BINARY_SOURCES: clear;default,readwrite
+      VCPKG_DISABLE_METRICS: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: target-validation-*-${{ github.sha }}
+          path: ${{ runner.temp }}/target-bundles
+          merge-multiple: false
+      - name: Verify and extract offline fixtures
+        env:
+          SLANG_TARGET_BUNDLES: ${{ runner.temp }}/target-bundles
+        run: |
+          check_bundle() {
+            local manifest="$SLANG_TARGET_BUNDLES/target-validation-$1-$GITHUB_SHA/manifest.json"
+            jq -e --arg platform "$2" --arg sha "$GITHUB_SHA" \
+              '.platform == $platform and .probes.common.githubSha == $sha' "$manifest"
+          }
+          check_bundle x64-linux linux
+          check_bundle x64-windows win32
+          check_bundle arm64-osx darwin
+          python3 -B dev/targets/kotlin_replay.py --bundles "$SLANG_TARGET_BUNDLES" --output build/target-replay
+          for target in linux/spirv win32/spirv darwin/spirv win32/dxil win32/dxbc; do
+            test -d "build/target-replay/$target"
+          done
+
+      # Gradle's test task installs the manifest dependencies independently of the bundles.
+      - *baseline
+      - *checkout-vcpkg
+      - name: Cache native test dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ${{ env.VCPKG_DOWNLOADS }}
+            ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('vcpkg.json', 'buildSrc/src/main/kotlin/GenerateClangFormatPort.kt') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-${{ runner.arch }}-
+      - *bootstrap
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Replay recorded targets in Kotlin
+        run: SLANG_TARGET_REPLAY="$PWD/build/target-replay" ./gradlew test --tests '*RecordedTargetTest'

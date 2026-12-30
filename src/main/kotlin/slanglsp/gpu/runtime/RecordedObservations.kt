@@ -3,6 +3,10 @@ package slanglsp.gpu.runtime
 import com.intellij.openapi.progress.ProgressManager
 import it.unimi.dsi.fastutil.ints.IntArrayList
 import java.util.BitSet
+import slanglsp.gpu.validation.buffers.BufferComparisons
+import slanglsp.gpu.validation.buffers.BufferConflict
+import slanglsp.gpu.validation.descriptors.PipelineDescriptors
+import slanglsp.gpu.validation.interfaces.StageInterfaces
 import slanglsp.renderdoc.AccessMode
 import slanglsp.renderdoc.FrameEvent
 import slanglsp.renderdoc.PushBlock

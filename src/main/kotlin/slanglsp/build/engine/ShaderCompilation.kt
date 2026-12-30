@@ -26,13 +26,16 @@ import slanglsp.build.ShaderResult
 import slanglsp.build.ShaderTarget
 import slanglsp.build.ShaderVariant
 import slanglsp.build.analysisSettings
+import slanglsp.build.directXCompiler
+import slanglsp.build.targets.ShaderOutput
+import slanglsp.build.targets.shaderOutput
 import slanglsp.compiler.Compiler
-import slanglsp.gpu.validation.MAX_INTERFACE_BYTES
-import slanglsp.gpu.validation.compiledInterface
+import slanglsp.gpu.validation.readPipelineArtifact
 import slanglsp.language.isAsciiIdentifier
 
 private val compileTimeout = 30.seconds
-private val artifactName = Regex("""shader-[a-f0-9-]{36}\.(spv|dxil)""")
+private val artifactName = Regex("""shader-[a-f0-9-]{36}""")
+private val artifactSuffixes = ShaderOutput.entries.map { it.suffix }.filterTo(hashSetOf()) { it.isNotBlank() }
 private val lastCleanup = AtomicLong()
 
 /** Keep links from recent Build sessions usable without accumulating binaries indefinitely. */
@@ -45,7 +48,10 @@ private fun expireArtifacts(directory: Path) {
         Files.newDirectoryStream(directory, "shader-*").use { paths ->
             for (path in paths) {
                 ProgressManager.checkCanceled()
-                if (artifactName.matches(path.fileName.toString()) && Files.getLastModifiedTime(path).toInstant() < cutoff) {
+                val name = path.fileName.toString()
+                if (name.substringAfterLast('.', "") in artifactSuffixes && artifactName.matches(name.substringBeforeLast('.')) &&
+                    Files.getLastModifiedTime(path).toInstant() < cutoff
+                ) {
                     Files.deleteIfExists(path)
                 }
             }
@@ -64,7 +70,8 @@ internal suspend fun compileShader(
 ): ShaderResult {
     val options = variant.snapshot()
     val directory = PathManager.getSystemDir().resolve("slang/build")
-    val suffix = if (options.target == "spirv") "spv" else "dxil"
+    val suffix = shaderOutput(options.target)?.suffix?.takeIf { it.isNotBlank() && options.isValid() }
+        ?: throw IOException(message("build.engine.invalid"))
     val destination = if (validation) null else directory.resolve("shader-${UUID.randomUUID()}.$suffix")
     try {
         return withContext(Dispatchers.IO) {
@@ -139,8 +146,12 @@ private fun compile(
         "-entry", target.entry,
         "-stage", target.stage,
         "-target", variant.target,
-        "-profile", variant.profile,
-    ).withParameters(variant.codeGenerationFlags()).withParameters(
+    )
+    if (variant.profile.isNotEmpty()) command.addParameters("-profile", variant.profile)
+    if (variant.target == "dxil") command.addParameter("-get-dxc-path")
+    if (variant.target == "dxbc") command.addParameter("-get-fxc-path")
+    command.addParameters(variant.codeGenerationFlags())
+    command.addParameters(
         "-depfile", depfile.toString(),
         "-o", binary.toString(),
         "--", inputs.source.toString(),
@@ -153,9 +164,11 @@ private fun compile(
     if (result.success && (!Files.isRegularFile(binary) || Files.size(binary) == 0L)) {
         throw IOException(message("build.engine.no.output"))
     }
-    if (!result.success || !reflect || Files.size(binary) > MAX_INTERFACE_BYTES) {
-        return result
-    }
-    val reflected = compiledInterface(Files.readAllBytes(binary), target.entry, target.stage)
-    return result.copy(shaderInterface = reflected)
+    if (!result.success) return result
+    val downstream = directXCompiler(output.stderr, variant.target)
+    if (!reflect && downstream == null) return result
+    return result.copy(
+        downstream = downstream,
+        shaderInterface = if (reflect) readPipelineArtifact(binary, variant.target, target.entry, target.stage) else null,
+    )
 }

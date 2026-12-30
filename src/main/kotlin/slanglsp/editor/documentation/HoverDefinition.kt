@@ -3,6 +3,7 @@ package slanglsp.editor.documentation
 import com.intellij.lang.documentation.DocumentationMarkup
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.colors.EditorColorsScheme
+import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.TextRange
 import com.intellij.openapi.util.text.HtmlChunk
@@ -59,7 +60,8 @@ internal data class HoverDefinition(
         }
         val colors = sourceColors(project, source, start, signature)
         val scheme = if (document == null || document === source) colors.scheme else sourceScheme(project, document)
-        return Prepared(declaration?.let(::withLayout) ?: this, scheme, colors.spans)
+        val origin = document?.takeUnless { it === source }?.let(FileDocumentManager.getInstance()::getFile)
+        return Prepared(declaration?.let { withLayout(it, origin) } ?: this, scheme, colors.spans)
     }
 
     private fun lines(scheme: EditorColorsScheme, spans: List<CodeSpan>): List<HtmlChunk> = buildList {
@@ -92,6 +94,10 @@ internal data class HoverDefinition(
         storage?.let {
             add(HtmlChunk.tag("span").child(HtmlChunk.text(SlangBundle.message("documentation.shader.storage")).bold())
                 .addText(" ").addText(it.label))
+        }
+        (layout?.context ?: field?.context)?.let {
+            add(HtmlChunk.tag("span").child(HtmlChunk.text(SlangBundle.message("documentation.shader.memory.layout")).bold())
+                .addText(" ").addText(it))
         }
         constantValue?.let { metric(SlangBundle.message("documentation.constant.value"), it) }
         (layout?.size?.toString() ?: constantSize)?.let { metric(SlangBundle.message("documentation.constant.size"), it) }

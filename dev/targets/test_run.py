@@ -52,7 +52,8 @@ class TargetRunTest(unittest.TestCase):
 
     def collect(self, system="linux", validator=True):
         with patch.object(run.sys, "platform", system), \
-                patch.object(run.subprocess, "run", side_effect=self.execute), \
+                patch.object(run.stages, "collect", return_value={}), \
+                patch.object(subprocess, "run", side_effect=self.execute), \
                 patch.object(run.shutil, "which", return_value=str(self.validator) if validator else None):
             return run.collect(self.compiler, self.output)
 
@@ -120,7 +121,7 @@ class TargetRunTest(unittest.TestCase):
         self.output.mkdir()
         artifact = {"status": "passed", "output": "fill.hlsl"}
         with patch.object(run.shutil, "which", return_value=str(self.validator)), \
-                patch.object(run.subprocess, "run", side_effect=self.execute):
+                patch.object(subprocess, "run", side_effect=self.execute):
             result = run.validate(self.output, {}, "hlsl", artifact)
         self.assertEqual(result["exitCode"], 0)
         self.assertEqual(result["status"], "failed")

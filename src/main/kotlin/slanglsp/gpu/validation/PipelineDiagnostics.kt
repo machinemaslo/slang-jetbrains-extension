@@ -5,16 +5,18 @@ import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VFileProperty
 import com.intellij.openapi.vfs.VirtualFile
-import slanglsp.SlangBundle.message
 import slanglsp.analysis.ProjectTrust
 import slanglsp.analysis.hasSourceName
+import slanglsp.build.CompilationEvidence
+import slanglsp.build.ShaderCompiler
 import slanglsp.build.ShaderDiagnostic
+import slanglsp.build.ShaderResult
 import slanglsp.build.validation.ValidationReport
 import slanglsp.build.validation.ValidationState
 import slanglsp.gpu.connections.ShaderDeclarations
-import slanglsp.gpu.runtime.firstConflict
 import slanglsp.language.directiveAwareTokens
-import slanglsp.renderdoc.Binding
+
+private class EndpointBuild(val report: ValidationReport, val result: ShaderResult, val evidence: CompilationEvidence)
 
 /** Join only successful, current builds. Derived warnings never enter the compiler result cache. */
 internal fun pipelineDiagnostics(project: Project, reports: List<ValidationReport>): List<ValidationReport> {
@@ -26,31 +28,36 @@ internal fun pipelineDiagnostics(project: Project, reports: List<ValidationRepor
     val links = pipelineLinks(document.text)
     if (links.isEmpty()) return reports
     val prefix = "${file.parent.path}/"
-    val indexed = hashMapOf<PipelineEntry, MutableMap<String, ValidationReport?>>()
+    val compiler = project.getServiceIfCreated(ShaderCompiler::class.java) ?: return reports
+    val indexed = hashMapOf<PipelineEntry, MutableMap<String, EndpointBuild?>>()
+    for (link in links) {
+        indexed.getOrPut(link.producer) { hashMapOf() }
+        indexed.getOrPut(link.consumer) { hashMapOf() }
+    }
     for (report in reports) {
+        ProgressManager.checkCanceled()
         val target = report.target
-        if (report.state != ValidationState.PASSED || !target.file.isValid || report.result?.shaderInterface == null ||
-            !target.file.path.startsWith(prefix)
-        ) continue
+        if (report.state != ValidationState.PASSED || !target.file.isValid || !target.file.path.startsWith(prefix)) continue
+        val result = report.result ?: continue
         val key = PipelineEntry(target.file.path.removePrefix(prefix), target.entry)
-        val builds = indexed.getOrPut(key) { hashMapOf() }
+        val builds = indexed[key] ?: continue
         val name = report.variant.name
-        builds[name] = if (name in builds) null else report
+        builds[name] = if (name in builds) null else compiler.currentEvidence(target, report.variant, result)?.let {
+            EndpointBuild(report, result, it)
+        }
     }
     val diagnostics = mutableListOf<ValidationReport>()
     val declarations = hashMapOf<VirtualFile, ShaderDeclarations>()
     for (link in links) {
-        val producers = indexed[link.producer] ?: continue
-        val consumers = indexed[link.consumer] ?: continue
+        val producers = indexed.getValue(link.producer)
+        val consumers = indexed.getValue(link.consumer)
         for (variant in (if (consumers.size <= producers.size) consumers else producers).keys) {
             ProgressManager.checkCanceled()
             val writer = producers[variant] ?: continue
-            val reader = consumers[variant] ?: continue
-            if (reader.variant != writer.variant) continue
-            val result = checkNotNull(reader.result)
-            val source = checkNotNull(writer.result?.shaderInterface)
-            val target = checkNotNull(result.shaderInterface)
-            val problems = link.problems(source, target)
+            val endpoint = consumers[variant] ?: continue
+            val reader = endpoint.report
+            if (reader.variant != writer.report.variant || !writer.evidence.compatibleWith(endpoint.evidence)) continue
+            val problems = link.problems(writer.evidence.artifact, endpoint.evidence.artifact)
             if (problems.isEmpty()) continue
             val shader = reader.target
             val text = documents.getDocument(shader.file) ?: continue
@@ -64,46 +71,8 @@ internal fun pipelineDiagnostics(project: Project, reports: List<ValidationRepor
             val line = text.getLineNumber(offset)
             val column = offset - text.getLineStartOffset(line) + 1
             val issues = problems.map { ShaderDiagnostic(shader.file, line + 1, column, it, false) }
-            diagnostics.add(reader.copy(result = result.copy(diagnostics = issues)))
+            diagnostics.add(reader.copy(result = endpoint.result.copy(diagnostics = issues)))
         }
     }
     return if (diagnostics.isEmpty()) reports else reports + diagnostics
-}
-
-internal fun PipelineLink.problems(source: CompiledInterface, target: CompiledInterface): List<String> = buildList {
-    if (written != null && read != null) {
-        val writer = source.record(written) ?: return@buildList
-        val reader = target.record(read) ?: return@buildList
-        val difference = writer.difference(reader) ?: return@buildList
-        add(message("gpu.pipeline.buffer", name, producer.path, written, read, difference.description()))
-        return@buildList
-    }
-    if (source.stage != "Vertex" || target.stage != "Pixel") return@buildList
-    val input = target.inputs.firstConflict(source.outputs)
-    if (input != null) {
-        val output = source.outputs[input.slot]
-        add(message(
-            "gpu.pipeline.stage", name, input.slot.toString(), shaderType(input.type, input.components), producer.path,
-            output?.let { shaderType(it.type, it.components) } ?: message("gpu.stage.interface.absent"),
-        ))
-    }
-    val vertex = source.descriptors
-    val fragment = target.descriptors
-    for (address in (if (vertex.size < fragment.size) vertex else fragment).keys) {
-        val provided = vertex[address]?.descriptorType() ?: continue
-        val required = fragment[address]?.descriptorType() ?: continue
-        if (provided != required) add(message(
-            "gpu.pipeline.binding", name, address.set.toString(), address.binding.toString(),
-            producer.path, provided, required,
-        ))
-    }
-}
-
-private fun Binding.descriptorType(): String? = when {
-    kind == "constant" -> "VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER"
-    kind == "sampler" -> "VK_DESCRIPTOR_TYPE_SAMPLER"
-    resourceKind == "Buffer" -> "VK_DESCRIPTOR_TYPE_STORAGE_BUFFER"
-    resourceKind == "Texture" && kind == "read" -> "VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE"
-    resourceKind == "Texture" && kind == "storage" -> "VK_DESCRIPTOR_TYPE_STORAGE_IMAGE"
-    else -> null
 }

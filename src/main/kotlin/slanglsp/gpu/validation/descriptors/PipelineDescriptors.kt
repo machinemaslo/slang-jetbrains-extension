@@ -1,8 +1,13 @@
-package slanglsp.gpu.runtime
+package slanglsp.gpu.validation.descriptors
 
 import com.intellij.openapi.progress.ProgressManager
 import slanglsp.gpu.model.Address
 import slanglsp.gpu.model.Endpoint
+import slanglsp.gpu.runtime.RuntimeFragment
+import slanglsp.gpu.runtime.address
+import slanglsp.gpu.runtime.declaredAddress
+import slanglsp.gpu.runtime.shaderStages
+import slanglsp.gpu.runtime.supports
 import slanglsp.renderdoc.AccessMode
 import slanglsp.renderdoc.Binding
 import slanglsp.renderdoc.FrameAnalysis
@@ -17,6 +22,15 @@ internal data class DescriptorConflict(
     val texture: Endpoint,
     val buffer: Endpoint,
 )
+
+internal fun Binding.descriptorType(): String? = when {
+    kind == "constant" -> "VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER"
+    kind == "sampler" -> "VK_DESCRIPTOR_TYPE_SAMPLER"
+    resourceKind == "Buffer" -> "VK_DESCRIPTOR_TYPE_STORAGE_BUFFER"
+    resourceKind == "Texture" && kind == "read" -> "VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE"
+    resourceKind == "Texture" && kind == "storage" -> "VK_DESCRIPTOR_TYPE_STORAGE_IMAGE"
+    else -> null
+}
 
 // Vulkan has a single binding namespace. reflectedBinding alone only rejects duplicates of the same kind.
 internal fun ShaderModule.singleDescriptors(): Map<Address.Vulkan, Binding?> {

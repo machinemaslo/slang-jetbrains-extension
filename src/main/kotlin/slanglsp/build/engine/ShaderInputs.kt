@@ -122,11 +122,8 @@ internal class ShaderInputs(
             }
             inputs.add(file)
         }
-        // Downstream compilers may mix plain text into the machine-readable Slang stream.
-        val (records, text) = (output.stderr.lineSequence() + output.stdout.lineSequence()).partition(machineRecord::containsMatchIn)
-        val log = StringBuilder(text.joinToString("\n").trim())
         val locations = mutableMapOf<VirtualFile, Columns>()
-        val diagnostics = shaderDiagnostics(records) { name, line, column, endLine, endColumn ->
+        val result = shaderBuildResult(output) { name, line, column, endLine, endColumn ->
             val file = reportedFile(name)
             val columns = file?.let {
                 inputs.add(it)
@@ -139,19 +136,7 @@ internal class ShaderInputs(
                 if (endLine != null && endColumn != null) columns?.utf16(endLine, endColumn) ?: endColumn else null,
             )
         }
-        for (issue in diagnostics.flatMap { listOf(it) + it.notes }) {
-            if (log.isNotEmpty()) log.appendLine()
-            if (issue.file != null) log.append("${issue.file.path}:${issue.line}:${issue.column}: ")
-            issue.code?.let { log.append("[$it] ") }
-            log.append(issue.message)
-        }
-        val success = output.exitCode == 0 && diagnostics.none(ShaderDiagnostic::error)
-        if (!success && log.isEmpty()) log.append(message("compiler.exit.code", output.exitCode))
-        return ShaderResult(
-            success, diagnostics, log = log.toString(),
-            inputs = inputs, completeInputs = complete,
-            unavailable = !success && diagnostics.none { it.error && it.file != null },
-        )
+        return result.copy(inputs = inputs, completeInputs = complete)
     }
 
     private fun reportedFile(name: String): VirtualFile? {
@@ -177,6 +162,30 @@ internal class ShaderInputs(
 }
 
 internal data class DiagnosticLocation(val file: VirtualFile?, val column: Int, val endColumn: Int?)
+
+internal fun shaderBuildResult(
+    output: ProcessOutput,
+    resolve: (String, Int, Int, Int?, Int?) -> DiagnosticLocation,
+): ShaderResult {
+    // Downstream compilers may mix plain text into the machine-readable Slang stream.
+    val (records, text) = (output.stderr.lineSequence() + output.stdout.lineSequence()).partition(machineRecord::containsMatchIn)
+    // Tool probes run even when source errors prevent downstream compilation.
+    val log = StringBuilder(text.filterNot { it.startsWith("dxc path: ") || it.startsWith("fxc path: ") }
+        .joinToString("\n").trim())
+    val diagnostics = diagnoseMissingTools(shaderDiagnostics(records, resolve))
+    for (issue in diagnostics.flatMap { listOf(it) + it.notes }) {
+        if (log.isNotEmpty()) log.appendLine()
+        if (issue.file != null) log.append("${issue.file.path}:${issue.line}:${issue.column}: ")
+        issue.code?.let { log.append("[$it] ") }
+        log.append(issue.message)
+    }
+    val success = output.exitCode == 0 && diagnostics.none(ShaderDiagnostic::error)
+    if (!success && log.isEmpty()) log.append(message("compiler.exit.code", output.exitCode))
+    return ShaderResult(
+        success, diagnostics, log = log.toString(),
+        unavailable = !success && diagnostics.none { it.error && it.file != null },
+    )
+}
 
 /** Keep secondary spans and notes attached to their primary diagnostic, even across files. */
 internal fun shaderDiagnostics(

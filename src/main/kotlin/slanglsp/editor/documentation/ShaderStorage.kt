@@ -5,6 +5,7 @@ import com.intellij.psi.PsiElement
 import slanglsp.SlangBundle.message
 import slanglsp.build.ShaderTarget
 import slanglsp.build.effectiveVariant
+import slanglsp.build.targets.ShaderOutput
 import slanglsp.editor.navigation.isSlangIdentifier
 import slanglsp.language.adjacentCodeToken
 import slanglsp.language.filePresentation
@@ -15,7 +16,7 @@ internal data class ShaderStorage(val label: String, val payload: String? = null
 
 internal fun ShaderTarget.usesDefaultPushConstants(project: Project): Boolean {
     val active = ProjectSettings.getInstance(project).activeShaderVariant()
-    return effectiveVariant(project, this, active).target == "spirv"
+    return effectiveVariant(project, this, active).target == ShaderOutput.SPIRV.id
 }
 
 internal fun shaderStorage(

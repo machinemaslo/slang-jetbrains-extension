@@ -44,6 +44,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import slanglsp.analysis.ProjectTrust
@@ -88,6 +89,12 @@ internal class ShaderValidation(private val project: Project, private val scope:
     private val history = ValidationHistory()
     private val publications = MutableStateFlow(0L)
     val revision = publications.asStateFlow()
+
+    /** Compiler invalidation can also arrive outside the pending-set lock. */
+    internal fun refreshDiagnostics() {
+        publications.update { it + 1 }
+    }
+
     @Volatile private var options = settings.state.shaderBuilds
     private var analysis = settings.state.sourceAnalysisSettings(ShaderVariant())
     private val discovery = scope.launch(start = CoroutineStart.LAZY) {
@@ -95,7 +102,7 @@ internal class ShaderValidation(private val project: Project, private val scope:
             synchronized(pending) {
                 history.clear()
                 changes.value++
-                publications.value++
+                refreshDiagnostics()
             }
             if (options.validation != ValidationMode.OFF) refreshOpenFiles()
         }
@@ -115,7 +122,7 @@ internal class ShaderValidation(private val project: Project, private val scope:
                 analysis = inputs
                 pending.clear()
                 changes.value++
-                publications.value++
+                refreshDiagnostics()
                 switched && next.validation != ValidationMode.OFF
             }
             if (refresh) refreshOpenFiles()
@@ -158,7 +165,7 @@ internal class ShaderValidation(private val project: Project, private val scope:
                     }
                     plan.checks.map {
                         history.begin(it.target, it.variant, it.trigger)
-                    }.also { publications.value++ }
+                    }.also { refreshDiagnostics() }
                 }
                 try {
                     validate(requests, generation)
@@ -169,7 +176,7 @@ internal class ShaderValidation(private val project: Project, private val scope:
                 } finally {
                     synchronized(pending) {
                         for (request in requests) {
-                            if (history.finish(request, null, cancelled = true)) publications.value++
+                            if (history.finish(request, null, cancelled = true)) refreshDiagnostics()
                         }
                     }
                 }
@@ -221,7 +228,7 @@ internal class ShaderValidation(private val project: Project, private val scope:
                 currentCoroutineContext().ensureActive()
                 if (project.isDisposed || !ProjectTrust.isTrusted(project)) return@launch
                 synchronized(pending) {
-                    if (generation == changes.value && history.finish(request, result)) publications.value++
+                    if (generation == changes.value && history.finish(request, result)) refreshDiagnostics()
                 }
             }
         }
@@ -233,21 +240,21 @@ internal class ShaderValidation(private val project: Project, private val scope:
 
     fun beginExplicit(target: ShaderTarget, variant: ShaderVariant) = synchronized(pending) {
         discovery.start()
-        history.begin(target, variant).also { publications.value++ }
+        history.begin(target, variant).also { refreshDiagnostics() }
     }
 
     fun skipExplicit(target: ShaderTarget, variant: ShaderVariant) {
         discovery.start()
         synchronized(pending) {
             history.begin(target, variant, skipped = true)
-            publications.value++
+            refreshDiagnostics()
         }
     }
 
     fun finishExplicit(request: ValidationRequest, result: ShaderResult? = null, cancelled: Boolean = false) {
         if (project.isDisposed || !ProjectTrust.isTrusted(project)) return
         synchronized(pending) {
-            if (history.finish(request, result, cancelled)) publications.value++
+            if (history.finish(request, result, cancelled)) refreshDiagnostics()
         }
     }
 
@@ -257,7 +264,7 @@ internal class ShaderValidation(private val project: Project, private val scope:
     private fun changed(file: VirtualFile, saved: Boolean, created: Boolean = false) {
         if (project.isDisposed || !file.isInLocalFileSystem) return
         if (file.name == PIPELINE_FILE && file.parent?.path == project.basePath) {
-            synchronized(pending) { publications.value++ }
+            refreshDiagnostics()
             return
         }
         val shadowed = if (created) consumers(file) else emptySet()
@@ -268,9 +275,9 @@ internal class ShaderValidation(private val project: Project, private val scope:
         }
         if (!ProjectTrust.isTrusted(project)) return
         synchronized(pending) {
-            if (history.invalidate(file)) publications.value++
+            if (history.invalidate(file)) refreshDiagnostics()
             for (source in shadowed) {
-                if (history.invalidate(source)) publications.value++
+                if (history.invalidate(source)) refreshDiagnostics()
             }
             val mode = options.validation
             if (mode == ValidationMode.OFF) return
@@ -284,7 +291,7 @@ internal class ShaderValidation(private val project: Project, private val scope:
             pending.clear()
             history.clear()
             changes.value++
-            publications.value++
+            refreshDiagnostics()
         }
     }
 
@@ -325,7 +332,7 @@ internal class ShaderValidation(private val project: Project, private val scope:
                 for (event in events) {
                     if ((event is VFileMoveEvent && event.oldPath == "${project.basePath}/$PIPELINE_FILE") ||
                         (event is VFilePropertyChangeEvent && event.isRename && event.oldPath == "${project.basePath}/$PIPELINE_FILE")
-                    ) synchronized(pending) { publications.value++ }
+                    ) refreshDiagnostics()
                     val file = (if (event is VFileCopyEvent) event.findCreatedFile() else event.file) ?: continue
                     if (event is VFileCreateEvent || event is VFileCopyEvent) {
                         if (!file.isDirectory) changed(file, saved = true, created = true)

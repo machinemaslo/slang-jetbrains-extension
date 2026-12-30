@@ -156,8 +156,10 @@ def files(root):
     yield from visit(Path(root), "")
 
 
-def _verify(root, fixture=None):
-    report = selected = None
+def verified_files(root, limits):
+    """Hash the complete inventory once, retaining only bounded, explicitly selected bytes."""
+    report = None
+    selected = {}
     actual, records = {}, {}
     remaining = MAX_TOTAL
     for name, stream in files(root):
@@ -170,8 +172,8 @@ def _verify(root, fixture=None):
         digest = hashlib.sha256()
         if name in RECORDS:
             records[name] = bytearray()
-        if name == fixture:
-            selected = bytearray()
+        if name in limits:
+            selected[name] = bytearray()
         while chunk := stream.read(1 << 20):
             remaining -= len(chunk)
             if remaining < 0:
@@ -181,10 +183,10 @@ def _verify(root, fixture=None):
                 if len(records[name]) + len(chunk) > MAX_MANIFEST:
                     raise ValueError("probe record too large")
                 records[name].extend(chunk)
-            if name == fixture:
-                if len(selected) + len(chunk) > MAX_FIXTURE:
+            if name in selected:
+                if len(selected[name]) + len(chunk) > min(MAX_FIXTURE, limits[name]):
                     raise ValueError("fixture too large")
-                selected.extend(chunk)
+                selected[name].extend(chunk)
         actual[name] = digest.hexdigest()
     if report is None:
         raise ValueError("missing manifest.json")
@@ -196,19 +198,20 @@ def _verify(root, fixture=None):
         if expected[name] != actual[name]:
             raise ValueError(f"sha256 mismatch: {name!r}")
     _cross_check(report, records, actual)
-    if fixture is not None and selected is None:
-        raise ValueError("unknown fixture")
     return report, selected
 
 
 def verify(root):
     """Return the verified manifest, including foreign-platform probe results."""
-    return _verify(root)[0]
+    return verified_files(root, {})[0]
 
 
 def read_fixture(root, path):
     """Return the same bytes that were hashed, only after verifying the entire run."""
-    return bytes(_verify(root, path)[1])
+    _, selected = verified_files(root, {path: MAX_FIXTURE})
+    if path not in selected:
+        raise ValueError("unknown fixture")
+    return bytes(selected[path])
 
 
 def compare(before, after):

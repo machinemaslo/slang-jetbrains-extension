@@ -7,6 +7,7 @@ import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.impl.DocumentMarkupModel
 import com.intellij.openapi.editor.markup.HighlighterLayer
 import com.intellij.openapi.editor.markup.HighlighterTargetArea
+import com.intellij.openapi.roots.ModuleRootModificationUtil
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiFile
@@ -22,12 +23,61 @@ import org.junit.jupiter.api.Test
 import slanglsp.SlangBundle
 import slanglsp.TestDependencies
 import slanglsp.build.BuildOptions
+import slanglsp.build.MatrixLayout
 import slanglsp.build.ShaderVariant
 import slanglsp.editor.NativeServerSupport
 import slanglsp.highlighting.SyntaxColors
 import slanglsp.settings.project.ProjectSettings
 
 internal class ShaderInterfaceHoverTest {
+    @Test
+    fun sharedStructAndFieldFollowVariantWithoutSourceEdits() {
+        val fixture = NativeServerSupport.isolatedFixture("SharedLayout")
+        runInEdtAndWait {
+            fixture.setUp()
+            try {
+                ModuleRootModificationUtil.addContentRoot(fixture.module, fixture.tempDirPath)
+                val header = fixture.addFileToProject("types.slangh", """
+                    struct Tile { float scale; float4 tint; float weight; };
+                    struct Basis { float2x3 axes; float tail; };
+                """.trimIndent())
+                val shader = fixture.configureByText("main.slang", """
+                    #include "types.slangh"
+                    StructuredBuffer<Tile> tiles;
+                    StructuredBuffer<Basis> bases;
+                """.trimIndent())
+                val settings = ProjectSettings.getInstance(header.project)
+                val original = settings.state
+                fun select(variant: ShaderVariant) {
+                    settings.setState(original.copy(shaderBuilds = BuildOptions(variants = listOf(variant))))
+                }
+                fun token(name: String) = checkNotNull(header.findElementAt(header.text.indexOf(name)))
+                fun layout(name: String) = checkNotNull(structLayoutDetails(token(name)))
+                fun tint() = HoverDefinition("float4 tint", structOwner = "Tile")
+                    .withLayout(token("tint"), shader.virtualFile).field
+
+                assertEquals(48L, layout("Tile").size)
+                assertEquals(16L, tint()?.member?.offset)
+                assertEquals("spirv · std430 · column_major", layout("Basis").context)
+                assertEquals(24L, layout("Basis").members.first { it.name == "tail" }.offset)
+                select(ShaderVariant(matrixLayout = MatrixLayout.ROW_MAJOR))
+                assertEquals(32L, layout("Basis").members.first { it.name == "tail" }.offset)
+                assertEquals("spirv · std430 · row_major", layout("Basis").context)
+                select(ShaderVariant(target = "dxil", profile = "sm_6_6"))
+                assertEquals(24L, layout("Tile").size)
+                assertEquals(4L, tint()?.member?.offset)
+                assertEquals("dxil · ScalarDataLayout", tint()?.context)
+                select(ShaderVariant(target = "metal", profile = ""))
+                assertNull(structLayoutDetails(token("Tile")))
+                assertNull(tint())
+                settings.setState(original)
+                assertEquals(48L, layout("Tile").size)
+            } finally {
+                fixture.tearDown()
+            }
+        }
+    }
+
     @Test
     fun outputHoverFollowsEditorSemanticColors() {
         val fixture = NativeServerSupport.isolatedFixture("ShaderOutputColors")
@@ -169,9 +219,14 @@ internal class ShaderInterfaceHoverTest {
                 assertNull(declaration("image)"))
                 val settings = ProjectSettings.getInstance(file.project)
                 val original = settings.state
-                selectDxil(file)
-                assertFalse("Storage:" in html("values,"))
-                verify("params,", "parameter", "uniform buffer")
+                for (target in listOf("dxil", "hlsl", "glsl", "metal", "wgsl")) {
+                    val variant = ShaderVariant(target = target, profile = if (target == "dxil") "sm_6_6" else "")
+                    settings.setState(original.copy(shaderBuilds = BuildOptions(variants = listOf(variant))))
+                    assertEquals(target, settings.activeShaderVariant().target)
+                    assertFalse("Storage:" in html("values,"), target)
+                    verify("params,", "parameter", "uniform buffer")
+                    assertBindingDetails(html("bound;"), "Vulkan", "3", "1")
+                }
                 settings.setState(original)
                 verify("values,", "parameter", "push constant (SPIR-V default)")
             } finally {

@@ -1,4 +1,4 @@
-package slanglsp.editor.inspections
+package slanglsp.gpu.validation.interfaces
 
 import com.intellij.codeInspection.InspectionManager
 import com.intellij.codeInspection.LocalInspectionEP
@@ -18,7 +18,6 @@ import slanglsp.gpu.runtime.RuntimeSource
 import slanglsp.gpu.runtime.ShaderSource
 import slanglsp.gpu.runtime.ShaderWorkspace
 import slanglsp.gpu.runtime.runtimeFragment
-import slanglsp.gpu.runtime.stageCapture
 import slanglsp.renderdoc.DebugSource
 import slanglsp.renderdoc.ShaderModule
 import slanglsp.renderdoc.Signature

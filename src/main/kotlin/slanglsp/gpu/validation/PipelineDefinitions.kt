@@ -22,6 +22,7 @@ internal class PipelineLink(
     val consumer: PipelineEntry,
     val written: String?,
     val read: String?,
+    val sharedRegisters: Boolean = false,
 )
 
 /** Entries identify existing compiler reports only. A project file can never schedule a command or load a path. */
@@ -43,12 +44,15 @@ internal fun pipelineLinks(text: String): List<PipelineLink> {
         val buffer = row.has("writer") || row.has("reader")
         val first = row[if (buffer) "writer" else "vertex"].endpoint() ?: return emptyList()
         val second = row[if (buffer) "reader" else "fragment"].endpoint() ?: return emptyList()
-        if (row.size() != 3 || first.size() != (if (buffer) 3 else 2) || first.size() != second.size()) return emptyList()
+        val shared = row["sharedRegisters"]
+        if (shared != null && (buffer || !shared.isJsonPrimitive || !shared.asJsonPrimitive.isBoolean)) return emptyList()
+        val keys = if (shared == null) 3 else 4
+        if (row.size() != keys || first.size() != (if (buffer) 3 else 2) || first.size() != second.size()) return emptyList()
         val producer = first.entry() ?: return emptyList()
         val consumer = second.entry() ?: return emptyList()
         val written = if (buffer) first["buffer"].identifier() ?: return emptyList() else null
         val read = if (buffer) second["buffer"].identifier() ?: return emptyList() else null
-        links.add(PipelineLink(name, producer, consumer, written, read))
+        links.add(PipelineLink(name, producer, consumer, written, read, shared?.asBoolean == true))
     }
     return links
 }

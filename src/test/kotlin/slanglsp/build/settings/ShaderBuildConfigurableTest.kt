@@ -26,6 +26,38 @@ import slanglsp.editor.NativeServerSupport
 
 internal class ShaderBuildConfigurableTest {
     @Test
+    fun sourceTargetsOfferCompilerDefaultsAndClearBinaryOptions() = withSettings {
+        assertEquals(listOf("spirv", "dxil", "hlsl", "glsl", "metal", "wgsl"), target.items())
+        direct.isSelected = true
+        target.selectedItem = "hlsl"
+        assertFalse(direct.isSelected)
+        assertFalse(direct.isEnabled)
+        assertEquals(listOf("") + (0..9).map { "sm_6_$it" }, profile.items())
+        profile.selectedItem = "sm_6_5"
+        target.selectedItem = "glsl"
+        assertEquals(listOf("", "glsl_450", "glsl_460"), profile.items())
+        assertEquals("", profile.selectedItem)
+        profile.selectedItem = "glsl_460"
+        duplicate.doClick(0)
+        for (source in listOf("metal", "wgsl")) {
+            target.selectedItem = source
+            assertEquals(listOf(""), profile.items())
+            assertFalse(profile.isEnabled)
+        }
+        configurable.apply()
+        target.selectedItem = "spirv"
+        assertTrue(direct.isEnabled)
+        assertTrue(profile.isEnabled)
+        configurable.reset()
+        assertEquals("wgsl", target.selectedItem)
+        assertEquals("", profile.selectedItem)
+        assertFalse(configurable.isModified)
+        active.selectedIndex = 0
+        assertTrue(profile.isEnabled)
+        assertEquals("glsl_460", profile.selectedItem)
+    }
+
+    @Test
     fun editsRemainLocalAcrossVariantSwitchesUntilApplied() = withSettings {
         assertFalse(configurable.isModified)
         assertFalse(remove.isEnabled)

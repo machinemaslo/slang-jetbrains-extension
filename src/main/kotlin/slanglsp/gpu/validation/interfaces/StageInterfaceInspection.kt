@@ -1,9 +1,11 @@
-package slanglsp.editor.inspections
+package slanglsp.gpu.validation.interfaces
 
 import com.intellij.codeInspection.ProblemsHolder
 import slanglsp.SlangBundle.message
 import slanglsp.gpu.runtime.RuntimeSnapshot
-import slanglsp.gpu.runtime.stageConflicts
+import slanglsp.gpu.validation.PipelineInspection
+import slanglsp.gpu.validation.currentText
+import slanglsp.gpu.validation.reportAt
 import slanglsp.gpu.validation.shaderType
 
 internal class StageInterfaceInspection : PipelineInspection() {
