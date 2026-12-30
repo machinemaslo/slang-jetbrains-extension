@@ -5,6 +5,7 @@ import java.nio.file.InvalidPathException
 import java.nio.file.Path
 import java.nio.file.attribute.FileTime
 import slanglsp.analysis.DiskRevision
+import slanglsp.build.targets.shaderOutput
 
 /** Reported compiler candidate and, for DXC, its adjacent validator if present. */
 internal data class DownstreamCompiler(
@@ -31,15 +32,12 @@ private fun downstreamAt(path: Path, validatorPath: Path?): DownstreamCompiler? 
 
 /** Ask slangc during the actual build. Never search PATH or start another process on the editor thread. */
 internal fun directXCompiler(stderr: String, target: String = "dxil"): DownstreamCompiler? {
-    val prefix = when (target) {
-        "dxil" -> "dxc path: "
-        "dxbc" -> "fxc path: "
-        else -> return null
-    }
+    val tool = shaderOutput(target)?.downstream ?: return null
+    val prefix = "$tool path: "
     val line = stderr.lineSequence().singleOrNull { it.startsWith(prefix) } ?: return null
     return try {
         val path = Path.of(line.removePrefix(prefix))
-        downstreamAt(path, if (target == "dxil") path.resolveSibling(System.mapLibraryName("dxil")) else null)
+        downstreamAt(path, if (tool == "dxc") path.resolveSibling(System.mapLibraryName("dxil")) else null)
     } catch (_: InvalidPathException) {
         null
     }

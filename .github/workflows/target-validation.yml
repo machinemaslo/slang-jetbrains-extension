@@ -53,8 +53,9 @@ jobs:
             triplet: x64-linux
           - os: windows-latest
             triplet: x64-windows
-          - os: macos-latest
-            triplet: arm64-osx
+          # Apple Silicon hosted runners exhausted their queue before picking up these jobs.
+          - os: macos-26-intel
+            triplet: x64-osx
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -102,7 +103,7 @@ jobs:
           path: |
             ${{ env.VCPKG_DOWNLOADS }}
             ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
-          key: target-tools-${{ matrix.triplet }}-${{ steps.vcpkg.outputs.baseline }}
+          key: target-release-tools-${{ matrix.triplet }}-${{ steps.vcpkg.outputs.baseline }}
 
       - &bootstrap
         name: Bootstrap vcpkg
@@ -123,14 +124,20 @@ jobs:
         run: |
           $ports = @('shader-slang')
           if (!$IsLinux) {
-            $ports += 'spirv-tools[tools]', 'glslang[tools]'
+            $ports += 'spirv-tools[tools]'
+            # Avoid building a second debug copy of every validator on a cold runner.
+            $overlay = Join-Path $env:RUNNER_TEMP 'target-triplets'
+            New-Item -ItemType Directory -Force $overlay
+            $triplet = "$env:TRIPLET.cmake"
+            $base = if ($IsMacOS) { 'triplets/community' } else { 'triplets' }
+            Copy-Item "$base/$triplet" "$overlay/$triplet"
+            Add-Content "$overlay/$triplet" "`nset(VCPKG_BUILD_TYPE release)"
+            $env:VCPKG_OVERLAY_TRIPLETS = $overlay
           }
           ./vcpkg install --classic "--triplet=$env:TRIPLET" "--host-triplet=$env:TRIPLET" @ports
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!$IsLinux) {
-            foreach ($port in 'spirv-tools', 'glslang') {
-              "$env:VCPKG_ROOT/installed/$env:TRIPLET/tools/$port" >> $env:GITHUB_PATH
-            }
+            "$env:VCPKG_ROOT/installed/$env:TRIPLET/tools/spirv-tools" >> $env:GITHUB_PATH
           }
 
       - name: Install Linux validators
@@ -160,7 +167,7 @@ jobs:
             $slangc += '.exe'
           }
           $slangc = (Get-Item $slangc).FullName
-          foreach ($tool in 'spirv-val', 'spirv-dis', 'spirv-opt', 'glslangValidator') {
+          foreach ($tool in 'spirv-val', 'spirv-dis', 'spirv-opt') {
             & $tool --version
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
@@ -215,7 +222,7 @@ jobs:
           }
           check_bundle x64-linux linux
           check_bundle x64-windows win32
-          check_bundle arm64-osx darwin
+          check_bundle x64-osx darwin
           python3 -B dev/targets/kotlin_replay.py --bundles "$SLANG_TARGET_BUNDLES" --output build/target-replay
           for target in linux/spirv win32/spirv darwin/spirv win32/dxil win32/dxbc; do
             test -d "build/target-replay/$target"

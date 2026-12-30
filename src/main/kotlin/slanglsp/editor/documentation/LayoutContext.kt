@@ -110,7 +110,8 @@ private fun collect(file: PsiFile, request: LayoutRequest): LayoutSources? {
     pending.add(file)
     if (!context.indexing && file.virtualFile != null) {
         // A use in one translation unit has a narrower context than the shared declaration.
-        val consumers = ShaderDependencies.affectedFiles(file, context.analysis)
+        val consumers = ShaderDependencies.boundedImporters(file, context.analysis, MAX_LAYOUT_FILES, MAX_LAYOUT_BYTES)
+            ?: return null
         val roots = request.origin?.takeIf { it != file.virtualFile && it in consumers }?.let(::setOf) ?: consumers
         if (roots.size >= MAX_LAYOUT_FILES) return null
         for (root in roots) pending.add(manager.findFile(root) ?: return null)
@@ -124,7 +125,7 @@ private fun collect(file: PsiFile, request: LayoutRequest): LayoutSources? {
         val current = pending.removeFirst()
         if (current in files) continue
         val virtual = current.virtualFile
-        budget -= virtual?.length ?: current.textLength.toLong()
+        budget -= maxOf(virtual?.length ?: 0L, current.textLength.toLong())
         if (budget < 0 || files.size >= MAX_LAYOUT_FILES) return null
         val source = layoutSource(current).source
         files[current] = source

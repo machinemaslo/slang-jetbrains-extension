@@ -117,6 +117,8 @@ private class StructLayouts(private val file: PsiFile) {
             result = details
             labels.add(layout.label)
         }
+        // A captured stride confirms the byte positions, not the compiler's choice of layout flag.
+        if (stride != null) return result
         val label = labels.singleOrNull() ?: return result
         val matrix = orders.singleOrNull()?.let { if (it) "row_major" else "column_major" }
         return result?.copy(context = listOfNotNull(sources.output, label, matrix).joinToString(" · "))

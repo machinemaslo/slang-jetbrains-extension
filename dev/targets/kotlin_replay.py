@@ -4,7 +4,6 @@
 """
 
 import argparse
-import hashlib
 from pathlib import Path
 import sys
 
@@ -17,7 +16,7 @@ else:
 
 
 TARGETS = ("spirv", "dxil", "dxbc")
-STAGES = ("vertex", "matching", "mismatch")
+STAGES = replay.STAGES
 MAX_INTERFACE_BYTES = 4 << 20
 
 
@@ -41,20 +40,10 @@ def fixtures(root, manifest, selected):
             raise ValueError(f"unknown fixture: {name}")
         return selected[name]
 
-    report = replay.parse_json(read("stages/report.json"))
-    if isinstance(report, dict) and "targets" in report:
-        expected = {f"{stage}.slang": hashlib.sha256(
-            (Path(__file__).with_name("stages") / f"{stage}.slang").read_bytes()
-        ).hexdigest() for stage in STAGES}
-        if report.get("sources") != expected or any(
-                hashes.get(f"stages/{name}") != digest for name, digest in expected.items()):
-            raise ValueError("stale stage shader")
-        report = report["targets"]
+    common = manifest["probes"]["common"]
+    report = common.get("stages")
     if not isinstance(report, dict) or report.keys() != set(TARGETS):
         raise ValueError("invalid stage targets")
-    common = manifest["probes"]["common"]
-    if "stages" in common and common["stages"] != report:
-        raise ValueError("inconsistent common stage report")
     result = {}
     for target in TARGETS:
         record = report[target]
@@ -88,6 +77,12 @@ def fixtures(root, manifest, selected):
                 result[path] = data
     if not result:
         raise ValueError(f"no passed stage triples: {root}")
+    if "targets" in common and report["spirv"]["status"] == "passed":
+        fill = common["targets"].get("spirv", {})
+        if (fill.get("validation", {}).get("status") != "passed"
+                or fill.get("artifact", {}).get("output") != "fill.spv"):
+            raise ValueError("missing validated SPIR-V buffer fixture")
+        result["spirv/fill.bin"] = read("common/fill.spv")
     return result
 
 
@@ -100,7 +95,7 @@ def prepare(root, output):
     verified = {}
     limits = {f"stages/{target}/{stage}{suffix}.bin": MAX_INTERFACE_BYTES
               for target in TARGETS for stage in STAGES for suffix in ("", ".stripped")}
-    limits["stages/report.json"] = replay.MAX_MANIFEST
+    limits["common/fill.spv"] = MAX_INTERFACE_BYTES
     for bundle in bundles(root):
         manifest, selected = replay.verified_files(bundle, limits)
         platform = manifest["platform"]

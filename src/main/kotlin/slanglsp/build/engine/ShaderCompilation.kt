@@ -148,8 +148,7 @@ private fun compile(
         "-target", variant.target,
     )
     if (variant.profile.isNotEmpty()) command.addParameters("-profile", variant.profile)
-    if (variant.target == "dxil") command.addParameter("-get-dxc-path")
-    if (variant.target == "dxbc") command.addParameter("-get-fxc-path")
+    shaderOutput(variant.target)?.downstream?.let { command.addParameter("-get-$it-path") }
     command.addParameters(variant.codeGenerationFlags())
     command.addParameters(
         "-depfile", depfile.toString(),

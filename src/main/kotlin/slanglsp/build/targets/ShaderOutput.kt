@@ -12,15 +12,16 @@ internal enum class ShaderOutput(
     val suffix: String = "",
     val profiles: List<String> = emptyList(),
     val aliases: List<String> = emptyList(),
+    val downstream: String? = null,
 ) {
     SPIRV("spirv", "spv", (0..6).map { "spirv_1_$it" }),
-    DXIL("dxil", "dxil", shaderModels),
+    DXIL("dxil", "dxil", shaderModels, downstream = "dxc"),
     HLSL("hlsl", "hlsl", listOf("") + shaderModels),
     GLSL("glsl", "glsl", listOf("", "glsl_450", "glsl_460")),
     METAL("metal", "metal", listOf("")),
     WGSL("wgsl", "wgsl", listOf("")),
 
-    DXBC("dxbc"),
+    DXBC("dxbc", downstream = "fxc"),
     DXBC_ASM("dxbc-asm", aliases = listOf("dxbc-assembly")),
     DXIL_ASM("dxil-asm", aliases = listOf("dxil-assembly")),
     SPIRV_ASM("spirv-asm", aliases = listOf("spirv-assembly")),

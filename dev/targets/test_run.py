@@ -51,8 +51,18 @@ class TargetRunTest(unittest.TestCase):
         return subprocess.CompletedProcess(command, code)
 
     def collect(self, system="linux", validator=True):
+        def stages(compiler, output):
+            directory = output / "stages"
+            directory.mkdir()
+            sources = {}
+            for source in run.stages.SOURCE.glob("*.slang"):
+                (directory / source.name).write_bytes(source.read_bytes())
+                sources[source.name] = run.evidence.sha256(source)
+            run.evidence.save(directory / "report.json", {"targets": {}, "sources": sources})
+            return {}
+
         with patch.object(run.sys, "platform", system), \
-                patch.object(run.stages, "collect", return_value={}), \
+                patch.object(run.stages, "collect", side_effect=stages), \
                 patch.object(subprocess, "run", side_effect=self.execute), \
                 patch.object(run.shutil, "which", return_value=str(self.validator) if validator else None):
             return run.collect(self.compiler, self.output)

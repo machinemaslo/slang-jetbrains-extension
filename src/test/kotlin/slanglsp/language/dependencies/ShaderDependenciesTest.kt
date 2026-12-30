@@ -14,6 +14,7 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import slanglsp.editor.NativeServerSupport
@@ -80,6 +81,11 @@ internal class ShaderDependenciesTest {
                     ShaderDependencies.directImporters(paint),
                 )
                 assertEquals(setOf(left, right, top), ShaderDependencies.affectedFiles(paint))
+                val settings = ProjectSettings.getInstance(project).sourceAnalysisSettings()
+                val bytes = files.values.sumOf { it.virtualFile.length }
+                assertEquals(setOf(left, right, top), ShaderDependencies.boundedImporters(paint, settings, 4, bytes))
+                assertNull(ShaderDependencies.boundedImporters(paint, settings, 3, bytes))
+                assertNull(ShaderDependencies.boundedImporters(paint, settings, 4, bytes - 1))
             }
         }
     }

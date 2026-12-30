@@ -1,0 +1,227 @@
+# Target validation: evidence and implementation order
+
+## What works today
+
+The pinned Slang 2026.22 registry recognizes 33 outputs. Shader Builds exposes
+six: SPIR-V, DXIL, HLSL, GLSL, Metal and WGSL. The last four emit source.
+For a missing tool or an ambiguous layout, preserve editing, navigation and
+resource documentation. Limit build diagnostics to the affected variant.
+
+| Environment | Evidence available | Still to prove |
+|---|---|---|
+| Linux, Intel Vulkan | Real Slang builds, SPIR-V Tools, glslang, Clang, Vulkan captures | Expanded layouts and execution tests |
+| Linux with DXC | DXIL disassembly, stage signatures, PSV0 register spaces, overlapping ranges and optional shared descriptors | Windows driver behavior and root signatures |
+| Windows Actions | DXC/FXC, disassembly and WARP probes implemented | First native run; report device availability separately |
+| macOS Actions | Apple Metal compile/link probe implemented | First native run; dispatch requires `SLANG_METAL_RUN=1` and a device |
+| Other devices | No assumed coverage | NVIDIA CUDA, Apple GPU and vendor-specific Windows replay |
+
+Use the [fixture commands](targets/README.md) for collection, verification and
+comparison. The Linux compute probe with a temporary DXC library emitted nine
+of 15 attempted artifacts. Five checks passed: SPIR-V validation, GLSL and
+HLSL recompilation, C++ syntax and LLVM IR verification. This is one fixture,
+not a target support percentage. The [workflow](../.github/workflows/target-validation.yml)
+is independent of release gates. It runs on selected PR changes, weekly and
+by manual dispatch. No virtual machines are required.
+
+## Current ownership
+
+`gpu/validation` owns pipeline definitions, matching current reports and the shared
+IntelliJ inspection lifecycle. Tests mirror the feature packages.
+
+| Package | Responsibility |
+|---|---|
+| `buffers` | Field and stride comparisons, synchronized capture ranges, inspection |
+| `interfaces` | Location matching, draw witnesses, inspection |
+| `descriptors` | Vulkan binding classification, draw witnesses, inspection |
+| `spirv` | Bounded artifact decoding, indexed compiled interface and Vulkan pipeline checks |
+| `directx` | DXIL/DXBC container signatures, semantic and component matching, DXIL PSV0 register ranges |
+
+`gpu/runtime` owns capture lifetime, source verification and the single observation
+walk. Its builders feed each feature. `build/validation` owns variant scheduling,
+invalidation and publication. Keep those paths shared. `PipelineArtifact` selects
+the decoder and compares only like formats. DXBC is decoder-only in the plugin.
+The existing `reflection` package handles host metadata and MSBuild.
+
+## Evidence contract for backend work
+
+`ShaderCompiler.currentEvidence` is the publication boundary for explicit pipeline
+links. It returns the existing cache entry's `CompilationEvidence` only for a
+successful, complete build with verified inputs and search paths, a matching
+source, stage, entry, effective recipe, settings and project roots, and the same
+decoded artifact instance. Restored dependency records cannot supply artifacts.
+Edits, replacement and eviction invalidate that evidence and request publication
+again. The 512-entry compiler cache therefore bounds the number of builds eligible
+for comparison even when the validation history contains more reports.
+
+`CompilationEvidence.compatibleWith` checks both effective recipes, compiler and
+library disk revisions, settings, and fingerprints of shared inputs. Checking
+two input maps of sizes M and N costs O(min(M,N)) expected time and O(1) additional
+space, assuming constant-time hash lookups and bounded digest size. A difference
+can appear at the last shared input. The maps belong to the cache; publication
+does not reread files or invoke a compiler. Backend rules run only after this check.
+
+The production decoders read emitted SPIR-V and DXIL. They do not run `spirv-val` or
+merge frontend JSON into the emitted layout. Validation by an external tool,
+observed access in a capture and host contracts each require their own evidence.
+DXIL builds request the DXC path in the same invocation. Reuse requires a known
+library revision and tracks changes to the adjacent DXIL validator, if present.
+Its presence alone cannot prove invocation. DXIL records are session-local.
+Apply equivalent identity checks before publishing from another downstream tool.
+
+Both decoders reject artifacts larger than 4 MiB before allocating a full input.
+For B bytes, reading costs O(B) time and space. DirectX visits at most 64 parts
+and 128 signature rows with at most 256 bytes per name. With bounded names and
+expected constant-time hash lookup, matching R consumer rows takes O(R) time
+and O(1) extra space. An incompatible row may be last. Buffer indexing visits
+each occupied word once, at most min(128 × 64 × 4, 65536 / 4) = 16384 distinct
+words per accepted record. Comparison takes expected O(reader words) time.
+Nested records have a depth limit of eight. Float matrices require explicit
+major order, member offsets and stride. Each matrix contributes up to 16
+coordinate fields to the same 128-field budget. Matrix and record arrays
+are excluded. DXIL PSV0 accepts at most 4096 finite disjoint ranges per
+stage. Sorting costs O(R log R); merging two sorted lists costs O(R + S)
+time and O(1) additional space because each iteration consumes a range.
+No range is expanded by its declared array count. The `sharedRegisters`
+contract is opt-in: register reuse across stages can be legal.
+
+The editor caches one layout dependency closure per declaration file. Reverse
+lookup stops at 64 distinct candidate files or 2 MiB; forward collection applies
+the same limits separately. Index lookup costs and pre-existing PSI files are
+outside those budgets. An exhausted budget suppresses the estimate. Changing
+the active recipe invalidates rendered pages, while unchanged LSP markup
+can be reused. Keep resource and navigation data available independently.
+
+Replay reads each bundle once, hashing B bytes in O(B) time plus inventory
+sorting O(F log F) for F files. The extraction allowlist per platform covers
+three targets × three stages × two variants plus one compute shader, each
+at most 4 MiB. The signedness, offset and length checks in the production
+decoders remain mandatory even after verification.
+These bounds do not measure UI latency or prove global optimality.
+
+### Local performance reference
+
+On the Intel Core Ultra X7 358H Linux host with Slang 2026.22 and DXC 1.10,
+seven measured CLI launches per output after one warm-up gave these wall-clock
+medians for `fill.comp.slang`: SPIR-V 175.7 ms, DXIL 177.1 ms, Metal 178.6 ms,
+WGSL 172.6 ms, HLSL 172.9 ms and GLSL 171.9 ms. Run one process at a time,
+rotating targets, with `-entry main -stage compute -O0`, an output file,
+`spirv_1_5` or `sm_6_6` for binaries and `-get-dxc-path` for DXIL. These are
+small samples under concurrent test load. They exclude editor staging and
+publication. Keep hover process-free and measure cache hits separately.
+
+For independent builds with fixed durations d₁…dₙ and two permits, elapsed
+time is at least max(max dᵢ, Σdᵢ / 2): the longest build must finish and at most
+two can run at once. A work-conserving queue has an upper bound of
+Σdᵢ / 2 + max dᵢ / 2 when all jobs are ready at time zero: both workers are
+busy until the last finishing job starts. Contention, cancellation, dependency
+discovery and editor scheduling invalidate a fixed-duration prediction.
+
+## Reproduce the compiler checks
+
+On Linux, run `python3 -B dev/test_target_reflection.py -v` from the repository root.
+The test uses the vcpkg compiler, `spirv-val`, `spirv-dis`, `spirv-opt` and `clang++`. Set `SLANGC`
+to compare another installation. The expectations pin observations from Slang
+2026.22; review changed outputs on upgrades. No generated code executes.
+
+* **Known mismatch:** `[[vk::offset(64)]]` on `float4 tint` returned offsets
+  `0/16/32` and size 48 in both CLI JSON modes. Validated SPIR-V had offsets
+  `0/64/80` and stride 96. With offset 0, Slang emitted a binary successfully
+  and `spirv-val` rejected overlapping fields. The plugin regression test checks
+  the valid explicit layout using the artifact decoder. Keep those decorations
+  authoritative for the emitted resource. Reject invalid layouts before comparison.
+* `fill.comp.slang` produced `Tile` layouts for 29 of 33 named targets with
+  `-no-codegen -reflection-json`. `c` rejected this shader (E36107); `cuobj`,
+  `host-cpp` and `torch` could not emit JSON (E52009). These are expected failures
+  for this input. No downstream compiler or device support follows from this test.
+* Swapping HLSL and SPIR-V target order changed the single JSON result from
+  24 bytes to 48 bytes. Use one target per CLI reflection request. Require a
+  target-indexed SDK result before sharing frontend work across targets.
+* A declared, unused resource appeared in frontend parameters. Frontend entry
+  bindings were absent. Code generation marked it unused and the SPIR-V omitted
+  its binding. Missing usage means unknown. Require artifact or capture evidence
+  for a claim about a live binding.
+* For a two-entry module, JSON listed both resources for each entry without usage
+  flags. SPIR-V listed one distinct resource per entry. Stripping debug names
+  preserved both binding numbers. A number alone cannot identify a source declaration.
+* Thirty-six SPIR-V cases cover vectors, arrays, non-square matrices, nested
+  records, booleans, half and double precision under four flags. Frontend and
+  codegen top-level offsets matched the emitted decorations.
+  With scalar or DX layout, `{float, double3, float}` reported size 36, alignment 8
+  and `ArrayStride` 40. Record size and array stride are separate quantities.
+  Scalar block layout was enabled in the validator for both `-fvk` modes; device
+  feature availability is a separate check. These probes exceed the plugin's
+  supported field types and do not extend its decoder.
+* Clang checked generated C++ `Tile` offsets and size with compile-time assertions.
+  This validates one host ABI. Other targets still need independent checks.
+
+## Remaining implementation order
+
+1. **Establish native baselines.** Run Target validation on all three systems
+   for one commit. Download the bundles, verify them from that checkout and
+   inspect unavailable tools and failed targets individually. Keep the current
+   compiler pins until unexpected differences are classified. Require real
+   Windows disassembly and Apple linking before calling those paths verified.
+   Track two Linux test observations separately: the external-import shadowing
+   test failed its cache identity assertion once and passed on rerun; IntelliJ
+   logged a `ConcurrentModificationException` in `LspDocumentSyncManager`
+   during inlay refresh in both runs. Reproduce with document open/close
+   tracing before changing cache invalidation or notification scheduling.
+2. **Replay native evidence.** `RecordedTargetTest` now checks matching and
+   mismatching stage pairs, stripped variants when available, SPIR-V descriptor
+   addresses and buffer offsets. Verify the recorded Actions SHA and tool
+   versions before promoting new fixtures. Keep executable helpers outside replay.
+3. **Review developer experience.** Missing-tool diagnoses use existing build
+   output. Check localization and layout display in a live IDE when upgrading
+   the platform. Keep variant switches, shared headers, ambiguous matrix order,
+   cancellation, tool changes and project trust in the regression suite.
+4. **Review Vulkan and DirectX together.** Exercise matrix/record offsets,
+   register namespaces, stage visibility and stripped binary support. Retain
+   independent SPIR-V rejection tests. Activate DXBC only after Windows
+   positive and negative fixtures pass.
+5. **Expand the matrix one capability at a time.** Follow the backend priorities
+   below. Build matching upstream `slang-test` separately, record detected APIs
+   and exclusions, and run selected upstream fixtures through plugin tests.
+   Keep hardware jobs opt-in. A skipped API never counts as a runtime pass.
+6. **Review before each promotion.** Run the regression and performance checks
+   below. Compare cold and warm timings and allocation counts on the same runner.
+   Require no extra compiler starts on cache hits or hover, no compiler work on
+   the EDT, and unchanged default navigation and inspection behavior.
+
+## Backend review checklist
+
+1. **Establish evidence boundaries first.** Give one owner the build-result contract,
+   cache identity and invalidation. Key facts by compiler and downstream versions,
+   effective flags, target, profile, stage, entry, specialization, dependency digests
+   and resource context. Preserve provenance per fact: declaration, emitted artifact
+   or observed access. Only compare matching contexts. On disagreement, suppress
+   JSON-only inferences and retain both facts for debugging. Test stale results,
+   target switches, missing fields, malformed JSON, duplicate addresses and cancellation.
+   Keep the current artifact checks working with JSON disabled.
+2. **Prove two backends end to end.** In parallel after step 1:
+   * Build owner: centralize target/profile/format validation, settings and import;
+     probe installed tools outside highlighting. Distinguish frontend, generation,
+     independent validation and execution. Keep unsupported outputs out of automatic saves.
+   * Vulkan owner: preserve direct SPIR-V checks, compare GLSL via glslang and
+     SPIR-V Tools, exercise layout flags and replay the two local captures.
+   * DirectX owner: verify Linux DXC availability and actual DXIL signatures, masks,
+     register kind, index and space. Test legal `t0`/`s0` overlap, conflicts within
+     one namespace and stripped reflection. Use Windows for FXC/DXBC and WARP.
+   * Layout owner: test storage versus constant buffers, matrix orientation, arrays,
+     nested types and explicit offsets. Feed verified context into packing and hovers.
+     An ambiguous declaration must stay quiet. Require explicit shared-host contracts
+     before comparing different targets.
+3. **Review the integration before adding backends.** One integrator updates the
+   shared build and plugin registrations. Validate current-source navigation, active
+   variant switching, missing-tool behavior and unchanged Vulkan replay. Run the full
+   `test` task, focused `renderDocTest` and `benchmarkGpu` checks in `validation.md`.
+   Measure cold builds, repeated edits and memory before considering a native worker.
+4. **Expand by available independent checks.** WGSL: Tint or Naga, then Dawn/wgpu
+   on Intel Vulkan. Metal: MSL generation here, Apple compiler and device on macOS.
+   CUDA: NVRTC/PTX locally when installed, execution on NVIDIA. CPU: Clang ABI
+   assertions, LLVM verification and isolated, controlled execution fixtures.
+   Keep host and shader outputs distinct. Add VM, PyTorch, headers, callable and
+   intermediate formats only with dedicated fixtures and a working toolchain.
+5. **Promote each capability separately.** Require positive and negative fixtures,
+   a missing-tool case and a recorded tool version. Store platform-produced fixtures
+   for Linux regression tests. Report native execution separately. Do not infer
+   validation from an exit code, an advertised target or a translated runtime.

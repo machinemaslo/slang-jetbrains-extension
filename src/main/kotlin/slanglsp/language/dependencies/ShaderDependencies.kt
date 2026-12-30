@@ -29,16 +29,43 @@ internal object ShaderDependencies {
     fun affectedFiles(file: PsiFile, settings: SourceAnalysisSettings): Set<VirtualFile> =
         traverse(file, settings, includeUnknown = true)
 
+    /** A preview must discard the whole result if an index query or module walk exceeds its budget. */
+    fun boundedImporters(file: PsiFile, settings: SourceAnalysisSettings, maxFiles: Int, maxBytes: Long): Set<VirtualFile>? {
+        val budget = Budget(maxFiles, maxBytes)
+        return traverse(file, settings, includeUnknown = true, budget).takeUnless { budget.exceeded }
+    }
+
+    private class Budget(private val maxFiles: Int, private var bytes: Long) {
+        private val seen = hashSetOf<VirtualFile>()
+        var exceeded = false
+            private set
+
+        fun accept(file: VirtualFile): Boolean {
+            if (exceeded) return false
+            if (seen.add(file)) {
+                bytes -= file.length
+                exceeded = bytes < 0 || seen.size > maxFiles
+            }
+            return !exceeded
+        }
+    }
+
     fun verifiedFiles(file: PsiFile): Set<VirtualFile> =
         traverse(file, ProjectSettings.getInstance(file.project).sourceAnalysisSettings(), includeUnknown = false)
 
-    private fun traverse(file: PsiFile, settings: SourceAnalysisSettings, includeUnknown: Boolean): Set<VirtualFile> {
+    private fun traverse(
+        file: PsiFile,
+        settings: SourceAnalysisSettings,
+        includeUnknown: Boolean,
+        budget: Budget? = null,
+    ): Set<VirtualFile> {
         val target = target(file) ?: return emptySet()
-        val query = Query(file.project, settings, includeUnknown)
+        if (budget?.accept(target) == false) return emptySet()
+        val query = Query(file.project, settings, includeUnknown, budget)
         val pending = ArrayDeque<VirtualFile>()
         val visited = linkedSetOf(target)
         pending.add(target)
-        while (pending.isNotEmpty()) {
+        while (pending.isNotEmpty() && budget?.exceeded != true) {
             ProgressManager.checkCanceled()
             for (site in query.importers(pending.removeFirst())) {
                 if (visited.add(site.file)) pending.add(site.file)
@@ -57,6 +84,7 @@ internal object ShaderDependencies {
         private val project: Project,
         settings: SourceAnalysisSettings = ProjectSettings.getInstance(project).sourceAnalysisSettings(),
         private val includeUnknown: Boolean = false,
+        private val budget: Budget? = null,
     ) {
         private val index = FileBasedIndex.getInstance()
         private val scope = GlobalSearchScope.projectScope(project)
@@ -92,9 +120,11 @@ internal object ShaderDependencies {
         private fun resolve(key: String): Map<VirtualFile, List<DependencySite>> {
             val candidates = mutableMapOf<VirtualFile, List<DependencyReference>>()
             index.processValues(dependencyIndex, key, null, { source, references ->
+                if (budget?.accept(source) == false) return@processValues false
                 candidates[source] = references
                 true
             }, scope)
+            if (budget?.exceeded == true) return emptyMap()
 
             // Path lookup can consult the filename index. Never nest that inside an index processor.
             val sites = mutableMapOf<VirtualFile, MutableList<DependencySite>>()
@@ -130,6 +160,7 @@ internal object ShaderDependencies {
                         ProgressManager.checkCanceled()
                         if (reference.kind != DependencyKind.PART || !accepts(source, reference)) continue
                         val part = paths.resolve(source, reference) ?: continue
+                        if (budget?.accept(part) == false) return@buildList
                         if (!visited.add(part)) continue
                         for (implementing in headers(part)) {
                             if (implementing.kind != DependencyKind.IMPLEMENTING || implementing.moduleName != module) continue

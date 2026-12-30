@@ -350,6 +350,25 @@ internal class ShaderCompilationTest {
                 [shader("fragment")] float4 dispatchMain(float3 uv : TEXCOORD2) : SV_Target { return float4(uv,1); }
             """.trimIndent())
             assertTrue("TEXCOORD2" in link.problems(vertex, pixel).single())
+            val textureVertex = signature("vertex", """
+                Texture2D<float4> positions : register(t3, space2);
+                [shader("vertex")] float4 dispatchMain() : SV_Position {
+                    return positions.Load(int3(0,0,0));
+                }
+            """.trimIndent())
+            val texturePixel = signature("fragment", """
+                Texture3D<float4> colors : register(t3, space2);
+                [shader("fragment")] float4 dispatchMain() : SV_Target {
+                    return colors.Load(int4(0,0,0,0));
+                }
+            """.trimIndent())
+            assertTrue(link.problems(textureVertex, texturePixel).isEmpty())
+            val shared = pipelineLinks("""
+                [{"name":"Draw","vertex":{"file":"a.slang","entry":"dispatchMain"},
+                  "fragment":{"file":"b.slang","entry":"dispatchMain"},"sharedRegisters":true}]
+            """.trimIndent()).single()
+            val conflict = shared.problems(textureVertex, texturePixel).single()
+            assertTrue("t3, space2" in conflict && "Texture2D" in conflict && "Texture3D" in conflict, conflict)
         } else {
             assertNull(result.output)
             assertTrue(result.diagnostics.any { it.error && "dxc" in it.message.lowercase() }, result.toString())

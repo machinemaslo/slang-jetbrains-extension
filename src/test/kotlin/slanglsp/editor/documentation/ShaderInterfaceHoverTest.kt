@@ -122,6 +122,9 @@ internal class ShaderInterfaceHoverTest {
             [[vk::push_constant]]
             ConstantBuffer<FillSettings> settings;
             float readScale() { return settings.scale; }
+            struct Tile { float gain; float4 tint; float weight; };
+            StructuredBuffer<Tile> tiles;
+            float4 readTint() { return tiles[0].tint; }
             struct Exposure { float scale; };
             [shader("fragment")]
             float4 shade(uniform ConstantBuffer<Exposure> extra, uniform float factor) : SV_Target {
@@ -169,7 +172,17 @@ internal class ShaderInterfaceHoverTest {
             })
             val spirv = factorPage()
             assertTrue("push constant (SPIR-V default)" in spirv.html, spirv.html)
+            val tint = source.lastIndexOf("tint")
+            fun tintPage() = checkNotNull(NativeServerSupport.awaitResult {
+                val page = NativeHoverDocumentation.page(file, tint)
+                page?.takeIf { it === NativeHoverDocumentation.page(file, tint) }
+            })
+            val before = tintPage()
+            assertTrue("spirv · std430" in before.html, before.html)
             runInEdtAndWait { selectDxil(file) }
+            val after = tintPage()
+            assertNotSame(before, after)
+            assertTrue("dxil · ScalarDataLayout" in after.html, after.html)
             val dxil = factorPage()
             assertNotSame(spirv, dxil)
             assertTrue("<pre>parameter<br>" in dxil.html && "Storage:" !in dxil.html, dxil.html)

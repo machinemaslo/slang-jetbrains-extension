@@ -23,11 +23,27 @@ internal class RecordedTargetTest {
             for (target in children(platform, setOf("spirv", "dxil", "dxbc"))) {
                 val files = setOf("vertex.bin", "matching.bin", "mismatch.bin")
                 val stripped = files.map { it.replace(".bin", ".stripped.bin") }
-                val entries = children(target, files + stripped)
+                val spirv = target.fileName.toString() == "spirv"
+                val required = if (spirv) files + "fill.bin" else files
+                val entries = children(target, required + stripped)
+                if (spirv) checkBuffer(target.resolve("fill.bin"))
                 checkTriple(target, "")
-                if (entries.size > files.size) checkTriple(target, ".stripped")
+                if (entries.size > required.size) checkTriple(target, ".stripped")
             }
         }
+    }
+
+    private fun checkBuffer(path: Path) {
+        require(Files.isRegularFile(path, NOFOLLOW_LINKS))
+        val artifact = readPipelineArtifact(path, "spirv", "main", "compute")
+        check(artifact is PipelineArtifact.Spirv)
+        val binding = artifact.module.descriptors.entries.single { (address, _) ->
+            address.set == 2 && address.binding == 2
+        }
+        val tiles = checkNotNull(binding.value)
+        assertEquals("tiles", tiles.name)
+        assertEquals(48L, tiles.stride)
+        assertEquals(mapOf("scale" to 0L, "tint" to 16L, "weight" to 32L), tiles.offsets)
     }
 
     private fun children(directory: Path, names: Set<String>): List<Path> {

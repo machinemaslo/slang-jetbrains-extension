@@ -21,7 +21,8 @@ import sys
 SOURCE = Path(__file__).resolve().parents[1] / "playground/renderdoc/fill.comp.slang"
 MANIFEST = "manifest.json"
 PLATFORMS = {"linux": {"common"}, "darwin": {"common", "macos"}, "win32": {"common", "windows"}}
-RECORDS = {"common.json", "windows.json", "macos.json", "common/version.log"}
+STAGES = ("vertex", "matching", "mismatch")
+RECORDS = {"common.json", "windows.json", "macos.json", "common/version.log", "stages/report.json"}
 MAX_MANIFEST = 4 << 20
 MAX_FIXTURE = 64 << 20
 MAX_TOTAL = 1 << 30
@@ -108,6 +109,17 @@ def _cross_check(report, records, actual):
     if (common.get("platform") != report["platform"] or not isinstance(compiler, dict)
             or compiler.get("version") != version or version != report["compilerVersion"]):
         raise ValueError("compiler version or platform mismatch")
+    if "stages" in common:
+        stages = parse_json(records.get("stages/report.json", b"null"))
+        if not isinstance(stages, dict) or stages.get("targets") != common["stages"]:
+            raise ValueError("inconsistent stage report")
+        for stage in STAGES:
+            name = f"{stage}.slang"
+            digest = hashlib.sha256((Path(__file__).with_name("stages") / name).read_bytes()).hexdigest()
+            sources = stages.get("sources")
+            if (not isinstance(sources, dict) or sources.get(name) != digest
+                    or actual.get(f"stages/{name}") != digest):
+                raise ValueError("stale stage shader")
 
 
 def _check(info, directory):

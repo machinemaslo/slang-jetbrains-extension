@@ -44,7 +44,13 @@ class KotlinReplayTest(unittest.TestCase):
             for stage in ("vertex", "matching", "mismatch"):
                 if (target, stage) != omit:
                     (directory / f"{stage}.bin").write_bytes(f"{platform}/{target}/{stage}".encode() + b"\0\xff")
-        evidence.save(root / "stages/report.json", report)
+        sources = {}
+        for source in Path(__file__).with_name("stages").glob("*.slang"):
+            (root / "stages" / source.name).write_bytes(source.read_bytes())
+            sources[source.name] = evidence.sha256(source)
+        probes["common"]["stages"] = report
+        evidence.save(root / "common.json", probes["common"])
+        evidence.save(root / "stages/report.json", {"sources": sources, "tools": {}, "targets": report})
         evidence.save(root / "manifest.json", {
             "schemaVersion": 1, "platform": platform, "compilerVersion": "1", "probes": probes,
             "sourceSha256": evidence.sha256(evidence.SOURCE), "artifacts": evidence.inventory(root),
@@ -108,29 +114,27 @@ class KotlinReplayTest(unittest.TestCase):
     def test_invalid_verified_status(self):
         root = self.bundle("run")
         report = evidence.load(root / "stages/report.json")
-        report["dxil"]["status"] = "unknown"
+        report["targets"]["dxil"]["status"] = "unknown"
         self.replace_report(root, report)
         self.rejected(b"invalid stage status")
 
     def replace_report(self, root, report):
         evidence.save(root / "stages/report.json", report)
         manifest = evidence.load(root / "manifest.json")
+        manifest["probes"]["common"]["stages"] = report["targets"]
+        evidence.save(root / "common.json", manifest["probes"]["common"])
         manifest["artifacts"] = evidence.inventory(root)
         evidence.save(root / "manifest.json", manifest)
 
     def test_collector_fixture_hashes(self):
         root = self.bundle("run")
-        targets = evidence.load(root / "stages/report.json")
+        report = evidence.load(root / "stages/report.json")
+        targets = report["targets"]
         fixtures = {
             path.stem: {"status": "passed", "output": path.name, "sha256": evidence.sha256(path)}
             for path in (root / "stages/spirv").iterdir()
         }
         targets["spirv"]["fixtures"] = fixtures
-        sources = {}
-        for source in Path(__file__).with_name("stages").glob("*.slang"):
-            (root / "stages" / source.name).write_bytes(source.read_bytes())
-            sources[source.name] = evidence.sha256(source)
-        report = {"sources": sources, "tools": {}, "targets": targets}
         digest = fixtures["matching"]["sha256"]
         fixtures["matching"]["sha256"] = "0" * 64
         self.replace_report(root, report)

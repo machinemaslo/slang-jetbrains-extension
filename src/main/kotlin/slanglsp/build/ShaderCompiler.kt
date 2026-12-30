@@ -47,6 +47,7 @@ import slanglsp.analysis.ProjectSlangChanges
 import slanglsp.analysis.ProjectTrust
 import slanglsp.analysis.sha256
 import slanglsp.build.engine.compileShader
+import slanglsp.build.targets.shaderOutput
 import slanglsp.build.validation.ShaderValidation
 import slanglsp.compiler.Compiler
 import slanglsp.gpu.runtime.PreviewToolchain
@@ -318,7 +319,7 @@ internal class ShaderCompiler(private val project: Project, scope: CoroutineScop
         val search = if (cached != null && files == cached.files) cached.search else if (files.size <= 512) {
             dependencySearch(key.paths, target.file.toNioPath(), files.mapTo(hashSetOf()) { it.toNioPath() })
         } else null
-        val knownTools = snapshot.target != "dxil" && snapshot.target != "dxbc" || result.downstream?.predates(started) == true
+        val knownTools = shaderOutput(snapshot.target)?.downstream == null || result.downstream?.predates(started) == true
         val searchRevision = if (inputs != null && knownTools) search?.revision(started) else null
         val checked = if (files.size <= 512) {
             val reusable = if (searchRevision != null) result.copy(output = null, log = "") else null
@@ -344,7 +345,7 @@ internal class ShaderCompiler(private val project: Project, scope: CoroutineScop
 
     private suspend fun restore(record: DependencyRecord) {
         val entry = record.entry
-        if (entry.variant.target == "dxil" || entry.variant.target == "dxbc") return
+        if (shaderOutput(entry.variant.target)?.downstream != null) return
         val local = LocalFileSystem.getInstance()
         val files = record.inputs.keys.associate { path ->
             val file = local.findFileByPath(path) ?: return
