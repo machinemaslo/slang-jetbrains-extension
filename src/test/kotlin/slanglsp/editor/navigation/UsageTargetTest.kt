@@ -35,6 +35,7 @@ import slanglsp.TestDependencies
 import slanglsp.editor.NativeServerSupport
 import slanglsp.editor.navigation.gpu.UsageVision
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator
+import slanglsp.editor.inspections.unused.UnusedSymbolsInspection
 import slanglsp.editor.navigation.UsageSearch.isUnused
 import slanglsp.editor.navigation.UsageSearch.process
 import slanglsp.language.NodeIcons
@@ -155,6 +156,7 @@ internal class UsageTargetTest {
             val target = arrayOfNulls<PsiElement>(3)
 
             runInEdtAndWait {
+                fixture.enableInspections(UnusedSymbolsInspection())
                 NativeServerSupport.configure(fixture, executable)
 
                 val declaration =

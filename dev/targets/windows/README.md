@@ -18,7 +18,10 @@ The last command requires every stage, including optional dump tools. Inspect
 `failed` records unsuccessful attempts or mismatches. A DLL can compile a
 shader even when its corresponding dump executable is absent.
 
-Slang invokes FXC for SM5 DXBC and DXC for SM6 DXIL. The Python checks inspect
+Slang invokes FXC for SM5 DXBC and DXC for SM6 DXIL. The probe hashes both
+reported DLLs and requires both SDK compilers to reject an undeclared identifier.
+The negative compile's expected failure is nested under the rejection result.
+The Python checks inspect
 container ranges, executable type, profile and DXIL bitcode framing. These
 checks and disassembly do not establish full validator acceptance. WARP device
 creation runs independently of compilation. With a checked artifact, each API

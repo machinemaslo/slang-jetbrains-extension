@@ -3,7 +3,7 @@
 ## What works today
 
 The pinned Slang 2026.22 registry recognizes 33 outputs. Shader Builds exposes
-six: SPIR-V, DXIL, HLSL, GLSL, Metal and WGSL. The last four emit source.
+seven: SPIR-V, DXIL, DXBC (`sm_5_0`), HLSL, GLSL, Metal and WGSL. The last four emit source.
 For a missing tool or an ambiguous layout, preserve editing, navigation and
 resource documentation. Limit build diagnostics to the affected variant.
 
@@ -11,8 +11,8 @@ resource documentation. Limit build diagnostics to the affected variant.
 |---|---|---|
 | Linux, Intel Vulkan | Real Slang builds, SPIR-V Tools, glslang, Clang, Vulkan captures | Expanded layouts and execution tests |
 | Linux with DXC | DXIL disassembly, stage signatures, PSV0 register spaces, overlapping ranges and optional shared descriptors | Windows driver behavior and root signatures |
-| Windows Actions | DXC/FXC, disassembly and WARP probes implemented | First native run; report device availability separately |
-| macOS Actions | Apple Metal compile/link probe implemented | First native run; dispatch requires `SLANG_METAL_RUN=1` and a device |
+| Windows Actions | DXC/FXC identities, invalid HLSL rejection, disassembly and D3D11/12 WARP readback | Hardware execution and driver-specific behavior |
+| macOS Actions | Apple Metal compilation and linking on Intel and ARM64 | Dispatch requires `SLANG_METAL_RUN=1` and a device |
 | Other devices | No assumed coverage | NVIDIA CUDA, Apple GPU and vendor-specific Windows replay |
 
 Use the [fixture commands](targets/README.md) for collection, verification and
@@ -21,7 +21,18 @@ of 15 attempted artifacts. Five checks passed: SPIR-V validation, GLSL and
 HLSL recompilation, C++ syntax and LLVM IR verification. This is one fixture,
 not a target support percentage. The [workflow](../.github/workflows/target-validation.yml)
 is independent of release gates. It runs on selected PR changes, weekly and
-by manual dispatch. No virtual machines are required.
+by manual dispatch once installed on the default branch. PRs run harness tests
+only. The dedicated validation branch runs the native matrix on push.
+
+[Run 52781459316](https://github.com/machinemaslo/slang-jetbrains-extension/actions/runs/52781459316)
+produced Slang 2026.22 bundles for commit `58b5788`: Linux 144 files, Windows
+193 and Intel macOS 145. All three passed offline verification. Kotlin replay
+checked 33 binaries: five original and five stripped stage triples plus three
+SPIR-V compute layouts. Both WARP probes returned `Tile: 2 3 4 5 6 7`.
+The FXC dump places the three fields at bytes 0/4/20, versus Vulkan 0/16/32.
+The earlier [ARM64 job](https://github.com/machinemaslo/slang-jetbrains-extension/actions/runs/52777065563)
+also compiled and linked Metal. The Windows job in that earlier run failed
+inventory collection and is excluded from the verified baseline.
 
 ## Current ownership
 
@@ -39,7 +50,7 @@ IntelliJ inspection lifecycle. Tests mirror the feature packages.
 `gpu/runtime` owns capture lifetime, source verification and the single observation
 walk. Its builders feed each feature. `build/validation` owns variant scheduling,
 invalidation and publication. Keep those paths shared. `PipelineArtifact` selects
-the decoder and compares only like formats. DXBC is decoder-only in the plugin.
+the decoder and compares only like formats. Register checks require DXIL.
 The existing `reflection` package handles host metadata and MSBuild.
 
 ## Evidence contract for backend work
@@ -60,12 +71,12 @@ space, assuming constant-time hash lookups and bounded digest size. A difference
 can appear at the last shared input. The maps belong to the cache; publication
 does not reread files or invoke a compiler. Backend rules run only after this check.
 
-The production decoders read emitted SPIR-V and DXIL. They do not run `spirv-val` or
+The production decoders read emitted SPIR-V, DXIL and DXBC. They do not run `spirv-val` or
 merge frontend JSON into the emitted layout. Validation by an external tool,
 observed access in a capture and host contracts each require their own evidence.
-DXIL builds request the DXC path in the same invocation. Reuse requires a known
+DirectX builds request the DXC or FXC path in the same invocation. Reuse requires a known
 library revision and tracks changes to the adjacent DXIL validator, if present.
-Its presence alone cannot prove invocation. DXIL records are session-local.
+Its presence alone cannot prove invocation. DirectX records are session-local.
 Apply equivalent identity checks before publishing from another downstream tool.
 
 Both decoders reject artifacts larger than 4 MiB before allocating a full input.
@@ -156,7 +167,7 @@ to compare another installation. The expectations pin observations from Slang
 
 ## Remaining implementation order
 
-1. **Establish native baselines.** Run Target validation on all three systems
+1. **Refresh native baselines on tool changes.** Run Target validation on all three systems
    for one commit. Download the bundles, verify them from that checkout and
    inspect unavailable tools and failed targets individually. Keep the current
    compiler pins until unexpected differences are classified. Require real
@@ -176,8 +187,8 @@ to compare another installation. The expectations pin observations from Slang
    cancellation, tool changes and project trust in the regression suite.
 4. **Review Vulkan and DirectX together.** Exercise matrix/record offsets,
    register namespaces, stage visibility and stripped binary support. Retain
-   independent SPIR-V rejection tests. Activate DXBC only after Windows
-   positive and negative fixtures pass.
+   independent SPIR-V rejection tests. Keep DXBC restricted to `sm_5_0` until
+   other profiles have equivalent positive and negative Windows evidence.
 5. **Expand the matrix one capability at a time.** Follow the backend priorities
    below. Build matching upstream `slang-test` separately, record detected APIs
    and exclusions, and run selected upstream fixtures through plugin tests.

@@ -305,6 +305,9 @@ tasks.register<Exec>("releaseNewVersion") {
 }
 
 fun Test.configureSuite() {
+    providers.environmentVariable("SLANG_TARGET_REPLAY").orNull?.let { directory ->
+        inputs.dir(directory).withPropertyName("recordedTargetFixtures").withPathSensitivity(PathSensitivity.RELATIVE)
+    }
     val backgroundFailures = BackgroundFailures()
     doFirst { (this as Test).addTestOutputListener(backgroundFailures) }
     doLast { backgroundFailures.verify() }
@@ -473,9 +476,6 @@ tasks {
     test {
         dependsOn(installTestDependencies)
         configureIdeSuite()
-        providers.environmentVariable("SLANG_TARGET_REPLAY").orNull?.let { directory ->
-            inputs.dir(directory).withPropertyName("recordedTargetFixtures").withPathSensitivity(PathSensitivity.RELATIVE)
-        }
         useJUnitPlatform {
             excludeTags("renderdoc", "benchmark", "gpuValidation")
         }

@@ -12,8 +12,9 @@ import slanglsp.build.directXCompiler
 
 internal class DxbcCompilerReportTest {
     @Test
-    fun dxbcRemainsDisabledPendingNativePositiveAndNegativeFixtures() {
-        for (id in listOf("dxbc", "dxbc-asm", "dxbc-assembly")) {
+    fun onlyShaderModelFiveBinaryIsSelectable() {
+        assertEquals(listOf("sm_5_0"), ShaderOutput.DXBC.profiles)
+        for (id in listOf("dxbc-asm", "dxbc-assembly")) {
             assertTrue(checkNotNull(shaderOutput(id)).profiles.isEmpty(), id)
         }
     }

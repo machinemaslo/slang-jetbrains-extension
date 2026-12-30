@@ -59,12 +59,14 @@ bundles, check the Actions run and `probes.common.githubSha` first.
 
 ```sh
 python3 -I dev/targets/kotlin_replay.py --bundles build/bundles --output build/target-replay
-SLANG_TARGET_REPLAY="$PWD/build/target-replay" ./gradlew test --tests '*RecordedTargetTest'
+SLANG_TARGET_REPLAY="$PWD/build/target-replay" ./gradlew fastTest --tests '*RecordedTargetTest'
 ```
 
 The bridge hashes each inventory once, checks the stage sources against this
 checkout, and extracts only complete vertex/matching/mismatching triples.
 Stripped triples are included when all three passed disassembly checks.
+For each validated SPIR-V compute fixture, Kotlin checks `tiles` at set 2,
+binding 2, stride 48 and offsets 0/16/32.
 The Kotlin test uses the production decoder and localized pipeline diagnostics:
 location 2 or `TEXCOORD2` must accept float2 and flag a float3 consumer.
 CI requires SPIR-V from all three platforms and DXIL and DXBC from Windows.

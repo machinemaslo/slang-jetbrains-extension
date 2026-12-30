@@ -35,7 +35,7 @@ internal class ShaderOutputTest {
     @Test
     fun onlyMatchingProfilesRoundTripIncludingEmptySourceDefaults() {
         val outputs = ShaderOutput.entries.filter { it.profiles.isNotEmpty() }
-        assertEquals(listOf("spv", "dxil", "hlsl", "glsl", "metal", "wgsl"), outputs.map { it.suffix })
+        assertEquals(listOf("spv", "dxil", "dxbc", "hlsl", "glsl", "metal", "wgsl"), outputs.map { it.suffix })
         val profiles = outputs.flatMap { it.profiles }.toSet() + listOf("vs_6_0", "sm_6_5+raytracing", "-o")
         for (output in outputs) {
             for (profile in profiles) {

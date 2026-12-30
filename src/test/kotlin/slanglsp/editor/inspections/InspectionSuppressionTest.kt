@@ -1,11 +1,13 @@
 package slanglsp.editor.inspections
 
 import com.intellij.application.options.CodeStyle
+import com.intellij.codeInsight.codeVision.settings.CodeVisionSettings
 import com.intellij.codeInsight.daemon.HighlightDisplayKey
 import com.intellij.codeInsight.intention.EmptyIntentionAction
 import com.intellij.codeInspection.InspectionManager
 import com.intellij.openapi.editor.impl.DocumentImpl
 import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.util.Disposer
 import com.intellij.profile.codeInspection.InspectionProfileManager
 import com.intellij.psi.PsiFile
 import com.intellij.testFramework.PlatformTestUtil
@@ -17,6 +19,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import slanglsp.TestDependencies
 import slanglsp.editor.NativeServerSupport
+import slanglsp.editor.navigation.gpu.UsageVision
 import slanglsp.editor.inspections.naming.InconsistentNamingInspection
 import slanglsp.editor.inspections.unused.UnusedSymbolsInspection
 import slanglsp.settings.codestyle.NamingRule
@@ -37,6 +40,13 @@ internal class InspectionSuppressionTest {
         runInEdtAndWait { fixture.setUp() }
         try {
             runInEdtAndWait {
+                // Asynchronous usage counts restart the daemon, which doHighlighting forbids.
+                val vision = CodeVisionSettings.getInstance()
+                val usages = UsageVision().groupId
+                if (vision.isProviderEnabled(usages)) {
+                    Disposer.register(fixture.testRootDisposable) { vision.setProviderEnabled(usages, true) }
+                    vision.setProviderEnabled(usages, false)
+                }
                 // The platform action clones the profile, so both tools must be in its supplier.
                 configureInspections(arrayOf(naming, unused), fixture.project, fixture.testRootDisposable)
                 NativeServerSupport.configure(fixture, TestDependencies.slangd())

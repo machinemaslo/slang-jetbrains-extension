@@ -27,7 +27,11 @@ import slanglsp.editor.NativeServerSupport
 internal class ShaderBuildConfigurableTest {
     @Test
     fun sourceTargetsOfferCompilerDefaultsAndClearBinaryOptions() = withSettings {
-        assertEquals(listOf("spirv", "dxil", "hlsl", "glsl", "metal", "wgsl"), target.items())
+        assertEquals(listOf("spirv", "dxil", "dxbc", "hlsl", "glsl", "metal", "wgsl"), target.items())
+        target.selectedItem = "dxbc"
+        assertEquals(listOf("sm_5_0"), profile.items())
+        assertFalse(direct.isEnabled)
+        target.selectedItem = "spirv"
         direct.isSelected = true
         target.selectedItem = "hlsl"
         assertFalse(direct.isSelected)

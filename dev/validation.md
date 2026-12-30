@@ -28,6 +28,9 @@ edit took 1.9 s for `fastCheck` and 14.9 s for the subsequent `gpuTest` (wall ti
 each, warm configuration cache). `VCPKG_ROOT` was unset and the native tools and RenderDoc
 were excluded from `PATH`. These measurements are local observations, not CI thresholds.
 
+See [target validation](target-validation.md) for the package boundaries, compiler
+reflection regression tests and implementation order.
+
 ## Shader validation costs
 
 Run `./gradlew benchmarkGpu --tests '*GpuScaleTest.repeatedPipelineDraws'` to measure

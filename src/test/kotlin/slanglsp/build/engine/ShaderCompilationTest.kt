@@ -321,19 +321,27 @@ internal class ShaderCompilationTest {
 
     @Test
     fun dxilBuildProducesADirectXContainerOrReportsMissingBackend() = runBlocking(Dispatchers.IO) {
-        val dxil = ShaderVariant(target = "dxil", profile = "sm_6_6")
-        val result = compileShader(fixture.project, target, dxil, validation = false)
+        checkDirectXBuild(ShaderVariant(target = "dxil", profile = "sm_6_6"), "dxc")
+    }
+
+    @Test
+    fun dxbcBuildProducesADirectXContainerOrReportsMissingBackend() = runBlocking(Dispatchers.IO) {
+        checkDirectXBuild(ShaderVariant(target = "dxbc", profile = "sm_5_0"), "fxc")
+    }
+
+    private suspend fun checkDirectXBuild(variant: ShaderVariant, tool: String) {
+        val result = compileShader(fixture.project, target, variant, validation = false)
         if (result.success) {
             val artifact = checkNotNull(result.output)
             try {
-                assertTrue(artifact.toString().endsWith(".dxil"))
+                assertTrue(artifact.toString().endsWith(".${variant.target}"))
                 assertArrayEquals("DXBC".toByteArray(), Files.newInputStream(artifact).use { it.readNBytes(4) })
             } finally {
                 Files.deleteIfExists(artifact)
             }
             suspend fun signature(stage: String, source: String): PipelineArtifact {
                 edit(target.file, source)
-                val compiled = compileShader(fixture.project, target.copy(stage = stage), dxil, validation = true, reflect = true)
+                val compiled = compileShader(fixture.project, target.copy(stage = stage), variant, validation = true, reflect = true)
                 assertTrue(compiled.success, compiled.toString())
                 assertEquals(result.downstream, compiled.downstream)
                 return checkNotNull(compiled.shaderInterface)
@@ -350,6 +358,7 @@ internal class ShaderCompilationTest {
                 [shader("fragment")] float4 dispatchMain(float3 uv : TEXCOORD2) : SV_Target { return float4(uv,1); }
             """.trimIndent())
             assertTrue("TEXCOORD2" in link.problems(vertex, pixel).single())
+            if (variant.target == "dxbc") return
             val textureVertex = signature("vertex", """
                 Texture2D<float4> positions : register(t3, space2);
                 [shader("vertex")] float4 dispatchMain() : SV_Position {
@@ -371,7 +380,7 @@ internal class ShaderCompilationTest {
             assertTrue("t3, space2" in conflict && "Texture2D" in conflict && "Texture3D" in conflict, conflict)
         } else {
             assertNull(result.output)
-            assertTrue(result.diagnostics.any { it.error && "dxc" in it.message.lowercase() }, result.toString())
+            assertTrue(result.diagnostics.any { it.error && tool in it.message.lowercase() }, result.toString())
         }
     }
 

@@ -55,7 +55,7 @@ internal fun ShaderVariant.packingDefaults(target: PackingTarget, rowMajor: Bool
         matrixLayout != MatrixLayout.DEFAULT || this.target != ShaderOutput.SPIRV.id
     val layout = when {
         target != PackingTarget.AUTO || !configured -> target
-        this.target == ShaderOutput.DXIL.id -> PackingTarget.DIRECTX
+        this.target == ShaderOutput.DXIL.id || this.target == ShaderOutput.DXBC.id -> PackingTarget.DIRECTX
         this.target == ShaderOutput.SPIRV.id -> PackingTarget.VULKAN
         else -> return unsupportedPacking
     }

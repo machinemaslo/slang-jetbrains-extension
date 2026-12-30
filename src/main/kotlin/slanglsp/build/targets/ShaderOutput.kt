@@ -16,12 +16,12 @@ internal enum class ShaderOutput(
 ) {
     SPIRV("spirv", "spv", (0..6).map { "spirv_1_$it" }),
     DXIL("dxil", "dxil", shaderModels, downstream = "dxc"),
+    DXBC("dxbc", "dxbc", listOf("sm_5_0"), downstream = "fxc"),
     HLSL("hlsl", "hlsl", listOf("") + shaderModels),
     GLSL("glsl", "glsl", listOf("", "glsl_450", "glsl_460")),
     METAL("metal", "metal", listOf("")),
     WGSL("wgsl", "wgsl", listOf("")),
 
-    DXBC("dxbc", downstream = "fxc"),
     DXBC_ASM("dxbc-asm", aliases = listOf("dxbc-assembly")),
     DXIL_ASM("dxil-asm", aliases = listOf("dxil-assembly")),
     SPIRV_ASM("spirv-asm", aliases = listOf("spirv-assembly")),

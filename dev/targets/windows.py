@@ -109,10 +109,10 @@ def probe(slangc: Path, output: Path, source: Path) -> dict:
             marker = "define void @main(" if compiler == "dxc" else "cs_5_0"
             if dumped["status"] == "passed" and marker not in listing:
                 dumped.update(status="failed", reason=f"disassembly lacks {marker}")
-            negative, diagnostic = run(f"{target}_negative", tool, "-T", profile.replace("sm_", "cs_"),
-                                       "-E", "main", invalid)
+            negative, diagnostic = invoke(output, f"{target}_negative", tool, "-T", profile.replace("sm_", "cs_"),
+                                          "-E", "main", invalid)
             rejected = negative.get("exitCode", 0) != 0 and "unknownIdentifier" in diagnostic
-            results[f"{target}_rejection"] = {"status": "passed" if rejected else "failed"}
+            results[f"{target}_rejection"] = {"status": "passed" if rejected else "failed", "compile": negative}
         else:
             results[dump] = {"status": "missing", "reason": "no checked artifact"}
 

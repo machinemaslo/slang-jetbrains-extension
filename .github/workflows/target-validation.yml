@@ -77,8 +77,7 @@ jobs:
         with:
           python-version: '3.12'
 
-      - &baseline
-        name: Read vcpkg baseline
+      - name: Read vcpkg baseline
         id: vcpkg
         shell: pwsh
         run: |
@@ -88,8 +87,7 @@ jobs:
           }
           "baseline=$baseline" >> $env:GITHUB_OUTPUT
           New-Item -ItemType Directory -Force $env:VCPKG_DOWNLOADS, $env:VCPKG_DEFAULT_BINARY_CACHE
-      - &checkout-vcpkg
-        name: Check out pinned vcpkg
+      - name: Check out pinned vcpkg
         uses: actions/checkout@v6
         with:
           repository: microsoft/vcpkg
@@ -105,8 +103,7 @@ jobs:
             ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
           key: target-release-tools-${{ matrix.triplet }}-${{ steps.vcpkg.outputs.baseline }}
 
-      - &bootstrap
-        name: Bootstrap vcpkg
+      - name: Bootstrap vcpkg
         shell: pwsh
         working-directory: .ci/vcpkg
         run: |
@@ -193,12 +190,6 @@ jobs:
     needs: [harness, fixtures]
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    env:
-      VCPKG_ROOT: ${{ github.workspace }}/.ci/vcpkg
-      VCPKG_DOWNLOADS: ${{ github.workspace }}/.ci/vcpkg-downloads
-      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.ci/vcpkg-binaries
-      VCPKG_BINARY_SOURCES: clear;default,readwrite
-      VCPKG_DISABLE_METRICS: '1'
     steps:
       - uses: actions/checkout@v6
         with:
@@ -228,23 +219,10 @@ jobs:
             test -d "build/target-replay/$target"
           done
 
-      # Gradle's test task installs the manifest dependencies independently of the bundles.
-      - *baseline
-      - *checkout-vcpkg
-      - name: Cache native test dependencies
-        uses: actions/cache@v5
-        with:
-          path: |
-            ${{ env.VCPKG_DOWNLOADS }}
-            ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
-          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('vcpkg.json', 'buildSrc/src/main/kotlin/GenerateClangFormatPort.kt') }}
-          restore-keys: |
-            vcpkg-${{ runner.os }}-${{ runner.arch }}-
-      - *bootstrap
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '25'
       - uses: gradle/actions/setup-gradle@v6
       - name: Replay recorded targets in Kotlin
-        run: SLANG_TARGET_REPLAY="$PWD/build/target-replay" ./gradlew test --tests '*RecordedTargetTest'
+        run: SLANG_TARGET_REPLAY="$PWD/build/target-replay" ./gradlew fastTest --tests '*RecordedTargetTest'
