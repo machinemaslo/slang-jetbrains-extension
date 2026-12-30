@@ -265,6 +265,10 @@ def check_required(manifest):
     if "windows" in probes:
         native = probes["windows"]
         required["hlsl.validation"] = targets.get("hlsl", {}).get("validation", {})
+        for target in ("dxil", "dxbc"):
+            for check in ("identity", "rejection"):
+                key = f"{target}_{check}"
+                required[key] = native.get(key, {})
         for name in ("warp_build", "dxil_artifact", "dxbc_artifact", "dxil_dump", "dxbc_dump"):
             required[name] = native.get(name, {})
         for api in ("d3d11", "d3d12"):

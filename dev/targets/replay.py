@@ -150,7 +150,10 @@ def files(root):
                         raise ValueError("directory entry limit exceeded")
                     name = prefix + entry.name
                     _name(name)
-                    info = entry.stat(follow_symlinks=False)
+                    # Windows DirEntry.stat always reports st_nlink=0. Query the file
+                    # itself to enforce the same single-link rule on every platform.
+                    info = (os.stat(entry.path, follow_symlinks=False) if fd is None
+                            else entry.stat(follow_symlinks=False))
                     if stat.S_ISDIR(info.st_mode):
                         yield from visit(entry.path, name + "/", fd)
                         continue

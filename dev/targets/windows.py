@@ -9,9 +9,11 @@ import struct
 import tempfile
 
 if __package__:
-    from .commands import invoke
+    from .commands import PROFILES, invoke
+    from .evidence import sha256
 else:
-    from commands import invoke
+    from commands import PROFILES, invoke
+    from evidence import sha256
 
 
 def _inspect(path: Path, target: str) -> dict:
@@ -75,12 +77,18 @@ def probe(slangc: Path, output: Path, source: Path) -> dict:
     cpp = Path(__file__).resolve().with_suffix("") / "warp.cpp"
     build, _ = run("warp_build", "cl.exe", "/nologo", "/EHsc", "/std:c++17", "/W4", cpp,
                    "/Fe:warp.exe", "/link", "d3d11.lib", "d3d12.lib", "dxgi.lib")
-    for target, profile, api, compiler in (("dxbc", "sm_5_0", "d3d11", "fxc"),
-                                           ("dxil", "sm_6_0", "d3d12", "dxc")):
+    invalid = output / "invalid.hlsl"
+    invalid.write_text("[numthreads(1,1,1)] void main() { unknownIdentifier = 1; }\n", encoding="ascii")
+    for target, api, compiler in (("dxbc", "d3d11", "fxc"), ("dxil", "d3d12", "dxc")):
+        profile = PROFILES[target]
         binary = output / f"fill.{target}"
         compilation, text = run(f"{target}_compile", slangc, source, "-entry", "main", "-stage", "compute",
                                 "-target", target, "-profile", profile, f"-get-{compiler}-path", "-o", binary)
         compilation["downstream"] = compiler
+        prefix = f"{compiler} path: "
+        paths = [Path(line.removeprefix(prefix)) for line in text.splitlines() if line.startswith(prefix)]
+        if len(paths) == 1 and paths[0].is_absolute() and paths[0].is_file():
+            results[f"{target}_identity"] = {"status": "passed", "path": str(paths[0]), "sha256": sha256(paths[0])}
         if compilation["status"] == "failed" and any(message in text.lower() for message in (
                 "pass-through compiler not found", "failed to load downstream compiler", "could not load downstream compiler",
                 "failed to load dynamic library", "could not find downstream compiler",
@@ -101,6 +109,10 @@ def probe(slangc: Path, output: Path, source: Path) -> dict:
             marker = "define void @main(" if compiler == "dxc" else "cs_5_0"
             if dumped["status"] == "passed" and marker not in listing:
                 dumped.update(status="failed", reason=f"disassembly lacks {marker}")
+            negative, diagnostic = run(f"{target}_negative", tool, "-T", profile.replace("sm_", "cs_"),
+                                       "-E", "main", invalid)
+            rejected = negative.get("exitCode", 0) != 0 and "unknownIdentifier" in diagnostic
+            results[f"{target}_rejection"] = {"status": "passed" if rejected else "failed"}
         else:
             results[dump] = {"status": "missing", "reason": "no checked artifact"}
 
