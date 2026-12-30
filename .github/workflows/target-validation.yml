@@ -1,0 +1,177 @@
+name: Target validation
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '37 5 * * 2'
+  push:
+    branches: [validation/native-slang-targets]
+  pull_request:
+    paths:
+      - .github/workflows/target-validation.yml
+      - dev/ci_targets/**
+      - dev/targets/**
+      - dev/playground/**
+      - dev/test_target_reflection.py
+      - src/main/kotlin/slanglsp/build/**
+      - src/main/kotlin/slanglsp/gpu/validation/**
+      - src/test/kotlin/**/RecordedTargetTest.kt
+      - build.gradle.kts
+      - vcpkg.json
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  harness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python3 -B -m unittest discover -s dev/targets
+
+  fixtures:
+    # Collection builds and runs the WARP helper. Never dispatch PR shaders.
+    if: >-
+      github.event_name == 'push' ||
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            triplet: x64-linux
+          - os: windows-latest
+            triplet: x64-windows
+          - os: macos-latest
+            triplet: arm64-osx
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}/.ci/vcpkg
+      VCPKG_DOWNLOADS: ${{ github.workspace }}/.ci/vcpkg-downloads
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.ci/vcpkg-binaries
+      VCPKG_BINARY_SOURCES: clear;default,readwrite
+      VCPKG_DISABLE_METRICS: '1'
+      TRIPLET: ${{ matrix.triplet }}
+      EVIDENCE: build/target-validation
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Read vcpkg baseline
+        id: vcpkg
+        shell: pwsh
+        run: |
+          $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
+          if ($baseline -isnot [string] -or $baseline -cnotmatch '\A[0-9a-f]{40}\z') {
+            throw 'vcpkg.json must specify a 40-character builtin-baseline'
+          }
+          "baseline=$baseline" >> $env:GITHUB_OUTPUT
+          New-Item -ItemType Directory -Force $env:VCPKG_DOWNLOADS, $env:VCPKG_DEFAULT_BINARY_CACHE
+      - name: Check out pinned vcpkg
+        uses: actions/checkout@v6
+        with:
+          repository: microsoft/vcpkg
+          ref: ${{ steps.vcpkg.outputs.baseline }}
+          path: .ci/vcpkg
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Cache Slang and validator downloads and binaries
+        uses: actions/cache@v5
+        with:
+          path: |
+            ${{ env.VCPKG_DOWNLOADS }}
+            ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: target-tools-${{ matrix.triplet }}-${{ steps.vcpkg.outputs.baseline }}
+
+      - name: Bootstrap vcpkg
+        shell: pwsh
+        working-directory: .ci/vcpkg
+        run: |
+          if ($IsWindows) {
+            ./bootstrap-vcpkg.bat -disableMetrics
+          } else {
+            ./bootstrap-vcpkg.sh -disableMetrics
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Classic mode at the exact baseline avoids building the unrelated clang-format port.
+      - name: Install pinned Slang and non-Linux validators
+        shell: pwsh
+        working-directory: .ci/vcpkg
+        run: |
+          $ports = @('shader-slang')
+          if (!$IsLinux) {
+            $ports += 'spirv-tools[tools]', 'glslang[tools]'
+          }
+          ./vcpkg install --classic "--triplet=$env:TRIPLET" "--host-triplet=$env:TRIPLET" @ports
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!$IsLinux) {
+            foreach ($port in 'spirv-tools', 'glslang') {
+              "$env:VCPKG_ROOT/installed/$env:TRIPLET/tools/$port" >> $env:GITHUB_PATH
+            }
+          }
+
+      - name: Install Linux validators
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang spirv-tools glslang-tools
+          command -v clang++
+      - name: Provision Xcode Metal tools
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          xcodebuild -version
+          xcrun --find clang++
+          if ! xcrun --sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun --sdk macosx metal --version
+          fi
+          xcrun --sdk macosx --find metallib
+
+      - name: Collect target fixtures
+        shell: pwsh
+        run: |
+          $slangc = "$env:VCPKG_ROOT/installed/$env:TRIPLET/tools/shader-slang/slangc"
+          if ($IsWindows) {
+            . ./dev/ci_targets/windows.ps1
+            $slangc += '.exe'
+          }
+          $slangc = (Get-Item $slangc).FullName
+          foreach ($tool in 'spirv-val', 'spirv-dis', 'spirv-opt', 'glslangValidator') {
+            & $tool --version
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          python -B dev/targets/run.py --ci --slangc "$slangc" --output "$env:EVIDENCE"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I dev/targets/replay.py "$env:EVIDENCE" > $null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($IsLinux) {
+            $env:SLANGC = $slangc
+            python -B dev/test_target_reflection.py -v
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Upload target fixtures and manifest
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: target-validation-${{ matrix.triplet }}-${{ github.sha }}
+          path: ${{ env.EVIDENCE }}/
+          if-no-files-found: error
+          retention-days: 14

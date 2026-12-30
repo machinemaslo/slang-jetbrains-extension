@@ -1,0 +1,267 @@
+"""Offline target evidence replay. Use a local, unpacked directory.
+
+    python3 -I dev/targets/replay.py run
+    python3 -I dev/targets/replay.py baseline --compare candidate
+    python3 -I dev/targets/replay.py run --fixture common/fill.spv > fill.spv
+
+Hashes detect corruption, not provenance. Treat even verified fixtures as untrusted data.
+"""
+
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+
+SOURCE = Path(__file__).resolve().parents[1] / "playground/renderdoc/fill.comp.slang"
+MANIFEST = "manifest.json"
+PLATFORMS = {"linux": {"common"}, "darwin": {"common", "macos"}, "win32": {"common", "windows"}}
+RECORDS = {"common.json", "windows.json", "macos.json", "common/version.log"}
+MAX_MANIFEST = 4 << 20
+MAX_FIXTURE = 64 << 20
+MAX_TOTAL = 1 << 30
+MAX_ENTRIES = 10000
+SHA256 = re.compile("[0-9a-f]{64}")
+
+
+def _object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
+def _number(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
+
+
+def _name(path):
+    if not isinstance(path, str) or re.search(r'[\x00-\x1f\\:*?"<>|\ud800-\udfff]', path):
+        raise ValueError("invalid artifact path")
+    for part in path.split("/"):
+        if not part or part.endswith((".", " ")) or re.fullmatch(
+            r"(?i)(con|prn|aux|nul|com[1-9]|lpt[1-9])", part.split(".")[0]
+        ):
+            raise ValueError(f"unsafe artifact path: {path!r}")
+    return path.casefold()
+
+
+def parse_json(data):
+    return json.loads(data.decode("utf-8"), object_pairs_hook=_object,
+                      parse_float=_number, parse_constant=_number)
+
+
+def _parse(data):
+    report = parse_json(data)
+    fields = {"schemaVersion", "platform", "compilerVersion", "sourceSha256", "probes", "artifacts"}
+    if not isinstance(report, dict) or report.keys() != fields:
+        raise ValueError("invalid manifest fields")
+    version = report["schemaVersion"]
+    if type(version) is not int or version != 1:
+        raise ValueError("unsupported schemaVersion")
+    for key in ("platform", "compilerVersion", "sourceSha256"):
+        if not isinstance(report[key], str) or not report[key].strip():
+            raise ValueError(f"invalid {key}")
+    if report["sourceSha256"] != hashlib.sha256(SOURCE.read_bytes()).hexdigest():
+        raise ValueError("stale sourceSha256")
+    probes = report["probes"]
+    if not isinstance(probes, dict) or probes.keys() != PLATFORMS.get(report["platform"]):
+        raise ValueError("invalid probes")
+    if any(not isinstance(result, dict) or not result for result in probes.values()):
+        raise ValueError("empty or invalid probe result")
+    if not isinstance(report["artifacts"], list):
+        raise ValueError("invalid artifacts")
+    expected = {}
+    seen = {MANIFEST}
+    for item in report["artifacts"]:
+        if not isinstance(item, dict) or item.keys() != {"path", "sha256"}:
+            raise ValueError("invalid artifact entry")
+        path, digest = item["path"], item["sha256"]
+        key = _name(path)
+        if key in seen:
+            raise ValueError(f"reserved or duplicate artifact: {path!r}")
+        seen.add(key)
+        if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+            raise ValueError(f"invalid sha256: {path!r}")
+        expected[path] = digest
+    return report, expected
+
+
+def _cross_check(report, records, actual):
+    if actual.get(f"common/{SOURCE.name}") != report["sourceSha256"]:
+        raise ValueError("stale bundled shader")
+    for name, result in report["probes"].items():
+        data = records.get(f"{name}.json")
+        if not data or json.dumps(parse_json(data), sort_keys=True) != json.dumps(result, sort_keys=True):
+            raise ValueError(f"inconsistent {name} probe")
+    common = report["probes"]["common"]
+    compiler = common.get("compiler")
+    version = records.get("common/version.log", b"").decode("utf-8").strip()
+    if (common.get("platform") != report["platform"] or not isinstance(compiler, dict)
+            or compiler.get("version") != version or version != report["compilerVersion"]):
+        raise ValueError("compiler version or platform mismatch")
+
+
+def _check(info, directory):
+    reparse = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    valid = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+    if reparse or not valid:
+        raise ValueError("unsafe file type or link")
+
+
+def files(root):
+    """Walk actual entries only. Never open a path supplied by the manifest or fixture selector."""
+    remaining = MAX_ENTRIES
+
+    def visit(path, prefix, parent=None):
+        nonlocal remaining
+        if prefix.count("/") > 32:
+            raise ValueError("directory nesting limit exceeded")
+        _check(os.stat(path, dir_fd=parent, follow_symlinks=False), True)
+        # Anchor each lookup to its open parent on POSIX. Windows requires a stable tree.
+        fd = None
+        if os.name == "posix":
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            with os.scandir(fd if fd is not None else path) as entries:
+                for entry in entries:
+                    remaining -= 1
+                    if remaining < 0:
+                        raise ValueError("directory entry limit exceeded")
+                    name = prefix + entry.name
+                    _name(name)
+                    info = entry.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode):
+                        yield from visit(entry.path, name + "/", fd)
+                        continue
+                    _check(info, False)
+                    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                    if fd is not None:
+                        flags |= os.O_NOFOLLOW | os.O_NONBLOCK
+                    with os.fdopen(os.open(entry.path, flags, dir_fd=fd), "rb") as stream:
+                        _check(os.fstat(stream.fileno()), False)
+                        yield name, stream
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    yield from visit(Path(root), "")
+
+
+def _verify(root, fixture=None):
+    report = selected = None
+    actual, records = {}, {}
+    remaining = MAX_TOTAL
+    for name, stream in files(root):
+        if name == MANIFEST:
+            data = stream.read(MAX_MANIFEST + 1)
+            if len(data) > MAX_MANIFEST:
+                raise ValueError("manifest too large")
+            report, expected = _parse(data)
+            continue
+        digest = hashlib.sha256()
+        if name in RECORDS:
+            records[name] = bytearray()
+        if name == fixture:
+            selected = bytearray()
+        while chunk := stream.read(1 << 20):
+            remaining -= len(chunk)
+            if remaining < 0:
+                raise ValueError("artifact size limit exceeded")
+            digest.update(chunk)
+            if name in records:
+                if len(records[name]) + len(chunk) > MAX_MANIFEST:
+                    raise ValueError("probe record too large")
+                records[name].extend(chunk)
+            if name == fixture:
+                if len(selected) + len(chunk) > MAX_FIXTURE:
+                    raise ValueError("fixture too large")
+                selected.extend(chunk)
+        actual[name] = digest.hexdigest()
+    if report is None:
+        raise ValueError("missing manifest.json")
+    for name in sorted(expected.keys() | actual.keys()):
+        if name not in expected:
+            raise ValueError(f"unlisted artifact: {name!r}")
+        if name not in actual:
+            raise ValueError(f"missing artifact: {name!r}")
+        if expected[name] != actual[name]:
+            raise ValueError(f"sha256 mismatch: {name!r}")
+    _cross_check(report, records, actual)
+    if fixture is not None and selected is None:
+        raise ValueError("unknown fixture")
+    return report, selected
+
+
+def verify(root):
+    """Return the verified manifest, including foreign-platform probe results."""
+    return _verify(root)[0]
+
+
+def read_fixture(root, path):
+    """Return the same bytes that were hashed, only after verifying the entire run."""
+    return bytes(_verify(root, path)[1])
+
+
+def compare(before, after):
+    """Compare two verified reports, ignoring artifact order and JSON key order."""
+    def indexed(report):
+        return {item["path"]: item["sha256"] for item in report["artifacts"]}
+
+    def changes(left, right):
+        result = {}
+        for key in sorted(left.keys() | right.keys()):
+            if key not in left:
+                result[key] = {"after": right[key]}
+            elif key not in right:
+                result[key] = {"before": left[key]}
+            elif isinstance(left[key], dict) and isinstance(right[key], dict):
+                nested = changes(left[key], right[key])
+                if nested:
+                    result[key] = nested
+            elif json.dumps(left[key], sort_keys=True) != json.dumps(right[key], sort_keys=True):
+                result[key] = {"before": left[key], "after": right[key]}
+        return result
+
+    metadata = ("platform", "compilerVersion", "sourceSha256")
+    return {
+        "metadata": changes({k: before[k] for k in metadata}, {k: after[k] for k in metadata}),
+        "probes": changes(before["probes"], after["probes"]),
+        "artifacts": changes(indexed(before), indexed(after)),
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Verify local evidence. Exit 0: valid/equal, 1: differences, 2: error.")
+    parser.add_argument("directory", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--compare", type=Path, help="compare with another verified run")
+    mode.add_argument("--fixture", help="write a verified artifact to redirected stdout")
+    args = parser.parse_args(argv)
+    try:
+        if args.fixture is not None:
+            if sys.stdout.isatty():
+                raise ValueError("redirect binary fixture output")
+            sys.stdout.buffer.write(read_fixture(args.directory, args.fixture))
+            return 0
+        report = verify(args.directory)
+        if args.compare is not None:
+            diff = compare(report, verify(args.compare))
+            print(json.dumps(diff, sort_keys=True, indent=2))
+            return int(any(diff.values()))
+        print(json.dumps(report, sort_keys=True, indent=2))
+        return 0
+    except (OSError, ValueError, RecursionError) as error:
+        parser.error(ascii(str(error)))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
