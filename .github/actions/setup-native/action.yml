@@ -1,0 +1,45 @@
+name: Set up native dependencies
+description: Bootstrap the repository vcpkg baseline and reuse compatible packages
+inputs:
+  profile:
+    description: Separate Gradle and standalone target caches
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: pin
+      shell: pwsh
+      run: |
+        $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
+        if ($baseline -isnot [string] -or $baseline -cnotmatch '\A[0-9a-f]{40}\z') {
+          throw 'Expected a 40-character builtin-baseline'
+        }
+        "baseline=$baseline" >> $env:GITHUB_OUTPUT
+        "VCPKG_ROOT=$env:GITHUB_WORKSPACE/.ci/vcpkg" >> $env:GITHUB_ENV
+        "VCPKG_DOWNLOADS=$env:GITHUB_WORKSPACE/.ci/vcpkg-downloads" >> $env:GITHUB_ENV
+        "VCPKG_DEFAULT_BINARY_CACHE=$env:GITHUB_WORKSPACE/.ci/vcpkg-binaries" >> $env:GITHUB_ENV
+        "VCPKG_BINARY_SOURCES=clear;default,readwrite" >> $env:GITHUB_ENV
+        "VCPKG_DISABLE_METRICS=1" >> $env:GITHUB_ENV
+        New-Item -ItemType Directory -Force .ci/vcpkg-downloads, .ci/vcpkg-binaries
+    - uses: actions/checkout@v6
+      with:
+        repository: microsoft/vcpkg
+        ref: ${{ steps.pin.outputs.baseline }}
+        path: .ci/vcpkg
+        fetch-depth: 0
+        persist-credentials: false
+    - uses: actions/cache@v5
+      with:
+        path: |
+          .ci/vcpkg-downloads
+          .ci/vcpkg-binaries
+        key: native-${{ inputs.profile }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.pin.outputs.baseline }}-${{ hashFiles('vcpkg.json', 'buildSrc/src/main/kotlin/GenerateClangFormatPort.kt', '.github/actions/setup-native/action.yml') }}
+    - shell: pwsh
+      working-directory: .ci/vcpkg
+      run: |
+        if ($IsWindows) {
+          ./bootstrap-vcpkg.bat -disableMetrics
+        } else {
+          ./bootstrap-vcpkg.sh -disableMetrics
+        }
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

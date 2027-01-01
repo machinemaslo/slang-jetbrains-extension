@@ -28,18 +28,24 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
 import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import slanglsp.TestDependencies
+import slanglsp.analysis.DiskRevision
+import slanglsp.build.ShaderResult
 import slanglsp.build.ShaderTarget
 import slanglsp.build.ShaderVariant
 import slanglsp.build.analysisSettings
 import slanglsp.build.recordedVariant
+import slanglsp.build.targets.ShaderOutput
 import slanglsp.compiler.Compiler
 import slanglsp.editor.NativeServerSupport
+import slanglsp.gpu.validation.HostLayout
 import slanglsp.gpu.validation.PipelineArtifact
 import slanglsp.gpu.validation.pipelineLinks
+import slanglsp.gpu.validation.problem
 import slanglsp.gpu.validation.problems
 import slanglsp.gpu.validation.spirv.CompiledInterface
 import slanglsp.gpu.validation.spirv.compiledInterface
@@ -276,16 +282,166 @@ internal class ShaderCompilationTest {
         assertEquals(80L, binding.offsets["weight"])
         assertEquals(96L, binding.stride)
         assertEquals(1, links.last().problems(writer, explicit).size)
-        val overlap = reflect("fragment", """
+        val unused = reflect("fragment", """
+            struct Tile { float weight; float4 tint; float scale; };
+            ${read.replace("tiles[0].weight", "tiles[0].tint.x")}
+        """.trimIndent())
+        val conflict = links.last().problems(writer, unused).single()
+        assertTrue("weight" in conflict && "scale" in conflict, conflict)
+        assertFalse("accesses" in conflict || "this shader reads" in conflict, conflict)
+        edit(target.file, """
             struct Tile { float scale; [[vk::offset(0)]] float4 tint; float weight; };
             $read
         """.trimIndent())
-        assertNull(overlap.record("tiles"))
-        assertTrue(links.last().problems(writer, overlap).isEmpty())
+        val rejected = compileShader(
+            fixture.project, target.copy(stage = "fragment"), ShaderVariant(), validation = true, reflect = true,
+        )
+        if ("spirv-val" in outputChecks(fixture.project, ShaderOutput.SPIRV, true).tools) {
+            assertFalse(rejected.success, rejected.log)
+            assertNull(rejected.shaderInterface)
+            assertTrue(rejected.diagnostics.any { it.error && "overlap" in it.message }, rejected.log)
+        } else {
+            val overlap = (rejected.shaderInterface as PipelineArtifact.Spirv).module
+            assertNull(overlap.record("tiles"))
+            assertTrue(links.last().problems(writer, overlap).isEmpty())
+        }
         val reordered = reflect("fragment", "struct Tile { float weight; float4 tint; float scale; };\n$read")
         assertEquals(1, links.last().problems(writer, reordered).size)
         assertTrue(pipelineLinks("""[{"name":"unresolved"}]""").isEmpty())
         assertNull(compiledInterface(ByteArray(24), "main", "vertex"))
+    }
+
+    @Test
+    fun checksEmittedOutputBeforeSavingAndBeforeDiscardingIt() = runBlocking(Dispatchers.IO) {
+        val source = """
+            struct Tile { float scale; [[vk::offset(0)]] float4 tint; float weight; };
+            StructuredBuffer<Tile> tiles;
+            [shader("fragment")] float dispatchMain() : SV_Target { return tiles[0].weight; }
+        """.trimIndent()
+        edit(target.file, source)
+        val shader = target.copy(stage = "fragment", offset = source.indexOf(target.entry))
+        for (output in listOf(ShaderOutput.SPIRV, ShaderOutput.SPIRV_ASM)) {
+            val variant = ShaderVariant(target = output.id)
+            val checks = outputChecks(fixture.project, output, true)
+            val missing = compileShader(fixture.project, shader, variant, validation = true, checks = OutputChecks(emptyMap(), null))
+            assertTrue(missing.success)
+            assertTrue("PATH" in missing.checkSummary)
+            if ("spirv-val" !in checks.tools || output == ShaderOutput.SPIRV_ASM && "spirv-as" !in checks.tools) continue
+            for (validation in listOf(true, false)) {
+                val result = compileShader(fixture.project, shader, variant, validation, reflect = true, checks = checks)
+                assertFalse(result.success, result.log)
+                assertNull(result.output)
+                assertNull(result.shaderInterface)
+                val issue = result.diagnostics.single { it.error }
+                assertEquals(shader.file, issue.file)
+                assertEquals(3, issue.line)
+                assertEquals(issue.column + shader.entry.length, issue.endColumn)
+                assertTrue("spirv-val" in issue.message && "overlap" in issue.message, issue.message)
+            }
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    fun distinguishesToolFailureFromRejectionAndDetectsReplacedValidators(@TempDir directory: Path) = runBlocking(Dispatchers.IO) {
+        val executable = Files.writeString(directory.resolve("validator"), "#!/bin/sh\necho 'error: unsupported version' >&2\nexit 1\n")
+        assertTrue(executable.toFile().setExecutable(true))
+        fun checks(): OutputChecks {
+            val revision = checkNotNull(DiskRevision.read(executable, followLinks = true))
+            return OutputChecks(mapOf("validator" to CheckTool(executable, revision)), null)
+        }
+        val original = checks()
+        val command = CheckCommand(emptyList(), Regex("error:"))
+        val input = directory.resolve("input")
+        val unsupported = original.verify(fixture.project, "validator", input, command)
+        assertTrue(unsupported is CheckOutcome.Skipped && unsupported.retry)
+        Files.writeString(executable, "#!/bin/sh\necho 'error: invalid module' >&2\nexit 1\n")
+        assertTrue(original.verify(fixture.project, "validator", input, command) is CheckOutcome.Skipped)
+        assertTrue(checks().verify(fixture.project, "validator", input, command) is CheckOutcome.Rejected)
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    fun assemblerDiagnosticsUseTheirActualExitConventions(@TempDir directory: Path) = runBlocking(Dispatchers.IO) {
+        fun check(format: ShaderOutput, name: String, exit: Int, text: String): ShaderResult {
+            val executable = Files.writeString(directory.resolve(name), "#!/bin/sh\necho '$text'\nexit $exit\n")
+            assertTrue(executable.toFile().setExecutable(true))
+            val revision = checkNotNull(DiskRevision.read(executable, followLinks = true))
+            val checks = OutputChecks(mapOf(name to CheckTool(executable, revision)), null)
+            val binary = Files.writeString(directory.resolve("shader.${format.suffix}"), "; Version: 1.5\n.target sm_75\n")
+            return checks.checkOutput(
+                fixture.project, format, binary, target, ShaderVariant(target = format.id), ShaderResult(true, emptyList()), false,
+            )
+        }
+        assertFalse(check(ShaderOutput.DXIL_ASM, "dxa", 0, "Assembly failed.").success)
+        assertFalse(check(ShaderOutput.SPIRV_ASM, "spirv-as", 247, "error: 56: 1: Invalid Opcode name").success)
+        val prefix = "ptxas shader.ptx, line 9; fatal   : "
+        assertFalse(check(ShaderOutput.PTX, "ptxas", 255, prefix + "Parsing error").success)
+        val unsupported = check(ShaderOutput.PTX, "ptxas", 255, prefix + "Unsupported .version 9.9")
+        assertTrue(unsupported.success && unsupported.checkSkipped && unsupported.diagnostics.isEmpty())
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    @EnabledIfEnvironmentVariable(named = "SLANG_VERIFY_OUTPUT_TOOLS", matches = "1")
+    fun installedToolchainChecksEverySupportedLinuxFixtureWithoutSkipping() = runBlocking(Dispatchers.IO) {
+        edit(target.file, """
+            struct Tile { float scale; float4 tint; float weight; };
+            RWStructuredBuffer<Tile> tiles;
+            [shader("compute")] [numthreads(1,1,1)] void dispatchMain() { tiles[0].weight = 1; }
+        """.trimIndent())
+        for ((id, tool) in mapOf(
+            "spirv" to "spirv-val", "spirv-asm" to "spirv-val", "hlsl" to "dxc", "glsl" to "glslangValidator",
+            "dxil" to "dxv", "dxil-asm" to "dxv", "cpp" to "clang++", "ptx" to "ptxas", "llvm-shader-ir" to "opt",
+        )) {
+            val profile = when (id) {
+                "spirv", "spirv-asm" -> "spirv_1_5"
+                "dxil", "dxil-asm" -> "sm_6_6"
+                else -> ""
+            }
+            val variant = ShaderVariant(target = id, profile = profile)
+            val result = compileShader(fixture.project, target, variant, validation = true, reflect = true)
+            assertTrue(result.success && !result.checkSkipped && tool in result.checkSummary, "$id: ${result.log}")
+            if (id == "cpp" || id.startsWith("dxil")) {
+                val artifact = checkNotNull(result.shaderInterface) { result.log }
+                val issue = HostLayout(48, emptyMap()).problem("Tiles", "tiles", artifact)
+                assertTrue(issue != null && "24" in issue, "$id: $issue")
+            }
+        }
+    }
+
+    @Test
+    fun comparesNativeStructuredLayoutsWithTheHostWhenToolsAreAvailable() = runBlocking(Dispatchers.IO) {
+        edit(target.file, """
+            struct Tile { float scale; float4 tint; float weight; };
+            RWStructuredBuffer<Tile> tiles;
+            [shader("compute")] [numthreads(1,1,1)] void dispatchMain() { tiles[0].weight = 1; }
+        """.trimIndent())
+        for (format in listOf(ShaderOutput.DXIL, ShaderOutput.DXIL_ASM, ShaderOutput.CPP)) {
+            val plan = outputChecks(fixture.project, format, true)
+            if (format == ShaderOutput.DXIL && "dxc" !in plan.tools) continue
+            if (format == ShaderOutput.DXIL_ASM && ("dxa" !in plan.tools || "dxv" !in plan.tools)) continue
+            val variant = ShaderVariant(target = format.id, profile = if (format == ShaderOutput.CPP) "" else "sm_6_6")
+            val result = compileShader(fixture.project, target, variant, validation = true, reflect = true)
+            if (result.unavailable || format == ShaderOutput.CPP && result.checkSkipped) continue
+            assertTrue(result.success, result.log)
+            val artifact = checkNotNull(result.shaderInterface) { result.log }
+            assertNull(HostLayout(24, mapOf("tint" to 4)).problem("Link", "tiles", artifact))
+            val mismatch = HostLayout(null, mapOf("tint" to 16)).problem("Link", "tiles", artifact)
+            assertTrue(mismatch != null && "16" in mismatch && "4" in mismatch, result.log)
+        }
+    }
+
+    @Test
+    fun requirementsUseEmittedCapabilitiesEvenWithoutPipelineConfiguration() = runBlocking(Dispatchers.IO) {
+        val checks = OutputChecks(emptyMap(), """{"spirv":{"OpCapability":[]}}""")
+        val result = compileShader(fixture.project, target, ShaderVariant(), validation = true, checks = checks)
+        assertTrue(result.success, result.log)
+        assertNull(result.shaderInterface)
+        val warning = result.diagnostics.single { "OpCapability" in it.message }
+        assertFalse(warning.error)
+        assertEquals(target.file, warning.file)
+        assertTrue("slang-targets.json" in warning.message && "1" in warning.message, warning.message)
     }
 
     @Test
@@ -317,7 +473,9 @@ internal class ShaderCompilationTest {
             try {
                 assertTrue(artifact.toString().endsWith(".$suffix"))
                 assertTrue(Files.readString(artifact).isNotBlank())
-                assertNull(result.shaderInterface)
+                if (format == "spirv-asm" && "spirv-as" in outputChecks(fixture.project, ShaderOutput.SPIRV_ASM, true).tools) {
+                    assertTrue(result.shaderInterface is PipelineArtifact.Spirv, result.log)
+                } else assertNull(result.shaderInterface)
             } finally {
                 Files.deleteIfExists(artifact)
             }

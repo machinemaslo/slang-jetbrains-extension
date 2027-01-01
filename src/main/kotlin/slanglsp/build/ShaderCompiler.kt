@@ -46,7 +46,9 @@ import slanglsp.analysis.LocalSourceChanges
 import slanglsp.analysis.ProjectSlangChanges
 import slanglsp.analysis.ProjectTrust
 import slanglsp.analysis.sha256
+import slanglsp.build.engine.OutputChecks
 import slanglsp.build.engine.compileShader
+import slanglsp.build.engine.outputChecks
 import slanglsp.build.targets.shaderOutput
 import slanglsp.build.validation.ShaderValidation
 import slanglsp.compiler.Compiler
@@ -140,6 +142,7 @@ internal class ShaderCompiler(private val project: Project, scope: CoroutineScop
         val contentRoots: List<String>,
         val roots: Long,
         val reflect: Boolean,
+        val checks: OutputChecks,
     ) {
         fun environment(search: String) =
             dependencyDigest(listOf(settings, compiler.toString(), contentRoots, paths.map(Path::toString), search))
@@ -156,10 +159,14 @@ internal class ShaderCompiler(private val project: Project, scope: CoroutineScop
     ) {
         var verified = searchRevision != null && inputs != null
         val evidence = if (inputs != null && searchRevision != null && result?.shaderInterface != null) {
-            CompilationEvidence(key.entry, key.settings, key.compiler, inputs, result.shaderInterface, result.downstream)
+            CompilationEvidence(
+                key.entry, key.settings, key.compiler, inputs, result.shaderInterface, result.downstream, key.checks.tools,
+            )
         } else null
 
         val tools = buildList {
+            for (tool in key.checks.tools.values) add(tool.path)
+            key.checks.prelude?.let(::add)
             add(key.compiler.executable)
             add(key.compiler.executable.resolveSibling(System.mapLibraryName("slang-compiler")))
             result?.downstream?.let {
@@ -303,7 +310,7 @@ internal class ShaderCompiler(private val project: Project, scope: CoroutineScop
         val structure = VirtualFileManager.VFS_STRUCTURE_MODIFICATIONS.modificationCount
         val key = key(target, snapshot)
         val cached = synchronized(dependencies) { dependencies[key.entry] }?.takeIf { it.key == key }
-        if (validation && cached?.result != null && cached.inputs != null && cached.search != null &&
+        if (validation && cached?.result != null && !cached.result.retryCheck && cached.inputs != null && cached.search != null &&
             synchronized(dependencies) { cached.verified } &&
             cached.result.downstream?.current() != false &&
             cached.inputs == fingerprints(cached.inputs.keys) && cached.searchRevision == cached.search.revision() &&
@@ -312,7 +319,7 @@ internal class ShaderCompiler(private val project: Project, scope: CoroutineScop
         ) return cached.result
 
         val started = FileTime.from(Instant.now())
-        val result = compileShader(project, target, snapshot, validation, reflect = key.reflect)
+        val result = compileShader(project, target, snapshot, validation, reflect = key.reflect, checks = key.checks)
         val complete = result.success && result.completeInputs && target.file in result.inputs
         val files = if (complete) result.inputs else result.inputs + cached?.files.orEmpty()
         val inputs = if (complete && files.size <= 512) fingerprints(files, started) else null
@@ -322,7 +329,7 @@ internal class ShaderCompiler(private val project: Project, scope: CoroutineScop
         val knownTools = shaderOutput(snapshot.target)?.downstream == null || result.downstream?.predates(started) == true
         val searchRevision = if (inputs != null && knownTools) search?.revision(started) else null
         val checked = if (files.size <= 512) {
-            val reusable = if (searchRevision != null) result.copy(output = null, log = "") else null
+            val reusable = if (searchRevision != null) result.copy(output = null, log = result.checkSummary) else null
             Checked(key, target, files, inputs, search, searchRevision, reusable)
         } else null
         val record = if (inputs != null && searchRevision != null && result.downstream == null &&
@@ -373,13 +380,15 @@ internal class ShaderCompiler(private val project: Project, scope: CoroutineScop
         val settings = analysisSettings(project, variant)
         val source = target.file.toNioPath()
         val compiler = Compiler.forProject(project, source, settings)
+        val reflect = hasPipelineDecoder(variant.target) && pipelineFile(project) != null
+        val output = shaderOutput(variant.target) ?: throw IOException(message("build.engine.invalid"))
         return Key(
             CompilerEntry(target.file.path, target.entry, target.stage, variant),
             settings, previewToolchain(compiler.executable),
             compiler.searchPaths.map { source.parent.resolve(it).normalize() }.distinct(),
             readAction { ProjectRootManager.getInstance(project).contentRoots.map { it.url } },
             roots.modificationCount,
-            hasPipelineDecoder(variant.target) && pipelineFile(project) != null,
+            reflect, outputChecks(project, output, reflect, compiler.executable),
         )
     }
 

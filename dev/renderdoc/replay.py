@@ -3,6 +3,7 @@
 import hashlib
 import os
 from pathlib import Path
+import struct
 import sys
 import traceback
 
@@ -86,7 +87,11 @@ try:
         result = trace(controller, actions(controller))
     if "PLAYGROUND_EXTENDED" in os.environ:
         with capture_file(Path(os.environ["PLAYGROUND_EXTENDED"])) as handle, replay(handle) as controller:
-            require(any(a.flags & rd.ActionFlags.Dispatch for a in actions(controller)), "Missing compute dispatch")
+            dispatch, = (a for a in actions(controller) if a.flags & rd.ActionFlags.Dispatch)
+            controller.SetFrameEvent(dispatch.eventId, True)
+            tiles, = (b for b in controller.GetBuffers() if b.length == 480)
+            record = controller.GetBufferData(tiles.resourceId, 0, 36)
+            require(struct.unpack("<f12x4ff", record) == (0.25, 1, 0, 0, 1, 0.5), "Compute tile mismatch")
     (work / "frame.slang-gpu.tsv").write_text(result)
 except Exception:
     (work / "failure.txt").write_text(traceback.format_exc())

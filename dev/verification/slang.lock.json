@@ -1,0 +1,11 @@
+{
+  "version": "2026.22",
+  "sha256": {
+    "linux-x86_64": "77680e3fbcf8413abb17a675828c1c25ad221cadbbab7f948b56265fe743a05e",
+    "linux-aarch64": "bada29d3e30fa6687c8f17beb056c0927c7857e4af5baf8c39fc239165229d7b",
+    "macos-x86_64": "b6f87466bbdf1dff19f1b03107ac82cd018eadaaa1b5a20f035fdcea10330096",
+    "macos-aarch64": "f6d6fe9cace17ee74836805786163d63ddf29ff1ff6c516b7eae59855af61cc3",
+    "windows-x86_64": "dd0c4a86bd44cdb7e9cf712af0c8ebf2fff1bba19fa5e3c128ff87384e8ff17b",
+    "windows-aarch64": "3b74b69e1924d359d3626949b3cde0f6e65068a7b5eb2457e83a351697fe4e71"
+  }
+}

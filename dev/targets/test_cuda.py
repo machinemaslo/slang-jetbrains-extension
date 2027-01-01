@@ -63,6 +63,27 @@ class CudaTest(unittest.TestCase):
             self.assertTrue(result[key]["reason"])
         self.assertFalse(result["commands"])
 
+    def test_nvrtc_requires_both_consumers_and_negative_controls(self):
+        (self.common / "fill.cuh").write_text("header")
+        directory = self.root / "cuda"
+        directory.mkdir()
+        (directory / "cu.ptx").write_bytes(PTX)
+        header = directory / "cuh.ptx"
+        header.write_bytes(PTX.replace(b"main_0", b"checkHeader"))
+        log = "\n".join(f"fill.{suffix} compiled and rejected invalid stride" for suffix in ("cu", "cuh"))
+        success = {"status": "passed", "exitCode": 0}
+        with patch.object(cuda, "invoke", return_value=(success, log)) as execute:
+            self.assertEqual("passed", cuda.compile_outputs(directory, {})["status"])
+            execute.return_value = success, log.splitlines()[0]
+            with self.assertRaisesRegex(ValueError, "control for cuh"):
+                cuda.compile_outputs(directory, {})
+            execute.return_value = success, log
+            header.write_bytes(PTX)
+            with self.assertRaisesRegex(ValueError, "header consumer"):
+                cuda.compile_outputs(directory, {})
+            execute.return_value = {"status": "failed", "exitCode": -11}, "crash"
+            self.assertEqual("failed", cuda.compile_outputs(directory, {})["status"])
+
     def test_both_controls_and_readback(self):
         result = self.probe()
         self.assertEqual("passed", result["validation"]["status"])

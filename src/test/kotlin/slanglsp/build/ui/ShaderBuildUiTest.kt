@@ -1,5 +1,6 @@
 package slanglsp.build.ui
 
+import com.intellij.analysis.problemsView.ProblemsCollector
 import com.intellij.build.DefaultBuildDescriptor
 import com.intellij.build.FilePosition
 import com.intellij.build.events.BuildEvent
@@ -62,6 +63,7 @@ import slanglsp.build.ShaderTargets
 import slanglsp.build.ShaderVariant
 import slanglsp.build.validation.ShaderValidation
 import slanglsp.build.validation.ValidationCoverage
+import slanglsp.build.validation.ValidationProblems
 import slanglsp.editor.NativeServerSupport
 import slanglsp.settings.project.ProjectSettings
 
@@ -238,6 +240,17 @@ internal class ShaderBuildUiTest {
         val descriptor = root.buildDescriptor as DefaultBuildDescriptor
         assertEquals(all, (descriptor.restartActions.single() as RerunShaders).variants)
         assertEquals(failed, (descriptor.actions.single() as RerunShaders).variants)
+    }
+
+    @Test
+    fun missingValidatorKeepsTheBuildUsableAndMarksPartialCoverage() = runBlocking {
+        val request = ShaderBuildRequest(source.virtualFile, selectDraw(), listOf(ShaderVariant()), validation = true)
+        val reason = message("build.check.missing", "spirv-val")
+        assertTrue(build().run(request) { _, _ ->
+            ShaderResult(true, emptyList(), checkSummary = reason, checkSkipped = true)
+        })
+        assertTrue(events.any { it.message == reason })
+        assertEquals(message("build.ui.validate.partial"), (events.last() as FinishBuildEvent).message)
     }
 
     @Test
@@ -450,6 +463,35 @@ internal class ShaderBuildUiTest {
         assertFalse(success)
         assertEquals(listOf("vertex"), stages)
         assertEquals(message("build.ui.changed"), events.filterIsInstance<MessageEvent>().single().message)
+    }
+
+    @Test
+    fun validationKeepsOneNavigableWarningRangePerShaderAndVariant() = runBlocking {
+        val variants = listOf(ShaderVariant(), ShaderVariant("Mobile"))
+        runInEdtAndWait { project.service<ShaderBuildSettings>().options = BuildOptions(variants) }
+        val request = ShaderBuildRequest(source.virtualFile, selectDraw(), variants, validation = true)
+        val issue = ShaderDiagnostic(header.virtualFile, 2, 7, "layout mismatch", false, 2, 12)
+        assertTrue(build().run(request) { _, _ -> ShaderResult(true, listOf(issue, issue)) })
+        val warnings = events.filterIsInstance<FileMessageEvent>()
+        assertEquals(4, warnings.size)
+        assertEquals(4, warnings.map { it.parentId }.distinct().size)
+        for (warning in warnings) {
+            assertEquals(MessageEvent.Kind.WARNING, warning.kind)
+            assertEquals(FilePosition(header.virtualFile.toNioPath(), 1, 6, 1, 11), warning.filePosition)
+            assertTrue(warning.getNavigatable(project)?.canNavigate() == true)
+        }
+        assertTrue((events.last() as FinishBuildEvent).result is SuccessResult)
+        val collector = ProblemsCollector.getInstance(project)
+        val rows = checkNotNull(NativeServerSupport.awaitResult {
+            collector.getFileProblems(header.virtualFile).filter { it.provider is ValidationProblems }.takeIf { it.size == 2 }
+        })
+        for (variant in variants) {
+            val row = rows.single { variant.name in it.text }
+            assertTrue("vertex" in row.text && "fragment" in row.text)
+        }
+        val active = project.service<ShaderValidation>().diagnostics(header.virtualFile).single()
+        assertEquals(issue, active.first)
+        assertTrue(variants.first().name in active.second)
     }
 
     @Test

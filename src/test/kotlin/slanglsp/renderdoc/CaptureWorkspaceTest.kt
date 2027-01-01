@@ -294,7 +294,11 @@ internal class CaptureWorkspaceTest {
 
     @Test
     fun traceSurvivesCaptureRemoval(@TempDir temp: Path) = withDiscoveredCapture(temp) {
-        val trace = Files.readAllBytes(Path.of(System.getenv("SLANG_RENDERDOC_FIXTURE"), "frame.slang-gpu.tsv"))
+        // Resource IDs belong to the capture. The preflight compares the exported
+        // trace with the checked-in one while preserving resource relationships.
+        val exported = Path.of(System.getenv("SLANG_RENDERDOC_CAPTURE")).resolveSibling("frame.slang-gpu.tsv")
+        val trace = Files.readAllBytes(exported.takeIf { Files.isRegularFile(it) }
+            ?: Path.of(System.getenv("SLANG_RENDERDOC_FIXTURE"), "frame.slang-gpu.tsv"))
         val service = project.service<ResourceLinks>()
         runInEdtAndWait {
             WriteCommandAction.runWriteCommandAction(project) {

@@ -1,5 +1,8 @@
 # Target evidence
 
+Start with the [verification audit and implementation guide](../verification-guide.md)
+to distinguish collection, offline checks and device execution.
+
 Use Python 3.10+ with a trusted Slang installation and a new or empty output directory.
 On Windows the [DirectX probe](windows/README.md) can run the checked-in shader on WARP.
 On macOS the [Metal probe](macos/README.md) enables dispatch with `SLANG_METAL_RUN=1`.
@@ -18,7 +21,7 @@ it also records a separate `artifact` request and a `validation` result.
 `missing` indicates an unavailable tool, `failed` an unsuccessful attempt or
 invalid output, and `skipped` an inapplicable check. A generated file establishes
 only emission. The common validators check SPIR-V against Vulkan 1.2, compile
-GLSL with glslang and HLSL with DXC, check C++ syntax with Clang, and verify
+GLSL with glslang and HLSL with DXC, check C/C++ and HPP syntax with Clang, and verify
 LLVM shader IR with `opt` when a compatible version is available. Native probe results are
 under `probes.windows` or `probes.macos`.
 
@@ -32,11 +35,28 @@ they cannot authenticate the producer. Use `replay.py` for comparisons or extrac
 individual fixtures without invoking recorded tools.
 
 `--ci` additionally requires SPIR-V, GLSL, HLSL, Metal and WGSL emission.
-Linux requires SPIR-V Tools, glslang and Clang. Windows requires HLSL compilation, both DirectX
-containers and disassemblies, the WARP helper build and readback when WARP
-is available. macOS requires Metal compilation and linking. An attempted
-Metal dispatch failure fails the job. Missing runtime support remains visible
-in the manifest. The workflow uploads evidence even after a failed check.
+Recipe 3 adds the following checks to fresh bundles. Recipes 1 and 2 still replay
+with their original requirements.
+
+* All runners validate the SPIR-V binary and separately assemble `fill.spirv-asm`
+  with `spirv-as` and validate the result with `spirv-val` for Vulkan 1.2. The
+  same checks apply to WGSL-derived SPIR-V when emitted. SPIR-V Tools must
+  support `OpSource Slang`. Slang VM checks cover the kernel RIFF, IR and AST
+  envelopes, without deserializing or executing the module.
+* Linux additionally requires glslang and Clang, including the HPP syntax check.
+* Windows requires HLSL compilation, DXIL and DXBC container/profile inspection,
+  DXC and FXC dumps of the common binaries and matching Slang `-asm` listings.
+  The comparison tolerates the FXC banner, line endings, outer whitespace and
+  one trailing NUL. WARP inputs must hash to the same bytes. The helper build
+  is required; readback is required when WARP is available.
+* macOS requires Metal compilation and linking, inspection of Slang's `MTLB`
+  length, and agreement between `metal-objdump` and `metallib-asm` after the
+  input filename header. With `SLANG_METAL_RUN=1` and a device, the native
+  probe checks both the Apple-linked and Slang libraries separately.
+
+The assembly comparisons use the native disassemblers on separate binaries;
+they do not reassemble DirectX or Metal text. Missing runtime support remains
+visible in the manifest. The workflow uploads evidence even after a failed check.
 
 ### Extended Linux collection
 
@@ -58,8 +78,8 @@ python -B dev/targets/run.py --verify build/extended-targets --ci
   The common fill shader uses `immediate_address_space`, unsupported by this
   wgpu version. Check the adapter in `wgsl/wgpu.log` before claiming hardware.
 * [CUDA](cuda/README.md): missing tools and devices are recorded locally.
-  Hosted Linux CI provisions NVRTC and ptxas and requires Slang-generated PTX
-  to assemble. Device dispatch is opt-in.
+  Hosted Linux CI requires NVRTC compilation of the generated `.cu` and `.cuh`,
+  plus `ptxas` assembly of Slang-generated PTX. Device dispatch is opt-in.
 
 No extended probes run during offline verification. The ordinary plugin
 build and editor do not launch these test programs.

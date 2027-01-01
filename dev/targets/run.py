@@ -10,11 +10,14 @@ import shutil
 import sys
 
 if __package__:
-    from . import evidence, stages
+    from . import cuda, evidence, listings, specialized, stages
     from .commands import PROFILES, invoke
     from .vm import kernel_size
 else:
+    import cuda
     import evidence
+    import listings
+    import specialized
     import stages
     from commands import PROFILES, invoke
     from vm import kernel_size
@@ -31,7 +34,9 @@ BASE_OUTPUTS = {
 OUTPUTS = {**BASE_OUTPUTS, **{target: target for target in (
     "c", "hpp", "cuh", "slangvm", "spirv-asm", "dxil-asm", "dxbc-asm", "metallib-asm", "wgsl-spirv-asm",
 )}}
-VALIDATED_OUTPUTS = {"glsl": "glsl.spv", "hlsl": "hlsl.dxil"}
+ASSEMBLY = ("spirv-asm", "wgsl-spirv-asm")
+VALIDATED_OUTPUTS = {"glsl": "glsl.spv", "hlsl": "hlsl.dxil",
+                     **{name: f"{name}.spv" for name in ASSEMBLY}}
 
 
 def check_reflection(path):
@@ -91,7 +96,14 @@ def compile_target(directory, slangc, target, frontend):
     return result
 
 
-def validator_recipe(target, filename):
+def validator_recipe(target, filename, version=3):
+    if version >= 3:
+        if target in ASSEMBLY:
+            return "spirv-as", ["--target-env", "vulkan1.2", filename, "-o", VALIDATED_OUTPUTS[target]]
+        if target == "hpp":
+            return "clang++", ["-std=c++17", "-x", "c++-header", "-fsyntax-only", filename]
+        if target == "c":
+            return "clang", ["-std=c11", "-fsyntax-only", filename]
     if target in ("spirv", "wgsl-spirv"):
         return "spirv-val", ["--target-env", "vulkan1.2", filename]
     if target == "glsl":
@@ -105,9 +117,33 @@ def validator_recipe(target, filename):
     return None, []
 
 
-def validate(directory, tools, target, artifact):
+def validate_vm(directory):
+    try:
+        specialized.check_vm((directory / "fill.slangvm").read_bytes())
+    except (OSError, ValueError) as error:
+        return {"status": "failed", "reason": str(error)}
+    return {"status": "passed", "detail": "VM kernel RIFF, IR and AST envelopes"}
+
+
+def validate(directory, tools, target, artifact, targets=None):
     if artifact["status"] != "passed":
         return {"status": "skipped", "reason": "no artifact"}
+    if target == "slangvm":
+        return validate_vm(directory)
+    base = target.removesuffix("-asm")
+    if base in listings.DUMPS:
+        if target == base:
+            return listings.dump(directory, target)
+        binary = (targets or {}).get(base, {}).get("validation", {"status": "skipped"})
+        return listings.compare(directory, base, binary)
+    result = run_validator(directory, tools, target, artifact, target)
+    if target in ASSEMBLY and result["status"] == "passed":
+        check = run_validator(directory, tools, base, result, target + ".assembled")
+        return {"status": check["status"], "assembly": result, "verification": check}
+    return result
+
+
+def run_validator(directory, tools, target, artifact, key):
     name, args = validator_recipe(target, artifact["output"])
     if not name:
         return {"status": "skipped", "reason": "no common validator"}
@@ -125,7 +161,7 @@ def validate(directory, tools, target, artifact):
     info = tools[name]
     if info["status"] != "passed":
         return {"status": info["status"], "reason": f"{name} version unavailable"}
-    result, _ = invoke(directory, f"{target}.validation", info["command"][0], *args)
+    result, _ = invoke(directory, f"{key}.validation", info["command"][0], *args)
     if target in VALIDATED_OUTPUTS and result["status"] == "passed":
         try:
             check_output(directory / VALIDATED_OUTPUTS[target])
@@ -157,8 +193,8 @@ def common_probe(slangc, directory):
         record = targets[target] = {"noCodegen": compile_target(directory, slangc, target, True)}
         if target in OUTPUTS:
             artifact = record["artifact"] = compile_target(directory, slangc, target, False)
-            record["validation"] = validate(directory, tools, target, artifact)
-    return {"platform": sys.platform, "machine": platform.machine(), "cwd": str(directory), "recipeVersion": 2,
+            record["validation"] = validate(directory, tools, target, artifact, targets)
+    return {"platform": sys.platform, "machine": platform.machine(), "cwd": str(directory), "recipeVersion": 3,
             "compiler": compiler, "help": help_result, "tools": tools, "targets": targets}
 
 
@@ -173,9 +209,41 @@ def check_command(directory, result, key, command):
         raise ValueError(f"invalid {key} status")
 
 
-def check_validation(directory, target, record, tools):
+def check_validation(directory, target, record, common, version):
     artifact, result = record["artifact"], record["validation"]
-    name, args = validator_recipe(target, artifact.get("output"))
+    tools = common["tools"]
+    base = target.removesuffix("-asm")
+    if version >= 3 and artifact["status"] == "passed":
+        if target == "slangvm":
+            if result != validate_vm(directory):
+                raise ValueError("inconsistent Slang VM framing check")
+            return
+        if base in listings.DUMPS:
+            if target != base:
+                binary = common["targets"].get(base, {}).get("validation", {"status": "skipped"})
+                if result != listings.compare(directory, base, binary):
+                    raise ValueError(f"inconsistent {target} comparison")
+            elif result["status"] != "missing":
+                path = result["command"][0]
+                check_command(directory, result, f"{target}.validation",
+                              [path, *listings.DUMPS[target][1:], artifact["output"]])
+                if not re.fullmatch("[0-9a-f]{64}", result["sha256"]):
+                    raise ValueError("invalid dump tool identity")
+                if result["status"] == "passed":
+                    listings.inspect(directory, target)
+            return
+        if target in ASSEMBLY and ("assembly" in result or result["status"] == "passed"):
+            assembled = result["assembly"]
+            if assembled["status"] != "passed" or result["verification"]["status"] != result["status"]:
+                raise ValueError(f"inconsistent {target} verification")
+            check_validator(directory, target, artifact, assembled, tools, target, version)
+            check_validator(directory, base, assembled, result["verification"], tools, target + ".assembled", version)
+            return
+    check_validator(directory, target, artifact, result, tools, target, version)
+
+
+def check_validator(directory, target, artifact, result, tools, key, version):
+    name, args = validator_recipe(target, artifact.get("output"), version)
     if not name or artifact["status"] != "passed":
         if result["status"] != "skipped":
             raise ValueError(f"unexpected validation: {target}")
@@ -190,11 +258,32 @@ def check_validation(directory, target, record, tools):
     version = (directory / f"{name}.log").read_text(encoding="utf-8", errors="replace").strip()
     if not version or version != tool["version"] or not re.fullmatch("[0-9a-f]{64}", tool["sha256"]):
         raise ValueError(f"invalid {name} identity")
-    check_command(directory, result, f"{target}.validation", [path, *args])
+    check_command(directory, result, f"{key}.validation", [path, *args])
     if target in VALIDATED_OUTPUTS and result["status"] == "passed":
         if result["output"] != VALIDATED_OUTPUTS[target]:
             raise ValueError(f"wrong {target} validator output")
         check_output(directory / result["output"])
+
+
+def check_native_outputs(output, probes):
+    common = probes["common"]
+    backend = common.get("backendProbes", {}).get("cuda", {})
+    if backend.get("checks", {}).get("nvrtc", {}).get("status") == "passed":
+        directory = output / "cuda"
+        result = backend["commands"]["nvrtc"]
+        python, _, _, helper = result["command"]
+        check_command(directory, result, "nvrtc", [python, "-I", "-B", helper])
+        if result["status"] != "passed" or not helper.endswith("/cuda/compile.py"):
+            raise ValueError("invalid NVRTC command")
+        for suffix in ("cu", "cuh"):
+            cuda.read_artifact(output / "common" / f"fill.{suffix}")
+        cuda.check_compilation(directory, (directory / "nvrtc.log").read_text(encoding="utf-8", errors="replace"))
+    metal = probes.get("macos", {})
+    if metal.get("library-runtime", {}).get("status") == "passed":
+        dispatch = metal["commands"]["dispatch-library"]
+        if (dispatch["exit"] != 0 or "Readback matched" not in dispatch["stdout"].splitlines()
+                or dispatch["argv"] != [metal["commands"]["dispatch"]["argv"][0], common["cwd"] + "/fill.metallib"]):
+            raise ValueError("inconsistent Slang metallib readback")
 
 
 def verify(output):
@@ -205,7 +294,7 @@ def verify(output):
     try:
         targets = common["targets"]
         version = common.get("recipeVersion", 1)
-        if type(version) is not int or version not in (1, 2):
+        if type(version) is not int or version not in (1, 2, 3):
             raise ValueError("unknown target recipe version")
         outputs = BASE_OUTPUTS if version == 1 else OUTPUTS
         compiler = common["compiler"]["command"][0]
@@ -230,15 +319,17 @@ def verify(output):
                         raise ValueError(f"wrong {target} {phase} output")
                     (check_reflection if frontend else check_output)(directory / filename)
             if "validation" in phases:
-                check_validation(directory, target, record, common["tools"])
-    except (KeyError, IndexError, TypeError) as error:
+                check_validation(directory, target, record, common, version)
+        if version == 3:
+            check_native_outputs(output, manifest["probes"])
+    except (KeyError, IndexError, TypeError, AttributeError) as error:
         raise ValueError("malformed common probe") from error
     return manifest
 
 
-def collect_probe(name, slangc, output):
+def collect_probe(name, slangc, output, **options):
     module = importlib.import_module(f".{name}", __package__) if __package__ else importlib.import_module(name)
-    return module.probe(slangc, output, evidence.SOURCE)
+    return module.probe(slangc, output, evidence.SOURCE, **options)
 
 
 def collect(slangc, output, *, extended=False):
@@ -262,7 +353,11 @@ def collect(slangc, output, *, extended=False):
     probes = {"common": common}
     native = evidence.NATIVE.get(sys.platform)
     if native:
-        probes[native] = collect_probe(native, slangc, output)
+        options = {}
+        if native == "macos" and all(common["targets"].get(name, {}).get("validation", {}).get("status") == "passed"
+                                     for name in ("metallib", "metallib-asm")):
+            options["common"] = output / "common"
+        probes[native] = collect_probe(native, slangc, output, **options)
     for name, result in probes.items():
         path = output / f"{name}.json"
         if not path.exists():
@@ -277,6 +372,14 @@ def check_required(manifest):
     probes = manifest["probes"]
     targets = probes["common"]["targets"]
     required = {name: targets.get(name, {}).get("artifact", {}) for name in ("spirv", "glsl", "hlsl", "metal", "wgsl")}
+    if probes["common"].get("recipeVersion") == 3:
+        native = {"linux": ("hpp",), "win32": ("dxil", "dxil-asm", "dxbc", "dxbc-asm"),
+                  "darwin": ("metallib", "metallib-asm")}
+        for name in ("spirv", "spirv-asm", "slangvm", *native[manifest["platform"]]):
+            required[f"{name}.validation"] = targets.get(name, {}).get("validation", {})
+        for name in ("wgsl-spirv", "wgsl-spirv-asm"):
+            if targets.get(name, {}).get("artifact", {}).get("status") == "passed":
+                required[f"{name}.validation"] = targets[name]["validation"]
     stage_reports = probes["common"].get("stages", {})
     for target in ("spirv", "dxil", "dxbc"):
         if target == "spirv" or "windows" in probes or targets.get(target, {}).get("artifact", {}).get("status") == "passed":
@@ -292,8 +395,14 @@ def check_required(manifest):
                 required[f"{backend}.{phase}"] = record
     if "windows" in probes:
         native = probes["windows"]
+        hashes = {item["path"]: item["sha256"] for item in manifest.get("artifacts", [])}
         required["hlsl.validation"] = targets.get("hlsl", {}).get("validation", {})
         for target in ("dxil", "dxbc"):
+            if probes["common"].get("recipeVersion") == 3:
+                digest = hashes.get(f"common/fill.{target}")
+                native_digest = native.get(f"{target}_artifact", {}).get("sha256")
+                matched = digest and digest == native_digest == hashes.get(f"{native.get('directory')}/fill.{target}")
+                required[f"{target}.warpInputMatch"] = {"status": "passed" if matched else "failed"}
             for check in ("identity", "rejection"):
                 key = f"{target}_{check}"
                 required[key] = native.get(key, {})
@@ -313,6 +422,8 @@ def check_required(manifest):
             print("Metal runtime unverified:", runtime.get("reason"))
         else:
             required["metal.runtime"] = runtime
+            if probes["common"].get("recipeVersion") == 3:
+                required["metallib.runtime"] = native.get("library-runtime", {})
     failed = [key for key, record in required.items() if record.get("status") != "passed"]
     if failed:
         raise ValueError("required checks did not pass: " + ", ".join(failed))

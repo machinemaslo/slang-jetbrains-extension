@@ -1,7 +1,18 @@
 """Launch local developer probes with the same private native profile as IDE workers."""
 
 from pathlib import Path
+import re
 import sys
+
+
+def canonical_trace(data):
+    """Resource numbers are capture-local. Preserve all equality relationships."""
+    ids = {}
+
+    def ordinal(match):
+        return b"\tResourceId::" + str(ids.setdefault(match[1], len(ids) + 1)).encode()
+
+    return re.sub(rb"\tResourceId::([1-9][0-9]*)(?=/mip)", ordinal, data)
 
 
 def replay_command(work, script, env):

@@ -6,7 +6,7 @@ import java.nio.ByteOrder
 import java.nio.IntBuffer
 import slanglsp.gpu.validation.MAX_INTERFACE_BYTES
 import slanglsp.gpu.validation.buffers.BufferRecord
-import slanglsp.gpu.validation.descriptors.singleDescriptors
+import slanglsp.gpu.validation.descriptors.uniqueDescriptors
 import slanglsp.gpu.validation.interfaces.locations
 import slanglsp.renderdoc.Binding
 import slanglsp.renderdoc.BufferField
@@ -14,16 +14,20 @@ import slanglsp.renderdoc.ShaderModule
 import slanglsp.renderdoc.Signature
 
 /** Reuse a build's indices across variants' publication cycles and multiple configured links. */
-internal class CompiledInterface(module: ShaderModule) {
+internal class CompiledInterface(
+    module: ShaderModule,
+    val pushConstants: PushConstants? = null,
+    reserved: Set<Long> = emptySet(),
+) {
     val stage = module.stage
-    val inputs = module.inputs.locations()
-    val outputs = module.outputs.locations()
-    val descriptors = module.singleDescriptors()
+    val inputs = module.inputs.locations(if (stage == "Pixel") reserved else emptySet())
+    val outputs = module.outputs.locations(if (stage == "Vertex") reserved else emptySet())
+    val descriptors = module.uniqueDescriptors(includeArrays = true)
     private val records: Map<String, BufferRecord?> by lazy {
         buildMap {
             for (binding in descriptors.values) {
                 if (binding == null || binding.name.isEmpty() || binding.resourceKind != "Buffer") continue
-                put(binding.name, if (binding.name in this) null else BufferRecord.create(binding))
+                put(binding.name, if (binding.name in this || binding.count != 1L) null else BufferRecord.create(binding))
             }
         }
     }
@@ -44,7 +48,7 @@ internal fun compiledInterface(bytes: ByteArray, entry: String, stage: String): 
         "compute" -> 5
         else -> return null
     }
-    return ModuleDeclarations(words).read(entry, execution)?.let(::CompiledInterface)
+    return ModuleDeclarations(words).read(entry, execution)
 }
 
 private class ModuleDeclarations(private val words: IntBuffer) {
@@ -54,6 +58,7 @@ private class ModuleDeclarations(private val words: IntBuffer) {
         var slot = -1
         var stride = -1
         var builtIn = false
+        var packed = false
 
         /** A duplicate decoration cannot establish a unique location, binding or stride. */
         fun record(kind: Int, value: Int): Boolean {
@@ -62,7 +67,7 @@ private class ModuleDeclarations(private val words: IntBuffer) {
                 6 -> if (stride < 0 && value > 0) stride = value else return false
                 11 -> builtIn = true
                 30 -> if (location < 0) location = value else return false
-                31 -> return false // Component packing needs component-level matching.
+                31 -> if (!packed && value <= 3) packed = true else return false
                 33 -> if (slot < 0) slot = value else return false
                 34 -> if (set < 0) set = value else return false
             }
@@ -71,12 +76,16 @@ private class ModuleDeclarations(private val words: IntBuffer) {
     }
 
     private val decorations = hashMapOf<Int, Decorations>()
+    private val blocks = hashSetOf<Int>()
+    private val decoratedStructs = hashSetOf<Int>()
     private val memberOffsets = hashMapOf<Pair<Int, Int>, Int>()
     private val matrixStrides = hashMapOf<Pair<Int, Int>, Int>()
     private val matrixOrders = hashMapOf<Pair<Int, Int>, Int>()
     // Type DAGs and repeated descriptors can expand far beyond the declaration stream.
     private var remainingMembers = 8192
     private var remainingWords = 65536
+    private var remainingLocations = 4096
+    private val reserved = hashSetOf<Long>()
     private val names = hashMapOf<Int, String>()
     private val members = hashMapOf<Pair<Int, Int>, String>()
     private val types = hashMapOf<Int, Int>()
@@ -98,7 +107,7 @@ private class ModuleDeclarations(private val words: IntBuffer) {
         return ""
     }
 
-    fun read(entry: String, execution: Int): ShaderModule? {
+    fun read(entry: String, execution: Int): CompiledInterface? {
         var cursor = 5
         var matched = false
         while (cursor < words.limit()) {
@@ -130,13 +139,16 @@ private class ModuleDeclarations(private val words: IntBuffer) {
                     if (variables.size >= 1024) return null
                     variables.add(i)
                 }
-                71 -> if (size == 4) {
+                71 -> if (size == 3 && words[i + 2] == 2) {
+                    if (!blocks.add(words[i + 1])) return null
+                } else if (size == 4) {
                     val target = decorations.getOrPut(words[i + 1]) { Decorations() }
                     if (!target.record(words[i + 2], words[i + 3])) return null
                 }
                 72 -> {
                     if (size < 4) return null
                     val key = words[i + 1] to words[i + 2]
+                    decoratedStructs.add(key.first)
                     when (val decoration = words[i + 3]) {
                         4, 5 -> if (size != 4 || matrixOrders.put(key, decoration) != null) return null
                         7 -> if (size != 5 || matrixStrides.put(key, words[i + 4]) != null) return null
@@ -152,16 +164,21 @@ private class ModuleDeclarations(private val words: IntBuffer) {
     private fun type(id: Int, op: Int, size: Int): Int? =
         types[id]?.takeIf { words[it] == (size shl 16 or op) }
 
-    private fun numeric(id: Int): Pair<String, Int>? {
+    private fun numeric(id: Int, signature: Boolean = false): Pair<String, Int>? {
         val vector = type(id, 23, 4)
         val scalar = if (vector == null) id else words[vector + 2]
         val count = if (vector == null) 1 else words[vector + 3]
         if (vector != null && count !in 2..4) return null
         val integer = type(scalar, 21, 4)
+        val floatWidth = type(scalar, 22, 3)?.let { words[it + 2] }
         val kind = when {
             integer != null && words[integer + 2] == 32 && words[integer + 3] in 0..1 ->
                 if (words[integer + 3] == 1) "SInt" else "UInt"
-            type(scalar, 22, 3)?.let { words[it + 2] } == 32 -> "Float"
+            signature && integer != null && words[integer + 2] == 16 && words[integer + 3] in 0..1 ->
+                if (words[integer + 3] == 1) "SShort" else "UShort"
+            floatWidth == 32 -> "Float"
+            signature && floatWidth == 16 -> "Half"
+            signature && floatWidth == 64 -> "Double"
             else -> return null
         }
         return kind to count
@@ -185,13 +202,77 @@ private class ModuleDeclarations(private val words: IntBuffer) {
         val stride = decorations[arrayId]?.stride ?: return null
         if (stride <= 0 || stride % 4 != 0) return null
 
+        val length = arrayLength(array)?.takeIf { it <= 64 } ?: return null
+        return FixedArray(words[array + 2], length, stride)
+    }
+
+    private fun arrayLength(array: Int): Int? {
         val constant = constants[words[array + 3]] ?: return null
         if (words[constant] ushr 16 != 4) return null
         val integer = type(words[constant + 1], 21, 4) ?: return null
         if (words[integer + 2] != 32 || words[integer + 3] !in 0..1) return null
-        val length = words[constant + 3]
-        if (length !in 1..64) return null
-        return FixedArray(words[array + 2], length, stride)
+        return words[constant + 3].takeIf { it > 0 }
+    }
+
+    private class StageShape(val scalar: String, val components: Int, val locations: Int)
+
+    /** Count homogeneous locations before expanding. Neither storage strides nor source matrix order apply. */
+    private fun stageShape(target: Int): StageShape? {
+        var id = target
+        var count = 1
+        repeat(12) {
+            val array = type(id, 28, 4)
+            val wrapper = type(id, 30, 3)
+            when {
+                array != null -> {
+                    val length = arrayLength(array) ?: return null
+                    if (length > 64 / count) return null
+                    count *= length
+                    id = words[array + 2]
+                }
+                wrapper != null -> {
+                    // Slang wraps matrix storage and nested arrays in single-member structs.
+                    if (id in decoratedStructs || id in blocks) return null
+                    id = words[wrapper + 2]
+                    if (type(id, 28, 4) == null) return null
+                }
+                else -> {
+                    val matrix = type(id, 24, 4)
+                    val vector = if (matrix == null) id else words[matrix + 2]
+                    val (kind, lanes) = numeric(vector, signature = true) ?: return null
+                    if (matrix != null) {
+                        val columns = words[matrix + 3]
+                        if (columns !in 2..4 || lanes < 2 || kind != "Float" && kind != "Half" && kind != "Double") return null
+                        count *= columns
+                    }
+                    if (kind == "Double" && lanes > 2) count *= 2
+                    if (count > 64) return null
+                    return StageShape(kind, lanes, count)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun appendSignature(list: MutableList<Signature>, name: String, target: Int, attrs: Decorations?) {
+        val start = attrs?.location?.toLong() ?: -1
+        val shape = stageShape(target)
+        if (shape == null || start < 0 || start + shape.locations - 1 > Int.MAX_VALUE ||
+            shape.locations - 1 > remainingLocations
+        ) {
+            list.add(Signature(name, slot = start, system = "Undefined"))
+            return
+        }
+        // Charge only additional locations; the variable limit already bounds singletons.
+        remainingLocations -= shape.locations - 1
+        repeat(shape.locations) { index ->
+            val slot = start + index
+            if (attrs?.packed == true || shape.scalar == "Double") {
+                reserved.add(slot)
+            } else {
+                list.add(Signature(name, slot = slot, system = "Undefined", components = shape.components, type = shape.scalar))
+            }
+        }
     }
 
     private fun isRecord(id: Int) =
@@ -202,6 +283,7 @@ private class ModuleDeclarations(private val words: IntBuffer) {
 
         /** Return the exclusive end, including reserved array and matrix padding. */
         fun append(id: Int, base: Int = 0, prefix: String = "", depth: Int = 0): Int? {
+            ProgressManager.checkCanceled()
             val struct = types[id] ?: return null
             val count = (words[struct] ushr 16) - 2
             if (depth >= 8 || words[struct] and 65535 != 30 || count !in 1..128 || count > remainingMembers) return null
@@ -284,24 +366,31 @@ private class ModuleDeclarations(private val words: IntBuffer) {
         }
     }
 
-    private fun reflect(entry: String, execution: Int): ShaderModule? {
+    private fun reflect(entry: String, execution: Int): CompiledInterface? {
         val inputs = mutableListOf<Signature>()
         val outputs = mutableListOf<Signature>()
         val bindings = mutableListOf<Binding>()
+        var pushConstants: PushConstants? = null
+        var seenPush = false
         for (i in variables) {
+            ProgressManager.checkCanceled()
             val storage = words[i + 3]
             val id = words[i + 2]
             if (!active.remove(id)) continue
             val attrs = decorations[id]
             val pointer = type(words[i + 1], 32, 4) ?: return null
+            if (words[pointer + 2] != storage) return null
             val target = words[pointer + 3]
             val name = names[id].orEmpty()
             if (storage == 1 && execution == 4 || storage == 3 && execution == 0) {
                 if (attrs?.builtIn == true) continue
-                if (attrs == null || attrs.location < 0) return null
-                val (kind, count) = numeric(target) ?: return null
-                val list = if (storage == 1) inputs else outputs
-                list.add(Signature(name, slot = attrs.location.toLong(), system = "Undefined", components = count, type = kind))
+                appendSignature(if (storage == 1) inputs else outputs, name, target, attrs)
+            } else if (storage == 9 && words[1] >= 0x10400) {
+                pushConstants = if (seenPush || name.isBlank() || target !in blocks) null else {
+                    val layout = RecordLayout(65536)
+                    layout.append(target)?.let { PushConstants(name, layout.fields) }
+                }
+                seenPush = true
             } else if (words[1] >= 0x10400 && attrs != null && attrs.set >= 0 && attrs.slot >= 0) {
                 // Preserve unsupported aliases so a second declaration cannot appear unique.
                 val binding = descriptor(storage, target) ?: Binding(count = 0)
@@ -314,11 +403,20 @@ private class ModuleDeclarations(private val words: IntBuffer) {
             4 -> "Pixel"
             else -> "Compute"
         }
-        return ShaderModule(encoding = "SPIRV", stage = stage, entry = entry, inputs = inputs, outputs = outputs, bindings = bindings)
+        val module = ShaderModule(
+            encoding = "SPIRV", stage = stage, entry = entry, inputs = inputs, outputs = outputs, bindings = bindings,
+        )
+        return CompiledInterface(module, pushConstants, reserved)
     }
 
     private fun descriptor(storage: Int, target: Int): Binding? {
-        if (storage == 2) return Binding(kind = "constant")
+        val array = type(target, 28, 4) ?: return descriptorElement(storage, target)
+        val count = arrayLength(array) ?: return null
+        return descriptorElement(storage, words[array + 2])?.copy(count = count.toLong())
+    }
+
+    private fun descriptorElement(storage: Int, target: Int): Binding? {
+        if (storage == 2 && target in blocks) return Binding(kind = "constant")
         if (storage == 0) {
             if (type(target, 26, 2) != null) return Binding(kind = "sampler")
             val image = type(target, 25, 9) ?: return null

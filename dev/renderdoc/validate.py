@@ -5,7 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
-from replay_host import replay_command
+from replay_host import canonical_trace, replay_command
 
 
 root = Path(__file__).resolve().parent
@@ -55,5 +55,9 @@ with tempfile.TemporaryDirectory(dir=build) as temp:
         raise SystemExit((work / "failure.txt").read_text())
     if not (work / trace).exists():
         raise SystemExit("Embedded RenderDoc Python bindings or local replay unavailable")
-    if (work / trace).read_text() != (root.parent / "playground/renderdoc" / trace).read_text():
+    actual = (work / trace).read_bytes()
+    exported = basic.with_name(trace)
+    if exported.is_file() and exported.read_bytes() != actual:
+        raise SystemExit("Exported trace belongs to a different capture")
+    if canonical_trace(actual) != canonical_trace((root.parent / "playground/renderdoc" / trace).read_bytes()):
         raise SystemExit("Replay differs from the checked-in trace")

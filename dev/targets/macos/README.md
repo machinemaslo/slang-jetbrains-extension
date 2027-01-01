@@ -44,6 +44,13 @@ pipeline buffer indices and access, reads six packed floats `2 4 5 6 7 -3`
 and checks the remaining output bytes for unexpected writes. It exercises one
 record, without measuring array stride.
 
+During fresh recipe 3 collection, `run.py` also checks Slang's metallib and
+its assembly against a native dump. After those checks pass, the probe compares
+the common MSL with its regenerated source, allowing the source path in line
+directives to differ, and compiles the common MSL. Successful Apple-linked
+readback triggers a second readback from `common/fill.metallib`, recorded as
+`library-runtime`. The standalone invocation above only uses its own outputs.
+
 For a compiler-only run, omit `SLANG_METAL_RUN=1` and remove `"runtime"` from
 the assertion. Runtime should be `unavailable`, as it should on a host without
 a default Metal device (runner exit 77) or without clang. CI can accept

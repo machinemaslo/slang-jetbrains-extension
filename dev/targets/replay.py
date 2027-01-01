@@ -27,6 +27,11 @@ LINUX_PROBES = ("cpu", "wgsl", "cuda")
 WGSL_WORDS = (7, 10, 13, 16)
 CPU_READBACK = b"2 -1 3 4 5 0.5\n"
 RECORDS = {"common.json", "windows.json", "macos.json", "common/version.log", "stages/report.json"}
+RECORDS.update({
+    "common/fill.cu", "common/fill.ptx", "cuda/nvcc.ptx", "cuda/assembled.cubin",
+    "cuda/ptxas-negative.ptx", "cuda/nvcc-negative.cu", "cuda/ptxas-negative.log",
+    "cuda/nvcc-negative.log", "cuda/dispatch.log", "cuda/nvrtc.log", "cuda/cu.ptx", "cuda/cuh.ptx",
+})
 MAX_MANIFEST = 4 << 20
 MAX_FIXTURE = 64 << 20
 MAX_TOTAL = 1 << 30
@@ -100,6 +105,93 @@ def _parse(data):
     return report, expected
 
 
+def _cuda(probe, records, actual, recipe):
+    """Check legacy CUDA observations without importing collectors or running PTX."""
+    checks = probe.get("checks", {})
+    commands = probe.get("commands", {})
+    runtime = probe["runtime"]
+    if not isinstance(checks, dict) or not isinstance(commands, dict):
+        raise ValueError("invalid CUDA probe")
+    if not checks and not commands and probe["validation"]["status"] != "passed":
+        if runtime["status"] != "unavailable":
+            raise ValueError("CUDA runtime without checks")
+        return
+    expected = {"cuda", "ptx"}
+    if recipe == 3:
+        expected.add("nvrtc")
+    if checks.keys() != expected or any(
+        not isinstance(c, dict) or c.get("status") not in ("passed", "failed", "unavailable")
+        for c in checks.values()
+    ):
+        raise ValueError("invalid CUDA checks")
+    statuses = {c["status"] for c in checks.values()}
+    aggregate = next(s for s in ("failed", "passed", "unavailable") if s in statuses)
+    if probe["validation"]["status"] != aggregate:
+        raise ValueError("inconsistent CUDA validation")
+
+    def command(key, codes):
+        result = commands.get(key)
+        if not isinstance(result, dict):
+            raise ValueError(f"missing CUDA command {key}")
+        args = result.get("command")
+        code = result.get("exitCode")
+        if (type(code) is not int or code not in codes
+                or result.get("status") != ("passed" if code == 0 else "failed")
+                or result.get("log") != key + ".log" or f"cuda/{key}.log" not in actual
+                or not isinstance(args, list) or not args or not all(isinstance(a, str) for a in args)):
+            raise ValueError(f"inconsistent CUDA command {key}")
+        return args
+
+    ptx = "common/fill.ptx"
+    if ptx not in actual and checks["cuda"]["status"] == "passed":
+        ptx = "cuda/nvcc.ptx"
+    for kind, tool, source, product, corruption, diagnostic in (
+        ("cuda", "nvcc", "common/fill.cu", "nvcc.ptx", b"\n#error SLANG_INVALID_CUDA\n", b"SLANG_INVALID_CUDA"),
+        ("ptx", "ptxas", ptx, "assembled.cubin",
+         b"\n.visible .entry negative() { invalid_slang_ptx; ret; }\n", b"invalid_slang_ptx"),
+    ):
+        check = checks[kind]
+        if check.get("input") != source:
+            raise ValueError(f"wrong CUDA input for {tool}")
+        if check["status"] != "passed":
+            continue
+        negative = tool + "-negative"
+        bad = negative + Path(source).suffix
+        rejected = negative + Path(product).suffix
+        args = command(tool, (0,))
+        data = records.get(source, b"").removesuffix(b"\0")
+        output = records.get("cuda/" + product, b"")
+        if (len(args) < 4 or args[0].split("/")[-1] != tool
+                or not args[-3].endswith("/" + source) or args[-2:] != ["-o", product]
+                or command(negative, (1, 255)) != args[:-3] + [bad, "-o", rejected]
+                or not data or b"\0" in data or records.get("cuda/" + bad) != data + corruption
+                or diagnostic not in records["cuda/" + negative + ".log"] or "cuda/" + rejected in actual
+                or (kind == "cuda" and b".entry main_0(" not in output)
+                or (kind == "ptx" and (len(output) < 64 or output[:6] != b"\x7fELF\x02\x01"
+                                       or output[18:20] != b"\xbe\x00"))):
+            raise ValueError(f"inconsistent CUDA {tool} controls")
+    if checks.get("nvrtc", {}).get("status") == "passed":
+        args = command("nvrtc", (0,))
+        lines = records["cuda/nvrtc.log"].splitlines()
+        if (len(args) != 4 or args[1:3] != ["-I", "-B"] or not args[3].endswith("/cuda/compile.py")
+                or any(f"common/fill.{ext}" not in actual or
+                f"fill.{ext} compiled and rejected invalid stride".encode() not in lines for ext in ("cu", "cuh"))
+                or b".entry main_0(" not in records.get("cuda/cu.ptx", b"")
+                or b".entry checkHeader(" not in records.get("cuda/cuh.ptx", b"")):
+            raise ValueError("inconsistent CUDA NVRTC controls")
+    if runtime["status"] == "passed" or ("dispatch" in commands and runtime["status"] == "unavailable"):
+        passed = runtime["status"] == "passed"
+        args = command("dispatch", (0,) if passed else (77,))
+        selected = ptx if checks["ptx"]["status"] == "passed" else "cuda/nvcc.ptx"
+        log = records["cuda/dispatch.log"].strip()
+        if (aggregate != "passed" or not any(checks[k]["status"] == "passed" for k in ("cuda", "ptx"))
+                or len(args) != 5 or args[1:3] != ["-I", "-B"] or not args[3].endswith("/cuda/readback.py")
+                or runtime.get("input") != selected or not args[-1].endswith("/" + selected)
+                or (passed and log != b"tile: 2 3 4 5 6 7")
+                or runtime.get("reason") != (log.decode("utf-8", "replace") or "No CUDA device")):
+            raise ValueError("inconsistent CUDA dispatch")
+
+
 def _cross_check(report, records, actual):
     if actual.get(f"common/{SOURCE.name}") != report["sourceSha256"]:
         raise ValueError("stale bundled shader")
@@ -122,6 +214,7 @@ def _cross_check(report, records, actual):
                     raise ValueError(f"invalid {backend}.{key} evidence")
                 if phase["status"] == "unavailable" and not str(phase.get("reason") or "").strip():
                     raise ValueError(f"missing {backend}.{key} reason")
+        _cuda(checks["cuda"], records, actual, common.get("recipeVersion", 1))
         if checks["wgsl"]["runtime"]["status"] == "passed":
             for name in ("wgsl/sequence.slang", "wgsl/invalid.wgsl"):
                 if actual.get(name) != hashlib.sha256((Path(__file__).parent / name).read_bytes()).hexdigest():

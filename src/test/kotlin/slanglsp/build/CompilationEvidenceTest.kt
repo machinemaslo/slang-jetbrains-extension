@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import slanglsp.analysis.DiskRevision
+import slanglsp.build.engine.CheckTool
 import slanglsp.gpu.runtime.PreviewToolchain
 import slanglsp.gpu.validation.PipelineArtifact
 import slanglsp.gpu.validation.spirv.CompiledInterface
@@ -70,13 +71,15 @@ internal class CompilationEvidenceTest {
             tools: PreviewToolchain = compiler,
             recipe: ShaderVariant = variant,
             macros: List<String> = emptyList(),
+            validators: Map<String, CheckTool> = emptyMap(),
         ) = producer.compatibleWith(CompilationEvidence(
             CompilerEntry(pixel.path, "fs", "fragment", recipe), settings.copy(predefinedMacros = macros), tools,
-            mapOf(pixel to "pixel", header to shared), fragment,
+            mapOf(pixel to "pixel", header to shared), fragment, checkTools = validators,
         ))
 
         assertTrue(compare())
         assertFalse(compare(shared = "new"))
+        assertFalse(compare(validators = mapOf("spirv-val" to CheckTool(Path.of("spirv-val"), revision))))
         assertFalse(compare(tools = compiler.copy(library = revision.copy(size = 11))))
         assertFalse(compare(recipe = variant.copy(matrixLayout = MatrixLayout.ROW_MAJOR)))
         assertFalse(compare(macros = listOf("QUALITY=1")))

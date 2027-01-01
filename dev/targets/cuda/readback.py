@@ -1,12 +1,15 @@
 """Linux CUDA Driver API readback. Only run on trusted, freshly generated PTX."""
 
 import ctypes as c
+import base64
+import hashlib
+import json
 from pathlib import Path
 import struct
 import sys
 
 
-def readback(driver, ptx):
+def readback(driver, ptx, guarded=False):
     def call(name, *args):
         code = getattr(driver, name)(*args)
         if code:
@@ -36,6 +39,28 @@ def readback(driver, ptx):
             call("cuMemAlloc_v2", c.byref(address), length)
             call("cuMemcpyHtoD_v2", address, data, length)
             return address
+
+        if guarded:
+            name = c.create_string_buffer(256)
+            major, minor, version = c.c_int(), c.c_int(), c.c_int()
+            call("cuDeviceGetName", name, len(name), device)
+            call("cuDeviceGetAttribute", c.byref(major), 75, device)
+            call("cuDeviceGetAttribute", c.byref(minor), 76, device)
+            call("cuDriverGetVersion", c.byref(version))
+            cases = []
+            for values in ((2, 7, 3, 4, 5, 6), (-1.0002, 8, 9, -3, 2, 0.5), (4, 0, 1, 2, 3, 4)):
+                tile = upload(b"\xa5" * 608)
+                settings = upload(struct.pack("<2f", *values[:2]))
+                material = upload(struct.pack("<4f", *values[2:]))
+                params_data = struct.pack("<4Q", tile.value + 256, 2, settings.value, material.value)
+                call("cuMemcpyHtoD_v2", params, params_data, size)
+                call("cuLaunchKernel", function, 1, 1, 1, 2, 1, 1, 0, None, None, None)
+                call("cuCtxSynchronize")
+                raw = c.create_string_buffer(608)
+                call("cuMemcpyDtoH_v2", raw, tile, c.c_size_t(608))
+                cases.append({"inputs": values, "bytes": base64.b64encode(raw.raw).decode()})
+            return {"device": name.value.decode(), "driver": version.value, "capability": [major.value, minor.value],
+                    "ptx": hashlib.sha256(ptx).hexdigest(), "launch": [1, 1, 1, 2, 1, 1], "cases": cases}
 
         tile = upload(bytes(48))
         settings = upload(struct.pack("<2f", 2, 7))
@@ -72,8 +97,9 @@ def main():
     if not count.value:
         print("No CUDA devices")
         return 77
-    readback(driver, Path(sys.argv[1]).read_bytes())
-    print("tile: 2 3 4 5 6 7")
+    guarded = sys.argv[2:] == ["--guarded"]
+    result = readback(driver, Path(sys.argv[1]).read_bytes(), guarded)
+    print(json.dumps(result) if guarded else "tile: 2 3 4 5 6 7")
     return 0
 
 

@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
-from replay_host import replay_command
+from replay_host import canonical_trace, replay_command
 
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -18,10 +18,12 @@ mode.add_argument("--regenerate", action="store_true", help="Replace the checked
 args = parser.parse_args()
 root = Path(__file__).resolve().parent
 helpers = root.parents[1] / "src/main/resources/renderdoc"
-build = root.parents[1] / "build/renderdoc"
+build = Path(os.getenv("SLANG_CAPTURE_OUTPUT", root.parents[1] / "build/renderdoc"))
 build.mkdir(parents=True, exist_ok=True)
-headers = build / "sdk/usr/include"
+headers = root.parents[1] / "build/renderdoc/sdk/usr/include"
 options = [f"-DVulkan_INCLUDE_DIR={headers}"] if (headers / "vulkan/vulkan.hpp").exists() else []
+if os.getenv("SLANGC"):
+    options.append(f"-DSLANGC={Path(os.environ['SLANGC']).absolute()}")
 subprocess.run(["cmake", "-S", root, "-B", build, "-G", "Ninja", *options], check=True)
 subprocess.run(["cmake", "--build", build], check=True)
 
@@ -37,16 +39,21 @@ settings = {
 }
 (build / "playground.cap").write_text(json.dumps(settings, indent=2) + "\n")
 
+def capture(work, name, *args):
+    subprocess.run([
+        "renderdoccmd", "capture", "-w", "-c", work / name,
+        "--opt-api-validation", "--opt-api-validation-unmute", "./playground", *args,
+    ], cwd=build, check=True, timeout=60)
+    captures = list(work.glob(name + "*.rdc"))
+    if len(captures) != 1:
+        raise SystemExit(f"Expected one {name} capture, got {len(captures)}; check the Vulkan driver")
+    return captures[0]
+
+
 # A fresh directory prevents accidentally replaying a previous run if capture fails.
 with tempfile.TemporaryDirectory(dir=build) as temp:
     work = Path(temp)
-    subprocess.run([
-        "renderdoccmd", "capture", "-w", "-c", work / "frame",
-        "--opt-api-validation", "--opt-api-validation-unmute", "./playground",
-    ], cwd=build, check=True, timeout=60)
-    captures = list(work.glob("*.rdc"))
-    if len(captures) != 1:
-        raise SystemExit(f"Expected one RenderDoc capture, got {len(captures)}")
+    basic = capture(work, "frame")
 
     # Arch packages the Python API inside qrenderdoc, not as a standalone module.
     config = work / "qrenderdoc/UI.config"
@@ -55,7 +62,12 @@ with tempfile.TemporaryDirectory(dir=build) as temp:
     for helper in helpers.glob("*.py"):
         shutil.copyfile(helper, work / helper.name)
     shutil.copyfile(root / "check_bindings.py", work / "check_bindings.py")
-    env = dict(os.environ, XDG_DATA_HOME=temp, QT_QPA_PLATFORM="offscreen", PLAYGROUND_RDC=str(captures[0]))
+    env = dict(os.environ, XDG_DATA_HOME=temp, QT_QPA_PLATFORM="offscreen", PLAYGROUND_RDC=str(basic),
+               PLAYGROUND_SOURCES=str(root.parent / "playground/renderdoc"))
+    env.pop("PLAYGROUND_EXTENDED", None)
+    if args.extended:
+        extended = capture(work, "extended", "--extended")
+        env["PLAYGROUND_EXTENDED"] = str(extended)
     with (build / "replay.log").open("w") as log:
         subprocess.run(replay_command(work, root / "replay.py", env), cwd=build, env=env,
                        stdout=log, stderr=subprocess.STDOUT, check=True, timeout=60)
@@ -65,21 +77,16 @@ with tempfile.TemporaryDirectory(dir=build) as temp:
     if not trace.exists():
         raise SystemExit("RenderDoc did not export a trace. Check the qrenderdoc replay log.")
     print(trace.read_text())
-    captures[0].replace(build / "frame.rdc")
+    basic.replace(build / "frame.rdc")
     expected = root.parent / "playground/renderdoc" / trace.name
     exported = trace.replace(build / trace.name)
     if args.regenerate:
         shutil.copyfile(exported, expected)
-    elif exported.read_bytes() != expected.read_bytes():
+    elif canonical_trace(exported.read_bytes()) != canonical_trace(expected.read_bytes()):
         raise SystemExit(f"Export differs from {expected}; inspect {exported}")
     print(f"Open in RenderDoc: {build / 'frame.rdc'}")
 
     if args.extended:
-        subprocess.run([
-            "renderdoccmd", "capture", "-w", "-c", work / "extended",
-            "--opt-api-validation", "--opt-api-validation-unmute", "./playground", "--extended",
-        ], cwd=build, check=True, timeout=60)
-        extended, = work.glob("extended*.rdc")
         env["SLANG_RENDERDOC_WORK"] = str(work)
         request = dict(protocol=1, operation="inspect", path=str(extended), standalone=False)
         (work / "request.json").write_text(json.dumps(request))

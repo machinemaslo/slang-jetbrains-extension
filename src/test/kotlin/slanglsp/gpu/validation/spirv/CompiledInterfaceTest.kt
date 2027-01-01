@@ -15,20 +15,48 @@ internal class CompiledInterfaceTest {
         exported: Int = 0x6e69616d, // main
         variable: Int = 4,
         extra: IntArray = intArrayOf(),
+        target: Int = 2,
+        location: Int = 2,
     ): CompiledInterface? {
         val words = intArrayOf(
-            0x07230203, 0x10500, 0, 8, 0,
+            0x07230203, 0x10500, 0, 32, 0,
             0x6000f, 0, 1, exported, 0, variable, // OpEntryPoint Vertex
-            0x40047, 4, 30, 2, // Location 2
-            *extra,
+            0x40047, 4, 30, location,
             0x30016, 2, 32, // float
-            0x40020, 3, 3, 2, // Output pointer
+            *extra,
+            0x40020, 3, 3, target, // Output pointer
             0x4003b, 3, 4, 3, // OpVariable
             0x50036, 5, 1, 0, 6, // OpFunction
         )
         val bytes = ByteBuffer.allocate(words.size * Int.SIZE_BYTES).order(ByteOrder.LITTLE_ENDIAN)
         bytes.asIntBuffer().put(words)
         return compiledInterface(bytes.array(), "draw", "vertex")
+    }
+
+    @Test
+    fun boundsArrayExpansionAndRejectsUnprovenShapes() {
+        fun matrixArray(
+            length: Int,
+            location: Int = 2,
+            element: Int = 11,
+            columns: Int = 2,
+            constant: Int = 0x4002b,
+        ) = checkNotNull(decode(target = 12, location = location, extra = intArrayOf(
+            0x40015, 8, 32, 0,
+            constant, 8, 9, length,
+            0x40017, 10, 2, 3,
+            0x40018, 11, 10, columns,
+            0x4001c, 12, element, 9,
+        ))).outputs
+
+        val supported = matrixArray(32)
+        assertEquals(3, supported[65]?.components)
+        assertNull(supported[66])
+        for (length in listOf(-1, 0, 33, Int.MAX_VALUE)) assertNull(matrixArray(length)[2])
+        assertNull(matrixArray(1, element = 12)[2])
+        assertNull(matrixArray(1, columns = 5)[2])
+        assertNull(matrixArray(1, constant = 0x40032)[2]) // OpSpecConstant
+        assertNull(matrixArray(1, location = Int.MAX_VALUE)[Int.MAX_VALUE.toLong()])
     }
 
     @Test

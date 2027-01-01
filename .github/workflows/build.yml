@@ -1,4 +1,4 @@
-name: Build and verify
+name: 01 · Verify changes
 
 on:
   push:
@@ -9,15 +9,6 @@ on:
   schedule:
     - cron: '17 3 * * 1'
   workflow_dispatch:
-    inputs:
-      release_tag:
-        description: "Leave blank to validate only. To release from main, enter the plugin tag (e.g. v0.1.3)."
-        required: false
-        type: string
-      marketplace:
-        description: "Also submit this ZIP to JetBrains Marketplace (stable)"
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -46,18 +37,38 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SKIP_MACOS: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'skip-macos') }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-          MARKETPLACE: ${{ inputs.marketplace }}
         run: python3 -B dev/ci_plan.py
+      - name: Explain affected suites (observation only)
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE"
+          python3 -B -m dev.verification plan --base "$BASE" >> "$GITHUB_STEP_SUMMARY"
 
   quality:
     needs: plan
     if: needs.plan.outputs.run == ''
-    uses: ./.github/workflows/qodana_code_quality.yml
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: write
       checks: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: JetBrains/qodana-action@v2026.2.2
+        with:
+          pr-mode: false
+          use-caches: true
+          post-pr-comment: ${{ github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork }}
+          use-annotations: true
+          upload-result: true
+          artifact-name: qodana-${{ github.sha }}
+          push-fixes: 'none'
 
   fast:
     needs: plan
@@ -92,51 +103,13 @@ jobs:
         os: ${{ fromJSON(needs.plan.outputs.systems) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
-    env:
-      VCPKG_ROOT: ${{ github.workspace }}/.ci/vcpkg
-      VCPKG_DOWNLOADS: ${{ github.workspace }}/.ci/vcpkg-downloads
-      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.ci/vcpkg-binaries
-      VCPKG_BINARY_SOURCES: clear;default,readwrite
-      VCPKG_DISABLE_METRICS: '1'
     steps:
       - uses: actions/checkout@v6
-      - name: Read vcpkg baseline
-        id: vcpkg
-        shell: pwsh
-        run: |
-          $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
-          if ($baseline -notmatch '^[0-9a-f]{40}$') {
-            throw 'vcpkg.json must specify a 40-character builtin-baseline'
-          }
-          "baseline=$baseline" >> $env:GITHUB_OUTPUT
-          New-Item -ItemType Directory -Force $env:VCPKG_DOWNLOADS, $env:VCPKG_DEFAULT_BINARY_CACHE
-      - name: Check out pinned vcpkg
-        uses: actions/checkout@v6
         with:
-          repository: microsoft/vcpkg
-          ref: ${{ steps.vcpkg.outputs.baseline }}
-          path: .ci/vcpkg
-          fetch-depth: 0
-      - name: Cache native dependencies
-        uses: actions/cache@v5
+          persist-credentials: false
+      - uses: ./.github/actions/setup-native
         with:
-          path: |
-            ${{ env.VCPKG_DOWNLOADS }}
-            ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
-          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('vcpkg.json', 'buildSrc/src/main/kotlin/GenerateClangFormatPort.kt') }}
-          restore-keys: |
-            vcpkg-${{ runner.os }}-${{ runner.arch }}-
-      - name: Bootstrap vcpkg (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          & "$env:VCPKG_ROOT/bootstrap-vcpkg.bat" -disableMetrics
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Bootstrap vcpkg (Linux/macOS)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+          profile: plugin
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -207,11 +180,15 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
       - name: Run JetBrains Plugin Verifier
         run: ./gradlew verifyPlugin --stacktrace
+      - name: Bind the verified ZIP to its producer
+        run: python3 -B dev/prepare_release.py --record build/distributions
       - name: Preserve the exact distribution checked by Plugin Verifier
         uses: actions/upload-artifact@v7
         with:
           name: verified-plugin-${{ github.sha }}
-          path: build/distributions/*.zip
+          path: |
+            build/distributions/*.zip
+            build/distributions/provenance.json
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         if: always()
@@ -220,92 +197,35 @@ jobs:
           path: build/reports/pluginVerifier
           if-no-files-found: error
 
-  benchmark:
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '25'
-      - uses: gradle/actions/setup-gradle@v6
-      - run: ./gradlew benchmarkGpu --stacktrace
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: benchmarks-${{ github.sha }}
-          path: build/test-results/benchmarkGpu/
-
-  replay:
-    needs: plan
-    if: >-
-      github.ref == 'refs/heads/main' &&
-      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != ''))
-    runs-on: ${{ fromJSON(vars.GPU_RUNNER == 'enabled' && '["self-hosted","linux","gpu"]' || '["ubuntu-latest"]') }}
-    environment: trusted-replay
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - name: Check maintainer replay evidence
-        if: vars.GPU_RUNNER != 'enabled'
-        env:
-          REPLAY_REPORT: ${{ vars.REPLAY_REPORT }}
-        run: python3 dev/renderdoc/release.py --check
-      - uses: actions/setup-java@v5
-        if: vars.GPU_RUNNER == 'enabled'
-        with:
-          distribution: temurin
-          java-version: '25'
-      - uses: gradle/actions/setup-gradle@v6
-        if: vars.GPU_RUNNER == 'enabled'
-      - run: python3 dev/renderdoc/run.py --validate --extended
-        if: vars.GPU_RUNNER == 'enabled'
-      - run: ./gradlew renderDocTest --stacktrace
-        if: vars.GPU_RUNNER == 'enabled'
-        env:
-          SLANG_RENDERDOC_CAPTURE: ${{ github.workspace }}/build/renderdoc/frame.rdc
-          SLANG_RENDERDOC_EXTENDED: ${{ github.workspace }}/build/renderdoc/extended.rdc
-          SLANG_RENDERDOC_FIXTURE: ${{ github.workspace }}/dev/playground/renderdoc
-      - uses: actions/upload-artifact@v7
-        with:
-          name: replay-${{ github.sha }}
-          path: |
-            build/test-results/renderDocTest/*.xml
-            replay-report.json
-          if-no-files-found: error
-
   candidate:
     if: always()
     runs-on: ubuntu-latest
     permissions:
       actions: read
-    needs: [plan, fast, test, verify, quality, benchmark, replay]
+    needs: [plan, fast, test, verify, quality]
     steps:
       - name: Require checks for ${{ github.sha }}
         env:
           RESULTS: ${{ toJSON(needs) }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
           SOURCE_RUN: ${{ needs.plan.outputs.run }}
           SYSTEMS: ${{ needs.plan.outputs.systems }}
         run: |
           required=(plan)
           if [[ -z "$SOURCE_RUN" ]]; then required+=(fast verify quality test); fi
           if [[ -n "$SOURCE_RUN" && "$SYSTEMS" != '[]' ]]; then required+=(test); fi
-          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then required+=(benchmark replay); fi
-          if [[ -n "$RELEASE_TAG" ]]; then
-            [[ "$GITHUB_REF" == refs/heads/main && -n "$SOURCE_RUN" && "$SYSTEMS" == '[]' ]]
-            required+=(replay)
-          fi
+          failed=0
           for job in "${required[@]}"; do
-            jq -e --arg job "$job" '.[$job].result == "success"' <<<"$RESULTS"
+            status=$(jq -r --arg job "$job" '.[$job].result // "missing"' <<<"$RESULTS")
+            echo "- $job: $status" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            if [[ "$status" != success ]]; then
+              echo "::error::$job: $status; inspect the job for test failures or runner availability"
+              failed=1
+            fi
           done
+          exit "$failed"
       - name: Require reports and packages for this run and revision
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
           SOURCE_RUN: ${{ needs.plan.outputs.run }}
           SYSTEMS: ${{ needs.plan.outputs.systems }}
           SKIP_MACOS: ${{ needs.plan.outputs.waived }}
@@ -322,11 +242,6 @@ jobs:
           for os in $(jq -r '.[]' <<<"$SYSTEMS"); do
             required+=("tests-$os" "plugin-distribution-$os")
           done
-          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
-            required+=(benchmarks replay)
-          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && -n "$RELEASE_TAG" ]]; then
-            required+=(replay)
-          fi
           for name in "${required[@]}"; do
             if ! grep -Fxq "$name-$GITHUB_SHA" <<<"$artifacts"; then
               echo "::error::Missing artifact $name-$GITHUB_SHA"
@@ -334,7 +249,7 @@ jobs:
             fi
           done
       - name: Fetch the verified distribution
-        if: inputs.release_tag == '' && github.event_name != 'schedule'
+        if: github.event_name != 'schedule'
         uses: actions/download-artifact@v8
         with:
           github-token: ${{ github.token }}
@@ -342,63 +257,11 @@ jobs:
           name: ${{ needs.plan.outputs.artifact || format('verified-plugin-{0}', github.sha) }}
           path: validated
       - name: Record validation for these exact files
-        if: inputs.release_tag == '' && github.event_name != 'schedule'
+        if: github.event_name != 'schedule'
         uses: actions/upload-artifact@v7
         with:
           name: validated-${{ needs.plan.outputs.waived == 'true' && 'no-macos-' || '' }}${{ needs.plan.outputs.tree }}
-          path: validated/*.zip
+          path: |
+            validated/*.zip
+            validated/provenance.json
           if-no-files-found: error
-
-  publish:
-    needs: [plan, candidate]
-    if: >-
-      ${{ !cancelled() && needs.candidate.result == 'success' &&
-      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_tag != '' }}
-    runs-on: ubuntu-latest
-    concurrency: plugin-publication
-    environment: release
-    permissions:
-      contents: write
-      actions: read
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v8
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ needs.plan.outputs.run }}
-          name: ${{ needs.plan.outputs.artifact }}
-          path: verified
-      - name: Require Marketplace credentials before creating a protected tag
-        if: inputs.marketplace
-        env:
-          MARKETPLACE_TOKEN: ${{ secrets.MARKETPLACE_TOKEN }}
-        run: test -n "$MARKETPLACE_TOKEN"
-      - name: Validate distribution and prepare GitHub draft
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.release_tag }}
-        run: |
-          python3 dev/release.py --check "$TAG"
-          python3 dev/prepare_release.py "$TAG" verified
-          [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" == "$GITHUB_SHA" ]]
-          gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"
-          gh release create "$TAG" --verify-tag --draft --generate-notes --title "$TAG" \
-            "slang-$TAG.zip" "slang-$TAG.zip.sha256"
-      - name: Submit the same ZIP to JetBrains Marketplace
-        if: inputs.marketplace
-        env:
-          MARKETPLACE_TOKEN: ${{ secrets.MARKETPLACE_TOKEN }}
-          TAG: ${{ inputs.release_tag }}
-        run: |
-          : "${MARKETPLACE_TOKEN:?Configure MARKETPLACE_TOKEN in the release environment}"
-          curl --silent --show-error --fail --max-time 180 \
-            --header "Authorization: Bearer $MARKETPLACE_TOKEN" \
-            --form pluginId=34360 --form "file=@slang-$TAG.zip" \
-            --output /dev/null https://plugins.jetbrains.com/api/updates/upload
-      - name: Publish the prepared GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.release_tag }}
-        run: gh release edit "$TAG" --draft=false

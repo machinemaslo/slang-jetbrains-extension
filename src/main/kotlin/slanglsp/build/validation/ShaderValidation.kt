@@ -56,6 +56,7 @@ import slanglsp.build.ShaderTargets
 import slanglsp.build.ShaderVariant
 import slanglsp.build.ValidationMode
 import slanglsp.build.discoveryChanges
+import slanglsp.build.engine.REQUIREMENTS_FILE
 import slanglsp.build.hasStoredDependencies
 import slanglsp.gpu.validation.PIPELINE_FILE
 import slanglsp.gpu.validation.pipelineDiagnostics
@@ -89,6 +90,8 @@ internal class ShaderValidation(private val project: Project, private val scope:
     private val history = ValidationHistory()
     private val publications = MutableStateFlow(0L)
     val revision = publications.asStateFlow()
+    @Volatile var resetRevision = 0L
+        private set
 
     /** Compiler invalidation can also arrive outside the pending-set lock. */
     internal fun refreshDiagnostics() {
@@ -261,6 +264,10 @@ internal class ShaderValidation(private val project: Project, private val scope:
 
     private fun changed(file: VirtualFile, saved: Boolean, created: Boolean = false) {
         if (project.isDisposed || !file.isInLocalFileSystem) return
+        if (file.name == REQUIREMENTS_FILE && file.parent?.path == project.basePath) {
+            resetRequirements(saved)
+            return
+        }
         if (file.name == PIPELINE_FILE && file.parent?.path == project.basePath) {
             refreshDiagnostics()
             return
@@ -284,8 +291,16 @@ internal class ShaderValidation(private val project: Project, private val scope:
         }
     }
 
+    private fun resetRequirements(saved: Boolean) {
+        reset()
+        if (options.validation != ValidationMode.OFF && (saved || options.validation == ValidationMode.TYPING)) {
+            refreshOpenFiles()
+        }
+    }
+
     private fun reset() {
         synchronized(pending) {
+            resetRevision++
             pending.clear()
             history.clear()
             changes.value++
@@ -327,14 +342,22 @@ internal class ShaderValidation(private val project: Project, private val scope:
         bus.subscribe(VirtualFileManager.VFS_CHANGES, object : BulkFileListener {
             override fun after(events: List<VFileEvent>) {
                 if (project.isDisposed) return
+                val root = project.basePath
+                val pipelinePath = "$root/$PIPELINE_FILE"
+                val requirementsPath = "$root/$REQUIREMENTS_FILE"
                 for (event in events) {
-                    if ((event is VFileMoveEvent && event.oldPath == "${project.basePath}/$PIPELINE_FILE") ||
-                        (event is VFilePropertyChangeEvent && event.isRename && event.oldPath == "${project.basePath}/$PIPELINE_FILE")
-                    ) refreshDiagnostics()
+                    val oldPath = when (event) {
+                        is VFileMoveEvent -> event.oldPath
+                        is VFilePropertyChangeEvent -> if (event.isRename) event.oldPath else null
+                        else -> null
+                    }
+                    if (oldPath == pipelinePath) refreshDiagnostics()
+                    if (oldPath == requirementsPath) resetRequirements(saved = true)
                     val file = (if (event is VFileCopyEvent) event.findCreatedFile() else event.file) ?: continue
                     if (event is VFileCreateEvent || event is VFileCopyEvent) {
                         if (!file.isDirectory) changed(file, saved = true, created = true)
-                    } else if (event is VFileContentChangeEvent && event.isFromRefresh || event is VFileDeleteEvent ||
+                    } else if (event is VFileContentChangeEvent && (event.isFromRefresh || file.name == REQUIREMENTS_FILE) ||
+                        event is VFileDeleteEvent ||
                         event is VFileMoveEvent || event is VFilePropertyChangeEvent && event.isRename
                     ) {
                         changed(file, saved = true)

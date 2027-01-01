@@ -1,0 +1,149 @@
+name: 04 · Release
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Plugin tag (vMAJOR.MINOR.PATCH)
+        type: string
+        required: true
+      publish:
+        description: Publish after protected approval (otherwise dry run)
+        type: boolean
+        default: false
+      marketplace:
+        description: Also submit to JetBrains Marketplace
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  plan:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+      artifact: ${{ steps.plan.outputs.artifact }}
+      digest: ${{ steps.verify.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          MARKETPLACE: ${{ inputs.marketplace }}
+        run: |
+          test -n "$RELEASE_TAG"
+          python3 -B dev/ci_plan.py
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.plan.outputs.run }}
+          name: ${{ steps.plan.outputs.artifact }}
+          path: verified
+      - name: Verify exact distribution before approval
+        id: verify
+        env:
+          SOURCE_RUN: ${{ steps.plan.outputs.run }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          python3 -B dev/prepare_release.py "$TAG" verified
+          echo "digest=$(cut -d' ' -f1 "slang-$TAG.zip.sha256")" >> "$GITHUB_OUTPUT"
+          cat "slang-$TAG.zip.sha256" >> "$GITHUB_STEP_SUMMARY"
+
+  replay:
+    needs: plan
+    if: github.ref == 'refs/heads/main'
+    runs-on: ${{ fromJSON(vars.GPU_RUNNER == 'enabled' && '["self-hosted","linux","gpu"]' || '["ubuntu-24.04"]') }}
+    environment: trusted-replay
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/software-replay
+        if: vars.GPU_RUNNER != 'enabled' && vars.SOFTWARE_REPLAY == 'enabled'
+      - name: Check trusted replay evidence
+        if: vars.GPU_RUNNER != 'enabled' && vars.SOFTWARE_REPLAY != 'enabled'
+        env:
+          REPLAY_REPORT: ${{ vars.REPLAY_REPORT }}
+        run: python3 dev/renderdoc/release.py --check
+      - uses: actions/setup-java@v5
+        if: vars.GPU_RUNNER == 'enabled'
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@v6
+        if: vars.GPU_RUNNER == 'enabled'
+      - if: vars.GPU_RUNNER == 'enabled'
+        run: python3 -B -m dev.verification run renderdoc
+      - uses: actions/upload-artifact@v7
+        if: vars.GPU_RUNNER == 'enabled' || vars.SOFTWARE_REPLAY != 'enabled'
+        with:
+          name: replay-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            build/test-results/renderDocTest/*.xml
+            replay-report.json
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, replay]
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      inputs.publish && needs.plan.result == 'success' && needs.replay.result == 'success'
+    runs-on: ubuntu-latest
+    concurrency: plugin-publication
+    environment: release
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.plan.outputs.run }}
+          name: ${{ needs.plan.outputs.artifact }}
+          path: verified
+      - name: Require Marketplace credentials before creating a protected tag
+        if: inputs.marketplace
+        env:
+          MARKETPLACE_TOKEN: ${{ secrets.MARKETPLACE_TOKEN }}
+        run: test -n "$MARKETPLACE_TOKEN"
+      - name: Validate distribution and prepare GitHub draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+          SOURCE_RUN: ${{ needs.plan.outputs.run }}
+          APPROVED_DIGEST: ${{ needs.plan.outputs.digest }}
+        run: |
+          python3 dev/release.py --check "$TAG"
+          python3 dev/prepare_release.py "$TAG" verified
+          [[ "$(cut -d' ' -f1 "slang-$TAG.zip.sha256")" == "$APPROVED_DIGEST" ]]
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" == "$GITHUB_SHA" ]]
+          gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"
+          gh release create "$TAG" --verify-tag --draft --generate-notes --title "$TAG" \
+            "slang-$TAG.zip" "slang-$TAG.zip.sha256"
+      - name: Submit the same ZIP to JetBrains Marketplace
+        if: inputs.marketplace
+        env:
+          MARKETPLACE_TOKEN: ${{ secrets.MARKETPLACE_TOKEN }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          : "${MARKETPLACE_TOKEN:?Configure MARKETPLACE_TOKEN in the release environment}"
+          sha256sum --check "slang-$TAG.zip.sha256"
+          curl --silent --show-error --fail --max-time 180 \
+            --header "Authorization: Bearer $MARKETPLACE_TOKEN" \
+            --form pluginId=34360 --form "file=@slang-$TAG.zip" \
+            --output /dev/null https://plugins.jetbrains.com/api/updates/upload
+      - name: Publish the prepared GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: gh release edit "$TAG" --draft=false

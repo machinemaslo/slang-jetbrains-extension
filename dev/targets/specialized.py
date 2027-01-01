@@ -6,8 +6,12 @@ from pathlib import Path
 import re
 import shutil
 
-from .commands import invoke
-from .vm import kernel_size
+if __package__:
+    from .commands import invoke
+    from .vm import kernel_size
+else:
+    from commands import invoke
+    from vm import kernel_size
 
 
 VERSION = "2026.22"

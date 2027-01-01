@@ -23,9 +23,12 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import slanglsp.TestDependencies
+import slanglsp.build.engine.outputChecks
+import slanglsp.build.targets.ShaderOutput
 import slanglsp.build.validation.ShaderValidation
 import slanglsp.build.validation.ValidationCoverage
 import slanglsp.compiler.Compiler
@@ -36,6 +39,51 @@ import slanglsp.settings.project.ProjectSettings
 
 @Timeout(60)
 internal class ShaderValidationTest {
+    @Test
+    fun automaticChecksRejectOverlappingOutputAndClearAfterRepair() {
+        val fixture = NativeServerSupport.isolatedFixture("ValidateOutput")
+        runInEdtAndWait { fixture.setUp() }
+        val project = fixture.project
+        try {
+            lateinit var shader: PsiFile
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                    shader = fixture.addFileToProject("pass.slang", "// shader\n")
+                    fixture.tempDirPath
+                }
+            }
+            assumeTrue("spirv-val" in outputChecks(project, ShaderOutput.SPIRV, false).tools)
+            IndexingTestUtil.waitUntilIndexesAreReady(project)
+            val validation = project.service<ShaderValidation>()
+            fun update(offset: Int) = runInEdtAndWait {
+                val document = shader.fileDocument
+                WriteCommandAction.runWriteCommandAction(project) {
+                    document.replaceAllText("""
+                        struct Tile { float scale; [[vk::offset($offset)]] float4 tint; float weight; };
+                        StructuredBuffer<Tile> tiles;
+                        [shader("fragment")] float shade() : SV_Target { return tiles[0].weight; }
+                    """.trimIndent())
+                }
+                PsiDocumentManager.getInstance(project).commitDocument(document)
+            }
+            runInEdtAndWait {
+                project.service<ShaderBuildSettings>().options = BuildOptions(validation = ValidationMode.TYPING, delayMillis = 200)
+            }
+            val file = shader.virtualFile
+            update(0)
+            assertNotNull(NativeServerSupport.awaitResult {
+                validation.diagnostics(file).singleOrNull { "overlap" in it.second && "spirv-val" in it.second }
+            })
+            assertEquals(ValidationCoverage(failed = 1), validation.coverage(file))
+            update(64)
+            assertNotNull(NativeServerSupport.awaitResult {
+                true.takeIf { validation.coverage(file).passed == 1 && validation.diagnostics(file).isEmpty() }
+            })
+        } finally {
+            runInEdtAndWait { fixture.tearDown() }
+        }
+    }
+
     @Test
     fun explicitValidationSurvivesSwitchingAndTracksEditsWithAutomaticChecksOff() {
         val fixture = NativeServerSupport.isolatedFixture("ExplicitValidation")

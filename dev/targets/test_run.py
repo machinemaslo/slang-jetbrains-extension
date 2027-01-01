@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from dev.targets.test_specialized import container
+
 if __package__:
     from . import run
 else:
@@ -42,6 +44,8 @@ class TargetRunTest(unittest.TestCase):
             stdout.write(b"validator 1\n")
         elif command[0] == str(self.validator):
             code = self.validation_exit
+            if "-o" in command and code == 0:
+                (cwd / command[command.index("-o") + 1]).write_bytes(b"\x03\x02#\x07" + bytes(16))
         elif "-no-codegen" in command:
             if "c" in command:
                 code = 1
@@ -77,17 +81,19 @@ class TargetRunTest(unittest.TestCase):
         manifest["artifacts"] = run.evidence.inventory(self.output)
         run.evidence.save(self.output / "manifest.json", manifest)
 
-    def test_recipe_v2_collects_additional_artifacts_and_assembly_profiles(self):
+    def test_recipe_v3_collects_additional_artifacts_and_assembly_profiles(self):
+        self.vm_output = container()
         self.extra_targets = ("hpp", "cuh", "slangvm", "spirv-asm", "dxil-asm", "dxbc-asm",
                               "metallib-asm", "wgsl-spirv-asm")
         manifest = self.collect()
         common = manifest["probes"]["common"]
-        self.assertEqual(common["recipeVersion"], 2)
+        self.assertEqual(common["recipeVersion"], 3)
         for target in ("c", *self.extra_targets):
             with self.subTest(target=target):
                 record = common["targets"][target]
                 self.assertEqual(record["artifact"]["output"], f"fill.{target}")
-                self.assertEqual(record["validation"]["status"], "skipped")
+                checked = target in ("c", "hpp", "slangvm", "spirv-asm", "wgsl-spirv-asm")
+                self.assertEqual(record["validation"]["status"], "passed" if checked else "skipped")
                 for phase in ("noCodegen", "artifact"):
                     command = record[phase]["command"]
                     if target in ("dxil-asm", "dxbc-asm"):
@@ -122,12 +128,52 @@ class TargetRunTest(unittest.TestCase):
 
     def test_replay_rejects_unknown_and_non_integer_recipe_versions(self):
         manifest = self.collect()
-        for version in (0, 3, True, 2.0, "2", None):
+        for version in (0, 4, True, 2.0, "2", None):
             with self.subTest(version=version):
                 manifest["probes"]["common"]["recipeVersion"] = version
                 self.save_common(manifest)
                 with self.assertRaisesRegex(ValueError, "recipe version"):
                     run.verify(self.output)
+
+    def test_assembly_replay_binds_both_steps_and_preserves_v2(self):
+        self.extra_targets = ("spirv-asm",)
+        manifest = self.collect()
+        common = manifest["probes"]["common"]
+        record = common["targets"]["spirv-asm"]
+        result = record["validation"]
+        self.assertEqual(result["assembly"]["output"], "spirv-asm.spv")
+        self.assertEqual(result["verification"]["command"][-1], "spirv-asm.spv")
+        result["verification"]["command"][-1] = "fill.spv"
+        self.save_common(manifest)
+        with self.assertRaisesRegex(ValueError, "recipe"):
+            run.verify(self.output)
+        record["validation"] = {"status": "passed"}
+        self.save_common(manifest)
+        with self.assertRaisesRegex(ValueError, "malformed"):
+            run.verify(self.output)
+        common["recipeVersion"] = 2
+        for name in ("c", "spirv-asm"):
+            common["targets"][name]["validation"] = {"status": "skipped"}
+        self.save_common(manifest)
+        self.assertEqual(run.verify(self.output), manifest)
+
+    def test_assembly_requires_successful_validation_of_assembled_binary(self):
+        self.extra_targets = ("spirv-asm",)
+        original = self.execute
+
+        def reject(command, **kwargs):
+            result = original(command, **kwargs)
+            if command[-1] == "spirv-asm.spv" and "-o" not in command:
+                result.returncode = 1
+            return result
+
+        self.execute = reject
+        report = self.collect()
+        result = report["probes"]["common"]["targets"]["spirv-asm"]["validation"]
+        self.assertEqual(result["assembly"]["status"], "passed")
+        self.assertEqual(result["status"], "failed")
+        with self.assertRaisesRegex(ValueError, "spirv-asm.validation"):
+            run.check_required(report)
 
     def test_malformed_vm_artifact_fails_collection_phase_and_replay_of_claimed_success(self):
         path = self.root / "truncated.slangvm"
@@ -150,6 +196,61 @@ class TargetRunTest(unittest.TestCase):
         self.save_common(manifest)
         with self.assertRaisesRegex(ValueError, "Slang VM"):
             run.verify(self.output)
+
+    def test_cuda_rehashed_contradictions_are_rejected_by_both_verifiers(self):
+        from dev.targets import cuda
+        from dev.targets.test_cuda import PTX, ELF
+
+        manifest = self.collect()
+        (self.output / "common/fill.ptx").write_bytes(PTX + b"\0")
+
+        def execute(args, cwd, stdout, **options):
+            if args[-1] == "assembled.cubin":
+                (cwd / args[-1]).write_bytes(ELF)
+                code = 0
+            elif args[-1] == "ptxas-negative.cubin":
+                stdout.write(b"error: invalid_slang_ptx\n")
+                code = 255
+            else:
+                stdout.write(b"missing driver\n")
+                code = 77
+            return subprocess.CompletedProcess(args, code)
+
+        with (patch.object(subprocess, "run", side_effect=execute),
+              patch.dict(cuda.os.environ, SLANG_CUDA_RUN="1"),
+              patch.object(cuda.shutil, "which", lambda name: name if name == "ptxas" else None)):
+            probe = cuda.probe(self.compiler, self.output, run.evidence.SOURCE)
+        # The recorded producer is Linux, including when testing replay on Windows.
+        for cmd in probe["commands"].values():
+            cmd["command"] = [arg.replace("\\", "/") for arg in cmd["command"]]
+        absent = {"status": "unavailable", "reason": "test"}
+        skip = {"validation": absent, "runtime": absent}
+        manifest["probes"]["common"]["backendProbes"] = {"cuda": probe, "wgsl": skip, "cpu": skip}
+        self.save_common(manifest)
+        self.assertEqual(run.verify(self.output), manifest)
+
+        def reject():
+            self.save_common(manifest)
+            for verify in (run.evidence.verify, run.verify):
+                with self.assertRaisesRegex(ValueError, "CUDA"):
+                    verify(self.output)
+
+        probe["runtime"]["status"] = "passed"
+        reject()
+        probe["commands"]["dispatch"].update(status="passed", exitCode=0)
+        reject()
+        probe["runtime"]["reason"] = "tile: 2 3 4 5 6 7"
+        (self.output / "cuda/dispatch.log").write_bytes(b"tile: 2 3 4 5 6 7\n")
+        self.save_common(manifest)
+        self.assertEqual(run.verify(self.output), manifest)
+        probe["runtime"]["input"] = "cuda/cu.ptx"
+        reject()
+        probe["runtime"]["input"] = "common/fill.ptx"
+        (self.output / "cuda/ptxas-negative.log").write_bytes(b"unrelated error")
+        reject()
+        (self.output / "cuda/ptxas-negative.log").write_bytes(b"invalid_slang_ptx")
+        (self.output / "common/fill.ptx").write_bytes(PTX + b"changed")
+        reject()
 
     def test_extended_collection_is_explicit_and_replay_never_imports_helpers(self):
         def backend(name, compiler, output):

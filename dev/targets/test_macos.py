@@ -68,12 +68,12 @@ class MetalTest(unittest.TestCase):
             code, stdout = self.dispatch
         return subprocess.CompletedProcess(command, code, stdout, stderr)
 
-    def probe(self, opt_in="1"):
+    def probe(self, opt_in="1", common=None):
         with patch.object(macos.platform, "system", return_value="Darwin"), \
                 patch.object(macos.shutil, "which", return_value="tool"), \
                 patch.object(macos.subprocess, "run", side_effect=self.execute), \
                 patch.dict(macos.os.environ, SLANG_METAL_RUN=opt_in):
-            result = macos.probe(Path("slangc"), self.root, self.source)
+            result = macos.probe(Path("slangc"), self.root, self.source, common=common)
         self.assertEqual(result, json.loads((self.root / "macos.json").read_text(encoding="utf-8")))
         self.assertFalse((self.root / result["directory"] / "check-fill").exists())
         return result
@@ -85,6 +85,20 @@ class MetalTest(unittest.TestCase):
         self.assertEqual(report["layout"]["buffers"]["tiles"]["offsets"]["tint"], 4)
         self.assertEqual(report["sourceSha256"], report["sha256"]["fill.comp.slang"])
         self.assertIn("invalid.metal", report["sha256"])
+
+    def test_fresh_common_library_has_distinct_readback_and_source_gate(self):
+        common = self.root / "common"
+        common.mkdir()
+        msl = common / "fill.metal"
+        msl.write_bytes(b"[[kernel]] void main_0() {}")
+        report = self.probe(common=common)
+        self.assertIn(str(msl), report["commands"]["compile"]["argv"])
+        self.assertEqual(str(common / "fill.metallib"), report["commands"]["dispatch-library"]["argv"][-1])
+        self.assertEqual("passed", report["library-runtime"]["status"])
+        msl.write_bytes(b"[[kernel]] void main_1() {}")
+        report = self.probe(common=common)
+        self.assertEqual("failed", report["compile"]["status"])
+        self.assertNotIn("dispatch-library", report["commands"])
 
     def test_requires_opt_in_and_trusted_source(self):
         report = self.probe("true")

@@ -36,7 +36,7 @@ def probe(slangc: Path, output: Path, source: Path) -> dict:
     if compile_result["status"] != "passed" or not shader.is_file() or not shader.stat().st_size:
         return report
 
-    worker, log = invoke(directory, "wgpu", sys.executable, "-I", "-X", "utf8", FIXTURES / "worker.py")
+    worker, log = invoke(directory, "wgpu", sys.executable, "-IB", "-X", "utf8", FIXTURES / "worker.py")
     report["worker"] = worker
     if worker.get("exitCode") == 77 or worker["status"] == "missing":
         reason = worker.get("reason") or (log.splitlines()[-1][:512] if log else "WebGPU unavailable")

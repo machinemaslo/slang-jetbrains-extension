@@ -65,6 +65,9 @@ def ensure_replay(sha):
     if any(item["name"] == "GPU_RUNNER" and item["value"] == "enabled" for item in variables):
         print("The dedicated GPU runner will record replay in Actions.")
         return
+    if any(item["name"] == "SOFTWARE_REPLAY" and item["value"] == "enabled" for item in variables):
+        print("The hosted Linux runner will verify both captures and IntelliJ replay on Mesa.")
+        return
     for item in api("environments/trusted-replay/variables?per_page=100")["variables"]:
         if item["name"] == "REPLAY_REPORT":
             try:
@@ -91,7 +94,7 @@ def ensure_replay(sha):
 
 
 def launch(marketplace):
-    from ci_plan import find_build
+    from ci_plan import find_build, require_backends
 
     sha = require_main()
     tag = "v" + version()
@@ -99,14 +102,15 @@ def launch(marketplace):
         raise SystemExit("Merge the version change in build.gradle.kts before releasing")
     check_version(tag)
     tree = output("git", "rev-parse", "HEAD^{tree}")
-    if not find_build(tree, main_only=True):
-        raise SystemExit("No successful main build for this tree. Run Build and verify with a blank tag first.")
+    if not find_build(tree, main_only=True, revision=sha):
+        raise SystemExit("Run Verify changes on the current main revision first.")
+    require_backends(sha)
     print(f"Preparing {tag} from {sha} (Marketplace: {marketplace})", flush=True)
     ensure_replay(sha)
     if require_main() != sha:
         raise SystemExit("main changed during replay")
     check_version(tag)
-    subprocess.run(["gh", "workflow", "run", "build.yml", "--ref", "main", "-f", f"release_tag={tag}",
+    subprocess.run(["gh", "workflow", "run", "release.yml", "--ref", "main", "-f", "publish=true", "-f", f"release_tag={tag}",
                     "-f", f"marketplace={str(marketplace).lower()}"], check=True)
     print("Review the GitHub Actions run and approve the release deployment to publish.")
 
@@ -123,3 +127,5 @@ if __name__ == "__main__":
     else:
         require_main()
         check_version(args.check)
+        from ci_plan import require_backends
+        require_backends(os.environ["GITHUB_SHA"])

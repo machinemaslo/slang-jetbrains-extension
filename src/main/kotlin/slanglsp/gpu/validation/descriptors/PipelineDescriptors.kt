@@ -33,12 +33,12 @@ internal fun Binding.descriptorType(): String? = when {
 }
 
 // Vulkan has a single binding namespace. reflectedBinding alone only rejects duplicates of the same kind.
-internal fun ShaderModule.singleDescriptors(): Map<Address.Vulkan, Binding?> {
+internal fun ShaderModule.uniqueDescriptors(includeArrays: Boolean = false): Map<Address.Vulkan, Binding?> {
     val result = hashMapOf<Address.Vulkan, Binding?>()
     for (item in bindings) {
         ProgressManager.checkCanceled()
         val address = declaredAddress(item) as? Address.Vulkan ?: continue
-        result[address] = item.takeIf { address !in result && it.count == 1L }
+        result[address] = item.takeIf { address !in result && (it.count == 1L || includeArrays && it.count > 1) }
     }
     return result
 }
@@ -76,7 +76,7 @@ internal class PipelineDescriptors {
                     uncertain.add(address)
                     continue
                 }
-                val binding = descriptors.getOrPut(access.shader) { shader.singleDescriptors() }[address]
+                val binding = descriptors.getOrPut(access.shader) { shader.uniqueDescriptors() }[address]
                 val targets = when (binding?.resourceKind) {
                     "Texture" -> textures.takeUnless { binding.resourceType == "Buffer" }
                     "Buffer" -> buffers

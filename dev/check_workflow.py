@@ -11,16 +11,25 @@ from zipfile import ZipFile
 
 import yaml
 import ci_plan
+import prepare_release
 import release as launcher
 from renderdoc.release import validate
 
 
 jobs = yaml.safe_load(Path(".github/workflows/build.yml").read_text())["jobs"]
 candidate = jobs["candidate"]
-publish = jobs["publish"]
-assert set(publish["needs"]) == {"plan", "candidate"} and "needs.candidate.result == 'success'" in publish["if"]
-assert "refs/heads/main" in jobs["replay"]["if"] and "refs/heads/main" in publish["if"]
-assert set(candidate["needs"]) == {"plan", "fast", "test", "verify", "quality", "benchmark", "replay"}
+release_workflow = yaml.safe_load(Path(".github/workflows/release.yml").read_text())
+release_jobs = release_workflow["jobs"]
+publish = release_jobs["publish"]
+assert set(publish["needs"]) == {"plan", "replay"} and "needs.replay.result == 'success'" in publish["if"]
+assert "inputs.publish" in publish["if"] and "needs.plan.result == 'success'" in publish["if"]
+assert release_workflow[True]["workflow_dispatch"]["inputs"]["publish"]["default"] is False
+assert set(release_workflow[True]) == {"workflow_dispatch"}
+assert publish["environment"] == "release" and release_jobs["replay"]["environment"] == "trusted-replay"
+assert release_workflow["permissions"] == {"contents": "read", "actions": "read"}
+assert all("permissions" not in release_jobs[job] for job in ("plan", "replay"))
+assert "refs/heads/main" in release_jobs["replay"]["if"] and "refs/heads/main" in publish["if"]
+assert set(candidate["needs"]) == {"plan", "fast", "test", "verify", "quality"}
 matrix = jobs["test"]["strategy"]["matrix"]["os"]
 condition = jobs["plan"]["steps"][1]["env"]["SKIP_MACOS"]
 assert "needs.plan.outputs.systems" in matrix and "'skip-macos'" in condition
@@ -35,12 +44,15 @@ def run(script, **env):
     )
 
 
-def check(event, tag="", extra=(), skip_macos=False, cached=None):
+def check(event, skip_macos=False, cached=None):
     with patch.object(ci_plan, "find_build", side_effect=lambda tree, main_only=False, partial=False:
                       {"run": "123", "artifact": "validated"} if cached == ("partial" if partial else "full") else None), \
             patch.object(ci_plan, "require_main"), patch.object(ci_plan, "check_version"), \
             patch.dict(os.environ, GITHUB_REF="refs/heads/main"):
-        plan = ci_plan.plan("tree", event, skip_macos, tag, False)
+        plan = ci_plan.plan("tree", event, skip_macos, "", False)
+    if event not in ("pull_request", "merge_group"):
+        assert not plan["run"]
+        cached = None
     if cached == "full":
         systems = []
     elif cached == "partial":
@@ -51,16 +63,16 @@ def check(event, tag="", extra=(), skip_macos=False, cached=None):
             systems.append("macos-latest")
     assert json.loads(plan["systems"]) == systems
     inputs = dict(SOURCE_RUN=plan["run"], SYSTEMS=plan["systems"], SKIP_MACOS=plan["waived"])
-    required = ["plan", *extra]
+    required = ["plan"]
     if not cached:
         required.extend(("fast", "verify", "quality"))
     if systems:
         required.append("test")
     results = {job: {"result": "success" if job in required else "skipped"} for job in candidate["needs"]}
 
-    def passes(rows, ref="refs/heads/main"):
+    def passes(rows):
         result = run(candidate["steps"][0]["run"], RESULTS=json.dumps(rows),
-                     GITHUB_EVENT_NAME=event, GITHUB_REF=ref, RELEASE_TAG=tag, **inputs)
+                     GITHUB_EVENT_NAME=event, **inputs)
         return result.returncode == 0
 
     assert passes(results), event
@@ -68,23 +80,16 @@ def check(event, tag="", extra=(), skip_macos=False, cached=None):
         assert not passes({key: value for key, value in results.items() if key != job}), (event, job)
         for outcome in ("cancelled", "skipped", "failure"):
             assert not passes({**results, job: {"result": outcome}}), (event, job, outcome)
-    if tag:
-        assert not passes(results, "refs/heads/feature")
-
     artifacts = [] if cached else ["fast", "plugin-verifier-IDEA", "verified-plugin", "qodana",
                                    "integration-tests-ubuntu-latest", "integration-tests-windows-latest"]
     for os_name in systems:
         artifacts.extend((f"tests-{os_name}", f"plugin-distribution-{os_name}"))
-    if "replay" in extra:
-        artifacts.append("replay")
-    if "benchmark" in extra:
-        artifacts.append("benchmarks")
 
     def reports_pass(stale=None):
         names = "\n".join(f"{name}-{'def' if name == stale else 'abc'}" for name in artifacts)
         cli = 'gh() { [[ "$3" == repos/example/plugin/actions/runs/42/artifacts ]] && echo "$ARTIFACTS"; }\n'
         return run(cli + candidate["steps"][1]["run"], GITHUB_REPOSITORY="example/plugin", GITHUB_RUN_ID="42",
-                   GITHUB_EVENT_NAME=event, RELEASE_TAG=tag, ARTIFACTS=names, GITHUB_SHA="abc", **inputs).returncode == 0
+                   GITHUB_EVENT_NAME=event, ARTIFACTS=names, GITHUB_SHA="abc", **inputs).returncode == 0
 
     assert reports_pass(), event
     for name in artifacts:
@@ -95,10 +100,9 @@ for trigger in ("pull_request", "merge_group", "push", "workflow_dispatch"):
     check(trigger)
     check(trigger, cached="full")
     check(trigger, cached="partial")
-check("schedule", extra=("benchmark", "replay"))
+check("schedule", cached="full")
 check("pull_request", skip_macos=True)
 check("pull_request", skip_macos=True, cached="partial")
-check("workflow_dispatch", tag="v0.1.3", extra=("replay",), skip_macos=True, cached="full")
 
 
 def must_abort(action):
@@ -111,10 +115,32 @@ def must_abort(action):
 
 
 with patch.object(ci_plan, "find_build", return_value=None), patch.object(ci_plan, "require_main"), \
+        patch.object(ci_plan, "require_backends"), \
         patch.object(ci_plan, "check_version"), patch.dict(os.environ, GITHUB_REF="refs/heads/main"):
     must_abort(lambda: ci_plan.plan("tree", "workflow_dispatch", False, "v0.1.3", True))
     must_abort(lambda: ci_plan.plan("tree", "workflow_dispatch", False, "", True))
     must_abort(lambda: ci_plan.plan("tree", "pull_request", False, "v0.1.3", True))
+
+with patch.object(ci_plan, "find_build", return_value={"run": "1", "artifact": "validated"}) as find, \
+        patch.object(ci_plan, "require_main", return_value="abc"), patch.object(ci_plan, "require_backends") as backend, \
+        patch.object(ci_plan, "check_version"), patch.dict(os.environ, GITHUB_REF="refs/heads/main"):
+    assert ci_plan.plan("tree", "workflow_dispatch", False, "v0.1.3", False)["systems"] == "[]"
+    find.assert_called_once_with("tree", main_only=True, revision="abc")
+    backend.assert_called_once_with("abc")
+
+native_run = dict(id=1, head_sha="abc", head_branch="main", event="push", conclusion="success",
+                  head_repository={"id": 1}, repository={"id": 1}, html_url="test")
+native_files = [dict(name=f"target-validation-{platform}-abc", expired=False, size_in_bytes=100)
+                for platform in ("x64-linux", "x64-windows", "x64-osx")]
+for change, files, outcome in (({}, native_files, "success"), ({"head_sha": "other"}, native_files, "success"),
+                               ({"event": "pull_request"}, native_files, "success"),
+                               ({}, native_files[:2], "success"), ({}, native_files, "skipped")):
+    with patch.object(ci_plan, "api", side_effect=[{"workflow_runs": [{**native_run, **change}]},
+                      {"artifacts": files}, {"jobs": [{"name": "replay", "conclusion": outcome}]}]):
+        if change or len(files) != 3 or outcome != "success":
+            must_abort(lambda: ci_plan.require_backends("abc"))
+        else:
+            ci_plan.require_backends("abc")
 
 artifact = {"name": "validated-abc", "expired": False, "size_in_bytes": 100,
             "workflow_run": {"id": 123, "repository_id": 1, "head_repository_id": 1}}
@@ -147,11 +173,13 @@ with patch.object(launcher, "api", side_effect=[{"variables": []},
         patch.object(subprocess, "run") as process:
     launcher.ensure_replay("abc")
     process.assert_not_called()
-with patch.object(launcher, "api", return_value={"variables": [{"name": "GPU_RUNNER", "value": "enabled"}]}), \
-        patch.object(subprocess, "run") as process:
-    launcher.ensure_replay("abc")
-    process.assert_not_called()
-for change in ({"sha": "def"}, {"time": 0}, {"failed": ["test"]}, {"passed": []}):
+for mode in ("GPU_RUNNER", "SOFTWARE_REPLAY"):
+    with patch.object(launcher, "api", return_value={"variables": [{"name": mode, "value": "enabled"}]}), \
+            patch.object(subprocess, "run") as process:
+        launcher.ensure_replay("abc")
+        process.assert_not_called()
+for change in ({"sha": "def"}, {"time": 0}, {"failed": ["test"]}, {"passed": []},
+               {"skipped": report["passed"]}, {"failed": None}, {"time": int(time.time()) + 3600}):
     try:
         validate({**report, **change}, "abc")
     except ValueError:
@@ -176,6 +204,14 @@ with tempfile.TemporaryDirectory() as work:
         jar.writestr("META-INF/plugin.xml", "<idea-plugin><id>slanglsp_r</id><version>0.1.3</version></idea-plugin>")
     with ZipFile("verified/plugin.zip", "w") as archive:
         archive.write("plugin.jar")
+    with patch.dict(os.environ, GITHUB_RUN_ID="123", GITHUB_SHA="abc", GITHUB_REPOSITORY="example/plugin"):
+        prepare_release.record(Path("verified"))
+    preflight = release_jobs["plan"]["steps"][-1]["run"].replace("dev/prepare_release.py", '"$ROOT/dev/prepare_release.py"')
+    env = dict(ROOT=str(root), GITHUB_REPOSITORY="example/plugin", GITHUB_SHA="abc", SOURCE_RUN="123")
+    result = run(preflight, **env, TAG="v0.1.3", GITHUB_OUTPUT="outputs", GITHUB_STEP_SUMMARY="summary")
+    assert result.returncode == 0, result
+    approved = Path("outputs").read_text().strip().removeprefix("digest=")
+    assert approved == Path("summary").read_text().split()[0] and len(approved) == 64
     cli = """
     python3() {
       if [[ "$1" == dev/release.py ]]; then
@@ -196,10 +232,22 @@ with tempfile.TemporaryDirectory() as work:
     for tag, revision, allowed in (("v0.1.3", "abc", True), ("v0.1.4", "abc", False),
                                    ("v0.1.3", "def", False), ("--help", "abc", False)):
         script = draft["run"].replace("dev/prepare_release.py", '"$ROOT/dev/prepare_release.py"')
-        result = run(cli + script, ROOT=str(root), GITHUB_REPOSITORY="example/plugin", GITHUB_SHA="abc",
-                     TAG=tag, REVISION=revision)
+        result = run(cli + script, **env, TAG=tag, REVISION=revision, APPROVED_DIGEST=approved)
         assert (result.returncode == 0) == allowed and ("tag-created" in result.stdout) == allowed, result
         assert ("draft-created" in result.stdout) == allowed
     assert Path("slang-v0.1.3.zip").read_bytes() == Path("verified/plugin.zip").read_bytes()
+    for field in ("sha", "run", "repository", "sha256"):
+        metadata = Path("verified/provenance.json")
+        original = metadata.read_text()
+        metadata.write_text(json.dumps({**json.loads(original), field: "wrong"}))
+        result = run(cli + script, **env, TAG="v0.1.3", REVISION="abc", APPROVED_DIGEST=approved)
+        assert result.returncode != 0 and "tag-created" not in result.stdout
+        metadata.write_text(original)
+    with ZipFile("verified/plugin.zip", "a") as archive:
+        archive.writestr("extra", "replacement")
+    with patch.dict(os.environ, **env, GITHUB_RUN_ID="123"):
+        prepare_release.record(Path("verified"))
+    result = run(cli + script, **env, TAG="v0.1.3", REVISION="abc", APPROVED_DIGEST=approved)
+    assert result.returncode != 0 and "tag-created" not in result.stdout
     os.chdir(root)
 print("Candidate and publication gates OK")

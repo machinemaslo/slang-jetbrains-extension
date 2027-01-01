@@ -16,29 +16,43 @@ internal class StageConflict(
 
 // The capture schema omits Component decorations and usage masks. A packed location is ambiguous,
 // and a wide or unknown type could also occupy a subsequent location.
-internal fun List<Signature>.locations(): Map<Long, Signature?> {
-    val result = linkedMapOf<Long, Signature?>()
-    for ((index, field) in withIndex()) {
-        if (index % 1024 == 0) ProgressManager.checkCanceled()
-        if (field.system.isBlank()) return emptyMap()
-        if (field.system != "Undefined") continue
-        if (field.slot !in 0L..Int.MAX_VALUE.toLong() || field.components !in 1..4 ||
-            field.type != "Float" && field.type != "SInt" && field.type != "UInt"
-        ) return emptyMap()
-        result[field.slot] = if (field.slot in result) null else field
+internal class Locations(private val fields: Map<Long, Signature?>, private val uncertainFrom: Long) {
+    operator fun get(slot: Long) = fields[slot]
+
+    fun isEmpty() = fields.isEmpty()
+
+    // A larger producer vector can be legal with maintenance4.
+    fun firstConflict(outputs: Locations): Signature? {
+        for ((slot, input) in fields) {
+            ProgressManager.checkCanceled()
+            if (input == null) continue
+            val output = outputs[slot]
+            if (output == null && (slot in outputs.fields || slot >= outputs.uncertainFrom)) continue
+            if (output == null || input.type != output.type || input.components > output.components) return input
+        }
+        return null
     }
-    return result
 }
 
-// A larger producer vector can be legal with maintenance4.
-internal fun Map<Long, Signature?>.firstConflict(outputs: Map<Long, Signature?>): Signature? {
-    for ((slot, input) in this) {
-        if (input == null) continue
-        val output = outputs[slot]
-        if (output == null && slot in outputs) continue
-        if (output == null || input.type != output.type || input.components > output.components) return input
+internal fun List<Signature>.locations(reserved: Set<Long> = emptySet()): Locations {
+    val result = linkedMapOf<Long, Signature?>()
+    for (slot in reserved) result[slot] = null
+    var uncertainFrom = Long.MAX_VALUE
+    for ((index, field) in withIndex()) {
+        if (index % 1024 == 0) ProgressManager.checkCanceled()
+        if (field.system.isNotBlank() && field.system != "Undefined") continue
+        if (field.slot !in 0L..Int.MAX_VALUE.toLong()) {
+            uncertainFrom = 0
+            continue
+        }
+        val known = field.system == "Undefined" && field.components in 1..4 && when (field.type) {
+            "Float", "Half", "SInt", "UInt", "SShort", "UShort" -> true
+            else -> false
+        }
+        if (!known) uncertainFrom = minOf(uncertainFrom, field.slot)
+        result[field.slot] = field.takeIf { known && field.slot !in result }
     }
-    return null
+    return Locations(result, uncertainFrom)
 }
 
 /** Index signatures once per module and retain only the first witness per recorded draw pair. */
@@ -52,7 +66,7 @@ internal class StageInterfaces {
 
     inner class Builder(private val frame: FrameAnalysis) {
         private val seen = hashSetOf<Pair<String, String>>()
-        private val locations = hashMapOf<String, Map<Long, Signature?>>()
+        private val locations = hashMapOf<String, Locations>()
 
         fun record(event: FrameEvent) {
             if (event.shaders.size != 2 || "Drawcall" !in event.flags) return

@@ -54,6 +54,7 @@ src/main/resources/version.txt
 
 TODO.txt
 *.log
+__pycache__/
 
 # Local files
 .slang-index/

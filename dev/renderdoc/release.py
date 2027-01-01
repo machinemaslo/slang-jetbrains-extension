@@ -13,10 +13,15 @@ required = {"readsStandalonePlaygroundCapture(Path)", "editingOnlyTheExtendedFra
 
 
 def validate(report, sha):
-    if report["sha"] != sha or not 0 <= time.time() - report["time"] <= 7 * 86400:
+    if (not isinstance(report, dict) or report.get("sha") != sha or type(report.get("time")) is not int
+            or not 0 <= time.time() - report["time"] <= 7 * 86400):
         raise ValueError("Replay must be for this commit and at most seven days old")
-    if not required.issubset(report["passed"]) or report["failed"]:
-        raise ValueError("Missing or failing hardware replay tests")
+    passed = report.get("passed")
+    skipped = report.get("skipped", [])
+    if (not isinstance(passed, list) or not isinstance(skipped, list)
+            or not all(isinstance(name, str) for name in passed + skipped)
+            or not required.issubset(passed) or required.intersection(skipped) or report.get("failed") != []):
+        raise ValueError("Missing, skipped or failing replay tests")
 
 
 def revision():

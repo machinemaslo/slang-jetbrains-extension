@@ -31,7 +31,6 @@ import slanglsp.build.targets.ShaderOutput
 import slanglsp.build.targets.artifactDetails
 import slanglsp.build.targets.shaderOutput
 import slanglsp.compiler.Compiler
-import slanglsp.gpu.validation.readPipelineArtifact
 import slanglsp.language.isAsciiIdentifier
 
 private val compileTimeout = 30.seconds
@@ -68,11 +67,13 @@ internal suspend fun compileShader(
     variant: ShaderVariant,
     validation: Boolean,
     reflect: Boolean = false,
+    checks: OutputChecks? = null,
 ): ShaderResult {
     val options = variant.snapshot()
     val directory = PathManager.getSystemDir().resolve("slang/build")
-    val suffix = shaderOutput(options.target)?.suffix?.takeIf { it.isNotBlank() && options.isValid() }
+    val format = shaderOutput(options.target)?.takeIf { it.suffix.isNotBlank() && options.isValid() }
         ?: throw IOException(message("build.engine.invalid"))
+    val suffix = format.suffix
     val destination = if (validation) null else directory.resolve("shader-${UUID.randomUUID()}.$suffix")
     try {
         return withContext(Dispatchers.IO) {
@@ -83,7 +84,12 @@ internal suspend fun compileShader(
                 try {
                     if (destination != null) expireArtifacts(directory)
                     val binary = scratch.toRealPath().resolve("shader.$suffix")
-                    val result = compile(project, compiler, target, options, binary, reflect)
+                    val plan = checks ?: outputChecks(project, format, reflect, compiler.executable)
+                    val compiled = compile(project, compiler, target, options, binary)
+                    if (!compiled.success) return@coroutineToIndicator compiled
+                    val result = plan.checkOutput(project, format, binary, target, options, compiled, reflect)
+                    ProgressManager.checkCanceled()
+                    checkTrust(project)
                     if (!result.success || destination == null) return@coroutineToIndicator result
                     val details = artifactDetails(binary, options.target)
                     val log = when {
@@ -132,7 +138,6 @@ private fun compile(
     target: ShaderTarget,
     variant: ShaderVariant,
     binary: Path,
-    reflect: Boolean,
 ): ShaderResult {
     val scratch = binary.parent
     val source = target.file.toNioPath()
@@ -173,9 +178,5 @@ private fun compile(
     }
     if (!result.success) return result
     val downstream = downstreamCompiler(output.stderr, variant.target)
-    if (!reflect && downstream == null) return result
-    return result.copy(
-        downstream = downstream,
-        shaderInterface = if (reflect) readPipelineArtifact(binary, variant.target, target.entry, target.stage) else null,
-    )
+    return if (downstream == null) result else result.copy(downstream = downstream)
 }

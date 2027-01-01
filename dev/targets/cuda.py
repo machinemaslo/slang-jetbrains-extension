@@ -93,6 +93,32 @@ def dispatch(directory, commands, path):
     return phase("passed", log)
 
 
+def compile_outputs(directory, commands):
+    for suffix in ("cu", "cuh"):
+        path = directory.parent / "common" / f"fill.{suffix}"
+        if not path.is_file():
+            return phase("unavailable", f"No generated {path.name}")
+        read_artifact(path)
+    helper = Path(__file__).resolve().with_name("cuda") / "compile.py"
+    result, log = invoke(directory, "nvrtc", sys.executable, "-I", "-B", helper)
+    commands["nvrtc"] = result
+    if result.get("exitCode") == 77:
+        return phase("unavailable", log or "No CUDA 12 NVRTC")
+    if result["status"] != "passed":
+        return phase("failed", "NVRTC source/header check failed; see nvrtc.log")
+    check_compilation(directory, log)
+    return phase("passed", "NVRTC compiled fill.cu and fill.cuh and rejected both invalid strides")
+
+
+def check_compilation(directory, log):
+    check_ptx(read_artifact(directory / "cu.ptx"))
+    if b".entry checkHeader(" not in read_artifact(directory / "cuh.ptx"):
+        raise ValueError("missing CUDA header consumer")
+    for suffix in ("cu", "cuh"):
+        if f"fill.{suffix} compiled and rejected invalid stride" not in log.splitlines():
+            raise ValueError(f"missing NVRTC control for {suffix}")
+
+
 def probe(slangc: Path, output: Path, source: Path) -> dict:
     """Run after common collection in the same fresh, trusted output directory."""
     directory = output.resolve() / "cuda"
@@ -112,6 +138,10 @@ def probe(slangc: Path, output: Path, source: Path) -> dict:
         report["validation"] = phase("failed", str(error))
         return report
     ptx = common / "fill.ptx"
+    try:
+        checks["nvrtc"] = compile_outputs(directory, commands)
+    except (OSError, ValueError) as error:
+        checks["nvrtc"] = phase("failed", str(error))
     for name, tool, path in (("cuda", "nvcc", common / "fill.cu"), ("ptx", "ptxas", ptx)):
         if name == "ptx" and not path.exists() and checks["cuda"]["status"] == "passed":
             ptx = path = directory / "nvcc.ptx"
@@ -124,7 +154,7 @@ def probe(slangc: Path, output: Path, source: Path) -> dict:
     statuses = {check["status"] for check in checks.values()}
     status = "failed" if "failed" in statuses else "passed" if "passed" in statuses else "unavailable"
     report["validation"] = phase(status, "; ".join(check["reason"] for check in checks.values()))
-    if status == "passed":
+    if status == "passed" and any(checks[key]["status"] == "passed" for key in ("cuda", "ptx")):
         if checks["ptx"]["status"] != "passed":
             ptx = directory / "nvcc.ptx"
         report["runtime"] = dispatch(directory, commands, ptx)

@@ -29,6 +29,8 @@ internal class ValidationSnapshot(private val project: Project) {
     private val changes = project.service<ProjectSlangChanges>()
     private val discovery = discoveryTracker(project)
     private val settings = ProjectSettings.getInstance(project)
+    private val validation = project.service<ShaderValidation>()
+    private val resetRevision = validation.resetRevision
     private val revision = changes.projectRevision()
     private val recipes = discovery.modificationCount
     private val state = settings.state
@@ -42,6 +44,7 @@ internal class ValidationSnapshot(private val project: Project) {
 
     fun current(): Boolean {
         if (project.isDisposed || !ProjectTrust.isTrusted(project)) return false
+        if (validation.resetRevision != resetRevision) return false
         if (revision != changes.projectRevision() || recipes != discovery.modificationCount) return false
         val next = settings.state
         return next.shaderBuilds.variants == state.shaderBuilds.variants && next.sourceAnalysisSettings(ShaderVariant()) == inputs
@@ -49,7 +52,7 @@ internal class ValidationSnapshot(private val project: Project) {
 
     fun complete(): Boolean {
         if (requests.isEmpty() || !current()) return false
-        val reports = project.service<ShaderValidation>().results()
+        val reports = validation.results()
         val finished = reports.count { report ->
             val request = requests[report.variant]
             request?.target == report.target && (report.state == ValidationState.PASSED || report.state == ValidationState.FAILED)

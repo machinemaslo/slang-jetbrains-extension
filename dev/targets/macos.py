@@ -51,7 +51,7 @@ def _layout(path):
     return buffers
 
 
-def probe(slangc: Path, output: Path, source: Path) -> dict:
+def probe(slangc: Path, output: Path, source: Path, *, common=None) -> dict:
     output.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="metal-", dir=output)).resolve()
     report = {"platform": platform.platform(), "directory": directory.name, "commands": {}}
@@ -145,6 +145,14 @@ def probe(slangc: Path, output: Path, source: Path) -> dict:
     if report["generation"]["status"] != "passed":
         return finish()
 
+    if common is not None:
+        # Only fresh collection supplies common; standalone probe never picks up adjacent binaries.
+        expected = msl.read_bytes().replace(str(source).encode(), source.name.encode())
+        msl = common / "fill.metal"
+        if not msl.is_file() or msl.read_bytes() != expected:
+            stage("compile", "failed", "Common Metal source differs from native generation")
+            return finish()
+        stage("library-runtime", "unavailable", "Requires successful Apple-linked readback")
     if (run("compile", *xcrun, "metal", "-c", msl, "-o", air) != 0
             or not air.is_file() or not air.stat().st_size):
         stage("compile", "failed", "Metal failed to produce AIR")
@@ -187,6 +195,12 @@ def probe(slangc: Path, output: Path, source: Path) -> dict:
         stage("runtime", "unavailable", "No default Metal device")
     elif code == 0 and "Readback matched" in report["commands"]["dispatch"]["stdout"].splitlines():
         stage("runtime", "passed")
+        if common is not None:
+            code = run("dispatch-library", runner, common / "fill.metallib")
+            if code == 0 and "Readback matched" in report["commands"]["dispatch-library"]["stdout"].splitlines():
+                stage("library-runtime", "passed")
+            else:
+                stage("library-runtime", "failed", "Slang metallib dispatch or readback failed")
     else:
         stage("runtime", "failed", "Dispatch or readback failed")
     return finish()

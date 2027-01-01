@@ -1,0 +1,44 @@
+name: Software Vulkan replay
+description: Capture fresh frames and run the IntelliJ replay tests on Mesa Lavapipe
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - uses: actions/setup-java@v5
+      with:
+        distribution: temurin
+        java-version: '25'
+    - uses: gradle/actions/setup-gradle@v6
+    - name: Install headless Vulkan prerequisites
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y bubblewrap libvulkan-dev mesa-vulkan-drivers vulkan-tools ninja-build xvfb xauth libxcb-xinerama0 libxkbcommon-x11-0
+    - uses: actions/cache@v5
+      with:
+        path: .ci/verification
+        key: replay-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('dev/verification/toolchains.py', 'dev/verification/slang.lock.json') }}
+    - name: Verify fresh Vulkan captures and IntelliJ replay
+      shell: bash
+      env:
+        SLANG_VERIFY_CACHE: ${{ github.workspace }}/.ci/verification
+      run: |
+        python3 -B -m dev.verification provision slang renderdoc
+        xvfb-run -a python3 -B -m dev.verification run software-ide
+    - uses: actions/upload-artifact@v7
+      if: always()
+      with:
+        name: software-replay-${{ github.sha }}-${{ github.run_attempt }}
+        path: |
+          build/verification/*.json
+          build/verification/*.md
+          build/verification/*.html
+          build/verification/diagnostics/
+          build/verification/evidence/**/software-ide/*.log
+          build/verification/evidence/**/software-ide/*.tsv
+          build/verification/evidence/**/software-ide/software.json
+          build/test-results/renderDocTest/*.xml
+        if-no-files-found: error
+        retention-days: 7

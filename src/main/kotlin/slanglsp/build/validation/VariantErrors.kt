@@ -22,6 +22,7 @@ import slanglsp.analysis.ProjectTrust
 import slanglsp.build.ShaderBuildSettings
 import slanglsp.build.ShaderDiagnostic
 import slanglsp.build.ShaderVariant
+import slanglsp.build.ValidationMode
 import slanglsp.highlighting.branches.BranchHighlights
 import slanglsp.language.Directive
 import slanglsp.language.PreprocessorDirectives
@@ -110,14 +111,15 @@ private class VariantErrorAction(private val error: VariantError, private val st
         if (FileDocumentManager.getInstance().getCachedDocument(source)?.modificationStamp != stamp) return
         if (!ProjectTrust.isTrusted(project)) return
         val validation = project.service<ShaderValidation>()
+        val settings = project.service<ShaderBuildSettings>()
+        val options = settings.options
+        if (error.variant !in options.variants || error.variant == options.active) return
         if (error !in validation.variantErrors(source) || validation.results(source).none {
-                it.explicit && it.variant == error.variant && it.state == ValidationState.FAILED && issue in it.result?.diagnostics.orEmpty()
+                (it.explicit || options.validation == ValidationMode.SAVE_ALL) && it.variant == error.variant &&
+                    it.state == ValidationState.FAILED && issue in it.result?.diagnostics.orEmpty()
             }
         ) return
         if (switch) {
-            val settings = project.service<ShaderBuildSettings>()
-            val options = settings.options
-            if (error.variant !in options.variants) return
             settings.options = options.copy(selected = error.variant.name)
         }
         OpenFileDescriptor(project, source, issue.line - 1, issue.column - 1).navigate(true)

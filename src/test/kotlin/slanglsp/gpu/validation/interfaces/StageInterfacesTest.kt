@@ -56,6 +56,16 @@ internal class StageInterfacesTest {
     }
 
     @Test
+    fun preservesHalfAndOtherKnownLocationsBesideWideOutputs() {
+        val half = field.copy(type = "Half")
+        val wide = field.copy(slot = 0, components = 3, type = "Double")
+        val outputs = listOf(wide, half).locations()
+        assertNull(listOf(half, field.copy(slot = 1)).locations().firstConflict(outputs))
+        assertEquals(field, listOf(wide, field).locations().firstConflict(outputs))
+        assertNull(listOf(field).locations().firstConflict(listOf(half, half).locations()))
+    }
+
+    @Test
     fun ignoresUncertainOrUnsupportedInterfaces() {
         fun quiet(capture: CaptureMetadata) = assertTrue(CaptureHistory(capture).observations.stageInterfaces.conflicts("f").isEmpty())
         val capture = stageCapture(vertex, fragment)

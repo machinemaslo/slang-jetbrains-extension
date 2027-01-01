@@ -29,7 +29,15 @@ def observed(manifest, target, wgsl_cpu=False):
 
     record = common["targets"][target]
     if target in run.OUTPUTS and record.get("artifact", {}).get("status") == "passed":
-        validator, _ = run.validator_recipe(target, record["artifact"]["output"])
+        validator, _ = run.validator_recipe(target, record["artifact"]["output"], common.get("recipeVersion", 1))
+        if target in run.ASSEMBLY:
+            validator = "spirv-as + spirv-val"
+        if target == "slangvm":
+            validator = "VM framing"
+        if target in run.listings.DUMPS:
+            validator = "metal-objdump" if target == "metallib" else f"{run.listings.DUMPS[target][0]} dumpbin"
+        elif target.removesuffix("-asm") in run.listings.DUMPS:
+            validator = "match native disassembly"
         if validator:
             add(checks, validator, record["validation"])
     stages = common.get("stages", {}).get(target, {})
@@ -49,6 +57,8 @@ def observed(manifest, target, wgsl_cpu=False):
             dispatch = metal.get("commands", {}).get("dispatch", {})
             device = " (paravirtual)" if "Device: Apple Paravirtual device" in dispatch.get("stdout", "") else ""
             add(execution, "Apple-linked library" + device, metal.get("runtime", {}))
+    if target == "metallib":
+        add(execution, "Slang library", metal.get("library-runtime", {}))
     if target == "wgsl":
         wgsl = backends.get("wgsl", {})
         add(checks, "wgpu (sequence)", wgsl.get("validation", {}))
@@ -59,6 +69,8 @@ def observed(manifest, target, wgsl_cpu=False):
         add(execution, "host dispatch", cpu.get("runtime", {}))
     if target == "llvm-shader-ir":
         add(checks, "LLVM verification with negative control", backends.get("cpu", {}).get("llvm", {}))
+    if target in ("cuda", "cuh"):
+        add(checks, "NVRTC + stride controls", backends.get("cuda", {}).get("checks", {}).get("nvrtc", {}))
     if target in ("cuda", "ptx"):
         cuda = backends.get("cuda", {})
         inputs = cuda.get("checks", {})
@@ -72,7 +84,8 @@ def observed(manifest, target, wgsl_cpu=False):
             if runtime.get("status") == "unavailable" and "SLANG_CUDA_RUN=1" in runtime.get("reason", ""):
                 execution.append("CUDA readback (disabled)")
             else:
-                add(execution, "CUDA driver", runtime)
+                add(execution, "CUDA driver (reported only)" if runtime.get("status") == "passed"
+                    else "CUDA driver", runtime)
     return checks, execution
 
 
@@ -100,7 +113,7 @@ def matrix(root):
              "Platform cells show frontend / generation for `fill.comp.slang`. A dash means no result recorded.",
              "Checks and execution passed unless marked otherwise. Separate probes may regenerate the shader.",
              "Stage interfaces cover vertex and matching/mismatched fragment fixtures. wgpu uses `sequence.slang`.",
-             "Metal dispatch uses Apple’s library built from MSL. Device details are in the bundle logs.", "",
+             "Metal readbacks identify the library tested. Device details are in the bundle logs.", "",
              "| Target | Linux | Windows | macOS | Independent checks | Execution |",
              "|---|---|---|---|---|---|"]
     for target in targets:

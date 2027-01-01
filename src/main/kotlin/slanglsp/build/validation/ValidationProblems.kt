@@ -9,9 +9,12 @@ import com.intellij.lang.annotation.AnnotationHolder
 import com.intellij.lang.annotation.Annotator
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.editor.Document
+import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.TextRange
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.pom.Navigatable
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFile
@@ -24,6 +27,7 @@ import kotlinx.coroutines.withContext
 import slanglsp.SlangBundle.message
 import slanglsp.build.BuildOptions
 import slanglsp.build.ShaderDiagnostic
+import slanglsp.build.ShaderVariant
 import slanglsp.build.ValidationMode
 import slanglsp.server.nativeclient.DiagnosticNotifications
 
@@ -37,17 +41,38 @@ internal class ValidationProblems(override val project: Project) : ProblemsProvi
     private class Snapshot(
         val rows: Map<VirtualFile, List<Row>>,
         val highlights: Map<VirtualFile, ValidationHighlights>,
+        val current: () -> Boolean = { false },
     )
 
     @Volatile private var snapshot = Snapshot(emptyMap(), emptyMap())
 
-    private inner class Row(val diagnostic: ShaderDiagnostic, entries: String, variant: String, val active: Boolean) : FileProblem {
+    private inner class Row(val diagnostic: ShaderDiagnostic, entries: String, variant: String, val active: Boolean) :
+        FileProblem, Navigatable {
         override val provider: ProblemsProvider get() = this@ValidationProblems
         override val file: VirtualFile = checkNotNull(diagnostic.file)
         override val line = diagnostic.line - 1
         override val column = diagnostic.column - 1
-        override val text = message("build.validation.issue", diagnostic.description(), entries, variant)
+        private val summary = diagnostic.diagnosticText()
+        override val text = message("build.validation.issue", summary.substringBefore('\n'), entries, variant)
+        override val description: String? = summary.takeIf { '\n' in it }
+        val details = if (description == null) text else message("build.validation.issue", summary, entries, variant)
         override val icon: Icon get() = if (diagnostic.error) AllIcons.General.Error else AllIcons.General.Warning
+
+        override fun canNavigate(): Boolean {
+            val published = snapshot
+            return !project.isDisposed && file.isValid && published.current() && this in published.rows[file].orEmpty()
+        }
+
+        override fun canNavigateToSource() = canNavigate()
+
+        override fun navigate(requestFocus: Boolean) {
+            if (!canNavigate()) return
+            val descriptor = OpenFileDescriptor(project, file, line, column)
+            val editor = FileEditorManager.getInstance(project).openTextEditor(descriptor, requestFocus) ?: return
+            if (!canNavigate()) return
+            val range = editor.document.diagnosticRange(diagnostic) ?: return
+            editor.selectionModel.setSelection(range.startOffset, range.endOffset)
+        }
     }
 
     fun highlights(file: VirtualFile) = snapshot.highlights[file]
@@ -58,28 +83,27 @@ internal class ValidationProblems(override val project: Project) : ProblemsProvi
         val context = currentCoroutineContext()
         val active = config.active
         val all = config.validation == ValidationMode.SAVE_ALL
-        val grouped = linkedMapOf<Pair<ShaderDiagnostic, String>, MutableSet<String>>()
+        val grouped = linkedMapOf<Pair<ShaderDiagnostic, ShaderVariant>, MutableSet<String>>()
         val other = mutableMapOf<VirtualFile, MutableSet<VariantError>>()
         for ((target, variant, state, result, _, explicit) in reports) {
             context.ensureActive()
             if (state != ValidationState.PASSED && state != ValidationState.FAILED) continue
             val selected = variant == active
+            if (!selected && !explicit && !all) continue
             for (issue in result?.diagnostics.orEmpty()) {
                 context.ensureActive()
                 val file = issue.file?.takeIf { it.isValid } ?: continue
-                if (selected || all) {
-                    grouped.getOrPut(issue to variant.name) { linkedSetOf() }
-                        .add("${target.file.path}: ${target.entry} [${target.stage}]")
-                }
-                if (!selected && (explicit || all) && issue.error) {
+                grouped.getOrPut(issue to variant) { linkedSetOf() }
+                    .add("${target.file.path}: ${target.entry} [${target.stage}]")
+                if (!selected && issue.error) {
                     other.getOrPut(file) { linkedSetOf() }.add(VariantError(variant, issue))
                 }
             }
         }
         val next = grouped.map { (key, entries) ->
             context.ensureActive()
-            val (issue, name) = key
-            Row(issue, entries.joinToString(), name, name == active.name)
+            val (issue, variant) = key
+            Row(issue, entries.joinToString(), variant.name, variant == active)
         }.groupBy { it.file }.toMutableMap()
         val changed = mutableSetOf<VirtualFile>()
         val restart = mutableSetOf<VirtualFile>()
@@ -105,16 +129,17 @@ internal class ValidationProblems(override val project: Project) : ProblemsProvi
                 highlights[file] = old
                 continue
             }
-            restart.add(file)
+            val diagnostics = after.orEmpty().mapNotNull { if (it.active) it.diagnostic to it.details else null }
+            if (old?.diagnostics.orEmpty() != diagnostics || old?.errors.orEmpty() != errors) restart.add(file)
             if (after == null && errors.isEmpty()) continue
-            val diagnostics = after.orEmpty().mapNotNull { if (it.active) it.diagnostic to it.text else null }
             highlights[file] = ValidationHighlights(diagnostics, errors)
         }
-        if (restart.isEmpty()) return
+        if (changed.isEmpty() && restart.isEmpty() && next.isEmpty()) return
         withContext(Dispatchers.EDT) {
             currentCoroutineContext().ensureActive()
             if (project.isDisposed || !current()) return@withContext
-            snapshot = Snapshot(next, highlights)
+            snapshot = Snapshot(next, highlights, current)
+            if (changed.isEmpty() && restart.isEmpty()) return@withContext
             val collector = ProblemsCollector.getInstance(project)
             val daemon = DaemonCodeAnalyzer.getInstance(project)
             val manager = PsiManager.getInstance(project)
@@ -138,7 +163,7 @@ internal class ValidationProblems(override val project: Project) : ProblemsProvi
     }
 }
 
-private fun ShaderDiagnostic.description() = buildString {
+private fun ShaderDiagnostic.diagnosticText() = buildString {
     code?.let { append("[$it] ") }
     append(message)
     for (note in notes) {
@@ -153,6 +178,24 @@ internal fun Document.diagnosticOffset(line: Int, column: Int): Int? {
     if (line !in 1..lineCount) return null
     val start = getLineStartOffset(line - 1)
     return start + (column - 1).coerceIn(0, getLineEndOffset(line - 1) - start)
+}
+
+private fun Document.diagnosticRange(issue: ShaderDiagnostic, file: PsiFile? = null): TextRange? {
+    val start = diagnosticOffset(issue.line, issue.column) ?: return null
+    if (issue.endLine != null && issue.endColumn != null) {
+        val end = diagnosticOffset(issue.endLine, issue.endColumn)
+        if (end != null && end > start) return TextRange(start, end)
+    }
+    val limit = getLineEndOffset(issue.line - 1)
+    if (start == limit) return TextRange(start, start)
+    val text = immutableCharSequence
+    if (text[start].isJavaIdentifierStart()) {
+        var end = start + 1
+        while (end < limit && text[end].isJavaIdentifierPart()) end++
+        return TextRange(start, end)
+    }
+    return file?.findElementAt(start)?.textRange?.takeIf { it.startOffset == start && it.endOffset <= limit }
+        ?: TextRange.from(start, 1)
 }
 
 /** Highlight only the last published snapshot. Never run a compiler from an annotator. */
@@ -171,15 +214,8 @@ internal class ShaderValidationAnnotator : Annotator {
         val native = project.getServiceIfCreated(DiagnosticNotifications::class.java)
         for ((issue, text) in issues) {
             val line = issue.line - 1
-            val start = document.diagnosticOffset(issue.line, issue.column) ?: continue
             if (native?.reports(document, line, issue.column - 1, issue.message) == true) continue
-            val end = document.getLineEndOffset(line)
-            val reportedEnd = if (issue.endLine != null && issue.endColumn != null) {
-                document.diagnosticOffset(issue.endLine, issue.endColumn)
-            } else null
-            val range = reportedEnd?.takeIf { it > start }?.let { TextRange(start, it) }
-                ?: file.findElementAt(start)?.textRange?.takeIf { it.startOffset == start && it.endOffset <= end }
-                ?: TextRange(start, minOf(end, start + 1))
+            val range = document.diagnosticRange(issue, file) ?: continue
             val annotation = holder.newAnnotation(issue.severity, text).range(range)
             if (range.isEmpty) annotation.afterEndOfLine()
             annotation.create()

@@ -305,6 +305,7 @@ tasks.register<Exec>("releaseNewVersion") {
 }
 
 fun Test.configureSuite() {
+    inputs.property("verifyShaderOutputs", providers.environmentVariable("SLANG_VERIFY_OUTPUT_TOOLS").orElse("0"))
     providers.environmentVariable("SLANG_TARGET_REPLAY").orNull?.let { directory ->
         inputs.dir(directory).withPropertyName("recordedTargetFixtures").withPathSensitivity(PathSensitivity.RELATIVE)
     }

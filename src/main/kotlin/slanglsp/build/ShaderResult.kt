@@ -29,4 +29,7 @@ internal data class ShaderResult(
     val unavailable: Boolean = false,
     val shaderInterface: PipelineArtifact? = null,
     val downstream: DownstreamCompiler? = null,
+    val checkSummary: String = "",
+    val checkSkipped: Boolean = false,
+    val retryCheck: Boolean = false,
 )

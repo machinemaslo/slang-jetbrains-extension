@@ -1,5 +1,8 @@
 # Target validation: evidence and implementation order
 
+See the [verification audit and no-cost implementation guide](verification-guide.md)
+for reproducible checks, known replay gaps and the order for adding GPU evidence.
+
 ## What works today
 
 The pinned Slang 2026.22 registry recognizes 33 outputs. Shader Builds exposes
@@ -10,6 +13,7 @@ resource documentation. Limit build diagnostics to the affected variant.
 | Environment | Evidence available | Still to prove |
 |---|---|---|
 | Linux, Intel Vulkan | Real Slang builds, SPIR-V Tools, glslang, Clang, Vulkan captures | Expanded layouts and execution tests |
+| Linux, Mesa Lavapipe | Software Vulkan capture and RenderDoc replay of basic and extended frames | Hosted runner parity and vendor-specific execution |
 | Linux with DXC | DXIL disassembly, stage signatures, PSV0 register spaces, overlapping ranges and optional shared descriptors | Windows driver behavior and root signatures |
 | Windows Actions | DXC/FXC identities, invalid HLSL rejection, disassembly and D3D11/12 WARP readback | Hardware execution and driver-specific behavior |
 | macOS Actions | Apple Metal compilation, linking and paravirtual readback on Intel macOS | Physical Apple GPU behavior |
@@ -23,9 +27,10 @@ comparison. The expanded Linux compute probe with temporary DXC and NVRTC librar
 of 24 attempted artifacts. Five common checks passed: SPIR-V validation, GLSL and
 HLSL recompilation, C++ syntax and LLVM IR verification. This is one fixture,
 not a target support percentage. The [workflow](../.github/workflows/target-validation.yml)
-is independent of release gates. It runs on selected PR changes, weekly and
+provides the three native archives and cross-platform replay required for a
+release on the same main revision. It runs on selected PR changes, weekly and
 by manual dispatch once installed on the default branch. PRs run harness tests
-only. Pushes to `revised-shader-analysis` trigger the native matrix.
+only. Pushes to `main` and `revised-shader-analysis` trigger the native matrix.
 
 [Run 52825614949](https://github.com/machinemaslo/slang-jetbrains-extension/actions/runs/52825614949)
 produced 572 files for `8bc425e`. Nineteen targets emitted an artifact on at least one
@@ -72,22 +77,23 @@ Edits, replacement and eviction invalidate that evidence and request publication
 again. The 512-entry compiler cache therefore bounds the number of builds eligible
 for comparison even when the validation history contains more reports.
 
-`CompilationEvidence.compatibleWith` checks both effective recipes, compiler and
-library disk revisions, settings, and fingerprints of shared inputs. Checking
+`CompilationEvidence.compatibleWith` checks both effective recipes, compiler,
+validator and library disk revisions, settings, and fingerprints of shared inputs. Checking
 two input maps of sizes M and N costs O(min(M,N)) expected time and O(1) additional
 space, assuming constant-time hash lookups and bounded digest size. A difference
 can appear at the last shared input. The maps belong to the cache; publication
 does not reread files or invoke a compiler. Backend rules run only after this check.
 
-The production decoders read emitted SPIR-V, DXIL and DXBC. They do not run `spirv-val` or
-merge frontend JSON into the emitted layout. Validation by an external tool,
+Production decoders read emitted binaries, supported source declarations and
+bounded tool reports. The build engine runs validators separately. No decoder
+merges frontend JSON into the emitted layout. Validation by an external tool,
 observed access in a capture and host contracts each require their own evidence.
 Downstream builds request the matching compiler path in the same invocation.
 Reusable results require a known revision of the reported file and track the
 adjacent DXIL validator for DXC. Its presence alone cannot prove invocation.
 These records are session-local. If the tool cannot be identified, rebuild.
 
-Both decoders reject artifacts larger than 4 MiB before allocating a full input.
+Pipeline decoders reject artifacts larger than 4 MiB before allocating a full input.
 For B bytes, reading costs O(B) time and space. DirectX visits at most 64 parts
 and 128 signature rows with at most 256 bytes per name. With bounded names and
 expected constant-time hash lookup, matching R consumer rows takes O(R) time
@@ -303,6 +309,69 @@ separate test requirement.
   percentiles including timer overhead. Neither test measures UI queueing or
   time waiting for the read lock. Check both navigation
   directions and ensure repeated queries do not resolve files again.
+
+## Wave 11: check generated outputs
+
+`build/engine` checks a nonempty output inside the existing compiler permit,
+before moving a manual artifact or deleting validation scratch files. The same
+path serves automatic validation, explicit variants and manual builds. A confirmed
+rejection prevents publication and points to the source entry. The generated
+line number stays in the tool excerpt. Missing tools, incompatible options,
+unknown exits and timeouts leave compilation usable. Build shows the reason;
+explicit validation marks partial coverage. Editor and Problems diagnostics
+remain separate from the tool log. Derived pipeline warnings require current
+matching builds; they never become cached compiler errors.
+
+| Output | Independent check in the plugin |
+|---|---|
+| SPIR-V, SPIR-V assembly | `spirv-as` preserves the assembly version; `spirv-val` targets Vulkan 1.2, or 1.3 for SPIR-V 1.6. Scalar block layout is permitted. |
+| DXIL, DXIL assembly | `dxa` assembles a scratch binary; `dxv` writes a separate signed product. Linked builds read `dxc -dumpbin` layouts for binaries and the original DXC definitions for verified listings, since reassembly removes names. |
+| DXBC, metallib | `fxc /dumpbin` or `xcrun metal-objdump` checks readability only. |
+| DXBC assembly, metallib assembly | No independent IDE validator. The native fixture harness compares listings against disassembly of the corresponding binary. |
+| GLSL, HLSL | `glslangValidator` compiles for Vulkan 1.2; `dxc` uses the requested stage and shader model (6.6 by default), enabling native 16-bit types where applicable. |
+| WGSL, Metal | `naga` validation or `xcrun metal` syntax checking. Simple single-entry declarations can supply separate pipeline comparisons. |
+| CUDA, PTX | `nvcc` compiles to temporary PTX; `ptxas` uses the emitted `sm_` architecture for PTX builds. |
+| C++, LLVM shader IR | `clang++` checks syntax or emits scratch LLVM IR to force record layout for linked builds. `opt -passes=verify` checks LLVM modules. |
+
+Source checks recognize fixed Slang preambles and skip unknown directives.
+Native headers must match the compiler installation outside the project.
+The plugin never links or executes generated programs. Tool success cannot
+establish device support. [Optional requirements](target-requirements.md)
+compare only positively decoded declarations. The cache key includes tool
+paths and file revisions, target/profile, decoding mode and the current policy
+text. Transient failures retry; native checks with transitive prelude headers
+also rerun because those headers are absent from Slang's dependency file.
+
+### Bounds and verification
+
+On Linux with DXC (`dxc`, `dxa`, `dxv`), SPIR-V Tools, glslang, Clang,
+LLVM `opt`, NVRTC and `ptxas` available to the IDE, run the strict production
+path test. It fails on any skipped check across nine recipes and requires
+24-byte `Tile` records from Clang and both DXIL outputs.
+
+```sh
+SLANG_VERIFY_OUTPUT_TOOLS=1 ./gradlew test --tests '*ShaderCompilationTest.installedToolchainChecksEverySupportedLinuxFixtureWithoutSkipping'
+```
+
+* With two permits and at most two sequential tool invocations per entry
+  (assembly and verification, or DXIL verification and layout dump), eight
+  automatic checks request at most 16 auxiliary invocations. Each has a five-second timeout. This bounds
+  requested validator wait time to 80 process-seconds per batch, excluding
+  compilation, startup and teardown. It is not a wall-clock guarantee.
+* Tool lookup considers at most 128 distinct absolute PATH directories per name.
+  Validation skips artifacts over 16 MiB; source screening stops at 8 MiB and
+  pipeline decoding at 4 MiB. The runner drains both streams, retaining at most
+  16,384 characters per process or 1,048,576 for layout dumps. External tool
+  memory and scratch disk usage are outside those limits.
+* SPIR-V stage expansion traverses at most 12 type steps, 64 locations per
+  declaration and 4,096 extra locations per module. Unknown spans suppress
+  uncertain comparisons. Descriptor counts may differ; disjoint push ranges
+  and separate Metal or DirectX stage bindings may be legal.
+* Regression controls include a valid `vk::offset(64)` and an overlapping
+  `vk::offset(0)` accepted by Slang. The latter requires Vulkan-specific
+  validation. Test automatic repair, explicit inactive warnings, missing and
+  replaced tools, and record mismatches where the differing fields are unused.
+  Run the native matrix again before promoting Windows or Apple coverage.
 
 ## Backend review checklist
 

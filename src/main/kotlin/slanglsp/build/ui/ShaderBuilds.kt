@@ -80,6 +80,7 @@ internal class ShaderBuilds(private val project: Project, private val scope: Cor
 internal class ShaderBuild(private val project: Project, private val listener: BuildProgressListener) {
     private val id = Any()
     private var incomplete = false
+    private var skippedOutput = false
     private var snapshot: ValidationSnapshot? = null
 
     suspend fun run(
@@ -113,7 +114,7 @@ internal class ShaderBuild(private val project: Project, private val listener: B
             val summary = if (request.validation) when (result) {
                 is SkippedResult -> message("build.ui.validate.canceled")
                 is FailureResult -> if (incomplete) message("build.ui.validate.incomplete") else message("build.ui.validate.failed")
-                else -> message("build.ui.validate.success")
+                else -> if (skippedOutput) message("build.ui.validate.partial") else message("build.ui.validate.success")
             } else when (result) {
                 is SkippedResult -> message("build.ui.canceled")
                 is FailureResult -> message("build.ui.failed")
@@ -256,6 +257,8 @@ internal class ShaderBuild(private val project: Project, private val listener: B
             send(FinishEvent.builder(child, label, result).withParentId(parent).build())
         }) {
             output(id, label)
+            val validation = project.service<ShaderValidation>()
+            val resetRevision = validation.resetRevision
             val result = try {
                 compile()
             } catch (failure: IOException) {
@@ -266,6 +269,10 @@ internal class ShaderBuild(private val project: Project, private val listener: B
             }
             currentCoroutineContext().ensureActive()
             if (snapshot?.current() == false) return@report false
+            if (resetRevision != validation.resetRevision) {
+                error(child, message("build.ui.changed"))
+                return@report false
+            }
             publish(child, result)
             if (result.unavailable) incomplete = true
             result.success && !result.unavailable && result.diagnostics.none { it.error }
@@ -277,7 +284,12 @@ internal class ShaderBuild(private val project: Project, private val listener: B
             output(id, result.log)
             output(child, result.log)
         }
-        for (diagnostic in result.diagnostics) publishDiagnostic(child, diagnostic)
+        if (result.checkSkipped) {
+            skippedOutput = true
+            send(MessageEvent.builder(result.checkSummary, MessageEvent.Kind.INFO).withParentId(child).build())
+        }
+        val published = mutableSetOf<ShaderDiagnostic>()
+        for (diagnostic in result.diagnostics) publishDiagnostic(child, diagnostic, published)
         if ((!result.success || result.unavailable) && result.diagnostics.none { it.error }) {
             error(child, result.log.lineSequence().firstOrNull { it.isNotBlank() } ?: message("build.ui.failed"))
         }
@@ -291,8 +303,9 @@ internal class ShaderBuild(private val project: Project, private val listener: B
             .withFilePosition(FilePosition(path, -1, -1)).build())
     }
 
-    private suspend fun publishDiagnostic(child: Any, diagnostic: ShaderDiagnostic) {
+    private suspend fun publishDiagnostic(child: Any, diagnostic: ShaderDiagnostic, published: MutableSet<ShaderDiagnostic>) {
         currentCoroutineContext().ensureActive()
+        if (!published.add(diagnostic)) return
         val kind = when {
             diagnostic.error -> MessageEvent.Kind.ERROR
             diagnostic.severity == HighlightSeverity.WARNING -> MessageEvent.Kind.WARNING
@@ -302,12 +315,20 @@ internal class ShaderBuild(private val project: Project, private val listener: B
         val event = MessageEvent.builder(text, kind).withParentId(child)
         val file = diagnostic.file
         if (file != null && file.isValid && file.isInLocalFileSystem) {
-            val position = FilePosition(file.toNioPath(), diagnostic.line - 1, diagnostic.column - 1)
+            val endLine = diagnostic.endLine
+            val endColumn = diagnostic.endColumn
+            val line = diagnostic.line - 1
+            val column = diagnostic.column - 1
+            val position = if (endLine != null && endColumn != null && endColumn > 0 &&
+                (endLine > diagnostic.line || endLine == diagnostic.line && endColumn > diagnostic.column)
+            ) {
+                FilePosition(file.toNioPath(), line, column, endLine - 1, endColumn - 1)
+            } else FilePosition(file.toNioPath(), line, column)
             send(event.withFilePosition(position).build())
         } else {
             send(event.withDescription(text).build())
         }
-        for (note in diagnostic.notes) publishDiagnostic(child, note)
+        for (note in diagnostic.notes) publishDiagnostic(child, note, published)
     }
 
     private fun error(parent: Any, @Nls text: String) {

@@ -1,15 +1,20 @@
 package slanglsp.build.validation
 
+import com.intellij.analysis.problemsView.FileProblem
 import com.intellij.analysis.problemsView.ProblemsCollector
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.pom.Navigatable
 import com.intellij.testFramework.runInEdtAndWait
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import slanglsp.build.BuildOptions
@@ -21,6 +26,7 @@ import slanglsp.build.ValidationMode
 import slanglsp.compiler.Compiler
 import slanglsp.editor.NativeServerSupport
 
+@Tag("platform")
 @Timeout(45)
 internal class ValidationProblemsTest {
     @Test
@@ -56,7 +62,7 @@ internal class ValidationProblemsTest {
                 assertEquals(issue, diagnostic.first)
                 assertTrue("entry511" in diagnostic.second)
                 assertEquals(other, highlights.errors.single().variant)
-                assertEquals(1, collector.getFileProblems(file).count { it.provider === problems })
+                assertEquals(2, collector.getFileProblems(file).count { it.provider === problems })
                 problems.update(reports, options) { true }
                 assertSame(highlights, problems.highlights(file))
                 problems.update(emptyList(), options) { false }
@@ -70,6 +76,63 @@ internal class ValidationProblemsTest {
                 assertTrue(collector.getFileProblems(file).none { it.provider === problems })
             }
             assertEquals(starts, Compiler.processStarts)
+        } finally {
+            runInEdtAndWait {
+                problems.dispose()
+                fixture.tearDown()
+            }
+        }
+    }
+
+    @Test
+    fun inactiveWarningsNavigateWithoutSwitchingAndDisappearWhenInvalidated() {
+        val fixture = NativeServerSupport.isolatedFixture("InactiveWarnings")
+        runInEdtAndWait { fixture.setUp() }
+        val problems = ValidationProblems(fixture.project)
+        try {
+            lateinit var file: VirtualFile
+            runInEdtAndWait {
+                file = fixture.addFileToProject("reader.slang", "// reader\nfloat tiles;\n").virtualFile
+            }
+            val active = ShaderVariant()
+            val other = ShaderVariant("Mobile")
+            val options = BuildOptions(listOf(active, other), active.name, ValidationMode.OFF)
+            val issue = ShaderDiagnostic(file, 2, 7, "layout mismatch", false)
+            val report = ValidationReport(
+                ShaderTarget(file, "read", "fragment", 0), other, ValidationState.PASSED,
+                ShaderResult(true, listOf(issue, issue)), setOf(file), explicit = true,
+            )
+            val collector = ProblemsCollector.getInstance(fixture.project)
+            fun rows() = collector.getFileProblems(file).filter { it.provider === problems }
+            runBlocking(Dispatchers.Default) {
+                problems.update(listOf(report, report), options) { true }
+                val row = rows().single() as FileProblem
+                assertTrue(other.name in row.text)
+                assertEquals(1, row.line)
+                assertEquals(6, row.column)
+                val highlights = checkNotNull(problems.highlights(file))
+                assertTrue(highlights.diagnostics.isEmpty())
+                assertTrue(highlights.errors.isEmpty())
+                val link = row as Navigatable
+                runInEdtAndWait {
+                    assertTrue(link.canNavigateToSource())
+                    link.navigate(true)
+                    val editor = checkNotNull(FileEditorManager.getInstance(fixture.project).selectedTextEditor)
+                    assertEquals("tiles", editor.selectionModel.selectedText)
+                }
+                val automatic = report.copy(explicit = false)
+                problems.update(listOf(automatic), options.copy(validation = ValidationMode.SAVE)) { true }
+                assertTrue(rows().isEmpty())
+                assertFalse(link.canNavigate())
+                problems.update(listOf(automatic), options.copy(validation = ValidationMode.SAVE_ALL)) { true }
+                assertEquals(1, rows().size)
+                assertTrue(checkNotNull(problems.highlights(file)).diagnostics.isEmpty())
+                problems.update(listOf(report), options.copy(selected = other.name)) { true }
+                assertEquals(issue, checkNotNull(problems.highlights(file)).diagnostics.single().first)
+                problems.update(listOf(report.copy(state = ValidationState.STALE)), options) { true }
+                assertTrue(rows().isEmpty())
+                assertNull(problems.highlights(file))
+            }
         } finally {
             runInEdtAndWait {
                 problems.dispose()

@@ -150,30 +150,45 @@ int main(int argc, char**) try {
     const vk::raii::DescriptorSetLayout empty(device, vk::DescriptorSetLayoutCreateInfo{});
     const auto storage = vk::DescriptorType::eStorageBuffer;
     const auto inlineType = vk::DescriptorType::eInlineUniformBlock;
-    std::vector bindings{binding, vk::DescriptorSetLayoutBinding{
-        2, storage, 1, vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute}};
-    if (extended) bindings.emplace_back(3, inlineType, 16, vk::ShaderStageFlagBits::eCompute);
+    // Keep inline uniforms out of graphics sets. Lavapipe can fault when a
+    // compute-only inline block shares the descriptor set used for drawing.
+    const auto stages = vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute;
+    const vk::DescriptorSetLayoutBinding buffer{2, storage, 1, stages};
+    std::vector bindings{binding, buffer};
+    // Exercise an inactive descriptor in both sets without exposing the
+    // inline uniform to graphics. Only slots 1 and 2 are read by blend.
+    if (extended) bindings.emplace_back(3, type, 1, vk::ShaderStageFlagBits::eFragment);
     const vk::raii::DescriptorSetLayout input(device, vk::DescriptorSetLayoutCreateInfo{{}, bindings});
     const std::array layouts{*empty, *empty, *input};
-    const vk::PushConstantRange pushRange{vk::ShaderStageFlagBits::eCompute, 0, 8};
-    vk::PipelineLayoutCreateInfo layoutInfo{{}, layouts};
-    if (extended) layoutInfo.setPushConstantRanges(pushRange);
-    const vk::raii::PipelineLayout layout(device, layoutInfo);
-    std::vector poolSize{vk::DescriptorPoolSize{type, 3}, vk::DescriptorPoolSize{storage, 3}};
-    if (extended) poolSize.emplace_back(inlineType, 48);
-    vk::DescriptorPoolInlineUniformBlockCreateInfo inlinePool{3};
-    vk::DescriptorPoolCreateInfo poolInfo{vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet, 3, poolSize};
+    const vk::raii::PipelineLayout layout(device, vk::PipelineLayoutCreateInfo{{}, layouts});
+    vk::raii::DescriptorSetLayout computeInput{nullptr};
+    vk::raii::PipelineLayout computeLayout{nullptr};
+    std::vector inputs{*input, *input, *input};
+    std::vector poolSize{vk::DescriptorPoolSize{type, 7}, vk::DescriptorPoolSize{storage, 4}};
+    if (extended) {
+        constexpr auto compute = vk::ShaderStageFlagBits::eCompute;
+        const std::array resources{binding, buffer, vk::DescriptorSetLayoutBinding{3, inlineType, 16, compute}};
+        computeInput = vk::raii::DescriptorSetLayout(device, vk::DescriptorSetLayoutCreateInfo{{}, resources});
+        const std::array sets{*empty, *empty, *computeInput};
+        const vk::PushConstantRange push{compute, 0, 8};
+        computeLayout = vk::raii::PipelineLayout(device, vk::PipelineLayoutCreateInfo{{}, sets, push});
+        inputs.push_back(*computeInput);
+        poolSize.emplace_back(inlineType, 16);
+    }
+    vk::DescriptorPoolInlineUniformBlockCreateInfo inlinePool{1};
+    vk::DescriptorPoolCreateInfo poolInfo{vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet, 4, poolSize};
     if (extended) poolInfo.pNext = &inlinePool;
     vk::raii::DescriptorPool pool(device, poolInfo);
-    const std::array inputs{*input, *input, *input};
     const auto sets = device.allocateDescriptorSets(vk::DescriptorSetAllocateInfo{*pool, inputs});
     const std::array views{*emission.view, *firstView, *otherView};
-    for (size_t i = 0; i < views.size(); ++i) {
-        const vk::DescriptorImageInfo image{{}, views[i], sampled};
+    for (size_t i = 0; i < sets.size(); ++i) {
         const vk::DescriptorBufferInfo range{*tiles, 0, 480};
-        device.updateDescriptorSets(vk::WriteDescriptorSet{*sets[i], 1, 0, type, image}, {});
         device.updateDescriptorSets(vk::WriteDescriptorSet{*sets[i], 2, 0, storage, {}, range}, {});
-        if (extended) {
+        const vk::DescriptorImageInfo image{{}, i < views.size() ? views[i] : views[0], sampled};
+        device.updateDescriptorSets(vk::WriteDescriptorSet{*sets[i], 1, 0, type, image}, {});
+        if (i < views.size()) {
+            if (extended) device.updateDescriptorSets(vk::WriteDescriptorSet{*sets[i], 3, 0, type, image}, {});
+        } else {
             const std::array color{1.f, 0.f, 0.f, 1.f};
             const vk::WriteDescriptorSetInlineUniformBlock data{sizeof(color), color.data()};
             vk::WriteDescriptorSet write{*sets[i], 3, 0, 16, inlineType};
@@ -187,7 +202,7 @@ int main(int argc, char**) try {
     if (extended) {
         auto module = shader(device, "fill.comp.spv");
         const vk::PipelineShaderStageCreateInfo stage{{}, vk::ShaderStageFlagBits::eCompute, *module, "main"};
-        fill = vk::raii::Pipeline(device, nullptr, vk::ComputePipelineCreateInfo{{}, stage, *layout});
+        fill = vk::raii::Pipeline(device, nullptr, vk::ComputePipelineCreateInfo{{}, stage, *computeLayout});
         blend = pipeline(device, *layout, "blend.frag.spv", 1);
         stripped = pipeline(device, *layout, "stripped.spv", 1);
     }
@@ -218,9 +233,9 @@ int main(int argc, char**) try {
         using Access = vk::AccessFlagBits;
         using Layout = vk::ImageLayout;
         cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *fill);
-        cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *layout, 2, *sets[0], {});
+        cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *computeLayout, 2, *sets.back(), {});
         const std::array settings{0.25f, 0.5f};
-        cmd.pushConstants<float>(*layout, vk::ShaderStageFlagBits::eCompute, 0, settings);
+        cmd.pushConstants<float>(*computeLayout, vk::ShaderStageFlagBits::eCompute, 0, settings);
         cmd.dispatch(1, 1, 1);
         auto consume = [&](size_t index, vk::Pipeline pass) {
             const vk::MemoryBarrier barrier{Access::eColorAttachmentWrite | Access::eShaderWrite,

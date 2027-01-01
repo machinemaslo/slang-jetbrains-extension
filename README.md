@@ -65,6 +65,10 @@ Compilation uses `slangc` beside the selected `slangd`. SPIR-V is the default. *
 | `ptx` | NVIDIA NVRTC library. |
 | `llvm-shader-ir` | Slang distribution with compatible LLVM support. |
 
+Manual builds, **Validate All Shader Variants** and automatic checks validate the generated file before saving or discarding it. For example, `spirv-val` checks Vulkan layouts and can catch overlapping field offsets even when `slangc` succeeds. A confirmed rejection stops that build and points to the entry point. **Build** reports skipped checks separately, including missing tools on the IDE’s `PATH`. Explicit validation also shows inactive variants’ warnings in **Problems**.
+
+For a known device or host contract, optionally add [slang-targets.json](dev/target-requirements.md) to the project root. It can warn about emitted SPIR-V capabilities and extensions, WGSL directives, PTX architectures and LLVM target triples. Without a policy the plugin makes no assumptions about device support. See [which tools check each output](dev/target-validation.md#wave-11-check-generated-outputs).
+
 Manual builds keep outputs under `slang/build` in the IDE system directory for at least seven days. When available, the Build log shows WGSL directives, the Metal library function name, the PTX target or the LLVM target triple. Compilation does not run generated programs or prove device compatibility. Validation discards its output files. Unsaved buffers are staged in a temporary directory; save a modified header if an absolute include bypasses this copy.
 
 ### Check linked shaders together
@@ -90,7 +94,9 @@ Build or validate **both** entries after adding the file. The plugin compares cu
 
 To check `Tile` against your host code, add `"host": {"stride": 48, "offsets": {"scale": 0, "tint": 16, "weight": 32}}` alongside `"name": "Tiles"`. Specify stride, field offsets or both in bytes. Each current SPIR-V endpoint is checked independently, even when only one has been built. Up to 128 field paths are supported, including `items[1].weight`. The plugin reports the first confirmed mismatch per endpoint. It does not infer a shared host layout from different target variants.
 
-Vulkan checks cover flat 32-bit scalar/vector locations, conflicting single descriptor types and named structured buffers. Buffer comparisons support 32-bit scalar/vector fields, fixed arrays of up to 64 elements, nested records and explicitly laid out float matrices up to 4×4. Use SPIR-V 1.4 or newer for resource checks and retain names for buffer comparisons.
+Vulkan checks cover 16- and 32-bit stage values, supported matrices and fixed arrays, descriptor types including fixed descriptor arrays, and conflicting named push constants. Buffer comparisons support 32-bit scalar/vector fields, fixed arrays of up to 64 elements, nested records and explicitly laid out float matrices up to 4×4. Use SPIR-V 1.4 or newer for resource checks and retain names for buffer comparisons.
+
+The same host contract can check supported DXIL and C++ structured buffers using `dxc -dumpbin` and Clang record layouts. DXIL constant buffers support field offsets. Assembly checks use the reassembled SPIR-V or DXIL binary. Generated WGSL and Metal support simple vertex/fragment interfaces and resource comparisons. Use `"sharedRegisters": true` for Metal only when the two stages share argument slots. A layout warning describes declared fields; it cannot tell you which bytes a shader accessed at runtime.
 
 For DXIL and DXBC, use the `vertex`/`fragment` form above. The plugin checks used pixel inputs against vertex outputs by semantic, index, type and component mask when it can identify the compiler and read both signatures. For DXIL, add `"sharedRegisters": true` alongside `"name"` only if both stages share the same descriptor slots. This enables comparisons of view types at overlapping registers in the same namespace and space. Leave it out when the root signature uses separate stage visibility. Unsupported or ambiguous interfaces are skipped. The configuration accepts up to 256 links in 64 KiB; invalid configurations disable these comparisons.
 
@@ -215,6 +221,10 @@ zero-based within their event. `limitedReadOrdinals` marks reads with more than
 mappings only; recorded edges also report whether their source mapping is current.
 
 ## Development
+
+Start with `python3 -m dev.verification run` (Python 3.12+). The
+[contributor guide](dev/validation.md#contributor-verification) covers local checks,
+cached toolchains and optional NVIDIA verification through Colab.
 
 See the [target validation guide](dev/target-validation.md) for backend coverage, local fixture replay and implementation order.
 
