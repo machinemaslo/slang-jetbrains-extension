@@ -1,0 +1,43 @@
+name: Run verification check
+description: Execute a catalog check and export its current-run report
+inputs:
+  check:
+    description: Check key from dev/verification/policy.py
+    required: true
+outputs:
+  bundle:
+    description: Native evidence directory
+    value: ${{ steps.run.outputs.native || steps.run.outputs.extended }}
+runs:
+  using: composite
+  steps:
+    - id: run
+      shell: pwsh
+      env:
+        CHECK: ${{ inputs.check }}
+        RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      run: |
+        if ($IsWindows -and ($env:CHECK -like 'fixtures-*' -or $env:CHECK -like 'plugin-*')) {
+          . ./dev/ci_targets/windows.ps1
+        }
+        if ($env:CHECK -eq 'software') {
+          xvfb-run -a python -B -m dev.verification run --check $env:CHECK
+        } else {
+          python -B -m dev.verification run --check $env:CHECK
+        }
+        exit $LASTEXITCODE
+    - uses: actions/upload-artifact@v7
+      if: always()
+      with:
+        name: check-${{ inputs.check }}-${{ github.sha }}
+        path: build/verification/results.json
+        overwrite: true
+        if-no-files-found: error
+        retention-days: 14
+    - uses: actions/upload-artifact@v7
+      if: failure()
+      with:
+        name: diagnostics-${{ inputs.check }}-${{ github.sha }}
+        path: build/verification/diagnostics/
+        overwrite: true
+        retention-days: 7

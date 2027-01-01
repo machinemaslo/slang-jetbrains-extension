@@ -4,6 +4,7 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.intellij.openapi.progress.EmptyProgressIndicator
 import com.intellij.openapi.progress.ProgressManager
+import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.testFramework.fixtures.IdeaTestFixtureFactory
 import com.intellij.testFramework.runInEdtAndWait
 import java.nio.file.Files
@@ -71,20 +72,29 @@ internal class PlaygroundTest {
             val host = build.resolve("playground")
             command(log, host.toString())
 
+            // Ninja deletes and recreates generated files outside the IDE.
+            val vfs = LocalFileSystem.getInstance()
+            vfs.refreshNioFiles(listOf(shader, header), false, false, null)
             val active = ActiveCppConfiguration.snapshot(project, build, "Playground", "playground")
             fun find(position: ReflectionMetadataLookup.SourcePosition): Result<CppTarget> =
                 ProgressManager.getInstance().runProcess<Result<CppTarget>>({
                     lookup.find(workspace, active, position, indicator)
                 }, indicator)
 
-            val destination = (find(declaration) as Result.Mapped).matches.single()
+            fun mapped(position: ReflectionMetadataLookup.SourcePosition): Result.Mapped<CppTarget> {
+                val result = find(position)
+                check(result is Result.Mapped) { "Expected a mapping at $position, got $result" }
+                return result
+            }
+
+            val destination = mapped(declaration).matches.single()
             assertEquals("MaterialConstants", destination.text)
             assertEquals(header, destination.location.file.toNioPath())
             val generated = Files.readString(header)
             assertFalse(generated.contains("#line"))
 
             val field = ReflectionMetadataLookup.SourcePosition(shader, text.indexOf("roughness;"))
-            val fieldMapping = find(field) as Result.Mapped
+            val fieldMapping = mapped(field)
             val member = fieldMapping.matches.single { it.relationship == ReflectionRelationship.DECLARATION }
             assertEquals("roughness", member.text)
             assertEquals(header, member.location.file.toNioPath())
@@ -121,7 +131,8 @@ internal class PlaygroundTest {
             assertEquals("playground_bindings", task.target)
             task.verifyBuild(workspace.toRealPath())
             command(log, checkNotNull(task.tool).toString(), *task.arguments().toTypedArray())
-            assertEquals("MaterialConstants", (find(renamedDeclaration) as Result.Mapped).matches.single().text)
+            vfs.refreshNioFiles(listOf(shader, header), false, false, null)
+            assertEquals("MaterialConstants", mapped(renamedDeclaration).matches.single().text)
             assertEquals(hostTime, Files.getLastModifiedTime(host), "The C++ executable should not have been rebuilt")
         } finally {
             runInEdtAndWait { fixture.tearDown() }

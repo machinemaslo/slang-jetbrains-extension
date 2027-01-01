@@ -1,7 +1,7 @@
 # Target validation: evidence and implementation order
 
-See the [verification audit and no-cost implementation guide](verification-guide.md)
-for reproducible checks, known replay gaps and the order for adding GPU evidence.
+See the [verification guide](verification-guide.md) for the current target
+contracts, reproduction commands and evidence limits.
 
 ## What works today
 
@@ -18,7 +18,7 @@ resource documentation. Limit build diagnostics to the affected variant.
 | Windows Actions | DXC/FXC identities, invalid HLSL rejection, disassembly and D3D11/12 WARP readback | Hardware execution and driver-specific behavior |
 | macOS Actions | Apple Metal compilation, linking and paravirtual readback on Intel macOS | Physical Apple GPU behavior |
 | WebGPU | wgpu 0.33 pipeline creation, rejection of invalid WGSL, four-word readback on Intel Arc and CI llvmpipe | Common fill fixture needs `immediate_address_space` |
-| CUDA | Slang 2026.22 + NVRTC 12.9 PTX emission, ptxas acceptance and rejection of an invalid instruction | NVCC source path and NVIDIA device execution |
+| CUDA | Slang 2026.22, NVCC and NVRTC 12.9, CUDA header and stride checks, ptxas acceptance and rejection of an invalid instruction | Kernel execution is outside the plugin contract |
 | Linux CPU | C++ ABI assertions, guarded dispatch, LLVM IR verification and guarded SDK LLVM JIT readback | Other host ABIs and standalone IR execution |
 | Torch | Pinned upstream FileCheck for generated bindings and a rejected bodyless entry | PyTorch compilation, linking and execution |
 
@@ -28,9 +28,11 @@ of 24 attempted artifacts. Five common checks passed: SPIR-V validation, GLSL an
 HLSL recompilation, C++ syntax and LLVM IR verification. This is one fixture,
 not a target support percentage. The [workflow](../.github/workflows/target-validation.yml)
 provides the three native archives and cross-platform replay required for a
-release on the same main revision. It runs on selected PR changes, weekly and
-by manual dispatch once installed on the default branch. PRs run harness tests
-only. Pushes to `main` and `revised-shader-analysis` trigger the native matrix.
+release on the same main revision. Every PR and merge group runs this matrix
+through **Verify changes**, including native readbacks and cross-platform
+replay. Fork revisions require [maintainer review](validation.md#candidate-checks).
+The workflow also runs weekly, manually and on pushes to `main` and
+`revised-shader-analysis`.
 
 [Run 52825614949](https://github.com/machinemaslo/slang-jetbrains-extension/actions/runs/52825614949)
 produced 572 files for `8bc425e`. Nineteen targets emitted an artifact on at least one
@@ -216,8 +218,8 @@ to compare another installation. The expectations pin observations from Slang
 7. **Metal.** Require generation, layout checks, invalid entry and MSL
    rejection, compilation and linking. Record guarded readback separately.
 8. **CUDA.** Require the PTX assembler to reject a malformed program. Track
-   direct NVRTC output separately from NVCC output. Verify on NVIDIA hardware
-   before claiming device execution.
+   direct NVRTC output separately from NVCC output. Check emitted source,
+   reflection, architecture, prelude resolution and compiler diagnostics.
 9. **Host targets.** Check generated C++ field offsets, stride, dispatch
    and an adjacent guard record. LLVM verification does not prove execution.
 10. **Expand the matrix one capability at a time.** Follow the backend priorities
@@ -282,7 +284,7 @@ separate test requirement.
   out of shader variants. The separate LLVM `host-callable` probe matches the
   WebGPU sequence and checks guard words. It does not load a saved `.ll` artifact.
   Next steps include `host-host-callable`, PyTorch runtime integration, additional
-  host ABI coverage, VM execution and native NVIDIA readback.
+  host ABI coverage and VM execution.
 
 ## Wave 10, Stage C: editor integration
 
@@ -403,7 +405,7 @@ SLANG_VERIFY_OUTPUT_TOOLS=1 ./gradlew test --tests '*ShaderCompilationTest.insta
    Measure cold builds, repeated edits and memory before considering a native worker.
 4. **Expand by available independent checks.** WGSL: Tint or Naga, then Dawn/wgpu
    on Intel Vulkan. Metal: MSL generation here, Apple compiler and device on macOS.
-   CUDA: NVRTC/PTX locally when installed, execution on NVIDIA. CPU: Clang ABI
+   CUDA: NVCC and NVRTC compilation plus PTX assembly on Linux. CPU: Clang ABI
    assertions, LLVM verification and isolated, controlled execution fixtures.
    Keep host and shader outputs distinct. Add VM, PyTorch, headers, callable and
    intermediate formats only with dedicated fixtures and a working toolchain.

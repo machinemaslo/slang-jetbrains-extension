@@ -1,6 +1,5 @@
 """Independent checks for freshly collected, trusted Slang fill artifacts."""
 
-import os
 from pathlib import Path
 import re
 import shutil
@@ -47,7 +46,10 @@ def validate(directory, commands, name, path, tool):
     if b"\0" in data:
         raise ValueError(f"Embedded NUL in {path.name}")
     if cuda:
-        flags = ["--ptx", "--std=c++17"]
+        flags = ["--ptx", "--std=c++17", "--gpu-architecture=compute_75"]
+        # The guarded fixture emits __half. Slang's CUDA prelude gates cuda_fp16.h.
+        if b"__half" in data:
+            flags.append("-DSLANG_CUDA_ENABLE_HALF")
         product = directory / "nvcc.ptx"
         corruption = b"\n#error SLANG_INVALID_CUDA\n"
         diagnostic = "SLANG_INVALID_CUDA"
@@ -78,19 +80,6 @@ def validate(directory, commands, name, path, tool):
     if (result.get("exitCode") not in (1, 255) or diagnostic not in log or negative.exists()):
         return phase("failed", f"{compiler} did not cleanly reject the negative control")
     return phase("passed", f"{compiler} accepted {path.name} and rejected the negative control")
-
-
-def dispatch(directory, commands, path):
-    if os.environ.get("SLANG_CUDA_RUN") != "1":
-        return phase("unavailable", "Set SLANG_CUDA_RUN=1 for trusted NVIDIA device readback")
-    helper = Path(__file__).resolve().with_name("cuda") / "readback.py"
-    result, log = invoke(directory, "dispatch", sys.executable, "-I", "-B", helper, path)
-    commands["dispatch"] = result
-    if result.get("exitCode") == 77:
-        return phase("unavailable", log or "No CUDA device")
-    if result["status"] != "passed" or log != "tile: 2 3 4 5 6 7":
-        return phase("failed", result.get("reason") or "CUDA readback failed; see dispatch.log")
-    return phase("passed", log)
 
 
 def compile_outputs(directory, commands):
@@ -127,7 +116,7 @@ def probe(slangc: Path, output: Path, source: Path) -> dict:
     commands = {}
     checks = {}
     report = {"directory": "cuda", "commands": commands, "checks": checks}
-    report["runtime"] = phase("unavailable", "Requires independently validated PTX")
+    report["runtime"] = phase("unavailable", "Compile-only CUDA probe")
     if not (common / source.name).is_file():
         report["validation"] = phase("unavailable", "Requires fresh common collection")
         return report
@@ -144,7 +133,7 @@ def probe(slangc: Path, output: Path, source: Path) -> dict:
         checks["nvrtc"] = phase("failed", str(error))
     for name, tool, path in (("cuda", "nvcc", common / "fill.cu"), ("ptx", "ptxas", ptx)):
         if name == "ptx" and not path.exists() and checks["cuda"]["status"] == "passed":
-            ptx = path = directory / "nvcc.ptx"
+            path = directory / "nvcc.ptx"
         try:
             checks[name] = validate(directory, commands, name, path, shutil.which(tool))
         except (OSError, ValueError) as error:
@@ -154,9 +143,4 @@ def probe(slangc: Path, output: Path, source: Path) -> dict:
     statuses = {check["status"] for check in checks.values()}
     status = "failed" if "failed" in statuses else "passed" if "passed" in statuses else "unavailable"
     report["validation"] = phase(status, "; ".join(check["reason"] for check in checks.values()))
-    if status == "passed" and any(checks[key]["status"] == "passed" for key in ("cuda", "ptx")):
-        if checks["ptx"]["status"] != "passed":
-            ptx = directory / "nvcc.ptx"
-        report["runtime"] = dispatch(directory, commands, ptx)
-        report["runtime"]["input"] = ptx.relative_to(directory.parent).as_posix()
     return report

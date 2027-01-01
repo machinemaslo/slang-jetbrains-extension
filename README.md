@@ -222,9 +222,11 @@ mappings only; recorded edges also report whether their source mapping is curren
 
 ## Development
 
-Start with `python3 -m dev.verification run` (Python 3.12+). The
-[contributor guide](dev/validation.md#contributor-verification) covers local checks,
-cached toolchains and optional NVIDIA verification through Colab.
+Run `python3 -m dev.verification plan` (Python 3.12+) to inspect your platform's
+requirements, then `python3 -m dev.verification run`. Use `run --target cuda`
+on Linux to check generated CUDA and PTX without a GPU. The
+[contributor guide](dev/validation.md#contributor-verification) covers setup,
+cached compilers and reproducing the required CI checks.
 
 See the [target validation guide](dev/target-validation.md) for backend coverage, local fixture replay and implementation order.
 
@@ -245,9 +247,9 @@ See the [target validation guide](dev/target-validation.md) for backend coverage
 
 See [GPU test selection and CI](dev/validation.md) for conditional coverage, reports and task graph checks.
 
-Maintainers: after merging a version bump, run **Release New Version** from IntelliJ on the
-Linux GPU machine. It requests a GitHub release and Marketplace submission using the validated
-ZIP. [Approve the release in GitHub Actions](dev/validation.md#releasing-the-plugin) to publish.
+Maintainers: after merging a version bump, follow the [release checklist](dev/validation.md#releasing-the-plugin).
+The **Release** workflow defaults to a dry run. **Release New Version** in IntelliJ requests
+publication of the verified ZIP to GitHub and Marketplace after protected approval.
 
 Requires JDK 25 or newer. Generated ZIP is in `build/distributions/`. 
 

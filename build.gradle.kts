@@ -306,6 +306,7 @@ tasks.register<Exec>("releaseNewVersion") {
 
 fun Test.configureSuite() {
     inputs.property("verifyShaderOutputs", providers.environmentVariable("SLANG_VERIFY_OUTPUT_TOOLS").orElse("0"))
+    inputs.property("nativeBuildTests", providers.environmentVariable("SLANG_NATIVE_BUILD_TESTS").orElse("0"))
     providers.environmentVariable("SLANG_TARGET_REPLAY").orNull?.let { directory ->
         inputs.dir(directory).withPropertyName("recordedTargetFixtures").withPathSensitivity(PathSensitivity.RELATIVE)
     }
@@ -447,11 +448,6 @@ fun registerGpuSuite(suite: String, tags: String) {
                     for (method in required) {
                         check(method in passed) { "Required replay case did not pass: $method" }
                     }
-                    if (suite == "renderDocTest") {
-                        for (method in listOf("launchesAndRequestsOneFrame", "nativeWindowsFrames")) {
-                            logger.lifecycle("Optional replay: $method ${if (method in passed) "passed" else "skipped"}")
-                        }
-                    }
                 }
             } else {
                 environment("SLANG_GPU_BENCH", "1")
@@ -463,7 +459,7 @@ fun registerGpuSuite(suite: String, tags: String) {
 }
 
 registerGpuSuite("gpuTest", "gpu & (fast | platform)")
-registerGpuSuite("renderDocTest", "renderdoc")
+registerGpuSuite("renderDocTest", "renderdoc & !windowsReplay")
 registerGpuSuite("windowsReplayTest", "windowsReplay")
 registerGpuSuite("benchmarkGpu", "benchmark & gpu")
 gpuValidationSuites.forEach { registerGpuSuite(it, it) }
@@ -477,6 +473,13 @@ tasks {
     test {
         dependsOn(installTestDependencies)
         configureIdeSuite()
+        if (providers.environmentVariable("SLANG_VERIFY_OUTPUT_TOOLS").orNull == "1") {
+            // Validator discovery and transitive SDK dependencies can change between runs.
+            outputs.upToDateWhen { false }
+            // Light projects use java.io.tmpdir as their base. Keep the fixture isolated
+            // from managed toolchains, which may also live under the system temp directory.
+            systemProperty("java.io.tmpdir", temporaryDir.absolutePath)
+        }
         useJUnitPlatform {
             excludeTags("renderdoc", "benchmark", "gpuValidation")
         }

@@ -106,7 +106,7 @@ def _parse(data):
 
 
 def _cuda(probe, records, actual, recipe):
-    """Check legacy CUDA observations without importing collectors or running PTX."""
+    """Check compile controls and historical dispatch without executing bundle contents."""
     checks = probe.get("checks", {})
     commands = probe.get("commands", {})
     runtime = probe["runtime"]
@@ -161,12 +161,19 @@ def _cuda(probe, records, actual, recipe):
         args = command(tool, (0,))
         data = records.get(source, b"").removesuffix(b"\0")
         output = records.get("cuda/" + product, b"")
+        if kind == "cuda":
+            legacy = ["--ptx", "--std=c++17"]
+            flags = legacy + ["--gpu-architecture=compute_75"]
+            if b"__half" in data:
+                flags.append("-DSLANG_CUDA_ENABLE_HALF")
+            if (args[1:-3] not in (legacy, flags) or b".entry main_0(" not in output
+                    or b"SLANG_globalParams[32]" not in output):
+                raise ValueError("inconsistent CUDA nvcc compilation")
         if (len(args) < 4 or args[0].split("/")[-1] != tool
                 or not args[-3].endswith("/" + source) or args[-2:] != ["-o", product]
                 or command(negative, (1, 255)) != args[:-3] + [bad, "-o", rejected]
                 or not data or b"\0" in data or records.get("cuda/" + bad) != data + corruption
                 or diagnostic not in records["cuda/" + negative + ".log"] or "cuda/" + rejected in actual
-                or (kind == "cuda" and b".entry main_0(" not in output)
                 or (kind == "ptx" and (len(output) < 64 or output[:6] != b"\x7fELF\x02\x01"
                                        or output[18:20] != b"\xbe\x00"))):
             raise ValueError(f"inconsistent CUDA {tool} controls")

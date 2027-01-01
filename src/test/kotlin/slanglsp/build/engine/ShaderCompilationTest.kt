@@ -1,8 +1,10 @@
 package slanglsp.build.engine
 
+import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.testFramework.fixtures.CodeInsightTestFixture
 import com.intellij.testFramework.runInEdtAndWait
@@ -32,6 +34,7 @@ import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
 import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
+import slanglsp.SlangBundle.message
 import slanglsp.TestDependencies
 import slanglsp.analysis.DiskRevision
 import slanglsp.build.ShaderResult
@@ -87,6 +90,78 @@ internal class ShaderCompilationTest {
         runInEdtAndWait {
             val document = checkNotNull(FileDocumentManager.getInstance().getDocument(file))
             WriteCommandAction.runWriteCommandAction(fixture.project) { document.replaceAllText(text) }
+        }
+    }
+
+    @Test
+    fun recognizedTargetsAndAliasesMatchInstalledCompiler() = runBlocking(Dispatchers.IO) {
+        val settings = analysisSettings(fixture.project, ShaderVariant())
+        val compiler = Compiler.forProject(fixture.project, target.file.toNioPath(), settings)
+        val command = GeneralCommandLine(compiler.executable.toString(), "-h", "target")
+        val help = Compiler.run(command, null, 10.seconds.inWholeMilliseconds.toInt())
+        assertEquals(0, help.exitCode, help.stderr)
+        val names = help.stdout.lineSequence()
+            .filter { it.startsWith("  ") && ':' in it }
+            .map { it.substringBefore(':').trim().split(", ") }
+            .toList()
+        assertEquals(33, names.size, help.stdout)
+        assertEquals(names.associate { it.first() to it.drop(1) }, ShaderOutput.entries.associate { it.id to it.aliases })
+    }
+
+    @Test
+    fun eachSelectableTargetReportsSourceErrorsAndDisabledTargetsRefuseCompilation() = runBlocking(Dispatchers.IO) {
+        edit(target.file, SHADER.replace("{}", "{ missingDispatch(); }"))
+        for (format in ShaderOutput.entries) {
+            val profile = format.profiles.firstOrNull().orEmpty()
+            val variant = ShaderVariant(target = format.id, profile = profile)
+            if (format.profiles.isEmpty()) {
+                try {
+                    compileShader(fixture.project, target, variant, validation = true)
+                    error("Accepted disabled target ${format.id}")
+                } catch (failure: IOException) {
+                    assertEquals(message("build.engine.invalid"), failure.message, format.id)
+                }
+                continue
+            }
+            val result = compileShader(fixture.project, target, variant, validation = true)
+            assertFalse(result.success, format.id)
+            assertFalse(result.unavailable, result.log)
+            assertNull(result.output)
+            assertTrue(
+                result.diagnostics.any { it.file == target.file && it.error && "missingDispatch" in it.message },
+                "${format.id}: ${result.log}",
+            )
+        }
+    }
+
+    @Test
+    fun eachSelectableOutputDistinguishesMissingValidatorsFromUnsupportedChecks(@TempDir directory: Path) {
+        val validators = mapOf(
+            "spirv" to "spirv-val", "spirv-asm" to "spirv-as", "dxil" to "dxv", "dxil-asm" to "dxa",
+            "dxbc" to "fxc", "hlsl" to "dxc", "glsl" to "glslangValidator", "wgsl" to "naga",
+            "metal" to "xcrun", "metallib" to "xcrun", "cpp" to "clang++", "cuda" to "nvcc",
+            "ptx" to "ptxas", "llvm-shader-ir" to "opt",
+        )
+        val unsupported = setOf("dxbc-asm", "metallib-asm")
+        val selectable = ShaderOutput.entries.filter { it.profiles.isNotEmpty() }
+        assertEquals(validators.keys + unsupported, selectable.map { it.id }.toSet())
+        val checks = OutputChecks(emptyMap(), null)
+        for (format in selectable) {
+            val source = when (format) {
+                ShaderOutput.SPIRV_ASM -> "; Version: 1.5\n"
+                ShaderOutput.PTX -> ".version 8.8\n.target sm_75\n"
+                else -> "void dispatchMain() {}"
+            }
+            val binary = Files.writeString(directory.resolve("shader.${format.suffix}"), source)
+            val variant = ShaderVariant(target = format.id, profile = format.profiles.first())
+            val result = checks.checkOutput(fixture.project, format, binary, target, variant, ShaderResult(true, emptyList()), false)
+            val expected = if (format.id in unsupported) {
+                message("build.check.unsupported", format.id)
+            } else {
+                message("build.check.missing", validators.getValue(format.id))
+            }
+            assertEquals(expected, result.checkSummary, format.id)
+            assertTrue(result.success && result.checkSkipped && result.diagnostics.isEmpty(), result.log)
         }
     }
 
@@ -326,7 +401,10 @@ internal class ShaderCompilationTest {
             val missing = compileShader(fixture.project, shader, variant, validation = true, checks = OutputChecks(emptyMap(), null))
             assertTrue(missing.success)
             assertTrue("PATH" in missing.checkSummary)
-            if ("spirv-val" !in checks.tools || output == ShaderOutput.SPIRV_ASM && "spirv-as" !in checks.tools) continue
+            if ("spirv-val" !in checks.tools || output == ShaderOutput.SPIRV_ASM && "spirv-as" !in checks.tools) {
+                assertFalse(System.getenv("SLANG_VERIFY_OUTPUT_TOOLS") == "1", "Missing validator for ${output.id}")
+                continue
+            }
             for (validation in listOf(true, false)) {
                 val result = compileShader(fixture.project, shader, variant, validation, reflect = true, checks = checks)
                 assertFalse(result.success, result.log)
@@ -384,30 +462,113 @@ internal class ShaderCompilationTest {
     @Test
     @EnabledOnOs(OS.LINUX)
     @EnabledIfEnvironmentVariable(named = "SLANG_VERIFY_OUTPUT_TOOLS", matches = "1")
-    fun installedToolchainChecksEverySupportedLinuxFixtureWithoutSkipping() = runBlocking(Dispatchers.IO) {
-        edit(target.file, """
+    @Timeout(120)
+    fun installedToolchainChecksEverySupportedLinuxFixtureWithoutSkipping(@TempDir directory: Path) = runBlocking(Dispatchers.IO) {
+        val source = """
             struct Tile { float scale; float4 tint; float weight; };
             RWStructuredBuffer<Tile> tiles;
             [shader("compute")] [numthreads(1,1,1)] void dispatchMain() { tiles[0].weight = 1; }
-        """.trimIndent())
-        for ((id, tool) in mapOf(
-            "spirv" to "spirv-val", "spirv-asm" to "spirv-val", "hlsl" to "dxc", "glsl" to "glslangValidator",
-            "dxil" to "dxv", "dxil-asm" to "dxv", "cpp" to "clang++", "ptx" to "ptxas", "llvm-shader-ir" to "opt",
+        """.trimIndent()
+        edit(target.file, source)
+        val shader = target.copy(offset = source.indexOf(target.entry))
+        checkCudaOutput(shader, directory, ShaderOutput.CUDA, "nvcc")
+        checkCudaOutput(shader, directory, ShaderOutput.PTX, "ptxas")
+        for ((format, tool) in mapOf(
+            ShaderOutput.SPIRV to "spirv-val", ShaderOutput.SPIRV_ASM to "spirv-val",
+            ShaderOutput.HLSL to "dxc", ShaderOutput.GLSL to "glslangValidator", ShaderOutput.WGSL to "naga",
+            ShaderOutput.DXIL to "dxv", ShaderOutput.DXIL_ASM to "dxv",
+            ShaderOutput.CPP to "clang++", ShaderOutput.LLVM_SHADER_IR to "opt",
         )) {
+            val id = format.id
             val profile = when (id) {
                 "spirv", "spirv-asm" -> "spirv_1_5"
                 "dxil", "dxil-asm" -> "sm_6_6"
                 else -> ""
             }
             val variant = ShaderVariant(target = id, profile = profile)
-            val result = compileShader(fixture.project, target, variant, validation = true, reflect = true)
-            assertTrue(result.success && !result.checkSkipped && tool in result.checkSummary, "$id: ${result.log}")
+            val result = compileShader(fixture.project, shader, variant, validation = true, reflect = true)
+            assertTrue(result.success && !result.checkSkipped, "$id: ${result.log}")
+            assertEquals(message("build.check.accepted", id, tool), result.checkSummary)
             if (id == "cpp" || id.startsWith("dxil")) {
                 val artifact = checkNotNull(result.shaderInterface) { result.log }
+                assertNull(HostLayout(24, mapOf("tint" to 4)).problem("Tiles", "tiles", artifact))
                 val issue = HostLayout(48, emptyMap()).problem("Tiles", "tiles", artifact)
                 assertTrue(issue != null && "24" in issue, "$id: $issue")
             }
+            val damaged = when (format) {
+                ShaderOutput.SPIRV -> "bad!"
+                ShaderOutput.SPIRV_ASM -> "; Version: 1.5\nOpBogus"
+                ShaderOutput.HLSL -> "[numthreads(1,1,1)] void dispatchMain() { missingCall(); }"
+                ShaderOutput.GLSL -> "#version 450\nvoid main() { missingCall(); }"
+                ShaderOutput.WGSL -> "@compute @workgroup_size(1) fn dispatchMain() { missingCall(); }"
+                ShaderOutput.CPP -> "void dispatchMain() { missingCall(); }"
+                ShaderOutput.LLVM_SHADER_IR -> """
+                    define i32 @broken(i1 %condition) {
+                      br i1 %condition, label %left, label %end
+                    left:
+                      %value = add i32 1, 2
+                      br label %end
+                    end:
+                      ret i32 %value
+                    }
+                """.trimIndent()
+                // Both DXIL forms exercise the host layout mismatch above.
+                ShaderOutput.DXIL, ShaderOutput.DXIL_ASM -> continue
+                else -> error(id)
+            }
+            val validator = if (format == ShaderOutput.SPIRV_ASM) "spirv-as" else tool
+            val checks = outputChecks(fixture.project, format, reflect = true)
+            checkRejection(shader, directory, format, variant, checks, validator, damaged)
         }
+    }
+
+    private suspend fun checkCudaOutput(
+        shader: ShaderTarget,
+        directory: Path,
+        format: ShaderOutput,
+        tool: String,
+    ) = withContext(Dispatchers.IO) {
+        val project = fixture.project
+        val variant = ShaderVariant(target = format.id, profile = "")
+        val compiler = Compiler.forProject(project, shader.file.toNioPath(), analysisSettings(project, variant))
+        val checks = outputChecks(project, format, reflect = true, compiler = compiler.executable)
+        val result = compileShader(project, shader, variant, validation = false, reflect = true, checks = checks)
+        val artifact = checkNotNull(result.output) { result.log }
+        val text = try {
+            assertTrue(result.success && !result.checkSkipped, result.log)
+            assertEquals(message("build.check.accepted", format.id, tool), result.checkSummary)
+            Files.readString(artifact)
+        } finally {
+            Files.deleteIfExists(artifact)
+        }
+        val damaged = when (format) {
+            ShaderOutput.CUDA -> "$text\n__global__ void invalidKernel() { missingDeviceFunction(); }\n"
+            ShaderOutput.PTX -> text.replaceFirst("ret;", "invalid_instruction;")
+            else -> error(format.id)
+        }
+        assertTrue(damaged != text, "Missing return instruction in ${format.id}")
+        checkRejection(shader, directory, format, variant, checks, tool, damaged)
+    }
+
+    private fun checkRejection(
+        shader: ShaderTarget,
+        directory: Path,
+        format: ShaderOutput,
+        variant: ShaderVariant,
+        checks: OutputChecks,
+        tool: String,
+        damaged: String,
+    ) {
+        val binary = Files.writeString(directory.resolve("shader.${format.suffix}"), damaged)
+        val rejected = checks.checkOutput(fixture.project, format, binary, shader, variant, ShaderResult(true, emptyList()), true)
+        assertFalse(rejected.success || rejected.checkSkipped, rejected.log)
+        assertNull(rejected.output)
+        assertNull(rejected.shaderInterface)
+        val issue = rejected.diagnostics.single()
+        assertTrue(issue.error && tool in issue.message, rejected.log)
+        assertEquals(shader.file, issue.file)
+        assertEquals(3, issue.line)
+        assertEquals(issue.column + shader.entry.length, issue.endColumn)
     }
 
     @Test
@@ -496,7 +657,7 @@ internal class ShaderCompilationTest {
                     "metallib" -> "metal"
                     else -> error(result.log)
                 }
-                assertTrue(result.log.contains(slanglsp.SlangBundle.message("build.engine.missing.$tool")), result.log)
+                assertTrue(result.log.contains(message("build.engine.missing.$tool")), result.log)
                 continue
             }
             val artifact = checkNotNull(result.output)
@@ -507,6 +668,18 @@ internal class ShaderCompilationTest {
             } finally {
                 Files.deleteIfExists(artifact)
             }
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.MAC)
+    @EnabledIfEnvironmentVariable(named = "SLANG_NATIVE_BUILD_TESTS", matches = "1")
+    fun validatesMetalSourceAndLibraryWithXcode() = runBlocking(Dispatchers.IO) {
+        for (format in listOf(ShaderOutput.METAL, ShaderOutput.METALLIB)) {
+            val variant = ShaderVariant(target = format.id, profile = "")
+            val result = compileShader(fixture.project, target, variant, validation = true)
+            assertTrue(result.success && !result.checkSkipped, result.log)
+            assertEquals(message("build.check.accepted", format.id, "xcrun"), result.checkSummary)
         }
     }
 
@@ -522,6 +695,10 @@ internal class ShaderCompilationTest {
 
     private suspend fun checkDirectXBuild(variant: ShaderVariant, tool: String) {
         val result = compileShader(fixture.project, target, variant, validation = false)
+        if (System.getenv("SLANG_NATIVE_BUILD_TESTS") == "1" && SystemInfo.isWindows) {
+            assertTrue(result.success, result.log)
+            if (variant.target == "dxbc") assertEquals(message("build.check.accepted", "dxbc", "fxc"), result.checkSummary)
+        }
         if (result.success) {
             val artifact = checkNotNull(result.output)
             withContext(Dispatchers.IO) {

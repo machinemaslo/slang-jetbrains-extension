@@ -1,59 +1,22 @@
 name: 02 · Validate shader backends
 
 on:
+  workflow_call:
   workflow_dispatch:
   schedule:
     - cron: '37 5 * * 2'
   push:
     branches: [main, revised-shader-analysis]
-  pull_request:
-    paths:
-      - .github/workflows/target-validation.yml
-      - .github/actions/setup-native/**
-      - dev/ci_targets/**
-      - dev/verification/**
-      - dev/gpu_validation.py
-      - dev/test_gpu_validation.py
-      - dev/renderdoc/test_ranges.py
-      - dev/targets/**
-      - dev/playground/**
-      - dev/test_target_reflection.py
-      - src/main/kotlin/slanglsp/build/**
-      - src/main/kotlin/slanglsp/gpu/validation/**
-      - src/test/kotlin/**/RecordedTargetTest.kt
-      - build.gradle.kts
-      - vcpkg.json
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  harness:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - name: Verify portable harness and replay tests
-        run: python3 -B -m dev.verification run --provider github
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: verification-harness-${{ github.run_attempt }}
-          path: build/verification
-          retention-days: 7
-
   fixtures:
-    # Collection builds and runs the WARP helper. Never dispatch PR shaders.
+    # Review of fork revisions happens in the caller before this hosted matrix.
     if: >-
+      github.event_name == 'pull_request' ||
+      github.event_name == 'merge_group' ||
       github.event_name == 'push' ||
       github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
@@ -61,7 +24,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # CUDA 12.9 supports the distribution's default GCC 13.
+          - os: ubuntu-24.04
             triplet: x64-linux
           - os: windows-latest
             triplet: x64-windows
@@ -69,10 +33,9 @@ jobs:
           - os: macos-26-intel
             triplet: x64-osx
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       TRIPLET: ${{ matrix.triplet }}
-      EVIDENCE: build/target-validation
     steps:
       - name: Preserve fixture bytes for Linux replay
         if: runner.os == 'Windows'
@@ -89,6 +52,18 @@ jobs:
       - uses: ./.github/actions/setup-native
         with:
           profile: targets-${{ matrix.triplet }}
+      - uses: actions/setup-java@v5
+        if: runner.os == 'Linux'
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@v6
+        if: runner.os == 'Linux'
+      - uses: actions/cache@v5
+        if: runner.os == 'Linux'
+        with:
+          path: .ci/verification
+          key: compilers-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('dev/verification/toolchains.py', 'dev/verification/cuda.lock') }}
 
       # Classic mode at the exact baseline avoids building the unrelated clang-format port.
       # Older distro assemblers reject OpSource Slang in the common and specialized fixtures.
@@ -108,6 +83,9 @@ jobs:
           ./vcpkg install --classic "--triplet=$env:TRIPLET" "--host-triplet=$env:TRIPLET" @ports
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "$env:VCPKG_ROOT/installed/$env:TRIPLET/tools/spirv-tools" >> $env:GITHUB_PATH
+          $slangc = "$env:VCPKG_ROOT/installed/$env:TRIPLET/tools/shader-slang/slangc"
+          if ($IsWindows) { $slangc += '.exe' }
+          "SLANGC=$((Get-Item $slangc).FullName)" >> $env:GITHUB_ENV
 
       - name: Install Linux validators
         if: runner.os == 'Linux'
@@ -116,14 +94,9 @@ jobs:
           sudo apt-get install -y clang llvm llvm-dev spirv-tools glslang-tools mesa-vulkan-drivers
           sudo apt-get install -y "llvm-$(llvm-config --version | cut -d. -f1)-tools"
           python -m pip install --only-binary=:all: --require-hashes -r dev/verification/webgpu.lock
-          # The CUDA 12 wheels provide NVRTC and ptxas without a device driver.
-          python -m pip install --only-binary=:all: --require-hashes --target "$RUNNER_TEMP/cuda" \
-            -r dev/verification/cuda.lock
-          nvrtc="$RUNNER_TEMP/cuda/nvidia/cuda_nvrtc/lib"
-          ln -s libnvrtc.so.12 "$nvrtc/libnvrtc.so"
-          echo "LD_LIBRARY_PATH=$nvrtc${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-          echo "CUDA_PATH=$RUNNER_TEMP/cuda/nvidia/cuda_runtime" >> "$GITHUB_ENV"
-          echo "$RUNNER_TEMP/cuda/nvidia/cuda_nvcc/bin" >> "$GITHUB_PATH"
+          export SLANG_VERIFY_CACHE="$GITHUB_WORKSPACE/.ci/verification"
+          echo "SLANG_VERIFY_CACHE=$SLANG_VERIFY_CACHE" >> "$GITHUB_ENV"
+          python -B -m dev.verification provision dxc naga cuda --reviewed-cuda-license
           echo "XDG_RUNTIME_DIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
           command -v clang++
           command -v opt
@@ -138,27 +111,6 @@ jobs:
             tests/reflection
             tests/autodiff
           persist-credentials: false
-      - name: Check installed CLI and target-indexed SDK
-        if: runner.os == 'Linux'
-        run: |
-          export SLANGC="$VCPKG_ROOT/installed/$TRIPLET/tools/shader-slang/slangc"
-          python -B -m dev.verification.nvidia build/guarded --compile-only
-          python -B -m dev.targets.upstream .ci/slang --filecheck "$(llvm-config --bindir)/FileCheck"
-          python -B -m dev.targets.sdk_probe --count 12 --callable
-          python -B -m unittest dev.targets.test_sdk_worker
-          python -B -m dev.targets.specialized --slangc "$SLANGC" --output build/specialized
-      - name: Preserve specialized target diagnostics
-        if: always() && runner.os == 'Linux'
-        uses: actions/upload-artifact@v7
-        with:
-          name: specialized-targets-${{ github.sha }}
-          path: |
-            build/specialized/*.log
-            build/specialized/report.json
-            build/guarded/*.json
-            build/guarded/*.log
-          if-no-files-found: ignore
-          retention-days: 14
       - name: Provision Xcode Metal tools
         if: runner.os == 'macOS'
         shell: bash
@@ -172,52 +124,48 @@ jobs:
           xcrun --sdk macosx --find metallib
           xcrun --sdk macosx --find metal-objdump
 
-      - name: Collect target fixtures
-        shell: pwsh
-        run: |
-          $slangc = "$env:VCPKG_ROOT/installed/$env:TRIPLET/tools/shader-slang/slangc"
-          if ($IsWindows) {
-            . ./dev/ci_targets/windows.ps1
-            $slangc += '.exe'
-          }
-          $slangc = (Get-Item $slangc).FullName
-          foreach ($tool in 'spirv-val', 'spirv-as', 'spirv-dis', 'spirv-opt') {
-            & $tool --version
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          $options = @()
-          if ($IsLinux) { $options += '--extended' }
-          if ($IsMacOS) { $env:SLANG_METAL_RUN = '1' }
-          python -B dev/targets/run.py --ci --slangc "$slangc" --output "$env:EVIDENCE" @options
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -I dev/targets/replay.py "$env:EVIDENCE" > $null
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($IsLinux) {
-            $common = Get-Content "$env:EVIDENCE/common.json" -Raw | ConvertFrom-Json
-            if ($common.backendProbes.cuda.checks.nvrtc.status -ne 'passed' -or
-                $common.targets.cuda.artifact.status -ne 'passed' -or
-                $common.targets.cuh.artifact.status -ne 'passed') {
-              throw 'NVRTC must compile generated CUDA source and header and reject invalid strides'
-            }
-            $ptx = $common.backendProbes.cuda.checks.ptx
-            if ($ptx.status -ne 'passed' -or $ptx.input -ne 'common/fill.ptx') {
-              throw 'Required Slang NVRTC output and PTX assembly checks did not pass'
-            }
-            $env:SLANGC = $slangc
-            python -B dev/test_target_reflection.py -v
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+      - uses: ./.github/actions/run-check
+        id: collect
+        with:
+          check: fixtures-${{ matrix.triplet }}
+      - uses: actions/upload-artifact@v7
+        if: always() && runner.os == 'Linux'
+        with:
+          name: verification-harness-${{ github.sha }}
+          overwrite: true
+          path: |
+            build/verification/results.json
+            build/verification/diagnostics/
+            build/test-results/test/TEST-*ShaderCompilationTest.xml
+            build/test-results/test/TEST-*ShaderValidationTest.xml
+            build/verification/evidence/*/output-tools/strict.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Preserve specialized target diagnostics
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: specialized-targets-${{ github.sha }}
+          overwrite: true
+          path: |
+            build/verification/evidence/*/specialized/*.log
+            build/verification/evidence/*/specialized/report.json
+            build/verification/evidence/*/sdk/*.json
+            build/verification/evidence/*/sdk/*.log
+          if-no-files-found: error
+          retention-days: 14
       - name: Upload target fixtures and manifest
-        if: always()
+        if: always() && steps.collect.outputs.bundle != ''
         uses: actions/upload-artifact@v7
         with:
           name: target-validation-${{ matrix.triplet }}-${{ github.sha }}
-          path: ${{ env.EVIDENCE }}/
+          overwrite: true
+          path: ${{ steps.collect.outputs.bundle }}
           if-no-files-found: error
           retention-days: 14
 
   replay:
-    needs: [harness, fixtures]
+    needs: fixtures
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -232,31 +180,20 @@ jobs:
           pattern: target-validation-*-${{ github.sha }}
           path: ${{ runner.temp }}/target-bundles
           merge-multiple: false
-      - name: Verify and extract offline fixtures
-        env:
-          SLANG_TARGET_BUNDLES: ${{ runner.temp }}/target-bundles
-        run: |
-          check_bundle() {
-            local manifest="$SLANG_TARGET_BUNDLES/target-validation-$1-$GITHUB_SHA/manifest.json"
-            jq -e --arg platform "$2" --arg sha "$GITHUB_SHA" \
-              '.platform == $platform and .probes.common.githubSha == $sha' "$manifest"
-          }
-          check_bundle x64-linux linux
-          check_bundle x64-windows win32
-          check_bundle x64-osx darwin
-          python3 -B -m dev.targets.matrix "$SLANG_TARGET_BUNDLES" >> "$GITHUB_STEP_SUMMARY"
-          python3 -B dev/targets/kotlin_replay.py --bundles "$SLANG_TARGET_BUNDLES" --output build/target-replay
-          for target in linux/spirv win32/spirv darwin/spirv win32/dxil win32/dxbc; do
-            test -d "build/target-replay/$target"
-          done
-          for target in linux/ptx linux/llvm-shader-ir linux/wgsl darwin/metallib; do
-            test -s "build/target-replay/${target%/*}/details/${target#*/}.bin"
-          done
-
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '25'
       - uses: gradle/actions/setup-gradle@v6
-      - name: Replay recorded targets in Kotlin
-        run: SLANG_TARGET_REPLAY="$PWD/build/target-replay" ./gradlew fastTest --tests '*RecordedTargetTest'
+      - uses: ./.github/actions/run-check
+        with:
+          check: replay
+        env:
+          SLANG_TARGET_BUNDLES: ${{ runner.temp }}/target-bundles
+      - uses: actions/upload-artifact@v7
+        with:
+          name: backend-replay-${{ github.sha }}
+          overwrite: true
+          path: build/test-results/fastTest/TEST-*RecordedTargetTest*.xml
+          if-no-files-found: error
+          retention-days: 14

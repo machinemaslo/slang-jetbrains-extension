@@ -1,13 +1,16 @@
+import hashlib
 import json
-from importlib.util import find_spec
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from . import engine
-from .registry import DEFAULT, SUITES, Suite, WORKFLOWS, plan
+from .catalog import HARNESS, SUITES, Suite, plan
 from .selection import affected
+from .policy import PRE_MERGE, local_suites
+from . import coverage
+from .evidence import inspect
 
 
 class VerificationTest(unittest.TestCase):
@@ -18,12 +21,25 @@ class VerificationTest(unittest.TestCase):
         self.ok = Suite(("python", "-c", "print('ok')"))
 
     def test_inventory(self):
+        self.assertNotIn("gpuSoakTest", SUITES["stability"].command)
+        self.assertNotIn("gpuSoakTest", SUITES)
+        coverage.check_registry()
+        self.assertEqual(len(coverage.TARGETS), 33)
+        self.assertEqual(len(coverage.OUTPUTS), 16)
+        for name, (platform, *checks) in coverage.OUTPUTS.items():
+            self.assertTrue(checks)
+            self.assertIn("artifact", coverage.contracts(platform)[name])
+            self.assertIn("plugin", local_suites(platform))
+            self.assertTrue(coverage.focused(name, platform))
+        with self.assertRaisesRegex(ValueError, "requires"):
+            coverage.focused("metal", "linux")
+        self.assertIn("output-tools", coverage.focused("cuda", "linux"))
+        self.assertNotIn("backend.replay", local_suites("linux"))
         self.assertEqual(set(plan(SUITES)), set(SUITES))
-        self.assertEqual(plan(DEFAULT), list(DEFAULT))
-        for jobs in WORKFLOWS.values():
-            for checks in jobs.values():
-                if isinstance(checks, list):
-                    self.assertTrue(set(checks) <= SUITES.keys())
+        self.assertEqual(plan(HARNESS), list(HARNESS))
+        for check in PRE_MERGE.values():
+            self.assertTrue(set(check.suites) <= SUITES.keys())
+        self.assertEqual(plan(["software-ide", "stability"]), ["software", "software-ide", "stability"])
         self.assertEqual(plan(["msbuild", "mcp", "plugin"]), ["plugin", "msbuild", "mcp"])
 
     def test_invalid_graph(self):
@@ -32,29 +48,107 @@ class VerificationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cycle"):
             plan(["a"], {"a": Suite((), needs=("b",)), "b": Suite((), needs=("a",))})
 
+    def test_native_controls_are_required_even_with_a_complete_inventory(self):
+        common = self.root / "common"
+        common.mkdir()
+        targets = {}
+        probes = {"common": {"platform": "linux", "githubSha": "revision", "targets": targets}}
+        for name, checks in coverage.contracts("linux").items():
+            target = targets[name] = {"noCodegen": {"status": "passed"}}
+            if name in coverage.REJECTIONS:
+                target["noCodegen"] = {"status": "failed", "exitCode": 255}
+                (common / f"{name}.frontend.log").write_text(f"error[{checks[0]}]: expected diagnostic")
+            for check in checks[1:]:
+                record = probes if "." in check else target
+                for key in check.split("."):
+                    record = record.setdefault(key, {})
+                record["status"] = "passed"
+
+        def verify():
+            (self.root / "manifest.json").write_text(json.dumps({"platform": "linux", "probes": probes}))
+            return coverage.native(self.root, "linux", "revision")
+
+        self.assertEqual(verify(), coverage.contracts("linux"))
+        with patch.dict(probes["common"], githubSha="previous"), self.assertRaises(ValueError):
+            verify()
+        with patch.dict(targets, unknown={}), self.assertRaises(ValueError):
+            verify()
+        with patch.dict(targets["cpp"]["artifact"], status="skipped"), self.assertRaises(ValueError):
+            verify()
+        with patch.dict(targets["torch"]["noCodegen"], exitCode=1), self.assertRaises(ValueError):
+            verify()
+        (common / "c.frontend.log").write_text("error[E52009]: wrong error")
+        with self.assertRaisesRegex(ValueError, "E36107"):
+            verify()
+
+    def test_new_production_target_requires_contract(self):
+        with patch.object(coverage, "TARGETS", coverage.TARGETS[:-1]), self.assertRaisesRegex(ValueError, "ShaderOutput"):
+            coverage.check_registry()
+        with patch.dict(coverage.OUTPUTS, cuda=("other", "validation")), self.assertRaisesRegex(ValueError, "ShaderOutput"):
+            coverage.check_registry()
+
     def test_impact_preview(self):
         for paths in ([], ["unknown.md"], ["README.md", "vcpkg.json"], ["dev/verification/cuda.lock"]):
             self.assertEqual(set(affected(paths)), set(SUITES))
         self.assertEqual(list(affected(["README.md"])), ["engine"])
-        self.assertIn("runtime.nvcc", affected(["dev/targets/cuda/guarded.slang"]))
+        self.assertIn("sdk", affected(["dev/targets/cuda/guarded.slang"]))
         capture = affected(["dev/renderdoc/run.py"])
         self.assertEqual(capture["capture"], "required dependency")
         self.assertLess(list(capture).index("capture"), list(capture).index("renderdoc"))
-
-    @unittest.skipUnless(find_spec("yaml"), "workflow inventory comparison requires PyYAML")
-    def test_workflow_ownership(self):
-        import yaml
-
-        files = {p.name: p for p in (engine.ROOT / ".github/workflows").glob("*.y*ml")}
-        self.assertEqual(files.keys(), WORKFLOWS.keys())
-        for name, path in files.items():
-            jobs = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]
-            self.assertEqual(jobs.keys(), WORKFLOWS[name].keys())
 
     def test_skips_are_visible(self):
         log = self.root / "test.log"
         log.write_bytes(b"Ran 10 tests in 0.20s\r\n\r\nOK (skipped=3)\r\n")
         self.assertEqual(engine.test_counts(log), {"tests": 10, "skipped": 3})
+        log.write_bytes(log.read_bytes() + b"Ran 2 tests in 0.1s\n\nOK\n")
+        self.assertEqual(engine.test_counts(log), {"tests": 12, "skipped": 3})
+        for row in ({}, {"tests": 0, "skipped": 0}, engine.test_counts(log)):
+            with self.assertRaisesRegex(ValueError, "missing or skipped"):
+                coverage.validate_row("harness", "linux", row)
+
+    def test_metrics_belong_to_one_run_and_every_suite(self):
+        report = {"run": "current", "checksPassed": True, "gradleExit": 0, "tier": "medium",
+                  "suites": {name: {"ok": True, "passed": 1, "failed": 0, "skipped": 0,
+                                    "metrics": [{"name": key, "run": "current"} for key in required]}
+                             for name, required in coverage.STRESS.items()}}
+        captures = self.root / "software"
+        captures.mkdir()
+        output = self.root / "stability"
+        output.mkdir()
+        frames = report["suites"]["gpuEngineTest"]["metrics"]
+        frames.clear()
+        for name in ("frame.rdc", "extended.rdc"):
+            (captures / name).write_bytes(name.encode())
+            frames.append({"run": "current", "name": "engineFrame", "digest": hashlib.sha256(name.encode()).hexdigest()})
+
+        def verify():
+            (output / "report.json").write_text(json.dumps(report))
+            row = inspect(SUITES["stability"], output, name="stability")
+            coverage.validate_row("stability", "linux", row)
+
+        verify()
+        with patch.dict(frames[0], digest="wrong"), self.assertRaisesRegex(ValueError, "fresh captures"):
+            verify()
+        with patch.dict(report, run="different"), self.assertRaisesRegex(ValueError, "stale"):
+            verify()
+        del report["suites"]["gpuFaultTest"]
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            verify()
+
+    def test_required_junit_reports_cannot_be_empty_skipped_or_ambiguous(self):
+        suite = Suite((), junit=("test/TEST-*.xml",))
+        reports = self.root / "build/test-results/test"
+        reports.mkdir(parents=True)
+        path = reports / "TEST-one.xml"
+        for content in ("", "<testcase/>", "<testsuite/>", "<testsuite><testcase><skipped/></testcase></testsuite>"):
+            path.write_text(content, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                inspect(suite, self.root, self.root)
+        path.write_text("<testsuite><testcase/></testsuite>", encoding="utf-8")
+        self.assertEqual(inspect(suite, self.root, self.root)["tests"], 1)
+        (reports / "TEST-two.xml").write_bytes(path.read_bytes())
+        with self.assertRaises(ValueError):
+            inspect(suite, self.root, self.root)
 
     def test_capability_blocks_dependents_only(self):
         suites = {"a": Suite((), requires=("missing",)), "b": Suite((), needs=("a",)), "c": self.ok}
@@ -82,3 +176,10 @@ class VerificationTest(unittest.TestCase):
         self.assertEqual(list(result["results"]), ["a"])
         self.assertEqual(json.loads((self.root / "results.json").read_text())["status"], "cancelled")
         self.assertEqual(json.loads((self.root / "coverage.json").read_text()), {"a": "cancelled", "b": "not run"})
+
+    def test_concurrent_run_cannot_replace_results(self):
+        with engine.checkout_lock(self.root):
+            with self.assertRaisesRegex(ValueError, "another verification"):
+                engine.run(["a"], {}, self.root, {"a": self.ok})
+            self.assertFalse((self.root / "results.json").exists())
+        self.assertEqual(engine.run(["a"], {}, self.root, {"a": self.ok})["status"], "passed")

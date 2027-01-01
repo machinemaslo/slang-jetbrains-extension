@@ -294,13 +294,12 @@ internal class CaptureImportActionTest {
             val registry = project.service<CaptureRegistry>()
             val launch = project.service<CaptureLaunch>()
             val executable = Path.of(System.getenv("SLANG_RENDERDOC_VKCUBE"))
-            // A hidden Wayland surface can wait indefinitely for a FIFO frame callback.
+            // The process handler stops the cube after capture. A frame limit can expire
+            // before the controller connects, especially on an unthrottled Xvfb display.
             val args = buildList {
                 addAll(listOf("--width", "128", "--height", "128"))
                 if (!System.getenv("WAYLAND_DISPLAY").isNullOrBlank()) {
-                    addAll(listOf("--present_mode", "0", "--c", "60000"))
-                } else {
-                    addAll(listOf("--c", "6000"))
+                    addAll(listOf("--present_mode", "0"))
                 }
             }
             runBlocking {

@@ -48,11 +48,11 @@ with their original requirements.
   DXC and FXC dumps of the common binaries and matching Slang `-asm` listings.
   The comparison tolerates the FXC banner, line endings, outer whitespace and
   one trailing NUL. WARP inputs must hash to the same bytes. The helper build
-  is required; readback is required when WARP is available.
+  and successful D3D11 and D3D12 WARP readbacks are required.
 * macOS requires Metal compilation and linking, inspection of Slang's `MTLB`
   length, and agreement between `metal-objdump` and `metallib-asm` after the
-  input filename header. With `SLANG_METAL_RUN=1` and a device, the native
-  probe checks both the Apple-linked and Slang libraries separately.
+  input filename header. Set `SLANG_METAL_RUN=1` for CI. Both the Apple-linked
+  and Slang libraries must pass separate readbacks on a Metal device.
 
 The assembly comparisons use the native disassemblers on separate binaries;
 they do not reassemble DirectX or Metal text. Missing runtime support remains
@@ -60,8 +60,10 @@ visible in the manifest. The workflow uploads evidence even after a failed check
 
 ### Extended Linux collection
 
-Use a trusted checkout, Python 3.12 with `wgpu==0.33.0`, Vulkan drivers,
-Clang and LLVM `opt`. This command compiles and runs local fixtures:
+Use a trusted checkout, Python 3.12 with `wgpu==0.33.0`, a Vulkan software
+adapter, Clang, LLVM `opt` and the [CUDA compilers](cuda/README.md).
+`python3 -m dev.verification run extended` resolves managed tools. For
+direct invocation, put the compilers and libraries on the search paths:
 
 ```sh
 python -B dev/targets/run.py --extended --ci --slangc /path/to/slangc --output build/extended-targets
@@ -77,9 +79,9 @@ python -B dev/targets/run.py --verify build/extended-targets --ci
   `[7, 10, 13, 16]`. `wgsl/sequence.slang` uses a portable storage buffer.
   The common fill shader uses `immediate_address_space`, unsupported by this
   wgpu version. Check the adapter in `wgsl/wgpu.log` before claiming hardware.
-* [CUDA](cuda/README.md): missing tools and devices are recorded locally.
-  Hosted Linux CI requires NVRTC compilation of the generated `.cu` and `.cuh`,
-  plus `ptxas` assembly of Slang-generated PTX. Device dispatch is opt-in.
+* [CUDA](cuda/README.md): Linux extended verification requires NVCC compilation
+  of the generated `.cu`, NVRTC compilation of the `.cu` and `.cuh`, and
+  `ptxas` assembly of Slang-generated PTX. These checks need no CUDA device.
 
 No extended probes run during offline verification. The ordinary plugin
 build and editor do not launch these test programs.

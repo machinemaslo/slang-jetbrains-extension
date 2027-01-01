@@ -4,7 +4,6 @@ These diagnostics cannot substitute for a complete replayable native bundle.
 """
 
 import argparse
-import os
 from pathlib import Path
 import shutil
 import sys
@@ -37,18 +36,14 @@ def collect(name, compiler, output):
             validation = run.validate(common, report["tools"], target, artifact, report["targets"])
             record["validation"] = required[target + ".validation"] = validation
     if name in ("cpu", "webgpu", "cuda"):
-        if name == "cuda":
-            # This dedicated subprocess checks the compiler only. A device
-            # run has its own suite and may require a separate provider.
-            os.environ.pop("SLANG_CUDA_RUN", None)
         probe = run.collect_probe("wgsl" if name == "webgpu" else name, compiler, output)
         report["probe"] = probe
         required["validation"] = probe["validation"]
         if name == "cuda":
-            from .nvidia import payload
+            from .nvidia import compile_fixture
 
-            _, report["guarded"] = payload(output / "guarded")
-            for key in ("ptx", "nvrtc"):
+            report["guarded"] = compile_fixture(output / "guarded")
+            for key in ("cuda", "ptx", "nvrtc"):
                 required[key] = probe["checks"][key]
         else:
             required["runtime"] = probe["runtime"]

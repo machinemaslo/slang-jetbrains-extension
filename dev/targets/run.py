@@ -368,7 +368,19 @@ def collect(slangc, output, *, extended=False):
     return verify(output)
 
 
-def check_required(manifest):
+def require_cuda(common):
+    checks = common.get("backendProbes", {}).get("cuda", {}).get("checks", {})
+    for name, tool, source in (("cuda", "NVCC", "common/fill.cu"), ("nvrtc", "NVRTC", None),
+                               ("ptx", "ptxas", "common/fill.ptx")):
+        check = checks.get(name, {})
+        if check.get("status") != "passed" or (source and check.get("input") != source):
+            raise ValueError(f"{tool} must accept {source or 'fill.cu and fill.cuh'} and reject negative controls")
+    for name in ("cuda", "cuh", "ptx"):
+        if common["targets"].get(name, {}).get("artifact", {}).get("status") != "passed":
+            raise ValueError(f"missing required Slang {name} artifact")
+
+
+def check_required(manifest, *, extended=False):
     probes = manifest["probes"]
     targets = probes["common"]["targets"]
     required = {name: targets.get(name, {}).get("artifact", {}) for name in ("spirv", "glsl", "hlsl", "metal", "wgsl")}
@@ -385,6 +397,8 @@ def check_required(manifest):
         if target == "spirv" or "windows" in probes or targets.get(target, {}).get("artifact", {}).get("status") == "passed":
             required[f"{target}.stages"] = stage_reports.get(target, {})
     if manifest["platform"] == "linux":
+        if extended or (probes["common"].get("recipeVersion") == 3 and "backendProbes" in probes["common"]):
+            require_cuda(probes["common"])
         for name in ("spirv", "glsl", "cpp"):
             required[f"{name}.validation"] = targets.get(name, {}).get("validation", {})
         for backend, result in probes["common"].get("backendProbes", {}).items():
@@ -409,21 +423,14 @@ def check_required(manifest):
         for name in ("warp_build", "dxil_artifact", "dxbc_artifact", "dxil_dump", "dxbc_dump"):
             required[name] = native.get(name, {})
         for api in ("d3d11", "d3d12"):
-            capability = native.get(f"{api}_warp", {})
-            if capability.get("status") == "missing":
-                print(f"{api} WARP unavailable; dispatch unverified")
-            else:
-                required[f"{api}_dispatch"] = native.get(f"{api}_dispatch", {})
+            required[f"{api}_warp"] = native.get(f"{api}_warp", {})
+            required[f"{api}_dispatch"] = native.get(f"{api}_dispatch", {})
     if "macos" in probes:
         native = probes["macos"]
         required["metal.compile"] = native.get("compile", {})
-        runtime = native.get("runtime", {})
-        if runtime.get("status") == "unavailable":
-            print("Metal runtime unverified:", runtime.get("reason"))
-        else:
-            required["metal.runtime"] = runtime
-            if probes["common"].get("recipeVersion") == 3:
-                required["metallib.runtime"] = native.get("library-runtime", {})
+        required["metal.runtime"] = native.get("runtime", {})
+        if probes["common"].get("recipeVersion") == 3:
+            required["metallib.runtime"] = native.get("library-runtime", {})
     failed = [key for key, record in required.items() if record.get("status") != "passed"]
     if failed:
         raise ValueError("required checks did not pass: " + ", ".join(failed))
@@ -435,7 +442,7 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--verify", type=Path, metavar="DIR")
     parser.add_argument("--extended", action="store_true",
-                        help="Linux only: build and execute trusted CPU, WGSL and CUDA fixtures")
+                        help="Linux only: run trusted CPU and WGSL fixtures and compile CUDA")
     parser.add_argument("--ci", action="store_true", help="enforce required platform checks after saving evidence")
     args = parser.parse_args()
     try:

@@ -30,6 +30,9 @@ class ValidationReportTest(unittest.TestCase):
         self.assertFalse(validation.collect(suite, "current", path.stat().st_mtime_ns + 1)["ok"])
         path.write_text(xml.replace("</testcase>", "<failure/></testcase>"), encoding="utf-8")
         self.assertFalse(validation.collect(suite, "current", 0)["ok"])
+        skipped = '<testcase classname="Engine" name="second" time="0"><skipped/></testcase>'
+        path.write_text(xml.replace("</testsuite>", skipped + "</testsuite>"), encoding="utf-8")
+        self.assertFalse(validation.collect(suite, "current", 0)["ok"])
 
     def test_gate_requires_external_digest_and_completed_endurance_work(self):
         fixture = self.build / "renderdoc" / "frame.rdc"
@@ -50,3 +53,11 @@ class ValidationReportTest(unittest.TestCase):
         self.assertEqual([], validation.evidence_gaps(results, "extreme", {"external"}))
         results["gpuFaultTest"]["skipped"] = 1
         self.assertTrue(validation.evidence_gaps(results, "extreme", {"external"}))
+
+    def test_default_run_only_selects_bounded_tests(self):
+        with (patch("sys.argv", ["gpu_validation.py"]),
+              patch.object(validation.subprocess, "run", side_effect=InterruptedError) as run,
+              self.assertRaises(InterruptedError)):
+            validation.main()
+        selected = set(run.call_args.args[0]).intersection(validation.SUITES)
+        self.assertEqual(selected, set(validation.SUITES) - {"gpuSoakTest"})

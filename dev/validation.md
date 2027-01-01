@@ -12,23 +12,39 @@ python3 -m dev.verification run
 python3 -m dev.verification report
 ```
 
-The default runs the verification engine tests, target harness, metrics tests
-and synthetic RenderDoc ranges. No login, hardware or SDK installation is
-required. Optional tests can run when their prerequisites are present. Read
-the skip counts and the individual logs in `build/verification/summary.md`.
+The default runs the candidate suites assigned to your OS, except combined
+replay, which needs bundles from all three platforms. Missing prerequisites
+fail the run. Use `run engine metrics ranges` for a quick harness check on
+Linux. `run --target cuda` or `run --target spirv` selects a group of suites
+including the strict IDE validator tests. Run Windows targets such as `dxil`
+on Windows and Apple targets such as `metal` on macOS. `list --json` includes
+the required checks per target and platform. See [candidate setup](#candidate-checks)
+before running the full plan. Inspect `build/verification/summary.md`.
 `results.json`, `coverage.json`, `environment.json` and `report.html` describe
 the last invocation; logs and fresh evidence are separated by run ID.
 `plan --base origin/main` explains which suites tracked changes might affect.
 This preview does not skip jobs. An unknown change selects the full inventory.
 These are local diagnostics and cannot approve a release.
 
-`list --json` exports the suite and workflow inventory. `plan mcp` shows
+`list --json` exports `suites` and the required candidate `checks`. `plan mcp` shows
 prerequisites without running tests. Plans can query installed tool versions.
 `run fast` invokes Gradle and needs a compatible JDK (CI uses 25); `run plugin`
 also needs vcpkg and can download build dependencies. `doctor` lists detected
-tools and checks managed installations. The CLI runs
-serially because Gradle tasks share outputs. Missing prerequisites, blocked
-dependencies, failures and timeouts produce nonzero exits. Ctrl+C cancels
+tools and checks managed installations. Because Gradle tasks share outputs,
+the CLI rejects a second `run` in the same checkout. Wait for the first run
+to exit before launching another or invoking Gradle directly.
+
+IDE tests start separate JVMs. On Linux with systemd, you can limit the
+whole process group and prevent reuse of a Gradle daemon outside the scope.
+For example, with at least 6 GiB available for this check:
+
+```sh
+systemd-run --user --scope -p MemoryHigh=5G -p MemoryMax=6G -p MemorySwapMax=1G \
+  env GRADLE_OPTS='-Dorg.gradle.daemon=false -Dorg.gradle.workers.max=1' \
+  python3 -m dev.verification run --check plugin-ubuntu-latest
+```
+
+Missing prerequisites, blocked dependencies, failures and timeouts produce nonzero exits. Ctrl+C cancels
 the run. Existing workflow gates remain authoritative during the
 [migration](ci-roadmap.md).
 
@@ -37,10 +53,13 @@ with one or more unpacked target bundles. The command uses the bounded data
 reader and never executes recorded commands. A consistent bundle can contain
 failed or unavailable probes. See [evidence limits](verification-guide.md).
 
-### Optional toolchains
+### Managed toolchains
 
-Use a trusted checkout and a **private cache**. `provision` downloads only
-the requested packages and prerequisites. It never installs system packages.
+Use a trusted checkout and a **private cache**. `provision` with no package
+names selects Slang, vcpkg and validators, plus DXC, Naga, WebGPU, RenderDoc and
+CUDA on Linux. On Linux review NVIDIA's license first, then use
+`provision --reviewed-cuda-license` if you agree. Supply explicit package
+names to install a subset. It never installs system packages.
 `SLANG_VERIFY_CACHE` overrides the platform cache directory printed by `doctor`.
 Do not share a writable executable cache with untrusted contributors or jobs.
 Download hashes are pinned in this checkout. Local inventories detect accidental
@@ -54,9 +73,10 @@ and run the provisioning command again.
 | `provision vcpkg` | Git, platform bootstrap dependencies and a compiler toolchain. Checks out the repository baseline. `run plugin` uses it when `VCPKG_ROOT` is unset. |
 | `provision validators` | Builds SPIR-V Tools and glslang once with pinned vcpkg. Needs native build tools (CMake, Ninja and a C++ compiler); allow space for the build tree. Existing compatible PATH tools work without this step. |
 | `provision dxc` | Official DXC v1.10.2611, Linux or Windows x86-64. Windows WARP still requires Visual Studio and the Windows SDK. |
+| `provision naga` | Linux x86-64. Build the pinned Naga CLI 30.0.2 with Cargo and its packaged lockfile. Use a current stable Rust installation. |
 | `provision webgpu` | Hash-pinned wgpu 0.33.0 and dependencies. Linux x86-64 CPython 3.12–3.14 with `venv` and `ensurepip`. A Vulkan adapter or software implementation is needed at runtime. |
-| `provision renderdoc` | RenderDoc 1.47 on Linux x86-64. The upstream build requires XCB and a display; use `xvfb-run -a` on a headless host. |
-| `provision cuda --reviewed-cuda-license` | Only after reviewing and accepting [NVIDIA's license](https://docs.nvidia.com/cuda/eula/). Same Linux/Python requirements. Installs NVRTC and ptxas 12.9.86. The wheels omit the driver and full nvcc. |
+| `provision renderdoc` | RenderDoc 1.47 on Linux x86-64. Requires `ar` to unpack the pinned private libffi6 dependency for embedded Python. The upstream build requires XCB and a display; use `xvfb-run -a` on a headless host. |
+| `provision cuda --reviewed-cuda-license` | Only after reviewing and accepting [NVIDIA's license](https://docs.nvidia.com/cuda/eula/). Linux x86-64, Python 3.12–3.14 and a CUDA 12.9 compatible host compiler (e.g. GCC 13). Installs pinned NVCC, CCCL, headers, NVRTC and ptxas. |
 
 Provisioning uses the user cache across checkouts. Repeating a command verifies
 the cached files. The compiler archive and wheel locks select the platform and
@@ -64,7 +84,7 @@ ABI. The mutable vcpkg checkout is checked against the baseline commit. Use
 `run` to get the managed PATH and library paths in child processes. Direct
 `./gradlew` and shell commands retain the original environment. Supply JDK 25,
 Clang/LLVM (`clang++`, `opt`), Xcode or the Windows SDK through
-the relevant platform installation. Naga and Tint are optional external tools.
+the relevant platform installation. The IDE's WGSL validator uses Naga.
 
 ### Backend checks
 
@@ -78,64 +98,29 @@ python3 -m dev.verification run extended
 ```
 
 Focused checks write diagnostics under `build/verification/evidence/<run-id>/`.
-`backend.cuda` requires both NVRTC stride controls and the PTX assembly
-control. `runtime.cuda` requests execution separately. `native` runs the
-current platform's full `--ci` collection. `extended` adds Linux CPU,
+`backend.cuda` requires NVCC, the NVRTC stride controls and PTX assembly
+controls. `native` runs the current platform's full `--ci` collection.
+On Linux this selects `extended`, including CPU,
 WebGPU and CUDA probes. These last two produce replayable `manifest.json`
 bundles. See [platform prerequisites](targets/README.md) for Windows developer
 shell setup, macOS SDKs and individual validation requirements.
 
 The target workflow uses `--provider github` for the portable harness and
 publishes its report and logs. That provider runs inside the current runner.
-The CLI refuses trusted native suites in PR jobs. Workflow event and permissions
-checks remain essential because PRs can modify code. No Google account,
+For PRs, the CLI allows software Vulkan replay and stability on GitHub-hosted
+runners. Native platform collection runs in separate read-only matrix jobs.
+Workflow review remains essential because PRs can modify code. No external account,
 personal runner or hardware allocation is required for CI.
 
-### Optional NVIDIA session
+### CUDA and PTX
 
-Use `python3 -m dev.verification run runtime.cuda` on Linux with a CUDA driver.
-For Colab, generate the PTX **locally** with Slang, NVRTC and ptxas available.
-Both paths run the positive and negative assembly checks first. Only the fresh
-PTX, checked-in helper and input identities go to the remote kernel. The
-runtime needs Python and a compatible NVIDIA driver. No project checkout,
-Drive mount, dependency installation or GitHub credentials are needed there.
-
-* **Browser:** run `python3 -m dev.verification notebook`. Review
-  `build/verification/cuda.ipynb`, open it in Colab, choose an available
-  free GPU, run the cell and disconnect/delete the runtime. The notebook
-  prints the result; it does not upload it to CI. This path also works
-  without the CLI on a host that can generate and assemble PTX.
-* **CLI:** install Google's [official CLI](https://github.com/googlecolab/google-colab-cli)
-  on Linux or macOS, for example `uv tool install google-colab-cli==0.8.1`.
-  With an existing free GPU session known to `colab sessions`, run:
-
-  ```sh
-  python3 -m dev.verification run runtime.cuda --provider colab
-  ```
-
-  `colab usage` prompts for Google login when needed. Google’s tool manages
-  subsequent logins. With multiple sessions add `--session NAME`. The adapter
-  requires zero displayed balance and consumption and at least one active
-  assignment. Those rounded values cannot prove free-tier eligibility. Check
-  the [Colab terms and availability](https://research.google.com/colaboratory/faq.html)
-  and use a free account only. If the CLI cannot access a free session, use
-  the browser path. The adapter only calls `usage` and `exec`; it never
-  allocates, retries or deletes a contributor's existing VM. Release it
-  afterwards with `colab stop -s NAME`.
-
-Keep the input directory printed by `notebook`. Save the entire
-`SLANG_CUDA_RESULT=…` line as text and run
-`python3 -m dev.verification replay-cuda INPUT_DIR --response response.txt`.
-For a CLI run use `replay-cuda EVIDENCE_DIR` with the suite's evidence directory.
-`runtime.nvcc` uses the full external NVCC compiler for a separate PTX producer.
-
-The guarded fixture checks two 48-byte records, two input sets, a no-write
-control and 256-byte guards on each side. The CPU oracle checks all 608 bytes
-per launch, reporting record padding separately. It checks the device and
-launch metadata, input identities, reflection, PTX and helper against the local
-contract. These checks cannot authenticate a remote device. Legacy target
-bundles still contain only the single-record helper report. Session history
-can contain submitted code. Never send unreviewed changes or replayed PTX.
+Use `run --target cuda` on Linux. The compiler probe and IDE checks need
+the Linux validators listed in `plan --target cuda`, a compatible JDK and
+vcpkg. The managed DXC SDK supplies the assembler library. If `dxa` is
+absent, `output-tools` compiles a small adapter using `IDxcAssembler`.
+No CUDA driver, physical device or external session is involved.
+The multi-record fixture still checks frontend offsets, stride and assembly.
+These checks make no claim about kernel execution.
 
 ## Gradle entry points
 
@@ -154,7 +139,7 @@ malformed YAML fixture, remain visible without failing the task.
 | `fastTest` | `fast` | Kotlin sources, bundles, test resources and playground fixtures |
 | `gpuTest` | `gpu & (fast \| platform)` | IDE test sandbox and worker helpers |
 | `test` | All except `renderdoc`, `benchmark` and `gpuValidation`, including untagged tests | Native installation, manifest and compiler, language server and formatting fixtures |
-| `renderDocTest` | `renderdoc` | [Prepared captures, bindings and replay](playground/README.md); both basic and extended cases must pass |
+| `renderDocTest` | `renderdoc & !windowsReplay` | [Prepared captures, bindings and replay](playground/README.md); both basic and extended cases must pass |
 | `windowsReplayTest` | `windowsReplay` | Native Windows replay of three trusted frames; fails on missing input or skipped test |
 | `benchmarkGpu` | `gpu & benchmark` | Sets `SLANG_GPU_BENCH=1` and `SLANG_GPU_SCALE=1`; optional `SLANG_GPU_SOURCE` and capture fixtures |
 
@@ -209,7 +194,7 @@ wall-clock time for the entire IDE, compiler, or validation pipeline.
 
 ## Local production workload checks
 
-Use Python 3.11+ and the project's Gradle JDK. The six opt-in tasks below use separate
+Use Python 3.11+ and the project's Gradle JDK. The tasks below use separate
 IDE sandboxes and run serially. They do not run during `check` or publish artifacts.
 For the complete run, first prepare [both playground captures](playground/README.md)
 and install RenderDoc. Set `SLANG_PREVIEW_COMPILER` to a trusted absolute `slangc` path
@@ -219,14 +204,15 @@ to exercise shader replacement; omitting it leaves the replacement count at zero
 # Synthetic and fault checks without replay
 python3 dev/gpu_validation.py --tier large --suite gpuScaleTest --suite gpuStressTest --suite gpuFaultTest
 
-# All six suites with playground replay and a short soak
+# Five bounded test suites with playground replay
 python3 dev/gpu_validation.py --tier extreme --jfr
 
 # Local endurance gate; repeat --engine for additional trusted inputs
 python3 dev/gpu_validation.py --tier extreme --seconds 28800 --engine /path/to/trusted.rdc --require-evidence
 ```
 
-Each invocation writes `build/gpu-validation/<run-id>/report.json`. Run one invocation
+Direct invocations write `build/gpu-validation/<run-id>/report.json`. The verification
+runner keeps `report.json` in its `stability` evidence directory. Run one invocation
 at a time per checkout because Gradle shares XML output directories. `--offline` applies
 to Gradle dependency resolution. `--jfr` collects one recording per worker (up to 256 MiB
 each); keep recordings private because they may contain source paths and process details.
@@ -246,7 +232,7 @@ Separate workloads use 100,000 prepared shader sources and up to ten captures wi
 distinct navigation targets each. Allocation counters cover the measuring thread only.
 
 `checksPassed` requires successful Gradle execution, passing cases and expected metrics.
-`--require-evidence` also fails for skipped or omitted suites, missing external replay,
+Skipped cases fail the selected suites. `--require-evidence` also fails for omitted suites, missing external replay,
 a tier below extreme, or fewer than eight hours, 100 project sessions, 10,000 edit/restore
 cycles, 20,000 usage lookups and 5,000 replacement checks. The runner compares SHA-256 digests
 with the two local playground files; verify engine provenance separately. Use `--seconds 86400`
@@ -298,12 +284,13 @@ test log as well as the XML display names.
   that only one trace was joined and verifies that the last unrelated file retained its
   original links. It uses five warm-ups and 41 samples.
 - Linux runs fake worker and session tests, including the unsupported capture preflight. macOS
-  checks unavailable replay. `SLANG_RENDERDOC_VKCUBE` enables the optional Linux launch case;
-  `SLANG_RENDERDOC_WINDOWS_FRAMES` selects the optional native Windows Vulkan and D3D cases.
+  checks unavailable replay. The software check supplies `SLANG_RENDERDOC_VKCUBE`
+  and `SLANG_PREVIEW_COMPILER` for launch and live editing. A separate manual
+  `windowsReplayTest` diagnostic requires trusted `SLANG_RENDERDOC_WINDOWS_FRAMES`;
+  the hosted Windows contract uses fresh WARP results.
 - Linux runs `SLANG_REFLECTION_CONTRACT_TESTS=1` and a separate `test -PmcpSmokeTest=true`.
   Windows runs `SLANG_MSBUILD_FIXTURE_TESTS=1` with `--tests '*MsBuildReflectionTest'`.
-  `SLANG_PACKING_BENCH`, `SLANG_PACKING_EXHAUSTIVE` and `SLANG_REFLECTION_BENCHMARK` remain
-  ordinary suite selectors.
+  Linux also enables `SLANG_PACKING_BENCH`, `SLANG_PACKING_EXHAUSTIVE` and `SLANG_REFLECTION_BENCHMARK`.
 
 ## Regression checks
 
@@ -326,39 +313,71 @@ test log as well as the XML display names.
 
 ## Candidate checks
 
-Run `python3 dev/check_workflow.py` with Bash, jq and PyYAML to exercise the gate scripts
-against missing, skipped, failed and cancelled jobs, stale artifacts, invalid replay reports and mismatched tags.
+Start with the check name in the candidate summary. On the corresponding OS:
 
-`candidate` requires fast checks, Qodana, the OS matrix and Plugin Verifier. It checks each
-new job's reports and packages, then saves the verified ZIP as `validated-<Git tree ID>`.
-`plan` looks for an unexpired artifact from a successful run of this workflow in the same
-repository. It compares all tracked files, including workflow and build changes. Identical
-trees can reuse results for PRs and merge groups even when commit IDs differ.
-Fork artifacts are excluded. Missing or expired evidence requires validation again.
-Pushes to `main`, manual builds and weekly verification run all candidate jobs.
-**Validate shader backends** collects native bundles and replays them together.
-**Performance and stability** runs the benchmark, medium scale, stress, fault
-and soak tests and software Vulkan replay on a separate weekly schedule.
+```sh
+python3 -m dev.verification plan --check fast
+python3 -m dev.verification run --check fast
+python3 -m dev.verification report
+```
 
-When GitHub cannot allocate a macOS runner, a maintainer can apply `skip-macos` to one PR
-(`gh pr edit NUMBER --add-label skip-macos`). Adding or removing a label starts a new run.
-The waiver persists on subsequent commits to that PR until removed. Use it only for runner
-outages. A waived PR produces `validated-no-macos-<tree>`. A subsequent PR or
-merge group with the same tree can fill the missing macOS coverage. A release
-always requires a fully validated `main` distribution.
+`--check` selects the same suites as the hosted job. Provision its tools first.
+For `fixtures-x64-linux`, set `SLANG_UPSTREAM` to the pinned [Slang checkout](targets/README.md#wave-10-capability-matrix-sdk-and-upstream-reflection)
+with `tests/reflection` and `tests/autodiff` (CI uses `.ci/slang`). For
+`replay`, set `SLANG_TARGET_BUNDLES` to the parent of all three unpacked
+`target-validation-<triplet>-<sha>` directories at the checkout revision.
+`plan` and `quality` are GitHub-only checks.
+
+Run `python3 -m unittest dev.verification.test_gate` for candidate failure
+simulations and `python3 dev/check_workflow.py` with Bash and PyYAML for
+workflow wiring, fork approval, release preflight and promotion checks.
+
+Every PR and merge group must pass `candidate` for the current revision:
+
+* **Verify changes** runs fast tests, Qodana, Linux/Windows/macOS builds and
+  tests, MSBuild and MCP integration, and Plugin Verifier.
+* **Validate shader backends** runs the harness, all three native jobs,
+  independent checks and Kotlin replay. Windows requires D3D11 and D3D12 WARP.
+  macOS requires readback from both Metal libraries. Linux verifies CPU and
+  WebGPU execution and CUDA compilation and assembly.
+* **Performance and stability** runs benchmarks and creates two fresh Vulkan
+  captures on Mesa. These feed IntelliJ replay and five medium test suites
+  covering scale, stress, faults, IDE latency and engine replay.
+
+The `candidate-<sha>` artifact contains `summary.md` and `results.json`.
+For each required check, the gate matches GitHub job results and the current
+run's artifact inventory. Each CLI report must match the repository, run ID,
+revision, OS and complete ordered suite plan. The producer validates test
+outputs; the replay job independently verifies the three native bundles.
+Report consistency alone cannot authenticate the producer. Missing,
+cancelled, failed or skipped required jobs block merging. Re-run failed jobs
+after a runner outage. There is no macOS waiver or cross-run shortcut.
+Dependency caches are still reusable. Release promotion requires a fresh
+successful main build and corresponding main backend evidence.
+
+For a fork, the first run stops before executing project code. A maintainer
+with write access must inspect the proposed revision, including workflow
+changes and native helpers, then **Re-run all jobs** on that run. Repeat on
+new revisions. Use only GitHub-hosted runners for PRs. No release credentials,
+personal hardware or external account are needed for this path.
+
+Timed soak measurements are manual diagnostics only. CI, releases and dry runs
+do not run them. Protected replay and approval requirements still apply.
 
 ### Software Vulkan replay
 
 On trusted Linux x86-64, install CMake, Ninja, a C++20 compiler, Vulkan
 headers, Vulkan tools, Mesa Lavapipe and Bubblewrap with private namespaces.
-See [the hosted setup](../.github/workflows/performance.yml) for Ubuntu packages.
+See [the hosted setup](../.github/actions/software-replay/action.yml) for Ubuntu packages.
 
 ```sh
 python3 -m dev.verification provision slang renderdoc
-xvfb-run -a python3 -m dev.verification run software
-xvfb-run -a python3 -m dev.verification run software-ide
+xvfb-run -a python3 -m dev.verification run --check software
 ```
 
+This check creates one pair of captures for `software-ide`, `benchmark` and
+`stability`. To run one consumer, use `run software-ide` or `run stability`.
+`run software` creates and validates the frames alone.
 Set `SLANG_LVP_ICD` to the Lavapipe JSON if multiple ICDs match. The suite
 requires one CPU device and checks both capture logs against that device.
 It compares resource identities by their relationships within a frame because

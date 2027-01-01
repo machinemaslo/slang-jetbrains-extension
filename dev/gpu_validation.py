@@ -13,15 +13,15 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build"
-SUITES = {
+TEST_SUITES = {
     "gpuScaleTest": {"mixedDraws", "sharedInclude", "mergedNavigation"},
     "gpuStressTest": {"requestStreams", "rotation"},
     "gpuFaultTest": set(),
     "gpuIdePerformanceTest": {"ide", "cachedLookup", "gutter", "codeVision", "bindingPreparation",
                               "navigation", "typingOverhead"},
     "gpuEngineTest": {"engineFrame"},
-    "gpuSoakTest": {"soak", "footprint"},
 }
+SUITES = {**TEST_SUITES, "gpuSoakTest": {"soak", "footprint"}}
 
 def collect(suite, run, started):
     cases = []
@@ -45,11 +45,12 @@ def collect(suite, run, started):
     failed = sum(case["status"] in {"failure", "error"} for case in cases)
     return {"passed": passed, "failed": failed, "skipped": len(cases) - passed - failed,
             "cases": cases, "metrics": metrics, "missing": sorted(missing),
-            "ok": bool(passed and not failed and not missing)}
+            "ok": bool(passed and passed == len(cases) and not missing)}
 
 def digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
 
 def evidence_gaps(results, tier, engines):
     gaps = []
@@ -82,10 +83,11 @@ def main():
     parser.add_argument("--jfr", action="store_true")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--require-evidence", action="store_true", help="Fail if local endurance or engine evidence is missing")
+    parser.add_argument("--output", type=Path, help="Fresh evidence directory selected by the verification runner")
     args = parser.parse_args()
     if not 1 <= args.seconds <= 86400:
         parser.error("--seconds must be in 1..86400")
-    suites = list(dict.fromkeys(args.suite or SUITES))
+    suites = list(dict.fromkeys(args.suite or (SUITES if args.require_evidence else TEST_SUITES)))
     frames = [path.resolve(strict=True) for path in args.engine]
     external = {digest(path) for path in frames}
     env = os.environ.copy()
@@ -93,7 +95,8 @@ def main():
     env.update(SLANG_GPU_VALIDATION_RUN=run, SLANG_GPU_TIER=args.tier, SLANG_GPU_SOAK_SECONDS=str(args.seconds))
     if "gpuEngineTest" in suites:
         if not frames:
-            frames = [BUILD / "renderdoc" / name for name in ("frame.rdc", "extended.rdc")]
+            frames = [Path(env.get("SLANG_RENDERDOC_CAPTURE", BUILD / "renderdoc/frame.rdc")),
+                      Path(env.get("SLANG_RENDERDOC_EXTENDED", BUILD / "renderdoc/extended.rdc"))]
         env["SLANG_GPU_ENGINE_CAPTURES"] = os.pathsep.join(map(str, frames))
     command = [str(ROOT / ("gradlew.bat" if os.name == "nt" else "gradlew")),
                "--no-daemon", "--max-workers=1", "--continue", *suites]
@@ -103,8 +106,8 @@ def main():
         command.append("-PgpuJfr=true")
     if args.tier == "extreme":
         command.append("-PgpuValidationHeap=5g")
-    directory = BUILD / "gpu-validation" / run
-    directory.mkdir(parents=True)
+    directory = args.output or BUILD / "gpu-validation" / run
+    directory.mkdir(parents=True, exist_ok=False)
     report = directory / "report.json"
     print(f"Validation report: {report}", flush=True)
     started = time.time_ns()
@@ -112,24 +115,26 @@ def main():
     results = {suite: collect(suite, run, started) for suite in suites}
     if args.jfr:
         for suite, result in results.items():
-            recording = directory.parent / f"{suite}.jfr"
+            recording = BUILD / "gpu-validation" / f"{suite}.jfr"
             if recording.exists() and recording.stat().st_mtime_ns >= started:
                 result["recording"] = recording.replace(directory / recording.name).name
             else:
                 result["ok"] = False
                 result["missing"].append("JFR recording")
-    gaps = evidence_gaps(results, args.tier, external)
+    gaps = evidence_gaps(results, args.tier, external) if args.require_evidence else []
     ok = status == 0 and all(result["ok"] for result in results.values())
-    data = {"run": run, "tier": args.tier, "requestedSeconds": args.seconds, "host": platform.platform(),
+    data = {"run": run, "tier": args.tier, "requestedSeconds": args.seconds if "gpuSoakTest" in suites else 0,
+            "host": platform.platform(),
             "cpu": platform.processor(), "processors": os.cpu_count(), "startedNs": started,
             "elapsedSeconds": (time.time_ns() - started) / 1e9, "externalDigests": sorted(external),
-            "gradleExit": status, "checksPassed": ok, "localEvidenceGaps": gaps, "suites": results}
+            "gradleExit": status, "checksPassed": ok and not gaps, "localEvidenceGaps": gaps, "suites": results}
     report.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     for suite, result in results.items():
         print(suite, {k: result[k] for k in ("passed", "failed", "skipped", "missing")})
-    print("Local evidence gaps:", gaps)
+    if gaps:
+        print("Local evidence gaps:", gaps)
     print(report)
-    return 0 if ok and not (args.require_evidence and gaps) else 1
+    return 0 if ok and not gaps else 1
 
 if __name__ == "__main__":
     raise SystemExit(main())

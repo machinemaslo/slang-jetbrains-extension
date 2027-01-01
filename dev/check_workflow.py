@@ -1,15 +1,20 @@
-"""Exercise the actual Bash gates in build.yml with local job results and a fake GitHub CLI."""
+"""Exercise workflow wiring, fork approval and protected release behavior."""
 
 import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 from unittest.mock import patch
 from zipfile import ZipFile
 
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from dev.verification.policy import PRE_MERGE
+from dev.verification.model import TRIPLETS
 import ci_plan
 import prepare_release
 import release as launcher
@@ -21,6 +26,7 @@ candidate = jobs["candidate"]
 release_workflow = yaml.safe_load(Path(".github/workflows/release.yml").read_text())
 release_jobs = release_workflow["jobs"]
 publish = release_jobs["publish"]
+assert set(release_jobs) == {"plan", "replay", "publish"}
 assert set(publish["needs"]) == {"plan", "replay"} and "needs.replay.result == 'success'" in publish["if"]
 assert "inputs.publish" in publish["if"] and "needs.plan.result == 'success'" in publish["if"]
 assert release_workflow[True]["workflow_dispatch"]["inputs"]["publish"]["default"] is False
@@ -29,12 +35,50 @@ assert publish["environment"] == "release" and release_jobs["replay"]["environme
 assert release_workflow["permissions"] == {"contents": "read", "actions": "read"}
 assert all("permissions" not in release_jobs[job] for job in ("plan", "replay"))
 assert "refs/heads/main" in release_jobs["replay"]["if"] and "refs/heads/main" in publish["if"]
-assert set(candidate["needs"]) == {"plan", "fast", "test", "verify", "quality"}
+assert set(candidate["needs"]) == {check.job for check in PRE_MERGE.values()}
+assert candidate["if"] == "always()"
 matrix = jobs["test"]["strategy"]["matrix"]["os"]
-condition = jobs["plan"]["steps"][1]["env"]["SKIP_MACOS"]
-assert "needs.plan.outputs.systems" in matrix and "'skip-macos'" in condition
-assert all(jobs[job]["if"] == "needs.plan.outputs.run == ''" for job in ("fast", "quality", "verify"))
+assert {f"plugin-{runner}" for runner in matrix} == {key for key, c in PRE_MERGE.items() if c.job == "test"}
+assert all("if" not in jobs[job] for job in ("fast", "test", "quality", "verify"))
+for job, filename in (("backends", "target-validation.yml"), ("performance", "performance.yml")):
+    call = jobs[job]
+    assert call["needs"] == "plan" and call["uses"] == f"./.github/workflows/{filename}"
+    assert call["if"] == "github.event_name == 'pull_request' || github.event_name == 'merge_group'"
+    workflow = yaml.safe_load(Path(call["uses"]).read_text())
+    assert "workflow_call" in workflow[True] and "pull_request" not in workflow[True]
+    assert workflow["permissions"] == {"contents": "read"} and "secrets" not in call
+    if job == "backends":
+        fixtures = workflow["jobs"]["fixtures"]["strategy"]["matrix"]["include"]
+        assert {leg["triplet"] for leg in fixtures} == set(TRIPLETS.values())
+        assert next(leg["os"] for leg in fixtures if leg["triplet"] == "x64-linux") == "ubuntu-24.04"
+        scripts = [step.get("run", "") for step in workflow["jobs"]["fixtures"]["steps"]]
+        assert any("provision dxc naga cuda --reviewed-cuda-license" in script for script in scripts)
 assert publish["steps"][1]["with"]["run-id"] == "${{ needs.plan.outputs.run }}"
+
+
+def scheduled_checks(job):
+    matrix = job.get("strategy", {}).get("matrix", {})
+    for step in job.get("steps", ()):
+        if step.get("uses") == "./.github/actions/software-replay" and step.get("with", {}).get("stability") == "true":
+            yield from scheduled_checks(yaml.safe_load(Path(step["uses"], "action.yml").read_text())["runs"])
+        if step.get("uses") != "./.github/actions/run-check":
+            continue
+        key = step["with"]["check"]
+        if "include" in matrix:
+            for leg in matrix["include"]:
+                yield key.replace("${{ matrix.triplet }}", leg["triplet"])
+        elif "os" in matrix:
+            for runner in matrix["os"]:
+                yield key.replace("${{ matrix.os }}", runner)
+        else:
+            yield key
+
+
+scheduled = []
+for path in Path(".github/workflows").glob("*.yml"):
+    for job in yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"].values():
+        scheduled.extend(scheduled_checks(job))
+assert sorted(scheduled) == sorted(key for key, check in PRE_MERGE.items() if check.suites)
 
 
 def run(script, **env):
@@ -44,65 +88,18 @@ def run(script, **env):
     )
 
 
-def check(event, skip_macos=False, cached=None):
-    with patch.object(ci_plan, "find_build", side_effect=lambda tree, main_only=False, partial=False:
-                      {"run": "123", "artifact": "validated"} if cached == ("partial" if partial else "full") else None), \
-            patch.object(ci_plan, "require_main"), patch.object(ci_plan, "check_version"), \
-            patch.dict(os.environ, GITHUB_REF="refs/heads/main"):
-        plan = ci_plan.plan("tree", event, skip_macos, "", False)
-    if event not in ("pull_request", "merge_group"):
-        assert not plan["run"]
-        cached = None
-    if cached == "full":
-        systems = []
-    elif cached == "partial":
-        systems = [] if skip_macos and event == "pull_request" else ["macos-latest"]
-    else:
-        systems = ["ubuntu-latest", "windows-latest"]
-        if not skip_macos or event != "pull_request":
-            systems.append("macos-latest")
-    assert json.loads(plan["systems"]) == systems
-    inputs = dict(SOURCE_RUN=plan["run"], SYSTEMS=plan["systems"], SKIP_MACOS=plan["waived"])
-    required = ["plan"]
-    if not cached:
-        required.extend(("fast", "verify", "quality"))
-    if systems:
-        required.append("test")
-    results = {job: {"result": "success" if job in required else "skipped"} for job in candidate["needs"]}
+gate, = [step for step in candidate["steps"] if "dev.verification gate" in step.get("run", "")]
+assert gate["env"]["JOB_RESULTS"] == "${{ toJSON(needs) }}"
+assert "if" not in gate and not gate.get("continue-on-error")
+assert candidate["steps"][0]["if"] == "needs.plan.result != 'success'"
+assert run(candidate["steps"][0]["run"]).returncode != 0
 
-    def passes(rows):
-        result = run(candidate["steps"][0]["run"], RESULTS=json.dumps(rows),
-                     GITHUB_EVENT_NAME=event, **inputs)
-        return result.returncode == 0
-
-    assert passes(results), event
-    for job in required:
-        assert not passes({key: value for key, value in results.items() if key != job}), (event, job)
-        for outcome in ("cancelled", "skipped", "failure"):
-            assert not passes({**results, job: {"result": outcome}}), (event, job, outcome)
-    artifacts = [] if cached else ["fast", "plugin-verifier-IDEA", "verified-plugin", "qodana",
-                                   "integration-tests-ubuntu-latest", "integration-tests-windows-latest"]
-    for os_name in systems:
-        artifacts.extend((f"tests-{os_name}", f"plugin-distribution-{os_name}"))
-
-    def reports_pass(stale=None):
-        names = "\n".join(f"{name}-{'def' if name == stale else 'abc'}" for name in artifacts)
-        cli = 'gh() { [[ "$3" == repos/example/plugin/actions/runs/42/artifacts ]] && echo "$ARTIFACTS"; }\n'
-        return run(cli + candidate["steps"][1]["run"], GITHUB_REPOSITORY="example/plugin", GITHUB_RUN_ID="42",
-                   GITHUB_EVENT_NAME=event, ARTIFACTS=names, GITHUB_SHA="abc", **inputs).returncode == 0
-
-    assert reports_pass(), event
-    for name in artifacts:
-        assert not reports_pass(name), (event, name)
-
-
-for trigger in ("pull_request", "merge_group", "push", "workflow_dispatch"):
-    check(trigger)
-    check(trigger, cached="full")
-    check(trigger, cached="partial")
-check("schedule", cached="full")
-check("pull_request", skip_macos=True)
-check("pull_request", skip_macos=True, cached="partial")
+fork = jobs["plan"]["steps"][0]
+assert "github.event.pull_request.head.repo.fork" in fork["if"]
+for attempt, permission, allowed in (("1", "admin", False), ("2", "read", False), ("2", "triage", False),
+                                     ("2", "write", True), ("2", "admin", True)):
+    script = 'gh() { echo "$PERMISSION"; }\n' + fork["run"]
+    assert (run(script, GITHUB_RUN_ATTEMPT=attempt, PERMISSION=permission).returncode == 0) == allowed
 
 
 def must_abort(action):
@@ -117,15 +114,15 @@ def must_abort(action):
 with patch.object(ci_plan, "find_build", return_value=None), patch.object(ci_plan, "require_main"), \
         patch.object(ci_plan, "require_backends"), \
         patch.object(ci_plan, "check_version"), patch.dict(os.environ, GITHUB_REF="refs/heads/main"):
-    must_abort(lambda: ci_plan.plan("tree", "workflow_dispatch", False, "v0.1.3", True))
-    must_abort(lambda: ci_plan.plan("tree", "workflow_dispatch", False, "", True))
-    must_abort(lambda: ci_plan.plan("tree", "pull_request", False, "v0.1.3", True))
+    must_abort(lambda: ci_plan.plan("tree", "workflow_dispatch", "v0.1.3"))
+    must_abort(lambda: ci_plan.plan("tree", "workflow_dispatch", ""))
+    must_abort(lambda: ci_plan.plan("tree", "pull_request", "v0.1.3"))
 
 with patch.object(ci_plan, "find_build", return_value={"run": "1", "artifact": "validated"}) as find, \
         patch.object(ci_plan, "require_main", return_value="abc"), patch.object(ci_plan, "require_backends") as backend, \
         patch.object(ci_plan, "check_version"), patch.dict(os.environ, GITHUB_REF="refs/heads/main"):
-    assert ci_plan.plan("tree", "workflow_dispatch", False, "v0.1.3", False)["systems"] == "[]"
-    find.assert_called_once_with("tree", main_only=True, revision="abc")
+    assert ci_plan.plan("tree", "workflow_dispatch", "v0.1.3")["run"] == "1"
+    find.assert_called_once_with("tree", "abc")
     backend.assert_called_once_with("abc")
 
 native_run = dict(id=1, head_sha="abc", head_branch="main", event="push", conclusion="success",
@@ -144,19 +141,20 @@ for change, files, outcome in (({}, native_files, "success"), ({"head_sha": "oth
 
 artifact = {"name": "validated-abc", "expired": False, "size_in_bytes": 100,
             "workflow_run": {"id": 123, "repository_id": 1, "head_repository_id": 1}}
-build = {"event": "push", "head_branch": "main", "head_commit": {"tree_id": "abc"},
+build = {"event": "push", "head_branch": "main", "head_sha": "revision", "head_commit": {"tree_id": "abc"},
          "conclusion": "success", "path": ".github/workflows/build.yml", "html_url": "test"}
 for item, source, allowed in (
     (artifact, build, True),
     ({**artifact, "expired": True}, build, False),
     ({**artifact, "workflow_run": {**artifact["workflow_run"], "head_repository_id": 2}}, build, False),
     (artifact, {**build, "conclusion": "failure"}, False),
+    (artifact, {**build, "head_sha": "stale"}, False),
     (artifact, {**build, "head_commit": {"tree_id": "def"}}, False),
     (artifact, {**build, "event": "pull_request"}, False),
     (artifact, {**build, "head_branch": "other"}, False),
 ):
     with patch.object(ci_plan, "api", side_effect=[{"artifacts": [item]}, source]):
-        assert bool(ci_plan.find_build("abc", main_only=True)) == allowed
+        assert bool(ci_plan.find_build("abc", "revision")) == allowed
 
 for tags, releases, versions in (([{"ref": "refs/tags/v0.1.3"}], "", []), ([], "v0.1.3", []), ([], "", ["0.1.3"])):
     with patch.object(launcher, "require_main"), patch.object(launcher, "version", return_value="0.1.3"), \

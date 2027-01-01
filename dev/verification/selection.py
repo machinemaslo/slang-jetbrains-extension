@@ -2,7 +2,7 @@
 
 import subprocess
 
-from .registry import ROOT, SUITES, plan
+from .catalog import ROOT, SUITES, plan
 
 
 def affected(paths):
@@ -16,20 +16,23 @@ def affected(paths):
         if path == "README.md" or (path.startswith("dev/") and path.count("/") == 1 and path.endswith(".md")):
             include(("engine",), "documentation")
         elif path.startswith("dev/targets/cuda/") or path in (
-                "dev/targets/cuda.py", "dev/verification/nvidia.py", "dev/verification/oracle.py"):
-            include(("engine", "harness", "backend.cuda", "runtime.cuda", "runtime.nvcc", "extended"),
-                    "CUDA compilation, replay or byte oracle")
+                "dev/targets/cuda.py", "dev/verification/nvidia.py"):
+            include(("engine", "harness", "backend.cuda", "sdk", "extended", "plugin", "output-tools", "backend.replay"),
+                    "CUDA compilation and reflection")
         elif path.startswith(("dev/renderdoc/", "src/main/resources/renderdoc/")):
-            include(("engine", "ranges", "software", "software-ide", "renderdoc", "windows-replay", "plugin", "compatibility"),
+            include(("engine", "ranges", "software", "software-ide", "renderdoc", "windows-replay", "plugin",
+                     "compatibility", "benchmark", "stability"),
                     "capture or replay")
         elif path.startswith(("dev/targets/", "dev/playground/renderdoc/", "dev/ci_targets/")):
             include(("engine", "harness", "reflection", "native", "extended", "specialized", "plugin",
-                     "runtime.cuda", "runtime.nvcc", "software", "software-ide", "renderdoc"), "shared backend input")
+                     "software", "software-ide", "renderdoc", "output-tools", "backend.replay", "benchmark",
+                     "stability"), "shared backend input")
             include((name for name in SUITES if name.startswith("backend.")), "backend recipes")
         elif path.startswith(("src/main/kotlin/", "src/test/kotlin/")):
             include(("fast", "gpu", "plugin", "compatibility", "mcp", "msbuild"), "plugin or IDE tests")
             if any(part in path for part in ("/gpu/", "/build/", "/renderdoc/")):
-                include(("benchmark", "stability", "native", "extended", "software-ide", "renderdoc"),
+                include(("benchmark", "stability", "native", "extended", "software-ide", "renderdoc",
+                         "output-tools", "backend.replay"),
                         "GPU or compiler integration")
         else:
             include(SUITES, "shared infrastructure or unclassified change")

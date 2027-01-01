@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, edited]
   merge_group:
   schedule:
     - cron: '17 3 * * 1'
@@ -20,24 +20,26 @@ concurrency:
 jobs:
   plan:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: read
     outputs:
       tree: ${{ steps.plan.outputs.tree }}
-      systems: ${{ steps.plan.outputs.systems }}
-      run: ${{ steps.plan.outputs.run }}
-      artifact: ${{ steps.plan.outputs.artifact }}
-      waived: ${{ steps.plan.outputs.waived }}
     steps:
+      - name: Require maintainer review before running native fork fixtures
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEWER: ${{ github.triggering_actor }}
+        run: |
+          if [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]; then
+            echo "::error::Review this revision, then re-run all jobs as a maintainer to authorize hosted native tests."
+            exit 1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/collaborators/$REVIEWER/permission" \
+            --jq .permission | grep -Ex 'admin|write|maintain'
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - id: plan
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SKIP_MACOS: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'skip-macos') }}
-        run: python3 -B dev/ci_plan.py
+        run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
       - name: Explain affected suites (observation only)
         if: github.event_name == 'pull_request'
         continue-on-error: true
@@ -47,9 +49,18 @@ jobs:
           git fetch --no-tags --depth=1 origin "$BASE"
           python3 -B -m dev.verification plan --base "$BASE" >> "$GITHUB_STEP_SUMMARY"
 
+  backends:
+    needs: plan
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    uses: ./.github/workflows/target-validation.yml
+
+  performance:
+    needs: plan
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    uses: ./.github/workflows/performance.yml
+
   quality:
     needs: plan
-    if: needs.plan.outputs.run == ''
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -72,21 +83,23 @@ jobs:
 
   fast:
     needs: plan
-    if: needs.plan.outputs.run == ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '25'
       - uses: gradle/actions/setup-gradle@v6
-      - run: ./gradlew fastCheck --stacktrace
-      - run: python3 dev/check_tasks.py
-      - name: Test candidate and release gates
-        run: |
-          python3 -m pip install --target "$RUNNER_TEMP/workflow-test" PyYAML==6.0.3
-          PYTHONPATH="$RUNNER_TEMP/workflow-test" python3 dev/check_workflow.py
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install PyYAML==6.0.3
+      - uses: ./.github/actions/run-check
+        with:
+          check: fast
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -95,12 +108,11 @@ jobs:
 
   test:
     needs: plan
-    if: needs.plan.outputs.systems != '[]'
     name: Test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(needs.plan.outputs.systems) }}
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -121,40 +133,32 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build g++
-      - name: Test and build
-        shell: bash
-        env:
-          SLANG_REFLECTION_CONTRACT_TESTS: ${{ runner.os == 'Linux' && '1' || '0' }}
-        run: ./gradlew :buildSrc:test check buildPlugin --stacktrace --console=plain
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: microsoft/setup-msbuild@v2
+        if: runner.os == 'Windows'
+      - name: Verify Metal compiler and disassembler
+        if: runner.os == 'macOS'
+        run: |
+          if ! xcrun --sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun --sdk macosx --find metallib
+          xcrun --sdk macosx --find metal-objdump
+      - uses: ./.github/actions/run-check
+        with:
+          check: plugin-${{ matrix.os }}
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: tests-${{ matrix.os }}-${{ github.sha }}
           path: |
-            build/reports/tests/
-            build/test-results/
+            build/verification/evidence/*/plugin/build/
             buildSrc/build/reports/tests/
             buildSrc/build/test-results/
-      - name: Locate Visual Studio MSBuild
-        if: runner.os == 'Windows'
-        uses: microsoft/setup-msbuild@v2
-      - name: Test Windows reflection solution
-        id: msbuild-tests
-        if: runner.os == 'Windows'
-        shell: bash
-        env:
-          SLANG_MSBUILD_FIXTURE_TESTS: '1'
-        run: ./gradlew :test -x installTestDependencies --tests '*MsBuildReflectionTest' --stacktrace --console=plain
-      - name: Test bundled MCP integration
-        id: mcp-tests
-        if: runner.os == 'Linux'
-        shell: bash
-        run: ./gradlew test -PmcpSmokeTest=true -x installTestDependencies --stacktrace --console=plain
       - uses: actions/upload-artifact@v7
-        if: >-
-          always() &&
-          (steps.msbuild-tests.outcome == 'success' || steps.msbuild-tests.outcome == 'failure' ||
-          steps.mcp-tests.outcome == 'success' || steps.mcp-tests.outcome == 'failure')
+        if: always() && runner.os != 'macOS'
         with:
           name: integration-tests-${{ matrix.os }}-${{ github.sha }}
           path: |
@@ -168,18 +172,23 @@ jobs:
 
   verify:
     needs: plan
-    if: needs.plan.outputs.run == ''
     name: Verify minimum IntelliJ IDEA SDK
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '25'
       - uses: gradle/actions/setup-gradle@v6
-      - name: Run JetBrains Plugin Verifier
-        run: ./gradlew verifyPlugin --stacktrace
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: ./.github/actions/run-check
+        with:
+          check: verify
       - name: Bind the verified ZIP to its producer
         run: python3 -B dev/prepare_release.py --record build/distributions
       - name: Preserve the exact distribution checked by Plugin Verifier
@@ -202,65 +211,50 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: read
-    needs: [plan, fast, test, verify, quality]
+      contents: read
+    needs: [plan, fast, test, verify, quality, backends, performance]
     steps:
-      - name: Require checks for ${{ github.sha }}
-        env:
-          RESULTS: ${{ toJSON(needs) }}
-          SOURCE_RUN: ${{ needs.plan.outputs.run }}
-          SYSTEMS: ${{ needs.plan.outputs.systems }}
-        run: |
-          required=(plan)
-          if [[ -z "$SOURCE_RUN" ]]; then required+=(fast verify quality test); fi
-          if [[ -n "$SOURCE_RUN" && "$SYSTEMS" != '[]' ]]; then required+=(test); fi
-          failed=0
-          for job in "${required[@]}"; do
-            status=$(jq -r --arg job "$job" '.[$job].result // "missing"' <<<"$RESULTS")
-            echo "- $job: $status" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
-            if [[ "$status" != success ]]; then
-              echo "::error::$job: $status; inspect the job for test failures or runner availability"
-              failed=1
-            fi
-          done
-          exit "$failed"
-      - name: Require reports and packages for this run and revision
+      - name: Stop before checking out an unapproved revision
+        if: needs.plan.result != 'success'
+        run: exit 1
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: check-*-${{ github.sha }}
+          path: ${{ runner.temp }}/checks
+          merge-multiple: false
+      - name: Inventory current-run artifacts
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_RUN: ${{ needs.plan.outputs.run }}
-          SYSTEMS: ${{ needs.plan.outputs.systems }}
-          SKIP_MACOS: ${{ needs.plan.outputs.waived }}
         run: |
-          artifacts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
-            --jq '.artifacts[] | select(.expired == false and .size_in_bytes > 0) | .name')
-          required=()
-          if [[ -z "$SOURCE_RUN" ]]; then
-            required+=(fast plugin-verifier-IDEA verified-plugin qodana integration-tests-ubuntu-latest integration-tests-windows-latest)
-          fi
-          if [[ "$SKIP_MACOS" == true ]]; then
-            echo "::warning::macOS coverage waived for this PR by the skip-macos label"
-          fi
-          for os in $(jq -r '.[]' <<<"$SYSTEMS"); do
-            required+=("tests-$os" "plugin-distribution-$os")
-          done
-          for name in "${required[@]}"; do
-            if ! grep -Fxq "$name-$GITHUB_SHA" <<<"$artifacts"; then
-              echo "::error::Missing artifact $name-$GITHUB_SHA"
-              exit 1
-            fi
-          done
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+            --jq '.artifacts[] | select(.expired == false and .size_in_bytes > 0) | .name' > "$RUNNER_TEMP/artifacts"
+      - name: Verify required coverage
+        env:
+          JOB_RESULTS: ${{ toJSON(needs) }}
+        run: python3 -B -m dev.verification gate "$RUNNER_TEMP/checks" "$RUNNER_TEMP/artifacts"
+      - uses: actions/upload-artifact@v7
+        if: always() && needs.plan.result == 'success'
+        with:
+          name: candidate-${{ github.sha }}
+          path: build/candidate/
+          overwrite: true
+          if-no-files-found: error
       - name: Fetch the verified distribution
         if: github.event_name != 'schedule'
         uses: actions/download-artifact@v8
         with:
           github-token: ${{ github.token }}
-          run-id: ${{ needs.plan.outputs.run || github.run_id }}
-          name: ${{ needs.plan.outputs.artifact || format('verified-plugin-{0}', github.sha) }}
+          run-id: ${{ github.run_id }}
+          name: verified-plugin-${{ github.sha }}
           path: validated
       - name: Record validation for these exact files
         if: github.event_name != 'schedule'
         uses: actions/upload-artifact@v7
         with:
-          name: validated-${{ needs.plan.outputs.waived == 'true' && 'no-macos-' || '' }}${{ needs.plan.outputs.tree }}
+          name: validated-${{ needs.plan.outputs.tree }}
           path: |
             validated/*.zip
             validated/provenance.json

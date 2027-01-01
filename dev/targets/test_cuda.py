@@ -1,11 +1,8 @@
-import ctypes
 import os
 from pathlib import Path
-import runpy
-import struct
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 if __package__:
     from . import cuda
@@ -36,13 +33,10 @@ class CudaTest(unittest.TestCase):
         self.ptx = self.common / "fill.ptx"
         self.ptx.write_bytes(PTX)
         self.negative = (1, "error: SLANG_INVALID_CUDA invalid_slang_ptx")
-        self.runtime = (0, "tile: 2 3 4 5 6 7")
         self.cubin = ELF
 
     def invoke(self, directory, key, *args):
-        if key == "dispatch":
-            code, log = self.runtime
-        elif key.endswith("-negative"):
+        if key.endswith("-negative"):
             self.assertIn(b"INVALID", (directory / args[-3]).read_bytes().upper())
             code, log = self.negative
         else:
@@ -50,10 +44,10 @@ class CudaTest(unittest.TestCase):
             code, log = 0, ""
         return {"exitCode": code, "status": "passed" if code == 0 else "failed"}, log
 
-    def probe(self, tools=("nvcc", "ptxas"), enabled=True):
+    def probe(self, tools=("nvcc", "ptxas")):
         with (patch.object(cuda, "invoke", self.invoke),
               patch.object(cuda.shutil, "which", lambda tool: tool if tool in tools else None),
-              patch.dict(os.environ, SLANG_CUDA_RUN="1" if enabled else "0")):
+              patch.dict(os.environ, SLANG_CUDA_RUN="1")):
             return cuda.probe(Path("slangc"), self.root, self.source)
 
     def test_no_toolchain(self):
@@ -84,17 +78,17 @@ class CudaTest(unittest.TestCase):
             execute.return_value = {"status": "failed", "exitCode": -11}, "crash"
             self.assertEqual("failed", cuda.compile_outputs(directory, {})["status"])
 
-    def test_both_controls_and_readback(self):
+    def test_both_controls_without_dispatch_even_with_legacy_opt_in(self):
         result = self.probe()
         self.assertEqual("passed", result["validation"]["status"])
-        self.assertEqual("passed", result["runtime"]["status"])
-        self.assertEqual("common/fill.ptx", result["runtime"]["input"])
-        self.assertEqual({"nvcc", "nvcc-negative", "ptxas", "ptxas-negative", "dispatch"},
+        self.assertEqual("unavailable", result["runtime"]["status"])
+        self.assertEqual("common/fill.ptx", result["checks"]["ptx"]["input"])
+        self.assertEqual({"nvcc", "nvcc-negative", "ptxas", "ptxas-negative"},
                          result["commands"].keys())
 
     def test_nvrtc_missing(self):
         self.ptx.unlink()
-        result = self.probe(enabled=False)
+        result = self.probe()
         self.assertEqual("cuda/nvcc.ptx", result["checks"]["ptx"]["input"])
         self.assertEqual("passed", result["validation"]["status"])
         self.assertNotIn("dispatch", result["commands"])
@@ -132,35 +126,15 @@ class CudaTest(unittest.TestCase):
         self.assertEqual("failed", result["validation"]["status"])
         self.assertNotIn("dispatch", result["commands"])
 
-    def test_no_device(self):
-        self.runtime = (77, "No CUDA devices")
-        result = self.probe(("ptxas",))
-        self.assertEqual("passed", result["validation"]["status"])
-        self.assertEqual("unavailable", result["runtime"]["status"])
+    def test_nvcc_requires_specific_rejection(self):
+        self.negative = (1, "unrelated failure")
+        result = self.probe(("nvcc",))
+        self.assertEqual("failed", result["checks"]["cuda"]["status"])
 
-    def test_wrong_readback(self):
-        self.runtime = (0, "tile: 0 0 0 0 0 0")
-        self.assertEqual("failed", self.probe()["runtime"]["status"])
-
-    def test_driver_layout_and_mismatch(self):
-        readback = runpy.run_path(str(Path(cuda.__file__).with_name("cuda") / "readback.py"))["readback"]
-        driver = Mock()
-        for name in ("cuDeviceGet", "cuDevicePrimaryCtxRetain", "cuCtxSetCurrent", "cuModuleLoadData",
-                     "cuModuleGetFunction", "cuMemcpyHtoD_v2", "cuLaunchKernel", "cuCtxSynchronize",
-                     "cuDevicePrimaryCtxRelease_v2"):
-            getattr(driver, name).return_value = 0
-
-        def address(pointer, value):
-            ctypes.cast(pointer, ctypes.POINTER(ctypes.c_uint64))[0] = value
-            return 0
-
-        driver.cuModuleGetGlobal_v2.side_effect = lambda _, size, *args: address(size, 32)
-        driver.cuMemAlloc_v2.side_effect = lambda ptr, size: address(ptr, size.value)
-        tile = struct.pack("<f12x4ff12x", 2, 3, 4, 5, 6, 7)
-        driver.cuMemcpyDtoH_v2.side_effect = lambda dst, *_: ctypes.memmove(dst, tile, 48) and 0
-        readback(driver, PTX)
-        self.assertEqual(struct.pack("<4Q", 48, 1, 8, 16), driver.cuMemcpyHtoD_v2.call_args.args[1])
-        tile = bytes(48)
-        with self.assertRaisesRegex(ValueError, "Incorrect tile"):
-            readback(driver, PTX)
-        self.assertEqual(2, driver.cuDevicePrimaryCtxRelease_v2.call_count)
+    def test_half_prelude_enabled_for_both_nvcc_commands(self):
+        (self.common / "fill.cu").write_text("__half value;")
+        with patch.object(cuda, "invoke", side_effect=self.invoke) as invoke:
+            check = cuda.validate(self.root, {}, "cuda", self.common / "fill.cu", "nvcc")
+        self.assertEqual("passed", check["status"])
+        for call in invoke.call_args_list:
+            self.assertIn("-DSLANG_CUDA_ENABLE_HALF", call.args)

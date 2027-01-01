@@ -26,14 +26,16 @@ Keep existing release checks until a tested replacement covers the same claims.
 | A | 2. Evidence | Share one data-only verifier. Reject contradictory statuses, mismatched inputs, controls and readbacks, even after rehashing. Preserve legacy replay and flag missing proof. Follow [audit](verification-guide.md). |
 | B | 3. Toolchains | Discover, probe, lock and cache by OS, architecture, ABI, version and digest. Opt-in provisioning only; respect licenses. Test clean Linux, Windows and macOS. |
 | B | 4. Suites | Register core, integration, backend, runtime, performance and release checks. Each declares capabilities, inputs, outputs, limits and policy. Retain Gradle and backend implementations. |
-| B | 5. Providers | Same plan locally and on standard public GitHub runners. Optional Colab via official supported access, interactive fallback, no billed fallback, secrets or unattended quota retries. |
-| C | 6. NVIDIA | CPU-tested oracle, two records, guards, changed inputs, no-write control, device and PTX identity, raw bytes and independent replay. Separate NVCC and Slang runs. Expand matrix, precision, synchronization and atomics. Hardware pending until observed. |
+| B | 5. Providers | Same plan locally and on standard public GitHub runners. No external accounts or paid services. |
+| C | 6. NVIDIA | Compile the multi-record fixture and check layout, PTX assembly and negative controls on Linux. |
 | C | 7. Native | Windows WARP and SDKs, Metal and device classification, Linux Vulkan/WebGPU/CPU. Prove software Vulkan capture and RenderDoc replay on hosted Linux. Separate archived, software and hardware results. |
 | D | 8. Workflows | Four entry points: Verify changes, Validate shader backends, Performance and stability, Release. Move shared setup into actions. Run in parallel with existing gates before cutover. |
 | D | 9. Reporting | Local Markdown, JSON and HTML plus Actions summary: first failure, reproduction, provenance, coverage, skipped/inconclusive and fresh/replayed results. |
 | D | 10. Selection | Dependency closure, explain selections, invalidate on fixture/tool changes. Observe against full runs before skipping anything. Unknown changes select full coverage. |
 | E | 11. Release | Promote the exact verified ZIP from trusted main, check its digest and provenance, mandatory coverage, protected approval, optional Marketplace submission. Dry run only. |
 | E | 12. Audit | Compare old/new tests at identical revisions, clean environments, fork PRs, broken tools, stale caches, corruption, cancellation, missing runners, performance and release dry run. Retire old code only after parity. |
+| F | 13. Consolidate | One catalog, explicit coverage policy, shared local/hosted commands, dependency outputs and one candidate report. Preserve protected publication. |
+| G | 14. Target contracts | Require frontend coverage of every recognized output, independent validation of every selectable target and evidence for every applicable platform. |
 
 ## Baseline and safeguards
 
@@ -59,8 +61,10 @@ Keep existing release checks until a tested replacement covers the same claims.
 
 ## Resume checkpoint
 
-Stage A, first tested increment. Current workflows are authoritative until
-parity is proven. See [contributor commands](validation.md#contributor-verification).
+Resume at [Stage G](#stage-g--target-contracts). Earlier sections record the
+checks at each milestone. Use the current [contributor commands](validation.md#contributor-verification).
+
+### Stage A — first tested increment
 
 * `python3 -B -m dev.verification list --json` inventories 23 local suites and
   all 13 jobs in the three workflows. `doctor` discovers tools, `plan` orders
@@ -81,8 +85,8 @@ parity is proven. See [contributor commands](validation.md#contributor-verificat
 
 ### Stage B — portability
 
-* `dev/verification` now has 33 suites. See [toolchain setup](validation.md#optional-toolchains)
-  and [Colab usage](validation.md#optional-nvidia-session). `provision` manages
+* Stage B had 33 suites. See [toolchain setup](validation.md#managed-toolchains).
+  `provision` manages
   Slang, DXC, vcpkg, SPIR-V Tools, glslang, NVRTC, ptxas and WebGPU. No system
   installs. JDK, LLVM/Clang, RenderDoc, Naga, Tint and platform SDKs remain
   external. Linux wheel locks cover x86-64 CPython 3.12–3.14. Confirmed 3.12
@@ -100,25 +104,12 @@ parity is proven. See [contributor commands](validation.md#contributor-verificat
   hash-pinned Linux wheels. Simulated Actions PR environment: 116 tests passed,
   one skipped. Actionlint and candidate/publication gate simulation passed.
   Actual hosted Windows, macOS, fork and Linux runs still need verification.
-* Tested Google CLI 0.8.1 command options, mocked login/usage and a simulated
-  existing session. Ran the generated notebook payload locally: exit 77,
-  NVIDIA driver unavailable. No Google login or physical GPU observed. The
-  adapter only attaches to a contributor-selected session; no allocation,
-  auto-retry or deletion. Browser notebook fallback included.
 
 ### Stage C — native verification
 
-* `runtime.cuda` and `runtime.nvcc` use separate freshly built PTX with a
-  32-byte global parameter block. Guarded recipe 4 checks two records,
-  changed inputs, no-write control, reflection, launch, producer, device,
-  driver, hashes and 608-byte observations. `replay-cuda` reads data only.
-  CPU tests flip every byte of each case and check swapped records, wrong
-  stride, truncation and mutated identities. Target recipes 1–3 remain
-  separate. Never promote their single-record CUDA results to guarded proof.
 * Linux compilation, negative assembly control and reflection passed. PTX
   contains two barriers, an atomic add, half conversion and a 48-byte stride.
-  The generated browser payload returned unavailable (driver exit 77) and
-  the independent reader agreed. NVCC and real GPU runs remain outstanding.
+  Stage G retains this fixture and removes the device execution path.
 * Rechecked 569 archived files for Linux, Windows and macOS plus 219 fresh
   Linux files. Distinguish WARP, Apple Paravirtual, Mesa CPU and vendor GPU
   execution. No new physical driver or hosted evidence was collected.
@@ -132,7 +123,7 @@ parity is proven. See [contributor commands](validation.md#contributor-verificat
   reusable. IntelliJ replay on Mesa 26.3.3: 28 passed, including both
   required release tests; 8 optional launch, compiler or Windows cases skipped.
 
-### Stage D — workflows and reporting
+### Stage D — workflows and reporting (initial migration)
 
 * Four workflows and 14 jobs. `build.yml` retains `candidate`, Qodana,
   verifier and integration artifacts. The standalone Qodana workflow's
@@ -183,3 +174,117 @@ parity is proven. See [contributor commands](validation.md#contributor-verificat
   publish off. No push or dispatch was authorized. Keep the prior revision
   available for rollback. The local GitHub simulation cannot establish
   protection configuration or runner parity.
+
+### Pre-merge enforcement update
+
+* Supersedes Stage D's PR reuse and waiver policy. GitHub's active
+  `Protect main` ruleset requires a PR, an up-to-date branch and `candidate`
+  with no bypass actors. Keep that status name. Every PR and merge group
+  now calls the backend and performance workflows in the same run. No
+  cross-run substitution or `skip-macos` waiver. Review fork revisions
+  before a maintainer re-runs all jobs. See [candidate checks](validation.md#candidate-checks).
+* [Run 53180546123](https://github.com/machinemaslo/slang-jetbrains-extension/actions/runs/53180546123)
+  at `9e66fb2` predates this enforcement change. All three native jobs passed.
+  Offline verification of 196 Linux, 221 Windows and 173 macOS files passed
+  the new readback requirements, including D3D11/12 WARP and both Metal
+  libraries. The Metal device is paravirtual.
+* Simulated hosted PR on Linux: `run stability` produced fresh Lavapipe
+  frames, passed IntelliJ replay and ran all six medium suites (42 passed,
+  no failures or skips). No pre-existing capture needed. No claim of
+  physical GPU, third-party capture or eight-hour soak coverage.
+* Verify the new gate on an actual PR after pushing this follow-up. Check
+  the hosted software job, fork approval and status aggregation in particular.
+  The four workflow files contain 16 jobs including the two reusable calls.
+
+### Stage F — architectural consolidation
+
+* [Catalog](verification/catalog.py): suite commands, capabilities, dependencies,
+  outputs and required JUnit reports. [Policy](verification/policy.py):
+  candidate checks, platforms and packages. `list --json` exposes both.
+  Add a suite to the catalog and to the appropriate check. Only changes
+  requiring new infrastructure or artifact transport need workflow edits.
+* `plan --check NAME` and `run --check NAME` use the same dependency closure.
+  GitHub schedules jobs, provisions tools and transports evidence. The Python
+  engine runs each dependency once per invocation. `software` feeds both
+  `software-ide` and `stability`. Native and cross-platform checks live in
+  [fixtures.py](verification/fixtures.py); existing validators own the formats.
+* [Gate](verification/gate.py): require the current repository, revision,
+  workflow run, OS, full planned suite results and nonempty artifacts. A
+  failed job always blocks, even with a passing report. `plan` and Qodana
+  use Actions results directly. Release still requires exact-main promotion,
+  protected replay and approval. See [reproduction instructions](validation.md#candidate-checks).
+* Local checks: fresh Mesa capture shared by IntelliJ replay and all six
+  medium suites, 219-file extended Linux collection, and Kotlin replay of
+  all 590 files from the successful `9e66fb2` native run. Gate tests mutate
+  job results, artifact inventories, identities, suite results and JUnit
+  evidence. An actual hosted PR, fork approval and protected release dry
+  run remain pending. No new branch protection settings are required.
+* Stage F checkpoint: 39 suites and 14 pre-merge checks. The local Linux
+  plugin run recorded 923 passes and 14 skips, then all four MCP tests
+  passed. The playground fixture refreshes externally generated files
+  before lookup. An intermittent navigation assertion passed in isolation
+  and on subsequent full runs; its cause remains unconfirmed.
+* A simulated PR produced separate capture and IDE reports from one Mesa
+  run. IntelliJ replay passed 28 cases with eight skips. All 42 medium
+  stability cases passed across six suites. The gate accepted the software
+  report. The CLI now rejects overlapping runs to protect Gradle outputs.
+  Verification tests (29), target harness (90 passed, one skipped),
+  workflow simulations and actionlint passed. Physical devices, the extreme
+  tier and extended soak remain separate from this local evidence.
+
+### Stage G — target contracts
+
+* [Coverage inventory](verification/coverage.py): 33 frontend requests on
+  each platform, four exact diagnostic controls, and native owners for all
+  16 selectable outputs. [Evidence guide](verification-guide.md) explains
+  which product features each check protects. The candidate gate rejects
+  missing phases, tests without a passing owner and incomplete metrics.
+* The 12 pre-merge checks share the Linux backend environment for Python,
+  native compilation and installed IntelliJ validators. The software job
+  shares two fresh Mesa captures between replay, benchmarks and stability.
+  Releases require trusted artifact verification, protected replay and approval.
+  Timed soaks are excluded from automation.
+* Pinned NVCC, CCCL, NVRTC and ptxas run on a CPU. Removed the external
+  session and device execution paths. Legacy bundle verification remains
+  data-only. The strict IDE tests use the DXC assembler API on Linux.
+* Local checkpoint on the working tree based on `9e66fb2`: all 90 target
+  harness cases ran without skips. Linux extended collection, SDK, reflection,
+  specialized probes and strict IDE output tests passed. Cross-platform replay
+  passed using fresh Linux evidence and historical Windows/macOS fixtures.
+  Historical Linux evidence lacks NVCC and fails current coverage.
+* An interrupted plugin run coincided with system memory pressure. Subsequent
+  local Gradle runs use a separate memory-limited scope. The newly enabled
+  preview cases exposed missing libffi6 and Slang library search paths in
+  the embedded worker. Hosted PR, fork approval, fresh native Windows/macOS,
+  Qodana and a protected release dry run still require hosted verification.
+* Both live-preview regressions passed with the private libffi6 dependency
+  and the Slang library directory on the worker's search path. All 12
+  benchmarks and 42 medium cases passed. The manual Vulkan launch timed out
+  during that run; the fixture now leaves process termination to its handler.
+* Naga 30.0.2 accepted the generated WGSL fixture and rejected an undefined
+  function with a source location. Cargo registry access failed locally, so
+  the local build used the packaged lockfile and checksum-verified crates
+  from static.crates.io. Both branches of the guarded CUDA fixture compiled
+  and passed their negative controls. All 617 files in the mixed-platform
+  replay set passed independent verification.
+* Linux verification after isolating the test processes: 929 plugin tests
+  passed, 12 exclusions assigned to platform or integration suites, and
+  all four MCP tests passed. IntelliJ inspection of the five changed Kotlin
+  tests reported no issues. The Gradle file retains an existing weak warning
+  on the XML parser feature identifier for rejecting document type declarations.
+* `fixtures-x64-linux` passed all nine suites with 34 engine, 90 harness,
+  three metric, seven range, seven SDK, seven reflection and two installed
+  toolchain tests. The IDE now checks 11 Linux recipes, including WGSL through
+  Naga. Windows requires native DXIL and DXBC success and macOS requires
+  Xcode validation of Metal source and library output.
+* `software` passed with 35 IntelliJ replay cases, 12 benchmarks and 42
+  medium cases, zero skips. The short soak recorded 20 replacements. Fast
+  checks, public task selection, workflow simulations, actionlint and Kotlin
+  replay against the updated Linux bundle passed.
+* Plugin Verifier passed for IU-262.8665.258. Rechecked software evidence
+  with digest matching across the capture pair, IntelliJ replay, benchmarks
+  and engine metrics.
+* Latest checkpoint: removed the endurance job from releases and dry runs,
+  and removed the timed soak from the default runner and CI. The five
+  remaining stability suites passed 41 tests with no skips on fresh Mesa
+  captures. The standalone soak requires an explicit manual invocation.

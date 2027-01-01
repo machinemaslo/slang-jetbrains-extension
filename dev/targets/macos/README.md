@@ -53,9 +53,9 @@ readback triggers a second readback from `common/fill.metallib`, recorded as
 
 For a compiler-only run, omit `SLANG_METAL_RUN=1` and remove `"runtime"` from
 the assertion. Runtime should be `unavailable`, as it should on a host without
-a default Metal device (runner exit 77) or without clang. CI can accept
-`runtime.status` of `passed` or `unavailable` while requiring `compile` to
-pass. A refused fixture, runner build failure, dispatch timeout or incorrect
+a default Metal device (runner exit 77) or without clang. CI requires
+`compile`, `runtime` and `library-runtime` to pass. An unavailable device
+blocks the check. A refused fixture, runner build failure, dispatch timeout or incorrect
 readback is `failed`. For a negative check, pass a nonexistent compiler path:
 generation, compile and runtime should be `unavailable` while Xcode detection
 still runs. Passing a file with invalid Slang syntax should fail generation.

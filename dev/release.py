@@ -102,7 +102,7 @@ def launch(marketplace):
         raise SystemExit("Merge the version change in build.gradle.kts before releasing")
     check_version(tag)
     tree = output("git", "rev-parse", "HEAD^{tree}")
-    if not find_build(tree, main_only=True, revision=sha):
+    if not find_build(tree, sha):
         raise SystemExit("Run Verify changes on the current main revision first.")
     require_backends(sha)
     print(f"Preparing {tag} from {sha} (Marketplace: {marketplace})", flush=True)

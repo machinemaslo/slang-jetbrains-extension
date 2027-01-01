@@ -35,7 +35,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
-          MARKETPLACE: ${{ inputs.marketplace }}
         run: |
           test -n "$RELEASE_TAG"
           python3 -B dev/ci_plan.py

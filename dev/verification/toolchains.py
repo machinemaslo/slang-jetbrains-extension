@@ -20,8 +20,17 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 SLANG = json.loads((HERE / "slang.lock.json").read_text())
-PACKAGES = ("slang", "cuda", "webgpu", "vcpkg", "validators", "dxc", "renderdoc")
+PACKAGES = ("slang", "cuda", "webgpu", "vcpkg", "validators", "dxc", "renderdoc", "naga")
+NAGA = "30.0.2"
+NAGA_SHA = "473dda3f32f3e73239cc348210f8ad88e52995749f0a7c0ce14093039534b140"
 RENDERDOC = "200361c2761da1ca77a2acfe0c37e8db5839ba7cb9f204e8394d66dad7e6336a"
+# RenderDoc 1.47 embeds Python 3.8. Its _ctypes module still links libffi.so.6.
+LIBFFI = "d4d748d897e8e53aa239ead23a18724a1a30085cc6ca41a8c31b3b1e1b3452f4"
+# NVIDIA redistrib_12.9.1.json, matching the CUDA wheels in cuda.lock.
+CUDA_REDIST = {
+    "cuda_nvcc": ("12.9.86", "7a1a5b652e5ef85c82b721d10672fc9a2dbaab44e9bd3c65a69517bf53998c35"),
+    "cuda_cccl": ("12.9.27", "8b1a5095669e94f2f9afd7715533314d418179e9452be61e2fde4c82a3e542aa"),
+}
 DXC = {
     "linux-x86_64": ("linux_dxc_2026_11_25.x86_x64.tar.gz",
                      "71ee050836a94a9086dd8dfae37c7aa82e7bec55743f4601c3c38d6fb648f005"),
@@ -58,10 +67,14 @@ def digest(path):
 def destination(name):
     if name in ("vcpkg", "validators"):
         key = BASELINE
+    elif name == "naga":
+        if host() != "linux-x86_64":
+            raise ValueError("managed Naga requires Linux x86-64")
+        key = NAGA_SHA
     elif name == "renderdoc":
         if host() != "linux-x86_64":
             raise ValueError("managed RenderDoc requires Linux x86-64")
-        key = RENDERDOC
+        key = hashlib.sha256((RENDERDOC + LIBFFI).encode()).hexdigest()
     elif name == "dxc":
         if host() not in DXC:
             raise ValueError(f"no pinned DXC for {host()}")
@@ -70,10 +83,15 @@ def destination(name):
         key = SLANG["sha256"].get(host())
         if not key:
             raise ValueError(f"no Slang distribution for {host()}")
+        if host() == "linux-x86_64":
+            key += "-preview"
     else:
         if host() != "linux-x86_64" or not (12 <= sys.version_info.minor <= 14):
             raise ValueError(f"{name} requires Linux x86-64 and CPython 3.12–3.14")
-        key = sysconfig.get_config_var("SOABI") + "-" + digest(HERE / f"{name}.lock")
+        inputs = (HERE / f"{name}.lock").read_bytes()
+        if name == "cuda":
+            inputs += json.dumps(CUDA_REDIST, sort_keys=True).encode()
+        key = sysconfig.get_config_var("SOABI") + "-" + hashlib.sha256(inputs).hexdigest()
     return cache() / host() / name / key
 
 
@@ -156,6 +174,12 @@ def install_slang(root):
         raise ValueError("Slang archive SHA-256 mismatch")
     unpack(archive, root)
     archive.unlink()
+    if host() == "linux-x86_64":
+        # The IDE worker loads only the library beside the configured compiler.
+        library = root / "lib/libslang-compiler.so"
+        if not library.is_file():
+            raise ValueError("missing Slang preview library")
+        (root / "bin" / library.name).symlink_to("../lib/" + library.name)
     if version(compiler(root)) != release:
         raise ValueError("unexpected Slang version")
 
@@ -180,6 +204,21 @@ def install_dxc(root):
     subprocess.run([dxc_path(root), "--version"], timeout=15, check=True)
 
 
+def install_naga(root):
+    archive = root.parent / "naga-cli.crate"
+    url = f"https://static.crates.io/crates/naga-cli/naga-cli-{NAGA}.crate"
+    with urlopen(url, timeout=60) as response, archive.open("xb") as stream:
+        shutil.copyfileobj(response, stream)
+    if digest(archive) != NAGA_SHA:
+        raise ValueError("Naga archive SHA-256 mismatch")
+    with tarfile.open(archive) as bundle:
+        bundle.extractall(root.parent, filter="data")
+    source = root.parent / f"naga-cli-{NAGA}"
+    subprocess.run(["cargo", "build", "--locked", "--jobs", "1", "--target-dir", source / "target"],
+                   cwd=source, env=dict(os.environ, CARGO_PROFILE_DEV_DEBUG="0"), check=True, timeout=900)
+    shutil.copy2(source / "target/debug/naga", root / "naga")
+
+
 def install_renderdoc(root):
     archive = root.parent / "renderdoc.tar.gz"
     with urlopen("https://renderdoc.org/stable/1.47/renderdoc_1.47.tar.gz", timeout=90) as response:
@@ -190,11 +229,46 @@ def install_renderdoc(root):
     with tarfile.open(archive) as bundle:
         bundle.extractall(root, filter="data")
     sdk = root / "renderdoc_1.47"
+    ffi = root.parent / "libffi6.deb"
+    with urlopen("https://archive.debian.org/debian/pool/main/libf/libffi/libffi6_3.2.1-9_amd64.deb",
+                 timeout=60) as response, ffi.open("xb") as stream:
+        shutil.copyfileobj(response, stream)
+    if digest(ffi) != LIBFFI:
+        raise ValueError("libffi archive SHA-256 mismatch")
+    data = root.parent / "data.tar.xz"
+    with data.open("xb") as stream:
+        subprocess.run(["ar", "p", ffi, data.name], stdout=stream, check=True)
+    with tarfile.open(data) as bundle:
+        for source, destination in (("./usr/lib/x86_64-linux-gnu/libffi.so.6.0.4", "libffi.so.6"),
+                                    ("./usr/share/doc/libffi6/copyright", "libffi.copyright")):
+            with bundle.extractfile(source) as contents:
+                (sdk / "lib" / destination).write_bytes(contents.read())
     layer = sdk / "etc/vulkan/implicit_layer.d/renderdoc_capture.json"
     manifest = json.loads(layer.read_text())
     manifest["layer"]["library_path"] = "../../../lib/librenderdoc.so"
     layer.write_text(json.dumps(manifest, indent=2))
     subprocess.run([sdk / "bin/renderdoccmd", "version"], timeout=15, check=True)
+
+
+def install_nvcc(root, runtime):
+    # Keep the wheel's standalone ptxas and NVRTC independent of NVCC.
+    for component, (release, expected) in CUDA_REDIST.items():
+        folder = f"{component}-linux-x86_64-{release}-archive"
+        archive = root.parent / (folder + ".tar.xz")
+        url = f"https://developer.download.nvidia.com/compute/cuda/redist/{component}/linux-x86_64/{archive.name}"
+        with urlopen(url, timeout=90) as response, archive.open("xb") as stream:
+            shutil.copyfileobj(response, stream)
+        if digest(archive) != expected:
+            raise ValueError(f"{component} archive SHA-256 mismatch")
+        with tarfile.open(archive) as bundle:
+            bundle.extractall(root, filter="data")
+        (root / folder).rename(root / component)
+    sdk = root / "cuda_nvcc"
+    for headers in (runtime, root / "cuda_cccl"):
+        shutil.copytree(headers / "include", sdk / "include", dirs_exist_ok=True)
+    output = subprocess.check_output([sdk / "bin/nvcc", "--version"], text=True, timeout=15)
+    if "V" + CUDA_REDIST["cuda_nvcc"][0] not in output.split():
+        raise ValueError("unexpected NVCC version")
 
 
 def install_wheels(name, root):
@@ -211,6 +285,7 @@ def install_wheels(name, root):
         pkg = next(root.glob("lib/python*/site-packages/nvidia"))
         (pkg / "cuda_nvrtc/lib/libnvrtc.so").symlink_to("libnvrtc.so.12")
         subprocess.run([pkg / "cuda_nvcc/bin/ptxas", "--version"], check=True, timeout=15)
+        install_nvcc(root, pkg / "cuda_runtime")
         probe = f"import ctypes; ctypes.CDLL({str(pkg / 'cuda_nvrtc/lib/libnvrtc.so')!r})"
     else:
         probe = "import wgpu; assert wgpu.__version__ == '0.33.0'"
@@ -275,6 +350,8 @@ def provision(name):
             install_dxc(stage)
         elif name == "renderdoc":
             install_renderdoc(stage)
+        elif name == "naga":
+            install_naga(stage)
         else:
             install_wheels(name, stage)
         if name != "vcpkg":
@@ -284,8 +361,12 @@ def provision(name):
 
 
 def resolve(tools, requirements):
-    """Resolve only requested capabilities. Default tests never depend on the cache."""
+    """Resolve only requested capabilities."""
     tools = dict(tools)
+    if "naga" in requirements and host() == "linux-x86_64":
+        root = installed("naga")
+        if root:
+            tools["naga"] = str(root / "naga")
     if "renderdoccmd" in requirements and host() == "linux-x86_64":
         root = installed("renderdoc")
         if root:
@@ -321,8 +402,8 @@ def resolve(tools, requirements):
             if binary and version(binary) != SLANG["version"]:
                 raise ValueError(f"requires Slang {SLANG['version']}: {binary}")
         tools["slangc"] = binary
-    for name, requirement in (("cuda", "ptxas"), ("webgpu", "webgpu")):
-        if requirement in requirements and host() == "linux-x86_64":
+    for name, capabilities in (("cuda", {"ptxas", "nvcc"}), ("webgpu", {"webgpu"})):
+        if requirements.intersection(capabilities) and host() == "linux-x86_64":
             if name == "webgpu":
                 try:
                     if metadata.version("wgpu") == "0.33.0":
@@ -334,12 +415,15 @@ def resolve(tools, requirements):
             if root:
                 tools[name] = str(root)
                 if name == "cuda":
+                    tools["nvcc"] = str(root / "cuda_nvcc/bin/nvcc")
                     tools["ptxas"] = str(next(root.glob("lib/python*/site-packages/nvidia/cuda_nvcc/bin/ptxas")))
     return tools
 
 
 def environment(tools):
     env = os.environ.copy()
+    if tools.get("naga"):
+        env["PATH"] = os.pathsep.join((str(Path(tools["naga"]).parent), env.get("PATH", "")))
     if tools.get("slangc"):
         env["SLANGC"] = str(Path(tools["slangc"]).absolute())
     if tools.get("renderdoc"):
@@ -349,6 +433,7 @@ def environment(tools):
         env["CMAKE_INCLUDE_PATH"] = str(sdk / "include")
         env["SLANG_RENDERDOC_QT_PLATFORM"] = "xcb"
         env["SLANG_RENDERDOC_PYLIBS"] = str(sdk / "share/renderdoc/pylibs")
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(sdk / "lib"), env.get("LD_LIBRARY_PATH"))))
     if tools.get("vcpkg"):
         env["VCPKG_ROOT"] = str(Path(tools["vcpkg"]).parent)
     if tools.get("validators"):
@@ -362,6 +447,8 @@ def environment(tools):
     if tools.get("cuda"):
         pkg = next(Path(tools["cuda"]).glob("lib/python*/site-packages/nvidia"))
         env["CUDA_PATH"] = str(pkg / "cuda_runtime")
-        for key, subdir in (("PATH", "cuda_nvcc/bin"), ("LD_LIBRARY_PATH", "cuda_nvrtc/lib")):
-            env[key] = os.pathsep.join(filter(None, (str(pkg / subdir), env.get(key))))
+        env["PATH"] = os.pathsep.join((str(pkg / "cuda_nvcc/bin"), str(Path(tools["cuda"]) / "cuda_nvcc/bin"),
+                                      env.get("PATH", "")))
+        libraries = (str(pkg / "cuda_nvrtc/lib"), env.get("LD_LIBRARY_PATH"))
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, libraries))
     return env

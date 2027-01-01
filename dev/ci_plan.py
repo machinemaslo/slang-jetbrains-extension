@@ -1,17 +1,14 @@
-"""Reuse exact-tree PR checks. Only fresh main builds can produce release ZIPs."""
+"""Find a fully validated distribution for the exact main revision being released."""
 
-import json
 import os
 from pathlib import Path
 
 from release import api, check_version, output, require_main
+from verification.model import TRIPLETS
 
 
-systems = ["ubuntu-latest", "windows-latest", "macos-latest"]
-
-
-def find_build(tree, *, main_only=False, partial=False, revision=None):
-    name = f"validated-{'no-macos-' if partial else ''}{tree}"
+def find_build(tree, revision):
+    name = f"validated-{tree}"
     for artifact in api(f"actions/artifacts?name={name}&per_page=100")["artifacts"]:
         if artifact["name"] != name or artifact["expired"] or not artifact["size_in_bytes"]:
             continue
@@ -21,16 +18,8 @@ def find_build(tree, *, main_only=False, partial=False, revision=None):
         run = api(f"actions/runs/{source['id']}")
         if run["path"] != ".github/workflows/build.yml" or run["conclusion"] != "success":
             continue
-        if revision and run.get("head_sha") != revision:
-            continue
-        if run["event"] in ("push", "workflow_dispatch"):
-            if run["head_branch"] != "main" or run["head_commit"]["tree_id"] != tree:
-                continue
-        elif not main_only and run["event"] in ("pull_request", "merge_group"):
-            # A PR's head SHA can differ from the merge revision checked out by Actions.
-            if run["head_commit"]["tree_id"] != tree:
-                continue
-        else:
+        if (run["head_sha"] != revision or run["event"] not in ("push", "workflow_dispatch")
+                or run["head_branch"] != "main" or run["head_commit"]["tree_id"] != tree):
             continue
         print(f"Reusing {name} from {run['html_url']}")
         return {"run": str(source["id"]), "artifact": name}
@@ -46,7 +35,7 @@ def require_backends(sha):
             continue
         artifacts = api(f"actions/runs/{run['id']}/artifacts?per_page=100")["artifacts"]
         names = {a["name"] for a in artifacts if not a["expired"] and a["size_in_bytes"] > 0}
-        required = {f"target-validation-{triplet}-{sha}" for triplet in ("x64-linux", "x64-windows", "x64-osx")}
+        required = {f"target-validation-{triplet}-{sha}" for triplet in TRIPLETS.values()}
         jobs = api(f"actions/runs/{run['id']}/jobs?per_page=100")["jobs"]
         if names >= required and any(j["name"] == "replay" and j["conclusion"] == "success" for j in jobs):
             print(f"Verified backend evidence: {run['html_url']}")
@@ -54,44 +43,21 @@ def require_backends(sha):
     raise SystemExit("Run Validate shader backends on this main revision before release")
 
 
-def plan(tree, event, skip_macos, tag, marketplace):
-    revision = None
-    if tag or marketplace:
-        if event != "workflow_dispatch" or os.environ["GITHUB_REF"] != "refs/heads/main" or not tag:
-            raise SystemExit("Releases require a tag and a manual dispatch from main")
-        revision = require_main()
-        check_version(tag)
-        require_backends(revision)
-    waived = event == "pull_request" and skip_macos
-    reuse = event in ("pull_request", "merge_group")
-    source = None
-    if tag:
-        source = find_build(tree, main_only=True, revision=revision)
-    elif reuse:
-        source = find_build(tree)
-    missing = []
+def plan(tree, event, tag):
+    if event != "workflow_dispatch" or os.environ["GITHUB_REF"] != "refs/heads/main" or not tag:
+        raise SystemExit("Releases require a tag and a manual dispatch from main")
+    revision = require_main()
+    check_version(tag)
+    require_backends(revision)
+    source = find_build(tree, revision)
     if not source:
-        if tag:
-            raise SystemExit("No validated main artifact. Run Verify changes on main first.")
-        source = find_build(tree, partial=True) if reuse else None
-        if source:
-            if not waived:
-                missing = ["macos-latest"]
-        else:
-            missing = systems[:2] if waived else systems
-    return {
-        "tree": tree,
-        "systems": json.dumps(missing, separators=(",", ":")),
-        "run": source["run"] if source else "",
-        "artifact": source["artifact"] if source else "",
-        "waived": str(waived).lower(),
-    }
+        raise SystemExit("No validated main artifact. Run Verify changes on main first.")
+    return source
 
 
 if __name__ == "__main__":
     env = os.environ
-    values = plan(output("git", "rev-parse", "HEAD^{tree}"), env["GITHUB_EVENT_NAME"],
-                  env.get("SKIP_MACOS") == "true", env.get("RELEASE_TAG", ""), env.get("MARKETPLACE") == "true")
+    values = plan(output("git", "rev-parse", "HEAD^{tree}"), env["GITHUB_EVENT_NAME"], env.get("RELEASE_TAG", ""))
     with Path(env["GITHUB_OUTPUT"]).open("a") as out:
         for key, value in values.items():
             print(f"{key}={value}", file=out)

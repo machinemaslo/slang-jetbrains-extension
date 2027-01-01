@@ -1,5 +1,9 @@
 name: Software Vulkan replay
 description: Capture fresh frames and run the IntelliJ replay tests on Mesa Lavapipe
+inputs:
+  stability:
+    description: Include medium stability checks in performance jobs
+    default: 'false'
 runs:
   using: composite
   steps:
@@ -20,25 +24,35 @@ runs:
       with:
         path: .ci/verification
         key: replay-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('dev/verification/toolchains.py', 'dev/verification/slang.lock.json') }}
-    - name: Verify fresh Vulkan captures and IntelliJ replay
+    - name: Provision replay dependencies
       shell: bash
       env:
         SLANG_VERIFY_CACHE: ${{ github.workspace }}/.ci/verification
       run: |
+        echo "SLANG_VERIFY_CACHE=$SLANG_VERIFY_CACHE" >> "$GITHUB_ENV"
         python3 -B -m dev.verification provision slang renderdoc
-        xvfb-run -a python3 -B -m dev.verification run software-ide
+    - uses: ./.github/actions/run-check
+      if: inputs.stability == 'true'
+      with:
+        check: software
+    - if: inputs.stability != 'true'
+      shell: bash
+      run: xvfb-run -a python3 -B -m dev.verification run software-ide
     - uses: actions/upload-artifact@v7
       if: always()
       with:
-        name: software-replay-${{ github.sha }}-${{ github.run_attempt }}
+        name: software-replay-${{ github.sha }}
+        overwrite: true
         path: |
           build/verification/*.json
           build/verification/*.md
           build/verification/*.html
           build/verification/diagnostics/
-          build/verification/evidence/**/software-ide/*.log
-          build/verification/evidence/**/software-ide/*.tsv
+          build/verification/evidence/**/software/*.log
+          build/verification/evidence/**/software/*.tsv
+          build/verification/evidence/**/software/software.json
           build/verification/evidence/**/software-ide/software.json
           build/test-results/renderDocTest/*.xml
+          build/verification/evidence/**/stability/report.json
         if-no-files-found: error
         retention-days: 7

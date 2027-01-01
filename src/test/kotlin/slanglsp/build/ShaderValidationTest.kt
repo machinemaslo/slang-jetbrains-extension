@@ -52,7 +52,12 @@ internal class ShaderValidationTest {
                     fixture.tempDirPath
                 }
             }
-            assumeTrue("spirv-val" in outputChecks(project, ShaderOutput.SPIRV, false).tools)
+            val validatorAvailable = "spirv-val" in outputChecks(project, ShaderOutput.SPIRV, false).tools
+            if (System.getenv("SLANG_VERIFY_OUTPUT_TOOLS") == "1") {
+                assertTrue(validatorAvailable, "Strict output verification requires spirv-val outside ${project.basePath}")
+            } else {
+                assumeTrue(validatorAvailable)
+            }
             IndexingTestUtil.waitUntilIndexesAreReady(project)
             val validation = project.service<ShaderValidation>()
             fun update(offset: Int) = runInEdtAndWait {

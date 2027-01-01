@@ -203,6 +203,7 @@ class TargetRunTest(unittest.TestCase):
 
         manifest = self.collect()
         (self.output / "common/fill.ptx").write_bytes(PTX + b"\0")
+        (self.output / "common/fill.cu").write_bytes(b"kernel")
 
         def execute(args, cwd, stdout, **options):
             if args[-1] == "assembled.cubin":
@@ -211,15 +212,25 @@ class TargetRunTest(unittest.TestCase):
             elif args[-1] == "ptxas-negative.cubin":
                 stdout.write(b"error: invalid_slang_ptx\n")
                 code = 255
+            elif args[-1] == "nvcc.ptx":
+                (cwd / args[-1]).write_bytes(PTX)
+                code = 0
             else:
-                stdout.write(b"missing driver\n")
-                code = 77
+                self.assertEqual("nvcc-negative.ptx", args[-1])
+                stdout.write(b"error: SLANG_INVALID_CUDA\n")
+                code = 1
             return subprocess.CompletedProcess(args, code)
 
         with (patch.object(subprocess, "run", side_effect=execute),
-              patch.dict(cuda.os.environ, SLANG_CUDA_RUN="1"),
-              patch.object(cuda.shutil, "which", lambda name: name if name == "ptxas" else None)):
+              patch.object(cuda.shutil, "which", lambda name: name)):
             probe = cuda.probe(self.compiler, self.output, run.evidence.SOURCE)
+        # Synthesize historical driver evidence; new producers never launch CUDA.
+        probe["commands"]["dispatch"] = {
+            "command": ["python", "-I", "-B", "/cuda/readback.py", "/common/fill.ptx"],
+            "log": "dispatch.log", "exitCode": 77, "status": "failed",
+        }
+        probe["runtime"].update(reason="missing driver", input="common/fill.ptx")
+        (self.output / "cuda/dispatch.log").write_bytes(b"missing driver\n")
         # The recorded producer is Linux, including when testing replay on Windows.
         for cmd in probe["commands"].values():
             cmd["command"] = [arg.replace("\\", "/") for arg in cmd["command"]]
@@ -246,6 +257,12 @@ class TargetRunTest(unittest.TestCase):
         probe["runtime"]["input"] = "cuda/cu.ptx"
         reject()
         probe["runtime"]["input"] = "common/fill.ptx"
+        (self.output / "cuda/nvcc-negative.log").write_bytes(b"unrelated error")
+        reject()
+        (self.output / "cuda/nvcc-negative.log").write_bytes(b"SLANG_INVALID_CUDA")
+        (self.output / "cuda/nvcc.ptx").write_bytes(b"wrong kernel")
+        reject()
+        (self.output / "cuda/nvcc.ptx").write_bytes(PTX)
         (self.output / "cuda/ptxas-negative.log").write_bytes(b"unrelated error")
         reject()
         (self.output / "cuda/ptxas-negative.log").write_bytes(b"invalid_slang_ptx")
@@ -302,6 +319,33 @@ class TargetRunTest(unittest.TestCase):
         common["backendProbes"]["wgsl"]["validation"] = unavailable
         with self.assertRaisesRegex(ValueError, "wgsl.validation"):
             run.check_required(manifest)
+
+    def test_ci_rejects_unavailable_native_readbacks(self):
+        passed = {"status": "passed"}
+        common = {"recipeVersion": 3, "targets": {
+            name: {"artifact": passed, "validation": passed}
+            for name in ("spirv", "spirv-asm", "slangvm", "glsl", "hlsl", "metal", "wgsl",
+                         "metallib", "metallib-asm", "dxil", "dxil-asm", "dxbc", "dxbc-asm")
+        }, "stages": {target: passed for target in ("spirv", "dxil", "dxbc")}}
+        metal = {"compile": passed, "runtime": passed, "library-runtime": passed}
+        windows = {"warp_build": passed, "directory": "directx"}
+        artifacts = []
+        for target in ("dxil", "dxbc"):
+            for check in ("identity", "rejection", "dump"):
+                windows[f"{target}_{check}"] = passed
+            windows[f"{target}_artifact"] = {**passed, "sha256": target}
+            for folder in ("common", "directx"):
+                artifacts.append({"path": f"{folder}/fill.{target}", "sha256": target})
+        warp = ("d3d11_warp", "d3d12_warp", "d3d11_dispatch", "d3d12_dispatch")
+        windows.update(dict.fromkeys(warp, passed))
+        for platform, key, native, checks in (("win32", "windows", windows, warp),
+                                               ("darwin", "macos", metal, ("runtime", "library-runtime"))):
+            manifest = {"platform": platform, "probes": {"common": common, key: native}, "artifacts": artifacts}
+            run.check_required(manifest)
+            for name in checks:
+                with patch.dict(native, {name: {"status": "missing" if name.endswith("_warp") else "unavailable"}}):
+                    with self.assertRaises(ValueError, msg=name):
+                        run.check_required(manifest)
 
     def test_round_trip_and_provenance(self):
         manifest = self.collect()

@@ -1,15 +1,16 @@
-import json
+import io
 import os
 from pathlib import Path
-import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 import zipfile
 
+from dev.renderdoc.replay_host import canonical_trace
 from . import nvidia, providers, toolchains
 from .backend import TARGETS
-from .registry import BACKENDS
+from .catalog import BACKENDS
 
 
 class ToolchainTest(unittest.TestCase):
@@ -43,6 +44,26 @@ class ToolchainTest(unittest.TestCase):
             unpack.assert_not_called()
         self.assertIsNone(toolchains.installed("slang"))
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux dynamic library lookup")
+    def test_preview_worker_resolves_downstream_libraries_from_the_sdk(self):
+        sdk = self.root / "slang"
+        (sdk / "bin").mkdir(parents=True)
+        (sdk / "lib").mkdir()
+        library = sdk / "lib/libslang-compiler.so"
+        library.touch()
+        (sdk / "bin" / library.name).symlink_to("../lib/" + library.name)
+        tools = {"slangc": str(sdk / "bin/slangc"), "lvp": "icd", "vkcube": "cube"}
+        with patch.dict(os.environ, LD_LIBRARY_PATH="mesa"):
+            _, env = providers.command(providers.SUITES["software-ide"], tools, self.root)
+        self.assertEqual(env["LD_LIBRARY_PATH"].split(os.pathsep), [str(library.parent), "mesa"])
+
+    def test_naga_hash_checked_before_running_cargo(self):
+        with (patch.object(toolchains, "urlopen", return_value=io.BytesIO(b"bad")),
+              patch.object(toolchains.subprocess, "run") as command):
+            with self.assertRaisesRegex(ValueError, "Naga archive SHA-256"):
+                toolchains.provision("naga")
+            command.assert_not_called()
+
     def test_no_escape_from_sdk(self):
         path = self.root / "sdk.zip"
         with zipfile.ZipFile(path, "w") as bundle:
@@ -62,65 +83,51 @@ class ToolchainTest(unittest.TestCase):
 
 
 class ProviderTest(unittest.TestCase):
-    usage = "Current balance: 0.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 1\n"
-
     def test_backend_inventory(self):
         self.assertEqual(TARGETS.keys(), BACKENDS.keys())
 
-    def test_fail_closed_colab_preflight(self):
-        providers.check_usage(self.usage, None)
-        providers.check_usage("Enter the authorization code: " + self.usage, None)
-        for text in ("", self.usage.replace("0.00", "0.01", 1), self.usage.replace("0.00/hr", "1.00/hr"),
-                     "Unknown subscription\n" + self.usage,
-                     self.usage.replace(": 1", ": 0"), self.usage.replace(": 1", ": 2")):
-            with self.assertRaises(ValueError):
-                providers.check_usage(text, None)
-        providers.check_usage(self.usage.replace(": 1", ": 2"), "named")
-
-    def test_github_pr_cannot_request_native_or_colab(self):
+    def test_github_pr_cannot_request_arbitrary_native_execution(self):
         with patch.dict(os.environ, GITHUB_ACTIONS="true", GITHUB_EVENT_NAME="pull_request"):
-            for provider in ("local", "github", "colab"):
+            for provider in ("local", "github"):
                 with self.assertRaises(ValueError):
-                    providers.prepare(["runtime.cuda"], {}, provider, execute=True)
+                    providers.prepare(["extended"], {}, provider)
             self.assertEqual(providers.prepare(["engine"], {}, "github"), {})
 
-    def test_plan_never_authenticates(self):
-        with (patch.dict(os.environ, {}, clear=True), patch.object(providers.sys, "platform", "linux"),
-              patch.object(providers, "resolve", side_effect=lambda tools, _: tools),
-              patch.object(subprocess, "run") as command):
-            tools = {"colab": "colab", "slangc": "compiler", "ptxas": "assembler"}
-            providers.prepare(["runtime.cuda"], tools, "colab")
-            command.assert_not_called()
-            command.return_value.stdout = self.usage
-            providers.prepare(["runtime.cuda"], tools, "colab", execute=True)
-            self.assertEqual(command.call_args.args[0], ["colab", "usage"])
+    @unittest.skipUnless(sys.platform == "linux", "Linux hosted checks")
+    def test_only_complete_hosted_checks_can_run_before_merge(self):
+        for event in ("pull_request", "merge_group"):
+            with (patch.dict(os.environ, GITHUB_ACTIONS="true", GITHUB_EVENT_NAME=event,
+                             RUNNER_ENVIRONMENT="github-hosted"),
+                  patch.object(providers, "resolve", return_value={})):
+                for check in ("software", "fixtures-x64-linux"):
+                    names = providers.PRE_MERGE[check].suites
+                    self.assertEqual(providers.prepare(names, {}, "github", check=check), {})
+                    with self.assertRaises(ValueError):
+                        providers.prepare(names, {}, "github")
+                    with patch.dict(os.environ, RUNNER_ENVIRONMENT="self-hosted"):
+                        with self.assertRaises(ValueError):
+                            providers.prepare(names, {}, "github", check=check)
+                for suite in ("backend.cuda", "capture", "native"):
+                    with self.assertRaises(ValueError):
+                        providers.prepare(["stability", suite], {}, "github", check="software")
 
-    def test_cuda_response(self):
-        identity = {"recipe": 4, "ptx": "known", "nonce": "new"}
-        def reply(code=0, stdout="tile: 2 3 4 5 6 7\n"):
-            return nvidia.PREFIX + json.dumps(dict(identity=identity, code=code, stdout=stdout, stderr=""))
+    def test_capture_local_ids_preserve_aliases(self):
+        trace = b"store\tResourceId::93/mip0\nsample\tResourceId::93/mip0\n"
+        self.assertEqual(canonical_trace(trace), canonical_trace(trace.replace(b"93", b"95")))
+        self.assertNotEqual(canonical_trace(trace), canonical_trace(trace.replace(b"93", b"95", 1)))
+        self.assertNotEqual(canonical_trace(trace), canonical_trace(trace.replace(b"mip0", b"mip1")))
 
-        with self.assertRaises(ValueError):
-            nvidia.verify(reply(), identity)
-        self.assertEqual(nvidia.verify(reply(77), identity)["status"], "unavailable")
-        with self.assertRaises(ValueError):
-            nvidia.verify(reply(stdout="wrong"), identity)
-        self.assertEqual(nvidia.verify(reply(1), identity)["status"], "failed")
-        for text in ("", reply().replace("new", "old"), reply() + "\n" + reply(), reply(False)):
-            with self.assertRaises(ValueError):
-                nvidia.verify(text, identity)
+    def test_cuda_layout(self):
+        def field(name, offset, size):
+            return {"name": name, "binding": {"offset": offset, "size": size}}
 
-    def test_colab_exec_only_uses_existing_session(self):
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory)
-            identity = {"recipe": 4, "nonce": "test"}
-            text = nvidia.PREFIX + json.dumps(dict(identity=identity, code=77, stdout="no driver", stderr=""))
-            with (patch.object(nvidia, "payload", return_value=("reviewed payload", identity)),
-                  patch.object(nvidia.sys, "argv", ["nvidia", directory, "--colab", "colab", "--session", "gpu"]),
-                  patch.object(subprocess, "run") as command):
-                command.return_value.stdout = text
-                self.assertEqual(nvidia.main(), 77)
-                self.assertEqual(command.call_count, 1)
-                self.assertEqual(command.call_args.args[0], ["colab", "exec", "--timeout", "120", "-s", "gpu"])
-                self.assertEqual(command.call_args.kwargs["input"], "reviewed payload")
-            self.assertEqual(json.loads((output / "result.json").read_text())["code"], 77)
+        tile = {"fields": [field("scale", 0, 4), field("tint", 16, 16), field("weight", 32, 4)],
+                "sizes": [{"kind": "uniform", "value": 48, "alignment": 16}]}
+        params = [field("tiles", 0, 16), field("settings", 16, 8), field("material", 24, 8)]
+        params[0]["type"] = {"resultType": tile}
+        entry = {"name": "main", "stage": "compute", "threadGroupSize": [2, 1, 1]}
+        reflection = {"entryPoints": [entry], "parameters": params}
+        nvidia.check_layout(reflection)
+        tile["sizes"][0]["value"] = 24
+        with self.assertRaisesRegex(ValueError, "layout"):
+            nvidia.check_layout(reflection)
