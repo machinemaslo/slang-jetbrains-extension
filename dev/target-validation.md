@@ -1,4 +1,4 @@
-# Target validation: evidence and implementation order
+# Target validation and compiler evidence
 
 See the [verification guide](verification-guide.md) for the current target
 contracts, reproduction commands and evidence limits.
@@ -198,15 +198,14 @@ to compare another installation. The expectations pin observations from Slang
 * Clang checked generated C++ `Tile` offsets and size with compile-time assertions.
   This validates one host ABI. Other targets still need independent checks.
 
-## Remaining implementation order
+## Regression checks for backend changes
 
 1. **Refresh native baselines on tool changes.** Run Target validation on all three systems
    for one commit. Download the bundles, verify them from that checkout and
    inspect unavailable tools and failed targets individually. Keep the current
    compiler pins until unexpected differences are classified. Require real
    Windows disassembly and Apple linking before calling those paths verified.
-   Retain the external-import shadowing test: its cache identity assertion
-   failed once and passed on rerun.
+    Include the external-import shadowing test when checking cache identity.
 2. **Replay native evidence.** `RecordedTargetTest` now checks matching and
    mismatching stage pairs, stripped variants when available, SPIR-V descriptor
    addresses and buffer offsets. Verify the recorded Actions SHA and tool

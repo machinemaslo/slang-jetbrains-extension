@@ -215,7 +215,7 @@ on Linux to check generated CUDA and PTX without a GPU. The
 [contributor guide](dev/validation.md#contributor-verification) covers setup,
 cached compilers and reproducing the required CI checks.
 
-See the [target validation guide](dev/target-validation.md) for backend coverage, local fixture replay and implementation order.
+See the [target validation guide](dev/target-validation.md) for backend coverage, local fixture replay and the backend review checklist.
 
 | Task | Command |
 | --- | --- |

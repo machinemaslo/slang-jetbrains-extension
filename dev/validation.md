@@ -45,8 +45,7 @@ systemd-run --user --scope -p MemoryHigh=5G -p MemoryMax=6G -p MemorySwapMax=1G 
 ```
 
 Missing prerequisites, blocked dependencies, failures and timeouts produce nonzero exits. Ctrl+C cancels
-the run. Existing workflow gates remain authoritative during the
-[migration](ci-roadmap.md).
+the run.
 
 For offline consistency checks, use `python3 -m dev.verification replay DIR`
 with one or more unpacked target bundles. The command uses the bounded data
@@ -153,7 +152,7 @@ each, warm configuration cache). `VCPKG_ROOT` was unset and the native tools and
 were excluded from `PATH`. These measurements are local observations, not CI thresholds.
 
 See [target validation](target-validation.md) for the package boundaries, compiler
-reflection regression tests and implementation order.
+reflection regression tests and backend review checklist.
 
 ## Shader validation costs
 
@@ -365,6 +364,9 @@ Timed soak measurements are manual diagnostics only. CI, releases and dry runs
 do not run them. Protected replay and approval requirements still apply.
 
 ### Software Vulkan replay
+
+See [RenderDoc capture and replay](renderdoc/README.md) for import limits,
+cache behavior and worker isolation.
 
 On trusted Linux x86-64, install CMake, Ninja, a C++20 compiler, Vulkan
 headers, Vulkan tools, Mesa Lavapipe and Bubblewrap with private namespaces.
