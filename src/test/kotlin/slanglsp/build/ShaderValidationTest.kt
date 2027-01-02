@@ -4,6 +4,7 @@ import com.intellij.analysis.problemsView.ProblemsCollector
 import com.intellij.execution.configurations.ConfigurationTypeUtil
 import com.intellij.execution.configurations.RuntimeConfigurationError
 import com.intellij.ide.trustedProjects.TrustedProjects
+import com.intellij.openapi.application.readAction
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.components.service
@@ -17,6 +18,8 @@ import java.io.IOException
 import java.nio.file.Path
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -39,6 +42,67 @@ import slanglsp.settings.project.ProjectSettings
 
 @Timeout(60)
 internal class ShaderValidationTest {
+    @Test
+    fun concurrentValidationsShareCompilerAndReuseUnchangedDependencies() = runBlocking(Dispatchers.IO) {
+        val fixture = NativeServerSupport.isolatedFixture("SharedValidation")
+        runInEdtAndWait { fixture.setUp() }
+        val project = fixture.project
+        try {
+            lateinit var shader: PsiFile
+            val includes = (0 until 32).joinToString("\n") { "#include \"input$it.slangh\"" }
+            val padding = "// " + " ".repeat(32768)
+            runInEdtAndWait {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
+                    repeat(32) {
+                        fixture.addFileToProject("input$it.slangh", "#define VALUE$it $it\n$padding\n")
+                    }
+                    shader = fixture.addFileToProject("shader.slang", """
+                        $includes
+                        [shader("fragment")] float shade() : SV_Target { return VALUE1; }
+                    """.trimIndent())
+                    fixture.tempDirPath
+                }
+                project.service<ShaderBuildSettings>().options = BuildOptions(validation = ValidationMode.OFF)
+                FileDocumentManager.getInstance().saveAllDocuments()
+            }
+            IndexingTestUtil.waitUntilIndexesAreReady(project)
+            val compiler = project.service<ShaderCompiler>()
+            compiler.awaitDependencies()
+            val target = readAction { ShaderTargets.declared(shader).single() }
+            val starts = Compiler.processStarts
+            suspend fun validate() = compiler.compile(target, ShaderVariant(), validation = true)
+            val alias = ShaderVariant(name = "Same flags", recordedFrom = "other label")
+            val results = List(8) { index ->
+                async {
+                    if (index % 2 == 0) validate()
+                    else compiler.compile(target.copy(offset = target.offset + 1), alias, validation = true)
+                }
+            }.awaitAll()
+            assertTrue(results.all { it.success && it.inputs.size == 33 }) { results.first().log }
+            assertNotNull(compiler.currentEvidence(target, alias, results.last()))
+            assertNotNull(compiler.currentEvidence(target, ShaderVariant(), results.first()))
+            val samples = List(110) {
+                val start = System.nanoTime()
+                assertTrue(validate().success)
+                System.nanoTime() - start
+            }.drop(10).sorted()
+            println("Validation cache ns: median=${samples[49]}, p95=${samples[94]}, p99=${samples[98]}")
+            assertEquals(1, Compiler.processStarts - starts)
+            val changed = ShaderVariant(defines = listOf("QUALITY=2"))
+            assertTrue(compiler.compile(target, changed, validation = true).success)
+            assertEquals(2, Compiler.processStarts - starts)
+            val dependency = results.first().inputs.single { it.name == "input1.slangh" }
+            runInEdtAndWait {
+                val document = checkNotNull(FileDocumentManager.getInstance().getDocument(dependency))
+                WriteCommandAction.runWriteCommandAction(project) { document.replaceAllText("#define VALUE1 broken\n") }
+            }
+            assertFalse(validate().success)
+            assertEquals(3, Compiler.processStarts - starts)
+        } finally {
+            runInEdtAndWait { fixture.tearDown() }
+        }
+    }
+
     @Test
     fun automaticChecksRejectOverlappingOutputAndClearAfterRepair() {
         val fixture = NativeServerSupport.isolatedFixture("ValidateOutput")
@@ -84,6 +148,14 @@ internal class ShaderValidationTest {
             assertNotNull(NativeServerSupport.awaitResult {
                 true.takeIf { validation.coverage(file).passed == 1 && validation.diagnostics(file).isEmpty() }
             })
+            val compiler = project.service<ShaderCompiler>()
+            val report = validation.results(file).single()
+            fun evidence() = compiler.currentEvidence(report.target, report.variant, checkNotNull(report.result))
+            assertNotNull(evidence())
+            val starts = Compiler.processStarts
+            runInEdtAndWait { FileDocumentManager.getInstance().saveDocument(shader.fileDocument) }
+            assertNotNull(evidence())
+            assertEquals(starts, Compiler.processStarts)
         } finally {
             runInEdtAndWait { fixture.tearDown() }
         }
@@ -112,7 +184,7 @@ internal class ShaderValidationTest {
             val target = ShaderTarget(source, "main", "compute", 5)
             validation.skipExplicit(target, first)
             val issue = ShaderDiagnostic(source, 1, 6, "bad value", true)
-            validation.finishExplicit(validation.beginExplicit(target, second), ShaderResult(false, listOf(issue)))
+            validation.finishExplicit(validation.beginExplicit(target, second), ShaderResult(ValidationOutcome.SOURCE_ERROR, listOf(issue)))
             assertEquals(ValidationCoverage(skipped = 1), validation.coverage(source))
             assertNotNull(NativeServerSupport.awaitResult { validation.variantErrors(source).singleOrNull() })
             assertTrue(validation.diagnostics(source).isEmpty())

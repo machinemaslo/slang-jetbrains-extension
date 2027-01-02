@@ -129,7 +129,7 @@ internal class RecordedTargetTest {
         val matching = decode("matching", "fragment", 2)
         val mismatch = decode("mismatch", "fragment", 3)
         val link = PipelineLink(
-            target, PipelineEntry("vertex.slang", "main"), PipelineEntry("fragment.slang", "main"), null, null,
+            target, PipelineEntry("vertex.slang", "main"), PipelineEntry("fragment.slang", "main"),
         )
         assertEquals(emptyList<String>(), link.problems(vertex, matching), directory.toString())
         val warning = if (target == "spirv") {

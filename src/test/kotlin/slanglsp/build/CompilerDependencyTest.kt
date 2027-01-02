@@ -17,6 +17,8 @@ import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
+import org.junit.jupiter.api.condition.EnabledOnOs
+import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import slanglsp.TestDependencies
 import slanglsp.analysis.sha256
@@ -58,6 +60,40 @@ internal class CompilerDependencyTest {
         Files.createFile(earlier.resolve(header.fileName))
         assertNotEquals(original, search.revision())
     }
+
+    @Test
+    fun repeatedLookupsAcrossIncludeRootsDetectNewShadows(@TempDir directory: Path) = runBlocking(Dispatchers.IO) {
+        val roots = List(16) { Files.createDirectory(directory.resolve("root$it")) }
+        val source = roots.last().resolve("shader.slang")
+        val headers = List(64) { source.resolveSibling("input$it.slangh") }
+        val search = checkNotNull(dependencySearch(roots, source, setOf(source) + headers))
+        assertEquals(960, search.paths.size)
+        val original = checkNotNull(search.revision())
+        val samples = List(110) {
+            val start = System.nanoTime()
+            assertEquals(original, search.revision())
+            System.nanoTime() - start
+        }.drop(10).sorted()
+        println("Dependency search ns: median=${samples[49]}, p95=${samples[94]}, p99=${samples[98]}")
+        Files.createFile(roots.first().resolve(headers.last().fileName))
+        assertNotEquals(original, search.revision())
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX, OS.MAC)
+    fun cachedMissesDoNotHideSymlinkTargetsCreatedOutsideTheDirectory(@TempDir directory: Path) =
+        runBlocking(Dispatchers.IO) {
+            val root = Files.createDirectory(directory.resolve("include"))
+            val destination = directory.resolve("later.slangh")
+            val path = root.resolve("alias.slangh")
+            val search = DependencySearch(setOf(path))
+            val absent = checkNotNull(search.revision())
+            assertEquals(absent, search.revision())
+            Files.createSymbolicLink(path, destination)
+            assertEquals(absent, search.revision())
+            Files.createFile(destination)
+            assertNotEquals(absent, search.revision())
+        }
 
     @Test
     fun restoredMacroInputsRemainSchedulableAfterEditsDeletionAndShadowing() = runBlocking(Dispatchers.IO) {

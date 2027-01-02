@@ -13,7 +13,7 @@ internal class SourceInterface(
 )
 
 internal fun SourceInterface.problems(consumer: SourceInterface, link: PipelineLink): List<String> = buildList {
-    if (link.written != null || link.read != null || metal != consumer.metal || !vertex || consumer.vertex) {
+    if (metal != consumer.metal || !vertex || consumer.vertex) {
         return@buildList
     }
     for ((slot, required) in consumer.fields) {

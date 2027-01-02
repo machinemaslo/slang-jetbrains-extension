@@ -9,6 +9,10 @@ import com.intellij.pom.Navigatable
 import com.intellij.testFramework.runInEdtAndWait
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import org.eclipse.lsp4j.Diagnostic
+import org.eclipse.lsp4j.DiagnosticSeverity
+import org.eclipse.lsp4j.Position
+import org.eclipse.lsp4j.Range
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
@@ -23,12 +27,27 @@ import slanglsp.build.ShaderResult
 import slanglsp.build.ShaderTarget
 import slanglsp.build.ShaderVariant
 import slanglsp.build.ValidationMode
+import slanglsp.build.ValidationOutcome
 import slanglsp.compiler.Compiler
 import slanglsp.editor.NativeServerSupport
+import slanglsp.server.nativeclient.matches
 
 @Tag("platform")
 @Timeout(45)
 internal class ValidationProblemsTest {
+    @Test
+    fun nativeDuplicatesRequireMatchingLocationSeverityCodeAndOperands() {
+        val native = Diagnostic(Range(Position(1, 3), Position(1, 8)), "[E00042] unknown\n  identifier 'item'")
+        native.setCode(42)
+        native.severity = DiagnosticSeverity.Error
+        val issue = ShaderDiagnostic(null, 2, 4, "unknown identifier 'item'", true, code = "E00042")
+        assertTrue(native.matches(issue))
+        assertFalse(native.matches(issue.copy(column = 5)))
+        assertFalse(native.matches(issue.copy(code = "E00043")))
+        assertFalse(native.matches(issue.copy(error = false)))
+        assertFalse(native.matches(issue.copy(message = "unknown identifier 'other'")))
+    }
+
     @Test
     fun publishesCurrentHighlightsAndProblemsTogetherAndReusesUnchangedFiles() {
         val fixture = NativeServerSupport.isolatedFixture("ValidationPublication")
@@ -43,7 +62,7 @@ internal class ValidationProblemsTest {
             val other = ShaderVariant("Alternate", target = "wgsl", profile = "")
             val options = BuildOptions(listOf(active, other), active.name, ValidationMode.OFF)
             val issue = ShaderDiagnostic(file, 1, 6, "invalid operation", true)
-            val result = ShaderResult(false, listOf(issue))
+            val result = ShaderResult(ValidationOutcome.SOURCE_ERROR, listOf(issue))
             fun report(variant: ShaderVariant, index: Int) = ValidationReport(
                 ShaderTarget(file, "entry$index", "compute", 5), variant, ValidationState.FAILED, result, setOf(file), true,
             )
@@ -63,10 +82,13 @@ internal class ValidationProblemsTest {
                 assertTrue("entry511" in diagnostic.second)
                 assertEquals(other, highlights.errors.single().variant)
                 assertEquals(2, collector.getFileProblems(file).count { it.provider === problems })
-                problems.update(reports, options) { true }
+                var current = true
+                problems.update(reports, options) { current }
                 assertSame(highlights, problems.highlights(file))
                 problems.update(emptyList(), options) { false }
                 assertSame(highlights, problems.highlights(file))
+                current = false
+                assertNull(problems.highlights(file))
                 problems.update(reports, options.copy(selected = other.name)) { true }
                 val switched = checkNotNull(problems.highlights(file))
                 assertTrue(other.name in switched.diagnostics.single().second)
@@ -100,7 +122,7 @@ internal class ValidationProblemsTest {
             val issue = ShaderDiagnostic(file, 2, 7, "layout mismatch", false)
             val report = ValidationReport(
                 ShaderTarget(file, "read", "fragment", 0), other, ValidationState.PASSED,
-                ShaderResult(true, listOf(issue, issue)), setOf(file), explicit = true,
+                ShaderResult(ValidationOutcome.VERIFIED, listOf(issue, issue)), setOf(file), explicit = true,
             )
             val collector = ProblemsCollector.getInstance(fixture.project)
             fun rows() = collector.getFileProblems(file).filter { it.provider === problems }

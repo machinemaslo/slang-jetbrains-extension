@@ -8,7 +8,8 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import slanglsp.gpu.validation.PipelineArtifact
-import slanglsp.gpu.validation.pipelineLinks
+import slanglsp.gpu.validation.PipelineEntry
+import slanglsp.gpu.validation.PipelineLink
 import slanglsp.gpu.validation.problems
 
 @Tag("fast")
@@ -88,6 +89,15 @@ internal class DirectXInterfaceTest {
             "pixel",
         )
     )
+
+    @Test
+    fun comparesOnlyKnownShaderModels() {
+        val shader = nativeVertex()
+        assertEquals("sm_6_2", shader.higherProfile("sm_6_0"))
+        assertNull(shader.higherProfile("sm_6_2"))
+        assertNull(shader.higherProfile("sm_6_8"))
+        assertNull(shader.higherProfile(""))
+    }
 
     @Test
     fun distinguishesNativeAndMinimumPrecisionWithoutWarningAboutPrecisionAlone() {
@@ -206,14 +216,13 @@ internal class DirectXInterfaceTest {
         val source = producer(vertexPsv)
         assertNull(source.firstConflict(target))
         assertEquals("Texture3D", source.descriptorConflict(target)?.required)
-        val endpoints = """"vertex":{"file":"a.slang","entry":"vs"},"fragment":{"file":"b.slang","entry":"fs"}"""
         val vertex = PipelineArtifact.DirectX(source)
         val pixel = PipelineArtifact.DirectX(target)
-        fun warnings(extra: String) = pipelineLinks("""[{"name":"draw",$endpoints$extra}]""")
-            .single().problems(vertex, pixel)
-        assertEquals(emptyList<String>(), warnings(""))
-        assertEquals(emptyList<String>(), warnings(""","sharedRegisters":false"""))
-        val warning = warnings(""","sharedRegisters":true""").single()
+        fun warnings(shared: Boolean) = PipelineLink(
+            "draw", PipelineEntry("a.slang", "vs"), PipelineEntry("b.slang", "fs"), sharedRegisters = shared,
+        ).problems(vertex, pixel)
+        assertEquals(emptyList<String>(), warnings(false))
+        val warning = warnings(true).single()
         assertTrue("t0, space2" in warning && "Texture3D" in warning && "Texture2D" in warning)
     }
 

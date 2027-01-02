@@ -12,6 +12,8 @@ import slanglsp.analysis.LocalSourceChanges
 import slanglsp.analysis.ProjectSlangChanges
 import slanglsp.analysis.SharedAnalysis
 import slanglsp.analysis.WeightedCache
+import slanglsp.build.ShaderCompiler
+import slanglsp.build.validation.ShaderValidation
 import slanglsp.gpu.runtime.RuntimeIndex
 import slanglsp.highlighting.sourceScheme
 import slanglsp.server.nativeclient.LiveSourceRevisions
@@ -60,6 +62,7 @@ internal class HoverPages(private val project: Project) {
 
     private fun canReuse(page: NativeHoverDocumentation.Page): Boolean {
         if (!page.reusable) return false
+        if (page.bufferRevision != null && page.bufferRevision != project.bufferRevision()) return false
         val path = page.layoutSourcePath ?: return true
         return project.serviceIfCreated<RuntimeIndex>()?.file(path) == null
     }
@@ -85,4 +88,11 @@ internal class HoverPages(private val project: Project) {
             }
         }
     }
+}
+
+internal data class BufferRevision(val validation: Long?, val linked: Long?, val dependencies: Long?)
+
+internal fun Project.bufferRevision(): BufferRevision {
+    val validation = serviceIfCreated<ShaderValidation>()
+    return BufferRevision(validation?.revision?.value, validation?.linkedRevision, serviceIfCreated<ShaderCompiler>()?.dependencyRevision)
 }

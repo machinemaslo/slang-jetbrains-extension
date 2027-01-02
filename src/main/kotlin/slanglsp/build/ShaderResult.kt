@@ -19,17 +19,28 @@ internal data class ShaderDiagnostic(
     val notes: List<ShaderDiagnostic> = emptyList(),
 )
 
+/** The strongest completed check, or the reason validation could not pass. */
+internal enum class ValidationOutcome {
+    FRONTEND, COMPILED, VERIFIED, SOURCE_ERROR, ARTIFACT_REJECTED, UNAVAILABLE,
+}
+
 internal data class ShaderResult(
-    val success: Boolean,
+    val outcome: ValidationOutcome,
     val diagnostics: List<ShaderDiagnostic>,
     val output: Path? = null,
     val log: String = "",
     val inputs: Set<VirtualFile> = emptySet(),
     val completeInputs: Boolean = false,
-    val unavailable: Boolean = false,
     val shaderInterface: PipelineArtifact? = null,
     val downstream: DownstreamCompiler? = null,
     val checkSummary: String = "",
-    val checkSkipped: Boolean = false,
     val retryCheck: Boolean = false,
-)
+) {
+    val success: Boolean get() = when (outcome) {
+        ValidationOutcome.FRONTEND, ValidationOutcome.COMPILED, ValidationOutcome.VERIFIED -> true
+        else -> false
+    }
+    val unavailable: Boolean get() = outcome == ValidationOutcome.UNAVAILABLE
+    val checkSkipped: Boolean get() = outcome == ValidationOutcome.COMPILED || frontendOnly
+    val frontendOnly: Boolean get() = outcome == ValidationOutcome.FRONTEND
+}

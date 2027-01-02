@@ -16,7 +16,18 @@ internal class DirectXInterface(
     val dxil: Boolean,
     val fields: Map<Pair<String, Int>, Components>,
     val descriptors: List<DirectXDescriptor>,
+    private val model: Int? = null,
 ) {
+    /** Compare the checked program token with the selected model, without assuming device support. */
+    fun higherProfile(selected: String): String? {
+        val emitted = model ?: return null
+        if (selected.length != 6 || !selected.startsWith("sm_") || selected[4] != '_') return null
+        val major = selected[3].digitToIntOrNull() ?: return null
+        val minor = selected[5].digitToIntOrNull() ?: return null
+        if (emitted <= major * 16 + minor) return null
+        return "sm_${emitted shr 4}_${emitted and 15}"
+    }
+
     internal class Components(val type: Scalar, val mask: Int, val used: Int) {
         fun describe() = "${type.label}.${"xyzw".filterIndexed { index, _ -> used and (1 shl index) != 0 }}"
     }
@@ -111,7 +122,7 @@ internal fun directXInterface(bytes: ByteArray, stage: String): DirectXInterface
     }
     val fields = payload?.signatureFields(stride, vertex, precision) ?: return null
     val descriptors = if (dxil) validationParts.singleOrNull()?.descriptors(vertex) else null
-    return DirectXInterface(vertex, dxil, fields, descriptors.orEmpty())
+    return DirectXInterface(vertex, dxil, fields, descriptors.orEmpty(), shaderModel)
 }
 
 // DXC DxilShaderFlags: SFI0 distinguishes native 16-bit types from minimum

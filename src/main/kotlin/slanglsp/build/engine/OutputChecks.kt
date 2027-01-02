@@ -13,12 +13,11 @@ import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Key
-import com.intellij.openapi.vfs.LocalFileSystem
-import com.intellij.openapi.vfs.VFileProperty
 import com.intellij.util.EnvironmentUtil
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import kotlin.time.Duration.Companion.seconds
 import slanglsp.SlangBundle.message
@@ -27,12 +26,9 @@ import slanglsp.analysis.ProjectTrust
 import slanglsp.analysis.hasSourceName
 import slanglsp.build.ShaderDiagnostic
 import slanglsp.build.ShaderTarget
-import slanglsp.build.requirements.MAX_REQUIREMENTS_BYTES
-import slanglsp.build.requirements.TARGET_REQUIREMENTS_FILE
 import slanglsp.build.targets.ShaderOutput
 import slanglsp.discovery.ExecutableFinder
 
-internal const val REQUIREMENTS_FILE = TARGET_REQUIREMENTS_FILE
 private const val MAX_REPORT = 16384
 internal const val MAX_LAYOUT_REPORT = 1024 * 1024
 private val incompatibleTool = Regex(
@@ -49,7 +45,7 @@ private val inheritedSettings = setOf(
 
 internal class CheckCommand(val arguments: List<String>, val rejection: Regex, val product: Path? = null)
 internal data class CheckTool(val path: Path, val revision: DiskRevision)
-internal data class OutputChecks(val tools: Map<String, CheckTool>, val requirements: String?, val prelude: Path? = null)
+internal data class OutputChecks(val tools: Map<String, CheckTool>, val prelude: Path? = null)
 
 /** Only fixed tool names on the IDE's absolute PATH. No project-provided command or working directory. */
 internal fun outputChecks(project: Project, output: ShaderOutput, reflect: Boolean, compiler: Path? = null): OutputChecks {
@@ -80,13 +76,7 @@ internal fun outputChecks(project: Project, output: ShaderOutput, reflect: Boole
             }
         }
     }
-    val requirements = runReadActionBlocking {
-        val file = base?.resolve(REQUIREMENTS_FILE)?.let(LocalFileSystem.getInstance()::findFileByNioFile)
-            ?: return@runReadActionBlocking null
-        if (file.isDirectory || file.`is`(VFileProperty.SYMLINK) || file.length > MAX_REQUIREMENTS_BYTES) return@runReadActionBlocking ""
-        FileDocumentManager.getInstance().getDocument(file)?.takeIf { it.textLength <= MAX_REQUIREMENTS_BYTES }?.text.orEmpty()
-    }
-    return OutputChecks(tools, requirements, compilerPrelude(compiler, output, base))
+    return OutputChecks(tools, compilerPrelude(compiler, output, base))
 }
 
 internal fun ShaderTarget.outputDiagnostic(description: String, error: Boolean): ShaderDiagnostic = runReadActionBlocking {
@@ -187,7 +177,9 @@ internal fun OutputChecks.verify(
     val product = command.product
     // DXA can exit successfully after printing "Assembly failed." without writing a container.
     val assemblyFailed = name == "dxa" && "Assembly failed." in report.text
-    if (!assemblyFailed && report.exit == 0 && (product == null || Files.isRegularFile(product) && Files.size(product) > 0)) {
+    if (!assemblyFailed && report.exit == 0 &&
+        (product == null || Files.isRegularFile(product, NOFOLLOW_LINKS) && Files.size(product) > 0)
+    ) {
         return CheckOutcome.Accepted(name, report.text.takeIf { dumpRecords && !report.truncated })
     }
     // An unavailable toolchain, a crash, or an unknown option isn't a shader diagnostic.

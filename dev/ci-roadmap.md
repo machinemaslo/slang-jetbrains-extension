@@ -236,7 +236,7 @@ checks at each milestone. Use the current [contributor commands](validation.md#c
 
 * [Coverage inventory](verification/coverage.py): 33 frontend requests on
   each platform, four exact diagnostic controls, and native owners for all
-  16 selectable outputs. [Evidence guide](verification-guide.md) explains
+  16 native output fixtures. [Evidence guide](verification-guide.md) explains
   which product features each check protects. The candidate gate rejects
   missing phases, tests without a passing owner and incomplete metrics.
 * The 12 pre-merge checks share the Linux backend environment for Python,

@@ -18,7 +18,7 @@ internal class BufferRecord private constructor(
                 binding.resourceType != "StructuredBuffer" && binding.resourceType != "RWStructuredBuffer" ||
                 binding.fields.size !in 1..128
             ) return null
-            val fields = hashMapOf<String, BufferField>()
+            val fields = linkedMapOf<String, BufferField>()
             val words = linkedMapOf<Long, BufferField>()
             for (field in binding.fields) {
                 if (field.name.isBlank() || fields.put(field.name, field) != null ||
@@ -38,6 +38,23 @@ internal class BufferRecord private constructor(
             }
             return BufferRecord(binding.stride, fields, words)
         }
+    }
+
+    fun offsets() = fields.mapValues { it.value.offset.toLong() }
+
+    /** Compare only matching logical records. A different field set may indicate target-specific source. */
+    fun layoutChange(other: BufferRecord): LayoutChange? {
+        if (fields.keys != other.fields.keys) return null
+        var path: String? = null
+        for ((name, field) in fields) {
+            val peer = other.fields.getValue(name)
+            if (field.scalar != peer.scalar || field.columns != peer.columns || field.elements != peer.elements) return null
+            if (path != null) continue
+            if (field.offset != peer.offset) path = name
+            else if (field.elements > 1 && field.arrayStride != peer.arrayStride) path = "$name[1]"
+        }
+        if (stride == other.stride && path == null) return null
+        return LayoutChange(other.stride.takeIf { it != stride }, path)
     }
 
     fun fieldOffset(path: String): Int? {
@@ -93,6 +110,8 @@ internal class BufferRecord private constructor(
     private fun BufferField.element(index: Int) =
         copy(name = "$name[$index]", offset = offset + index * arrayStride, elements = 1, arrayStride = 0)
 }
+
+internal class LayoutChange(val stride: Long?, val field: String?)
 
 internal sealed interface BufferDifference {
     class Stride(val writer: Long, val reader: Long) : BufferDifference

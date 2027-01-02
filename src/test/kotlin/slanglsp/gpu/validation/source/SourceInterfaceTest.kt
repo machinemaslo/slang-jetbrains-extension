@@ -171,7 +171,7 @@ internal class SourceInterfaceTest {
     """.trimIndent()
 
     private fun link(shared: Boolean = false) = PipelineLink(
-        "draw", PipelineEntry("v.slang", "vs"), PipelineEntry("f.slang", "fs"), null, null, shared,
+        "draw", PipelineEntry("v.slang", "vs"), PipelineEntry("f.slang", "fs"), shared,
     )
 
     private fun output(text: String, target: String = "wgsl") =

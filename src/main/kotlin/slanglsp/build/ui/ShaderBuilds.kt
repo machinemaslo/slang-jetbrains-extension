@@ -81,6 +81,7 @@ internal class ShaderBuild(private val project: Project, private val listener: B
     private val id = Any()
     private var incomplete = false
     private var skippedOutput = false
+    private var frontendOnly = false
     private var snapshot: ValidationSnapshot? = null
 
     suspend fun run(
@@ -118,7 +119,7 @@ internal class ShaderBuild(private val project: Project, private val listener: B
             } else when (result) {
                 is SkippedResult -> message("build.ui.canceled")
                 is FailureResult -> message("build.ui.failed")
-                else -> message("build.ui.success")
+                else -> if (frontendOnly) message("build.ui.frontend") else message("build.ui.success")
             }
             process.finish(result)
             send(FinishBuildEvent.builder(id, summary, result).build())
@@ -275,7 +276,7 @@ internal class ShaderBuild(private val project: Project, private val listener: B
             }
             publish(child, result)
             if (result.unavailable) incomplete = true
-            result.success && !result.unavailable && result.diagnostics.none { it.error }
+            result.success
         }
     }
 
@@ -286,11 +287,12 @@ internal class ShaderBuild(private val project: Project, private val listener: B
         }
         if (result.checkSkipped) {
             skippedOutput = true
+            if (result.frontendOnly) frontendOnly = true
             send(MessageEvent.builder(result.checkSummary, MessageEvent.Kind.INFO).withParentId(child).build())
         }
         val published = mutableSetOf<ShaderDiagnostic>()
         for (diagnostic in result.diagnostics) publishDiagnostic(child, diagnostic, published)
-        if ((!result.success || result.unavailable) && result.diagnostics.none { it.error }) {
+        if (!result.success && result.diagnostics.none { it.error }) {
             error(child, result.log.lineSequence().firstOrNull { it.isNotBlank() } ?: message("build.ui.failed"))
         }
         val path = result.output ?: return

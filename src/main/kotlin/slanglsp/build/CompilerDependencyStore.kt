@@ -10,6 +10,7 @@ import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.attribute.FileTime
 import java.util.HexFormat
+import slanglsp.analysis.DirectoryMisses
 import slanglsp.analysis.DiskRevision
 import slanglsp.analysis.sha256
 
@@ -110,9 +111,15 @@ internal class CompilerDependencyStore(private val path: Path) {
 /** Depfiles omit negative lookups. Track possible alternate resolutions, including nested paths. */
 internal class DependencySearch(private val candidates: Set<Path>) {
     val paths = candidates.map { it.toString().replace('\\', '/') }
+    // Many includes can miss in the same search root. DirectoryMisses brackets
+    // the first probe with directory revisions and refuses to skip symlinks.
+    private val directories = candidates.groupBy({ it.parent }, { it.fileName })
+        .map { (directory, names) -> DirectoryMisses(directory, null, names.toSet()) }
+    private val allMissing by lazy { dependencyDigest(candidates.map { listOf(it.toString(), null) }) }
 
     fun revision(started: FileTime? = null): String? = try {
-        dependencyDigest(candidates.map { path ->
+        if (directories.all { it.isCurrent() }) allMissing
+        else dependencyDigest(candidates.map { path ->
             ProgressManager.checkCanceled()
             val revision = DiskRevision.read(path, followLinks = true, likelyMissing = true)
             if (revision != null && started != null && !revision.predates(started)) return null

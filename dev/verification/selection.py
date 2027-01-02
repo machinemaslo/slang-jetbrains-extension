@@ -31,7 +31,7 @@ def affected(paths):
         elif path.startswith(("src/main/kotlin/", "src/test/kotlin/")):
             include(("fast", "gpu", "plugin", "compatibility", "mcp", "msbuild"), "plugin or IDE tests")
             if any(part in path for part in ("/gpu/", "/build/", "/renderdoc/")):
-                include(("benchmark", "stability", "native", "extended", "software-ide", "renderdoc",
+                include(("benchmark", "stability", "frontend", "native", "extended", "software-ide", "renderdoc",
                          "output-tools", "backend.replay"),
                         "GPU or compiler integration")
         else:

@@ -58,8 +58,8 @@ private class ShaderConfigurationWidget(project: Project, scope: CoroutineScope)
         val details = active.displayName()
         if (coverage.total == 0) return WidgetState(details, label, true)
         val tooltip = message(
-            "build.ui.coverage", details, coverage.passed, coverage.failed, coverage.unavailable,
-            coverage.skipped, coverage.stale, coverage.cancelled, coverage.running,
+            "build.ui.coverage", details, coverage.verified, coverage.failed, coverage.unavailable,
+            coverage.skipped, coverage.stale, coverage.cancelled, coverage.running, coverage.compiledOnly, coverage.frontendOnly,
         )
         return WidgetState(tooltip, label, true)
     }
@@ -88,6 +88,7 @@ internal fun configurationLabel(options: BuildOptions, coverage: ValidationCover
         coverage.unavailable > 0 -> message("build.ui.widget.unavailable", label)
         coverage.skipped + coverage.stale + coverage.cancelled > 0 -> message("build.ui.widget.incomplete", label)
         coverage.running > 0 -> message("build.ui.widget.running", label)
+        coverage.frontendOnly + coverage.compiledOnly > 0 -> message("build.ui.widget.incomplete", label)
         options.variants.size == 1 && active == ShaderVariant() -> null
         else -> label
     }

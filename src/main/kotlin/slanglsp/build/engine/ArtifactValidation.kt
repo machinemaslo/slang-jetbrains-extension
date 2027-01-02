@@ -8,13 +8,17 @@ import slanglsp.SlangBundle.message
 import slanglsp.build.ShaderResult
 import slanglsp.build.ShaderTarget
 import slanglsp.build.ShaderVariant
-import slanglsp.build.requirements.parseTargetRequirements
+import slanglsp.build.ValidationOutcome
 import slanglsp.build.targets.ShaderOutput
+import slanglsp.build.targets.spirvMinorVersion
 import slanglsp.gpu.validation.MAX_INTERFACE_BYTES
+import slanglsp.gpu.validation.PipelineArtifact
 import slanglsp.gpu.validation.directx.directXBufferLayouts
+import slanglsp.gpu.validation.hasPipelineDecoder
 import slanglsp.gpu.validation.readPipelineArtifact
 
 private const val MAX_CHECK_BYTES = 16L * 1024 * 1024
+private val linkedStages = setOf("vertex", "fragment")
 private val spirvVersion = Regex("""(?m)^; Version: 1\.([0-6])\r?$""")
 private val spirvError = Regex("""(?im)^error: (?:line \d+|[0-9]+:|Invalid (?:SPIR-V|magic|instruction|binary)|[^\n]*overlap)""")
 private val dxError = Regex("""(?im)^.*?(?:validation failed|invalid (?:dxil|bitcode|container)|:\d+:\d+: error:)""")
@@ -23,8 +27,8 @@ private val llvmError = Regex("""(?im)^.*?(?:input module is broken|broken modul
 private val ptxError = Regex("""(?im)^ptxas [^\n]*line \d+;?\s*(?:fatal|error)""")
 private val ptxArchitecture = Regex("""(?m)^[ \t]*\.target[ \t]+(sm_[0-9]{2,3}[af]?)(?:[ \t]*,.*)?[ \t]*\r?$""")
 
-/** Assembly is checked through a scratch binary; the user's assembly is never rewritten. */
-private class CheckedOutput(val outcome: CheckOutcome, val path: Path, val format: ShaderOutput)
+/** The decoder may use a scratch binary while the build keeps its original source or assembly. */
+private class CheckedOutput(val outcome: CheckOutcome, val path: Path, val format: ShaderOutput, val minor: Int? = null)
 
 private fun Path.header(): String = Files.newInputStream(this).use {
     String(it.readNBytes(4096), Charsets.US_ASCII)
@@ -45,6 +49,8 @@ private fun OutputChecks.validate(
     val directory = binary.parent
     fun run(name: String, command: CheckCommand) = verify(project, name, binary, command)
     val outcome = when (format) {
+        ShaderOutput.SLANG_VM -> checkVmContainer(binary)
+        ShaderOutput.DXBC_ASM, ShaderOutput.METALLIB_ASM -> checkAssemblyStage(binary, format, target.stage)
         ShaderOutput.SPIRV_ASM, ShaderOutput.DXIL_ASM -> {
             val spirv = format == ShaderOutput.SPIRV_ASM
             val output = if (spirv) ShaderOutput.SPIRV else ShaderOutput.DXIL
@@ -61,10 +67,11 @@ private fun OutputChecks.validate(
             return validate(project, output, destination, target, variant, reflect)
         }
         ShaderOutput.SPIRV -> {
-            val header = Files.newInputStream(binary).use { it.readNBytes(8) }
+            val version = Files.newInputStream(binary).use { spirvMinorVersion(it.readNBytes(20)) }
             // Permit optional scalar layouts. Device feature availability is a separate contract.
-            val env = if (header.size == 8 && header[5].toInt() >= 6) "vulkan1.3" else "vulkan1.2"
-            run("spirv-val", CheckCommand(listOf("--target-env", env, "--scalar-block-layout", file), spirvError))
+            val env = if (version == 6) "vulkan1.3" else "vulkan1.2"
+            val check = run("spirv-val", CheckCommand(listOf("--target-env", env, "--scalar-block-layout", file), spirvError))
+            return CheckedOutput(check, binary, format, version)
         }
         ShaderOutput.DXIL -> run("dxv", CheckCommand(listOf(file, "-o=verified.dxil"), dxError, directory.resolve("verified.dxil")))
         ShaderOutput.DXBC -> run("fxc", CheckCommand(listOf("/dumpbin", file), dxError))
@@ -86,8 +93,18 @@ private fun OutputChecks.validate(
                 val args = listOf("-Xclang", "-fdump-record-layouts", "-S", "-emit-llvm", "-o", "layout.ll") +
                     (command.arguments - "-fsyntax-only")
                 val dump = CheckCommand(args, command.rejection, directory.resolve("layout.ll"))
-                verify(project, tool, binary, dump, dumpRecords = true)
-            } else run(tool, command)
+                return result(verify(project, tool, binary, dump, dumpRecords = true))
+            }
+            val check = run(tool, command)
+            // Reuse the validator's product for stage linkage only. Never recursively validate
+            // it or run DXC again for a layout dump that would describe the scratch file.
+            if (check !is CheckOutcome.Accepted || target.stage !in linkedStages) return result(check)
+            val product = command.product ?: return result(check)
+            return when (format) {
+                ShaderOutput.GLSL -> CheckedOutput(check, product, ShaderOutput.SPIRV)
+                ShaderOutput.HLSL -> CheckedOutput(check, product, ShaderOutput.DXIL)
+                else -> result(check)
+            }
         }
     }
     return result(outcome)
@@ -117,42 +134,67 @@ internal fun OutputChecks.checkOutput(
     val log = listOf(compiled.log, summary).filter(String::isNotBlank).joinToString("\n")
     if (outcome is CheckOutcome.Rejected) {
         return compiled.copy(
-            success = false, diagnostics = compiled.diagnostics + target.outputDiagnostic(summary, error = true),
+            outcome = ValidationOutcome.ARTIFACT_REJECTED,
+            diagnostics = compiled.diagnostics + target.outputDiagnostic(summary, error = true),
             log = log, checkSummary = summary,
         )
     }
     val diagnostics = compiled.diagnostics.toMutableList()
-    if (requirements != null) {
-        val rules = parseTargetRequirements(requirements)
-        if (rules == null) {
-            diagnostics.add(target.outputDiagnostic(message("build.requirements.invalid", REQUIREMENTS_FILE), error = false))
-        } else {
-            for (issue in rules.check(binary, format.id).take(16)) {
-                diagnostics.add(target.outputDiagnostic(issue.message, error = false))
-            }
-        }
-    }
     // Native prelude headers have transitive SDK dependencies outside Slang's depfile.
     var retry = prelude != null || outcome is CheckOutcome.Skipped && outcome.retry
-    val artifact = if (reflect && Files.size(checked.path) <= MAX_INTERFACE_BYTES) {
-        val dxc = tools["dxc"]
-        val definitions = when (format) {
-            // Reassembly strips resource names. Use only this listing's own DXC definitions.
-            ShaderOutput.DXIL_ASM if outcome is CheckOutcome.Accepted && Files.size(binary) <= MAX_LAYOUT_REPORT ->
-                Files.readString(binary)
-            ShaderOutput.DXIL if dxc != null -> {
-                val dump = dxc.runCheck(project, binary.parent, listOf("-dumpbin", checked.path.fileName.toString()), MAX_LAYOUT_REPORT)
-                if (dump == null || dump.exit != 0) retry = true
-                dump?.takeIf { it.exit == 0 && !it.truncated }?.text
-            }
-            else -> null
+    // Decode before scratch cleanup, even when no stages are selected for comparison.
+    val artifact = try {
+        if (hasPipelineDecoder(checked.format.id) && Files.size(checked.path) <= MAX_INTERFACE_BYTES) {
+            decode(project, target, format, binary, checked, reflect) { retry = true }
+        } else null
+    } catch (_: IOException) {
+        retry = true
+        null
+    }
+    val requested = variant.profile.removePrefix("spirv_1_").toIntOrNull()
+    if (checked.minor != null && requested != null && checked.minor > requested) {
+        val warning = message("build.requirements.shader.model", "spirv_1_${checked.minor}", variant.profile)
+        diagnostics.add(target.outputDiagnostic(warning, error = false))
+    }
+    if (artifact is PipelineArtifact.DirectX && !artifact.validatorProduct && outcome is CheckOutcome.Accepted) {
+        artifact.module.higherProfile(variant.profile)?.let { emitted ->
+            val warning = message("build.requirements.shader.model", emitted, variant.profile)
+            diagnostics.add(target.outputDiagnostic(warning, error = false))
         }
-        val layouts = definitions?.let { directXBufferLayouts(it, slangNames = true) }
-        val records = (outcome as? CheckOutcome.Accepted)?.layoutDump
-        readPipelineArtifact(checked.path, checked.format.id, target.entry, target.stage, layouts, records)
-    } else null
+    }
     return compiled.copy(
         diagnostics = diagnostics, log = log, shaderInterface = artifact, checkSummary = summary,
-        checkSkipped = outcome is CheckOutcome.Skipped, retryCheck = retry,
+        outcome = if (outcome is CheckOutcome.Accepted) ValidationOutcome.VERIFIED else ValidationOutcome.COMPILED,
+        retryCheck = retry,
+    )
+}
+
+private fun OutputChecks.decode(
+    project: Project,
+    target: ShaderTarget,
+    format: ShaderOutput,
+    binary: Path,
+    checked: CheckedOutput,
+    reflect: Boolean,
+    retry: () -> Unit,
+): PipelineArtifact? {
+    val dxc = tools["dxc"]?.takeIf { reflect }
+    val definitions = when (format) {
+        // Reassembly strips resource names. Use only this listing's own DXC definitions.
+        ShaderOutput.DXIL_ASM if checked.outcome is CheckOutcome.Accepted && Files.size(binary) <= MAX_LAYOUT_REPORT ->
+            Files.readString(binary)
+        ShaderOutput.DXIL if dxc != null -> {
+            val dump = dxc.runCheck(project, binary.parent, listOf("-dumpbin", checked.path.fileName.toString()), MAX_LAYOUT_REPORT)
+            if (dump == null || dump.exit != 0) retry()
+            dump?.takeIf { it.exit == 0 && !it.truncated }?.text
+        }
+        else -> null
+    }
+    val layouts = definitions?.let { directXBufferLayouts(it, slangNames = true) }
+    val records = (checked.outcome as? CheckOutcome.Accepted)?.layoutDump
+    val entry = if (format == ShaderOutput.GLSL) "main" else target.entry
+    return readPipelineArtifact(
+        checked.path, checked.format.id, entry, target.stage, layouts, records,
+        validatorProduct = format == ShaderOutput.GLSL || format == ShaderOutput.HLSL,
     )
 }

@@ -9,6 +9,7 @@ import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.DefaultActionGroup
+import com.intellij.openapi.actionSystem.ToggleAction
 import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.markup.GutterIconRenderer
 import com.intellij.openapi.editor.markup.MarkupEditorFilterFactory
@@ -27,6 +28,7 @@ import slanglsp.build.ShaderTarget
 import slanglsp.build.ShaderTargets
 import slanglsp.build.ShaderVariant
 import slanglsp.build.settings.ShaderBuildConfigurable
+import slanglsp.build.validation.ShaderValidation
 import slanglsp.language.SlangFileType
 
 internal class CompileMarkers : LineMarkerProviderDescriptor() {
@@ -57,6 +59,7 @@ internal class SelectedEntry(
     private val targets: List<ShaderTarget>,
 ) {
     val file = targets.first().file
+    val comparisonStages = targets.filter { it.stage == "vertex" || it.stage == "fragment" }
     val label = message("build.ui.entry", targets.first().entry, targets.joinToString { it.stage })
 
     /** The chooser can outlive an edit. Allow the identifier to move, but never switch entries or stages. */
@@ -85,8 +88,10 @@ private class CompileMarker(element: PsiElement, entry: SelectedEntry) : LineMar
         ) { project ->
             project.service<ShaderBuilds>().start(entry.file)
         },
-        ActionManager.getInstance().getAction("Slang.ShaderBuildSettings"),
-    )
+    ).apply {
+        for (target in entry.comparisonStages) add(CompareStage(entry, target))
+        add(ActionManager.getInstance().getAction("Slang.ShaderBuildSettings"))
+    }
 
     override fun getEditorFilter() = MarkupEditorFilterFactory.createIsNotDiffFilter()
 
@@ -94,6 +99,29 @@ private class CompileMarker(element: PsiElement, entry: SelectedEntry) : LineMar
         // The editor opens the popup on left press when there is no separate click action.
         override fun isNavigateAction() = true
         override fun getPopupMenuActions() = actions
+    }
+}
+
+private class CompareStage(private val entry: SelectedEntry, private val target: ShaderTarget) : ToggleAction(
+    if (target.stage == "vertex") message("build.ui.compare.vertex") else message("build.ui.compare.fragment"),
+) {
+    override fun getActionUpdateThread() = ActionUpdateThread.BGT
+
+    override fun update(event: AnActionEvent) {
+        super.update(event)
+        event.presentation.isEnabled = event.project?.let(ProjectTrust::isTrusted) == true
+    }
+
+    override fun isSelected(event: AnActionEvent) =
+        event.project?.getServiceIfCreated(ShaderValidation::class.java)?.stages?.contains(target) == true
+
+    override fun setSelected(event: AnActionEvent, state: Boolean) {
+        val project = event.project ?: return
+        if (!ProjectTrust.isTrusted(project)) return
+        val validation = project.service<ShaderValidation>()
+        if (validation.stages.contains(target) == state) return
+        validation.toggleStage(target)
+        if (state) project.service<ShaderBuilds>().start(entry.file, entry)
     }
 }
 

@@ -31,10 +31,31 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.eclipse.lsp4j.Diagnostic
+import org.eclipse.lsp4j.DiagnosticSeverity
 import org.eclipse.lsp4j.DocumentSymbolParams
 import org.eclipse.lsp4j.PublishDiagnosticsParams
 import org.eclipse.lsp4j.TextDocumentIdentifier
 import org.eclipse.lsp4j.services.LanguageServer
+import slanglsp.build.ShaderDiagnostic
+
+private val diagnosticWhitespace = Regex("""\s+""")
+
+/** Codes alone identify an error class, not the offending operands. */
+internal fun Diagnostic.matches(issue: ShaderDiagnostic): Boolean {
+    if (range.start.line != issue.line - 1 || range.start.character != issue.column - 1) return false
+    if (severity != null && severity != (if (issue.error) DiagnosticSeverity.Error else DiagnosticSeverity.Warning)) return false
+    val nativeCode = code?.let { it.left ?: it.right?.toString() }
+    val compilerCode = issue.code
+    if (nativeCode != null && compilerCode != null && nativeCode.removePrefix("E").trimStart('0') !=
+        compilerCode.removePrefix("E").trimStart('0')
+    ) return false
+    val text = message.trim()
+    val expected = issue.message.trim()
+    if (text == expected) return true
+    if (nativeCode == null || compilerCode == null) return false
+    val normalized = text.removePrefix("[$nativeCode]").removePrefix("[$compilerCode]").trimStart()
+    return normalized.replace(diagnosticWhitespace, " ") == expected.replace(diagnosticWhitespace, " ")
+}
 
 /** Stock slangd can publish an empty list for an unchanged file when its workspace is rebuilt. */
 @Service(Service.Level.PROJECT)
@@ -81,12 +102,10 @@ internal class DiagnosticNotifications(private val project: Project, private val
         discard { key, _ -> key.descriptor === descriptor }
     }
 
-    fun reports(document: Document, line: Int, column: Int, message: String): Boolean = synchronized(reported) {
+    fun reports(document: Document, issue: ShaderDiagnostic): Boolean = synchronized(reported) {
         reported.values.any { report ->
             report.document === document && report.stamp == document.modificationStamp &&
-                report.diagnostics.any {
-                    it.range.start.line == line && it.range.start.character == column && it.message.trim() == message.trim()
-                }
+                report.diagnostics.any { it.matches(issue) }
         }
     }
 

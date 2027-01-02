@@ -5,8 +5,21 @@ contracts, reproduction commands and evidence limits.
 
 ## What works today
 
-The pinned Slang 2026.22 registry recognizes 33 outputs. Shader Builds exposes
-[16 generation targets](../README.md), including source, binary and assembly variants.
+Builds decode supported interfaces directly from artifacts up to 4 MiB before
+scratch cleanup. Manual DXIL and C++ builds can request DXC or Clang layout
+reports. GLSL and HLSL comparisons reuse successful validator products.
+An explicit gutter selection identifies one vertex and one fragment entry
+per project session. Publication scans the bounded diagnostic history once
+when a pair is selected. It neither indexes host pipeline syntax nor invokes
+compilers. Active-stage peers are published with the diagnostic revision.
+Resource documentation checks the translation unit's current reports, then
+uses indexed descriptor lookups. Distinct strides are informational.
+
+Slang 2026.22 supports frontend checks for 33 outputs, including
+[17 generation targets](../README.md), including a structural check of the
+version 100 VM envelope. The Linux `frontend` suite checks
+positive and negative fixtures and bounds median CLI time for each target.
+See the [SDK benchmark](targets/sdk/benchmark.md) for isolated session reuse.
 For a missing tool or an ambiguous layout, preserve editing, navigation and
 resource documentation. Limit build diagnostics to the affected variant.
 
@@ -70,7 +83,7 @@ The existing `reflection` package handles host metadata and MSBuild.
 
 ## Evidence contract for backend work
 
-`ShaderCompiler.currentEvidence` is the publication boundary for explicit pipeline
+`ShaderCompiler.currentEvidence` is the publication boundary for selected pipeline
 links. It returns the existing cache entry's `CompilationEvidence` only for a
 successful, complete build with verified inputs and search paths, a matching
 source, stage, entry, effective recipe, settings and project roots, and the same
@@ -288,18 +301,78 @@ separate test requirement.
 
 ## Wave 10, Stage C: editor integration
 
+### Validation lifecycle and cache verification
+
+`ShaderValidation` debounces target selection. Once scheduled, automatic checks
+belong to individual history entries. An edit invalidates the entry and its known
+consumers. Each running request also records changes that may intersect a late
+depfile. A newer owner, cancelled request, or obsolete publication cannot publish
+highlights. Explicit multi-variant builds retain their whole-batch revision check.
+
+`ShaderCompiler` shares compatible validation calls before acquiring a process
+permit. Variant labels, recorded command descriptions and declaration offsets
+do not change the invocation. Manual artifact builds keep separate output files.
+The last departing consumer cancels unfinished work. An edit closes admission to
+an earlier in-flight snapshot while its existing consumers can still finish.
+
+The cache verifies toolchain and search-path identity on reuse. A stable file
+identity and change time permit reuse of a disk fingerprint. Other filesystems
+require content hashing. Restored records always verify input hashes. The
+UTF-8 overlay can survive a save when document and file stamps and byte counts
+match and the saved file uses UTF-8 without a BOM. An uncertain save invalidates
+the result. Source checks, compilation alone, independent verification, source
+errors, validator rejection and unavailable tools have distinct outcomes.
+
+Run the following from the repository root with the project's JDK:
+
+```sh
+./gradlew test --tests 'slanglsp.build.ShaderValidationTest.concurrentValidations*' --rerun
+```
+
+The test submits eight requests for one SPIR-V shader with 32 headers (about
+1 MiB total), verifies a single compiler launch, warms up with ten cache hits
+and logs the median, P95 and P99 of 100 more calls in nanoseconds. It then
+changes defines and edits a dependency to verify two separate recompilations.
+The timing covers `ShaderCompiler.compile` from an IO coroutine, including
+freshness checks. It excludes debounce, IDE scheduling before the call,
+publication and native compilation. Timings are observations, not CI thresholds.
+
+Local measurements on Linux x86-64, Intel Core Ultra X7 358H, JDK 27,
+IntelliJ 2026.2 test sandbox and Slang 2026.22:
+
+| Validation cache experiment | Median | P95 | P99 |
+| --- | ---: | ---: | ---: |
+| Original full fingerprint pass | 3.63 ms | 4.59 ms | 8.74 ms |
+| Reuse reliable disk revisions and editor stamps | 2.01 ms | 2.63 ms | 3.25 ms |
+| Check hits before process admission, batch document reads | 1.22 ms | 1.60 ms | 2.62 ms |
+| Skip document lookups for unchanged disk-only inputs, five runs | 1.05–1.81 ms | 1.29–3.47 ms | 1.81–4.34 ms |
+| Also group negative lookups by directory, final suite and focused rerun | 0.52–0.67 ms | 0.73–0.85 ms | 0.80–0.93 ms |
+
+The baseline launched two processes for the concurrent requests. The revised
+test also varies the display label and navigation offset and requires one launch.
+The disk-only shortcut improved the median; the tail samples overlap. Filesystems
+without reliable change times still need the full content check. The 3.47 ms
+P95 occurred in a wider suite; the isolated rerun measured 1.51 ms. The proposed
+2 ms cache target is not a guaranteed upper bound.
+
+`CompilerDependencyTest.repeatedLookupsAcrossIncludeRootsDetectNewShadows`
+isolates one additional cost: 64 headers with 15 alternative search locations
+each. The original per-path check measured 2.00 ms median and 5.82 ms P95.
+Grouping misses by directory with `DirectoryMisses` measured 0.09 ms median and
+0.18 ms P95 in the same local test. A new shadow file must change the search
+revision. Existing paths and dangling symlinks require individual checks.
+
+### Editor checks
+
 * Shader Builds explains each selectable target's tools or output. Direct
   SPIR-V emission is available for binary and assembly. Test both imported
   aliases and canonical target names across Apply and Reset.
 * The layout viewer and documentation share packing defaults. A Vulkan push
   constant on `ConstantBuffer<T>` uses std430 for Vulkan and cbuffer packing
   for DirectX. Skip unsupported layouts and reject conflicting captured offsets.
-* The optional [host contract](../README.md#check-linked-shaders-together)
-  checks an explicit stride or field offsets against each current SPIR-V
-  buffer independently. No target pair is presumed to share an ABI. After
-  indexing reports, each host link visits at most the reports at its two
-  endpoints, with at most 128 field lookups per visit. There are at most
-  256 links and 4096 history slots. Missing or ambiguous evidence stays quiet.
+* [Linked shader checks](../README.md#check-linked-shaders-together) use
+  current artifacts from the same effective recipe. No target pair is
+  presumed to share an ABI. Missing or ambiguous evidence stays quiet.
 * Validation groups and compares diagnostics off the UI thread. A single
   snapshot supplies both active diagnostics and inactive variant errors.
   With expected constant-time map access, grouping and comparison are linear
@@ -327,21 +400,19 @@ matching builds; they never become cached compiler errors.
 | Output | Independent check in the plugin |
 |---|---|
 | SPIR-V, SPIR-V assembly | `spirv-as` preserves the assembly version; `spirv-val` targets Vulkan 1.2, or 1.3 for SPIR-V 1.6. Scalar block layout is permitted. |
-| DXIL, DXIL assembly | `dxa` assembles a scratch binary; `dxv` writes a separate signed product. Linked builds read `dxc -dumpbin` layouts for binaries and the original DXC definitions for verified listings, since reassembly removes names. |
+| DXIL, DXIL assembly | `dxa` assembles a scratch binary; `dxv` writes a separate signed product. Manual builds read `dxc -dumpbin` layouts for binaries. Verified listings use the original DXC definitions, since reassembly removes names. |
 | DXBC, metallib | `fxc /dumpbin` or `xcrun metal-objdump` checks readability only. |
 | DXBC assembly, metallib assembly | No independent IDE validator. The native fixture harness compares listings against disassembly of the corresponding binary. |
 | GLSL, HLSL | `glslangValidator` compiles for Vulkan 1.2; `dxc` uses the requested stage and shader model (6.6 by default), enabling native 16-bit types where applicable. |
 | WGSL, Metal | `naga` validation or `xcrun metal` syntax checking. Simple single-entry declarations can supply separate pipeline comparisons. |
 | CUDA, PTX | `nvcc` compiles to temporary PTX; `ptxas` uses the emitted `sm_` architecture for PTX builds. |
-| C++, LLVM shader IR | `clang++` checks syntax or emits scratch LLVM IR to force record layout for linked builds. `opt -passes=verify` checks LLVM modules. |
+| C++, LLVM shader IR | `clang++` checks syntax or emits scratch LLVM IR to force record layout for manual builds. `opt -passes=verify` checks LLVM modules. |
 
 Source checks recognize fixed Slang preambles and skip unknown directives.
 Native headers must match the compiler installation outside the project.
 The plugin never links or executes generated programs. Tool success cannot
-establish device support. [Optional requirements](target-requirements.md)
-compare only positively decoded declarations. The cache key includes tool
-paths and file revisions, target/profile, decoding mode and the current policy
-text. Transient failures retry; native checks with transitive prelude headers
+establish device support. The cache key includes tool paths and file revisions,
+target/profile and decoding mode. Transient failures retry; native checks with transitive prelude headers
 also rerun because those headers are absent from Slang's dependency file.
 
 ### Bounds and verification

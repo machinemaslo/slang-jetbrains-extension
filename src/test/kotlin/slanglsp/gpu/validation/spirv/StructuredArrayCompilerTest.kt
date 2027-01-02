@@ -115,7 +115,7 @@ internal class StructuredArrayCompilerTest {
         assertEquals("Float", vertex.outputs[3]?.type)
         assertEquals(3L, vertex.descriptors.values.single()?.count)
 
-        val link = PipelineLink("draw", PipelineEntry("vs.slang", "main"), PipelineEntry("ps.slang", "main"), null, null)
+        val link = PipelineLink("draw", PipelineEntry("vs.slang", "main"), PipelineEntry("ps.slang", "main"))
         fun problems(
             uv: String = "half2",
             slot: Int = 3,

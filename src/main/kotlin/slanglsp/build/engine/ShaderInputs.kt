@@ -15,8 +15,10 @@ import slanglsp.SlangBundle.message
 import slanglsp.analysis.CodePointLocations
 import slanglsp.build.ShaderDiagnostic
 import slanglsp.build.ShaderResult
+import slanglsp.build.ValidationOutcome
 import slanglsp.build.isToolReport
 import slanglsp.compiler.CompilerSourceOverlay
+import slanglsp.compiler.isStandaloneSlangSource
 import slanglsp.language.SlangFileType
 import slanglsp.language.dependencies.DependencyKind
 import slanglsp.language.dependencies.DependencyReference
@@ -30,6 +32,8 @@ internal class ShaderInputs(
     private val target: VirtualFile,
     paths: List<Path>,
     private val scratch: Path,
+    private val verifiedInputs: Set<VirtualFile>? = null,
+    private val hasMacros: Boolean = false,
 ) {
     private val files = LocalFileSystem.getInstance()
     private val documents = FileDocumentManager.getInstance()
@@ -40,9 +44,12 @@ internal class ShaderInputs(
 
     private fun snapshots(paths: List<Path>): Map<Path, String> {
         val changes = runReadActionBlocking {
+            val unsaved = documents.unsavedDocuments
             buildMap {
-                for (document in documents.unsavedDocuments) {
+                for (document in unsaved) {
+                    ProgressManager.checkCanceled()
                     val file = documents.getFile(document) ?: continue
+                    if (verifiedInputs != null && file !in verifiedInputs) continue
                     if (file.isValid && file.isInLocalFileSystem) {
                         put(file, document.immutableCharSequence)
                     }
@@ -56,7 +63,12 @@ internal class ShaderInputs(
             if (remaining < 0) throw IOException(message("build.engine.large"))
             return text.toString()
         }
-        if (changes.keys == setOf(target)) return mapOf(target.toNioPath() to stage(changes.getValue(target)))
+        val edited = changes[target]
+        if (edited != null && changes.size == 1) return mapOf(target.toNioPath() to stage(edited))
+        val source = edited ?: runReadActionBlocking { documents.getCachedDocument(target)?.immutableCharSequence }
+        if (!hasMacros && source != null && isStandaloneSlangSource(target, source)) {
+            return if (edited == null) emptyMap() else mapOf(target.toNioPath() to stage(edited))
+        }
 
         // A saved intermediate header would search its own disk directory before any -I
         // overlay. Mirror the literal include/import chain so adjacent edited headers win.
@@ -82,7 +94,7 @@ internal class ShaderInputs(
         }
         // A macro may produce the operand of #include only when slangc preprocesses it.
         for ((file, text) in changes) {
-            if (file in visited || file.fileType !== SlangFileType) continue
+            if (file in visited || file.fileType !== SlangFileType && file !in verifiedInputs.orEmpty()) continue
             val path = file.toNioPath()
             if (paths.any(path::startsWith)) texts[path] = stage(text)
         }
@@ -181,10 +193,12 @@ internal fun shaderBuildResult(
     }
     val success = output.exitCode == 0 && diagnostics.none(ShaderDiagnostic::error)
     if (!success && log.isEmpty()) log.append(message("compiler.exit.code", output.exitCode))
-    return ShaderResult(
-        success, diagnostics, log = log.toString(),
-        unavailable = !success && diagnostics.none { it.error && it.file != null },
-    )
+    val outcome = when {
+        success -> ValidationOutcome.COMPILED
+        diagnostics.any { it.error && it.file != null } -> ValidationOutcome.SOURCE_ERROR
+        else -> ValidationOutcome.UNAVAILABLE
+    }
+    return ShaderResult(outcome, diagnostics, log = log.toString())
 }
 
 /** Keep secondary spans and notes attached to their primary diagnostic, even across files. */

@@ -3,9 +3,11 @@ package slanglsp.build.engine
 import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.components.service
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.testFramework.IndexingTestUtil
 import com.intellij.testFramework.fixtures.CodeInsightTestFixture
 import com.intellij.testFramework.runInEdtAndWait
 import java.io.IOException
@@ -14,6 +16,7 @@ import java.nio.file.Path
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -24,6 +27,7 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -37,19 +41,25 @@ import org.junit.jupiter.api.io.TempDir
 import slanglsp.SlangBundle.message
 import slanglsp.TestDependencies
 import slanglsp.analysis.DiskRevision
+import slanglsp.build.BuildOptions
+import slanglsp.build.ShaderCompiler
 import slanglsp.build.ShaderResult
 import slanglsp.build.ShaderTarget
 import slanglsp.build.ShaderVariant
+import slanglsp.build.ValidationMode
+import slanglsp.build.ValidationOutcome
 import slanglsp.build.analysisSettings
 import slanglsp.build.recordedVariant
 import slanglsp.build.targets.ShaderOutput
+import slanglsp.build.validation.ShaderValidation
 import slanglsp.compiler.Compiler
 import slanglsp.editor.NativeServerSupport
-import slanglsp.gpu.validation.HostLayout
 import slanglsp.gpu.validation.PipelineArtifact
-import slanglsp.gpu.validation.pipelineLinks
-import slanglsp.gpu.validation.problem
+import slanglsp.gpu.validation.PipelineEntry
+import slanglsp.gpu.validation.PipelineLink
+import slanglsp.gpu.validation.buffers.description
 import slanglsp.gpu.validation.problems
+import slanglsp.gpu.validation.record
 import slanglsp.gpu.validation.spirv.CompiledInterface
 import slanglsp.gpu.validation.spirv.compiledInterface
 import slanglsp.gpu.validation.spirv.problems
@@ -109,20 +119,11 @@ internal class ShaderCompilationTest {
     }
 
     @Test
-    fun eachSelectableTargetReportsSourceErrorsAndDisabledTargetsRefuseCompilation() = runBlocking(Dispatchers.IO) {
+    fun everyTargetReportsSourceErrors() = runBlocking(Dispatchers.IO) {
         edit(target.file, SHADER.replace("{}", "{ missingDispatch(); }"))
         for (format in ShaderOutput.entries) {
-            val profile = format.profiles.firstOrNull().orEmpty()
+            val profile = format.profiles.first()
             val variant = ShaderVariant(target = format.id, profile = profile)
-            if (format.profiles.isEmpty()) {
-                try {
-                    compileShader(fixture.project, target, variant, validation = true)
-                    error("Accepted disabled target ${format.id}")
-                } catch (failure: IOException) {
-                    assertEquals(message("build.engine.invalid"), failure.message, format.id)
-                }
-                continue
-            }
             val result = compileShader(fixture.project, target, variant, validation = true)
             assertFalse(result.success, format.id)
             assertFalse(result.unavailable, result.log)
@@ -135,6 +136,18 @@ internal class ShaderCompilationTest {
     }
 
     @Test
+    fun frontendTargetsNeverPublishAnArtifact() = runBlocking(Dispatchers.IO) {
+        for (format in ShaderOutput.entries.filter { it.frontendOnly }) {
+            val variant = ShaderVariant(target = format.id, profile = "")
+            val result = compileShader(fixture.project, target, variant, validation = false)
+            assertTrue(result.success && result.frontendOnly && result.checkSkipped, "${format.id}: ${result.log}")
+            assertEquals(message("build.check.frontend", format.id), result.checkSummary)
+            assertNull(result.output)
+            assertNull(result.shaderInterface)
+        }
+    }
+
+    @Test
     fun eachSelectableOutputDistinguishesMissingValidatorsFromUnsupportedChecks(@TempDir directory: Path) {
         val validators = mapOf(
             "spirv" to "spirv-val", "spirv-asm" to "spirv-as", "dxil" to "dxv", "dxil-asm" to "dxa",
@@ -142,10 +155,10 @@ internal class ShaderCompilationTest {
             "metal" to "xcrun", "metallib" to "xcrun", "cpp" to "clang++", "cuda" to "nvcc",
             "ptx" to "ptxas", "llvm-shader-ir" to "opt",
         )
-        val unsupported = setOf("dxbc-asm", "metallib-asm")
-        val selectable = ShaderOutput.entries.filter { it.profiles.isNotEmpty() }
+        val unsupported = setOf("dxbc-asm", "metallib-asm", "slangvm")
+        val selectable = ShaderOutput.entries.filterNot { it.frontendOnly }
         assertEquals(validators.keys + unsupported, selectable.map { it.id }.toSet())
-        val checks = OutputChecks(emptyMap(), null)
+        val checks = OutputChecks(emptyMap())
         for (format in selectable) {
             val source = when (format) {
                 ShaderOutput.SPIRV_ASM -> "; Version: 1.5\n"
@@ -154,7 +167,7 @@ internal class ShaderCompilationTest {
             }
             val binary = Files.writeString(directory.resolve("shader.${format.suffix}"), source)
             val variant = ShaderVariant(target = format.id, profile = format.profiles.first())
-            val result = checks.checkOutput(fixture.project, format, binary, target, variant, ShaderResult(true, emptyList()), false)
+            val result = checks.checkOutput(fixture.project, format, binary, target, variant, ShaderResult(ValidationOutcome.COMPILED, emptyList()), false)
             val expected = if (format.id in unsupported) {
                 message("build.check.unsupported", format.id)
             } else {
@@ -163,6 +176,49 @@ internal class ShaderCompilationTest {
             assertEquals(expected, result.checkSummary, format.id)
             assertTrue(result.success && result.checkSkipped && result.diagnostics.isEmpty(), result.log)
         }
+    }
+
+    @Test
+    fun assemblyStageChecksRejectOnlyUnambiguousMismatches(@TempDir directory: Path) {
+        for ((format, listing) in mapOf(
+            ShaderOutput.METALLIB_ASM to "shader: file format metallib\n!air.kernel = !{!1}",
+            ShaderOutput.DXBC_ASM to "cs_5_0\ndcl_thread_group 1, 1, 1\nret",
+        )) {
+            val path = Files.writeString(directory.resolve(format.id), listing)
+            val partial = checkAssemblyStage(path, format, "compute") as CheckOutcome.Skipped
+            assertEquals(message("build.check.stage.only", "compute"), partial.reason)
+            assertTrue(checkAssemblyStage(path, format, "vertex") is CheckOutcome.Rejected)
+            Files.writeString(path, "$listing\n$listing")
+            assertTrue(checkAssemblyStage(path, format, "vertex") is CheckOutcome.Skipped)
+        }
+    }
+
+    @Test
+    fun validatesRealVmFramingAndRejectsCorruptLengths() = runBlocking(Dispatchers.IO) {
+        val result = compileShader(fixture.project, target, ShaderVariant(target = "slangvm", profile = ""), validation = false)
+        val path = checkNotNull(result.output) { result.log }
+        try {
+            assertTrue(checkVmContainer(path) is CheckOutcome.Accepted)
+            val bytes = Files.readAllBytes(path)
+            bytes.fill(0, 32, 36)
+            Files.write(path, bytes)
+            assertTrue(checkVmContainer(path) is CheckOutcome.Rejected)
+            bytes[4] = 101
+            Files.write(path, bytes)
+            assertTrue(checkVmContainer(path) is CheckOutcome.Skipped)
+        } finally {
+            Files.deleteIfExists(path)
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    fun unavailableMetalBackendFallsBackOnlyForValidation() = runBlocking(Dispatchers.IO) {
+        val variant = ShaderVariant(target = "metallib", profile = "")
+        val result = compileShader(fixture.project, target, variant, validation = true)
+        assertTrue(result.success && result.frontendOnly && result.retryCheck, result.log)
+        assertTrue(message("build.engine.missing.metal") in result.log, result.log)
+        assertNull(result.output)
     }
 
     @Test
@@ -250,6 +306,52 @@ internal class ShaderCompilationTest {
     }
 
     @Test
+    fun verifiedInputsSkipUnrelatedOverlaysButKeepEditedHeaders(@TempDir scratch: Path) = runBlocking(Dispatchers.IO) {
+        lateinit var header: VirtualFile
+        lateinit var entry: VirtualFile
+        lateinit var unrelated: VirtualFile
+        runInEdtAndWait {
+            header = fixture.addFileToProject("src/used.slangh", "// header\n").virtualFile
+            entry = fixture.addFileToProject("src/used.slang", "#include \"used.slangh\"\n$SHADER\n").virtualFile
+            unrelated = fixture.addFileToProject("src/unrelated.slang", "// unrelated\n").virtualFile
+            FileDocumentManager.getInstance().saveAllDocuments()
+        }
+        val inputs = setOf(entry, header)
+        val paths = listOf(entry.parent.toNioPath())
+        edit(unrelated, "#error unrelated\n")
+        val clean = ShaderInputs(entry, paths, scratch, inputs)
+        assertEquals(entry.toNioPath(), clean.source)
+        assertFalse(Files.exists(scratch.resolve("inputs")))
+        edit(header, "#warning edited\n")
+        val staged = ShaderInputs(entry, paths, scratch, inputs)
+        assertTrue(staged.source.startsWith(scratch))
+        assertEquals("#warning edited\n", Files.readString(staged.source.resolveSibling(header.name)))
+        assertFalse(Files.exists(staged.source.resolveSibling(unrelated.name)))
+    }
+
+    @Test
+    fun sameLengthDiskEditWithRestoredTimestampInvalidatesValidation() = runBlocking(Dispatchers.IO) {
+        val compiler = fixture.project.service<ShaderCompiler>()
+        val variant = ShaderVariant()
+        val path = target.file.toNioPath()
+        runInEdtAndWait { FileDocumentManager.getInstance().saveAllDocuments() }
+        val before = Files.getLastModifiedTime(path)
+        val first = compiler.compile(target, variant, validation = true)
+        assertTrue(first.success && first.completeInputs, first.log)
+        val starts = Compiler.processStarts
+        try {
+            Files.writeString(path, SHADER.replace("dispatchMain", "differentOne"))
+            Files.setLastModifiedTime(path, before)
+            assertEquals(SHADER.length.toLong(), Files.size(path))
+            val changed = compiler.compile(target, variant, validation = true)
+            assertFalse(changed.success, changed.log)
+            assertEquals(starts + 1, Compiler.processStarts)
+        } finally {
+            Files.writeString(path, SHADER)
+        }
+    }
+
+    @Test
     fun mapsEditedHeaderDiagnosticToOriginalUtf16Column() = runBlocking(Dispatchers.IO) {
         lateinit var header: VirtualFile
         runInEdtAndWait {
@@ -310,14 +412,7 @@ internal class ShaderCompilationTest {
             assertNull(result.output)
             return (result.shaderInterface as PipelineArtifact.Spirv).module
         }
-        val links = pipelineLinks("""
-            [
-              {"name":"Draw","vertex":{"file":"a.slang","entry":"dispatchMain"},
-               "fragment":{"file":"b.slang","entry":"dispatchMain"}},
-              {"name":"Tiles","writer":{"file":"a.slang","entry":"dispatchMain","buffer":"tiles"},
-               "reader":{"file":"b.slang","entry":"dispatchMain","buffer":"tiles"}}
-            ]
-        """.trimIndent())
+        val link = PipelineLink("Draw", PipelineEntry("a.slang", "dispatchMain"), PipelineEntry("b.slang", "dispatchMain"))
         val vertex = reflect("vertex", """
             struct Camera { float4 position; };
             [[vk::binding(0,1)]] ConstantBuffer<Camera> camera;
@@ -330,7 +425,7 @@ internal class ShaderCompilationTest {
                 return image.Load(int3(uv));
             }
         """.trimIndent())
-        val issues = links.first().problems(vertex, pixel)
+        val issues = link.problems(vertex, pixel)
         assertEquals(2, issues.size, issues.toString())
         assertTrue(issues.any { "VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER" in it && "VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE" in it })
         assertTrue(issues.any { "float2" in it && "float3" in it })
@@ -345,7 +440,9 @@ internal class ShaderCompilationTest {
             [shader("fragment")] float dispatchMain() : SV_Target { return tiles[0].weight; }
         """.trimIndent()
         val reader = reflect("fragment", "$record\n$read")
-        assertTrue(links.last().problems(writer, reader).isEmpty())
+        val output = checkNotNull(writer.record("tiles"))
+        fun difference(input: CompiledInterface) = output.difference(checkNotNull(input.record("tiles")))
+        assertNull(difference(reader))
         assertEquals(32L, checkNotNull(writer.descriptors.values.single()).offsets["weight"])
         // Slang 2026.22 JSON omits this explicit offset. The emitted decorations are authoritative.
         val explicit = reflect("fragment", """
@@ -356,12 +453,12 @@ internal class ShaderCompilationTest {
         assertEquals(64L, binding.offsets["tint"])
         assertEquals(80L, binding.offsets["weight"])
         assertEquals(96L, binding.stride)
-        assertEquals(1, links.last().problems(writer, explicit).size)
+        assertNotNull(difference(explicit))
         val unused = reflect("fragment", """
             struct Tile { float weight; float4 tint; float scale; };
             ${read.replace("tiles[0].weight", "tiles[0].tint.x")}
         """.trimIndent())
-        val conflict = links.last().problems(writer, unused).single()
+        val conflict = checkNotNull(difference(unused)).description()
         assertTrue("weight" in conflict && "scale" in conflict, conflict)
         assertFalse("accesses" in conflict || "this shader reads" in conflict, conflict)
         edit(target.file, """
@@ -378,11 +475,9 @@ internal class ShaderCompilationTest {
         } else {
             val overlap = (rejected.shaderInterface as PipelineArtifact.Spirv).module
             assertNull(overlap.record("tiles"))
-            assertTrue(links.last().problems(writer, overlap).isEmpty())
         }
         val reordered = reflect("fragment", "struct Tile { float weight; float4 tint; float scale; };\n$read")
-        assertEquals(1, links.last().problems(writer, reordered).size)
-        assertTrue(pipelineLinks("""[{"name":"unresolved"}]""").isEmpty())
+        assertNotNull(difference(reordered))
         assertNull(compiledInterface(ByteArray(24), "main", "vertex"))
     }
 
@@ -398,7 +493,7 @@ internal class ShaderCompilationTest {
         for (output in listOf(ShaderOutput.SPIRV, ShaderOutput.SPIRV_ASM)) {
             val variant = ShaderVariant(target = output.id)
             val checks = outputChecks(fixture.project, output, true)
-            val missing = compileShader(fixture.project, shader, variant, validation = true, checks = OutputChecks(emptyMap(), null))
+            val missing = compileShader(fixture.project, shader, variant, validation = true, checks = OutputChecks(emptyMap()))
             assertTrue(missing.success)
             assertTrue("PATH" in missing.checkSummary)
             if ("spirv-val" !in checks.tools || output == ShaderOutput.SPIRV_ASM && "spirv-as" !in checks.tools) {
@@ -426,7 +521,7 @@ internal class ShaderCompilationTest {
         assertTrue(executable.toFile().setExecutable(true))
         fun checks(): OutputChecks {
             val revision = checkNotNull(DiskRevision.read(executable, followLinks = true))
-            return OutputChecks(mapOf("validator" to CheckTool(executable, revision)), null)
+            return OutputChecks(mapOf("validator" to CheckTool(executable, revision)))
         }
         val original = checks()
         val command = CheckCommand(emptyList(), Regex("error:"))
@@ -445,10 +540,10 @@ internal class ShaderCompilationTest {
             val executable = Files.writeString(directory.resolve(name), "#!/bin/sh\necho '$text'\nexit $exit\n")
             assertTrue(executable.toFile().setExecutable(true))
             val revision = checkNotNull(DiskRevision.read(executable, followLinks = true))
-            val checks = OutputChecks(mapOf(name to CheckTool(executable, revision)), null)
+            val checks = OutputChecks(mapOf(name to CheckTool(executable, revision)))
             val binary = Files.writeString(directory.resolve("shader.${format.suffix}"), "; Version: 1.5\n.target sm_75\n")
             return checks.checkOutput(
-                fixture.project, format, binary, target, ShaderVariant(target = format.id), ShaderResult(true, emptyList()), false,
+                fixture.project, format, binary, target, ShaderVariant(target = format.id), ShaderResult(ValidationOutcome.COMPILED, emptyList()), false,
             )
         }
         assertFalse(check(ShaderOutput.DXIL_ASM, "dxa", 0, "Assembly failed.").success)
@@ -491,9 +586,9 @@ internal class ShaderCompilationTest {
             assertEquals(message("build.check.accepted", id, tool), result.checkSummary)
             if (id == "cpp" || id.startsWith("dxil")) {
                 val artifact = checkNotNull(result.shaderInterface) { result.log }
-                assertNull(HostLayout(24, mapOf("tint" to 4)).problem("Tiles", "tiles", artifact))
-                val issue = HostLayout(48, emptyMap()).problem("Tiles", "tiles", artifact)
-                assertTrue(issue != null && "24" in issue, "$id: $issue")
+                val record = checkNotNull(artifact.record("tiles"))
+                assertEquals(24L, record.stride, id)
+                assertEquals(4, record.fieldOffset("tint"), id)
             }
             val damaged = when (format) {
                 ShaderOutput.SPIRV -> "bad!"
@@ -560,7 +655,7 @@ internal class ShaderCompilationTest {
         damaged: String,
     ) {
         val binary = Files.writeString(directory.resolve("shader.${format.suffix}"), damaged)
-        val rejected = checks.checkOutput(fixture.project, format, binary, shader, variant, ShaderResult(true, emptyList()), true)
+        val rejected = checks.checkOutput(fixture.project, format, binary, shader, variant, ShaderResult(ValidationOutcome.COMPILED, emptyList()), true)
         assertFalse(rejected.success || rejected.checkSkipped, rejected.log)
         assertNull(rejected.output)
         assertNull(rejected.shaderInterface)
@@ -587,28 +682,45 @@ internal class ShaderCompilationTest {
             if (result.unavailable || format == ShaderOutput.CPP && result.checkSkipped) continue
             assertTrue(result.success, result.log)
             val artifact = checkNotNull(result.shaderInterface) { result.log }
-            assertNull(HostLayout(24, mapOf("tint" to 4)).problem("Link", "tiles", artifact))
-            val mismatch = HostLayout(null, mapOf("tint" to 16)).problem("Link", "tiles", artifact)
-            assertTrue(mismatch != null && "16" in mismatch && "4" in mismatch, result.log)
+            val record = checkNotNull(artifact.record("tiles"))
+            assertEquals(24L, record.stride)
+            assertEquals(4, record.fieldOffset("tint"))
         }
     }
 
     @Test
-    fun requirementsUseEmittedCapabilitiesEvenWithoutPipelineConfiguration() = runBlocking(Dispatchers.IO) {
-        val checks = OutputChecks(emptyMap(), """{"spirv":{"OpCapability":[]}}""")
+    fun warnsOnlyWhenEmittedSpirvExceedsTheExplicitProfile(@TempDir directory: Path) {
+        val binary = directory.resolve("shader.spv")
+        val checks = OutputChecks(emptyMap())
+        fun warnings(minor: Int, profile: String): List<String> {
+            Files.write(binary, byteArrayOf(3, 2, 35, 7, 0, minor.toByte(), 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0))
+            val result = checks.checkOutput(
+                fixture.project, ShaderOutput.SPIRV, binary, target, ShaderVariant(profile = profile), ShaderResult(ValidationOutcome.COMPILED, emptyList()), false,
+            )
+            assertTrue(result.success)
+            return result.diagnostics.map { it.message }
+        }
+        assertEquals(listOf(message("build.requirements.shader.model", "spirv_1_6", "spirv_1_5")), warnings(6, "spirv_1_5"))
+        assertTrue(warnings(5, "spirv_1_5").isEmpty())
+        assertTrue(warnings(6, "").isEmpty())
+        assertTrue(warnings(7, "spirv_1_5").isEmpty())
+    }
+
+    @Test
+    fun missingValidatorStillAllowsArtifactDecoding() = runBlocking(Dispatchers.IO) {
+        val checks = OutputChecks(emptyMap())
         val result = compileShader(fixture.project, target, ShaderVariant(), validation = true, checks = checks)
         assertTrue(result.success, result.log)
-        assertNull(result.shaderInterface)
-        val warning = result.diagnostics.single { "OpCapability" in it.message }
-        assertFalse(warning.error)
-        assertEquals(target.file, warning.file)
-        assertTrue("slang-targets.json" in warning.message && "1" in warning.message, warning.message)
+        assertTrue(result.shaderInterface is PipelineArtifact.Spirv)
+        assertTrue(result.checkSkipped)
+        assertTrue(result.diagnostics.none { "OpCapability" in it.message })
     }
 
     @Test
     fun validationLinksTheRequestedEntryAndDiscardsTheBinary() = runBlocking(Dispatchers.IO) {
         val result = compileShader(fixture.project, target, ShaderVariant(), validation = true)
         assertTrue(result.success, result.toString())
+        assertTrue(result.shaderInterface is PipelineArtifact.Spirv)
         assertNull(result.output)
         assertEquals(setOf(target.file), result.inputs)
 
@@ -716,10 +828,7 @@ internal class ShaderCompilationTest {
                 assertEquals(result.downstream, compiled.downstream)
                 return checkNotNull(compiled.shaderInterface)
             }
-            val link = pipelineLinks("""
-                [{"name":"Draw","vertex":{"file":"a.slang","entry":"dispatchMain"},
-                  "fragment":{"file":"b.slang","entry":"dispatchMain"}}]
-            """.trimIndent()).single()
+            val link = PipelineLink("Draw", PipelineEntry("a.slang", "dispatchMain"), PipelineEntry("b.slang", "dispatchMain"))
             val vertex = signature("vertex", """
                 struct Out { float4 position : SV_Position; float2 uv : TEXCOORD2; };
                 [shader("vertex")] Out dispatchMain() { return {float4(0,0,0,1),float2(1,0)}; }
@@ -742,10 +851,7 @@ internal class ShaderCompilationTest {
                 }
             """.trimIndent())
             assertTrue(link.problems(textureVertex, texturePixel).isEmpty())
-            val shared = pipelineLinks("""
-                [{"name":"Draw","vertex":{"file":"a.slang","entry":"dispatchMain"},
-                  "fragment":{"file":"b.slang","entry":"dispatchMain"},"sharedRegisters":true}]
-            """.trimIndent()).single()
+            val shared = PipelineLink("Draw", link.producer, link.consumer, sharedRegisters = true)
             val conflict = shared.problems(textureVertex, texturePixel).single()
             assertTrue("t3, space2" in conflict && "Texture2D" in conflict && "Texture3D" in conflict, conflict)
         } else {
@@ -768,6 +874,85 @@ internal class ShaderCompilationTest {
         runInEdtAndWait { NativeServerSupport.disable(fixture.project) }
         reject()
         assertEquals(starts, Compiler.processStarts)
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX, OS.MAC)
+    fun unrelatedEditsPreserveRunningSaveValidationAndDependentEditsStopIt(@TempDir sdk: Path) =
+        runBlocking(Dispatchers.IO) {
+            val process = Files.writeString(sdk.resolve("slangc"), $$$"""
+                #!/bin/sh
+                printf '%s\n' "$$" >> "$0.started"
+                exec sleep 30
+            """.trimIndent() + "\n")
+            val server = Files.writeString(sdk.resolve("slangd"), "#!/bin/sh\nexit 1\n")
+            assertTrue(process.toFile().setExecutable(true))
+            assertTrue(server.toFile().setExecutable(true))
+            lateinit var other: VirtualFile
+            runInEdtAndWait {
+                other = fixture.addFileToProject("other.slang", "// unrelated\n").virtualFile
+                val settings = ProjectSettings.getInstance(fixture.project)
+                settings.setState(settings.state.copy(
+                    explicitSlangdLocation = sdk.toString(),
+                    shaderBuilds = BuildOptions(validation = ValidationMode.SAVE),
+                ))
+            }
+            IndexingTestUtil.waitUntilIndexesAreReady(fixture.project)
+            val validation = fixture.project.service<ShaderValidation>()
+            edit(target.file, "$SHADER\n// saved\n")
+            runInEdtAndWait {
+                val manager = FileDocumentManager.getInstance()
+                manager.saveDocument(checkNotNull(manager.getDocument(target.file)))
+            }
+            val marker = sdk.resolve("slangc.started")
+            withTimeout(10.seconds) {
+                while (!Files.exists(marker) || Files.size(marker) == 0L) delay(20.milliseconds)
+                val handle = ProcessHandle.of(Files.readAllLines(marker).single().toLong()).orElseThrow()
+                edit(other, "// unrelated edit\n")
+                assertTrue(handle.isAlive)
+                assertEquals(1, validation.coverage(target.file).running)
+                edit(target.file, "$SHADER\n// superseded\n")
+                while (handle.isAlive) delay(20.milliseconds)
+                assertEquals(1, validation.coverage(target.file).stale)
+                assertEquals(1, Files.readAllLines(marker).size)
+            }
+        }
+
+    @Test
+    @EnabledOnOs(OS.LINUX, OS.MAC)
+    fun cancellingOneConsumerKeepsSharedValidationAndLastCancellationCleansUp(@TempDir sdk: Path) = runBlocking(Dispatchers.IO) {
+        val process = Files.writeString(sdk.resolve("slangc"), $$$"""
+            #!/bin/sh
+            printf '%s %s\n' "$$" "$PWD" >> "$0.started"
+            exec sleep 30
+        """.trimIndent() + "\n")
+        val server = Files.writeString(sdk.resolve("slangd"), "#!/bin/sh\nexit 1\n")
+        assertTrue(process.toFile().setExecutable(true))
+        assertTrue(server.toFile().setExecutable(true))
+        runInEdtAndWait {
+            val settings = ProjectSettings.getInstance(fixture.project)
+            settings.setState(settings.state.copy(explicitSlangdLocation = sdk.toString()))
+        }
+        val compiler = fixture.project.service<ShaderCompiler>()
+        val marker = sdk.resolve("slangc.started")
+        fun validate() = async { compiler.compile(target, ShaderVariant(), validation = true) }
+        withTimeout(10.seconds) {
+            val a = validate()
+            val b = validate()
+            while (!Files.exists(marker) || Files.size(marker) == 0L) delay(20.milliseconds)
+            val (pid, scratch) = Files.readAllLines(marker).single().split(' ', limit = 2)
+            val handle = ProcessHandle.of(pid.toLong()).orElseThrow()
+            a.cancelAndJoin()
+            assertTrue(b.isActive)
+            assertTrue(handle.isAlive)
+            b.cancelAndJoin()
+            assertFalse(handle.isAlive)
+            assertFalse(Files.exists(Path.of(scratch)))
+            assertEquals(1, Files.readAllLines(marker).size)
+            val retry = validate()
+            while (Files.readAllLines(marker).size < 2) delay(20.milliseconds)
+            retry.cancelAndJoin()
+        }
     }
 
     @Test

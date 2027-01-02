@@ -21,7 +21,7 @@ def sdk(output):
     python("-m", "dev.targets.upstream", os.getenv("SLANG_UPSTREAM", ".ci/slang"),
            "--filecheck", Path(bindir) / "FileCheck")
     python("-m", "dev.targets.sdk_probe", "--count", "12", "--callable")
-    python("-m", "unittest", "dev.targets.test_sdk_worker")
+    python("-m", "unittest", "dev.targets.test_sdk_worker", "dev.targets.test_sdk_recovery")
 
 
 def collect(output, extended):

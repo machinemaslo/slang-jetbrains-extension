@@ -24,7 +24,14 @@ import org.eclipse.lsp4j.MarkupKind
 import slanglsp.SlangBundle
 import slanglsp.analysis.AnalysisDeadline
 import slanglsp.analysis.EditorIncludeInputs
+import slanglsp.analysis.ProjectTrust
+import slanglsp.build.ShaderCompiler
+import slanglsp.build.analysisSettings
+import slanglsp.build.effectiveVariant
 import slanglsp.build.targets.ShaderOutput
+import slanglsp.build.validation.ShaderValidation
+import slanglsp.build.validation.ValidationReport
+import slanglsp.build.validation.ValidationState
 import slanglsp.editor.inspections.packing.BufferLayout
 import slanglsp.editor.inspections.packing.PackingTarget
 import slanglsp.editor.inspections.packing.PackingTypes
@@ -32,10 +39,18 @@ import slanglsp.editor.navigation.NavigationTargets
 import slanglsp.editor.navigation.gpu.captureChoices
 import slanglsp.editor.navigation.gpu.examples
 import slanglsp.editor.navigation.isSlangIdentifier
+import slanglsp.gpu.connections.ShaderDeclarations
 import slanglsp.gpu.runtime.RuntimeIndex
 import slanglsp.gpu.runtime.binding
+import slanglsp.gpu.validation.CompiledBufferLayout
+import slanglsp.gpu.validation.PipelineArtifact
+import slanglsp.gpu.validation.TargetLayoutChange
+import slanglsp.gpu.validation.bufferLayout
+import slanglsp.gpu.validation.changes
 import slanglsp.language.adjacentCodeToken
+import slanglsp.language.directiveAwareTokens
 import slanglsp.language.matchingCodeDelimiter
+import slanglsp.settings.project.ProjectSettings
 import slanglsp.server.BuiltinFiles
 import slanglsp.server.nativeclient.NativeNavigationRequests
 import slanglsp.server.nativeclient.NativeSignatureRequests
@@ -142,8 +157,9 @@ internal fun HoverDefinition.withLayout(target: PsiElement, origin: VirtualFile?
     if (storage?.implicitEntry?.usesDefaultPushConstants(target.project) == false) return copy(storage = null)
     val file = target.containingFile
     if (!file.withinLayoutLimit()) return if (storage?.vulkanPush == true) copy(storage = null) else this
+    val buffer = if ("StructuredBuffer" in signature) emittedBuffer(target) else null
     val payload = storage?.payload
-    return when {
+    val definition = when {
         payload != null || storage?.vulkanPush == true -> {
             val sources = file.project.service<LayoutCache>().resolve(file, origin)
             copy(
@@ -154,6 +170,87 @@ internal fun HoverDefinition.withLayout(target: PsiElement, origin: VirtualFile?
         structOwner != null && target.adjacentCodeToken()?.textMatches("(") != true ->
             copy(field = layoutsFor(target.containingFile).field(target, origin))
         else -> structLayoutDetails(target, origin)?.let { copy(layout = it) } ?: this
+    }
+    if (buffer == null) return definition
+    return definition.copy(
+        layout = definition.layout?.takeIf { it.size == buffer.stride && it.agreesWithOffsets(buffer.offsets) },
+        details = definition.details + buffer.properties,
+    )
+}
+
+private class EmittedBuffer(val stride: Long, val offsets: Map<String, Long>, val properties: List<ShaderProperty>)
+
+/** Only the active build of a unique global in this translation unit can supply its emitted stride. */
+private fun emittedBuffer(target: PsiElement): EmittedBuffer? {
+    val project = target.project
+    val validation = project.serviceIfCreated<ShaderValidation>() ?: return null
+    val compiler = project.serviceIfCreated<ShaderCompiler>() ?: return null
+    val file = target.containingFile
+    val source = file.virtualFile ?: return null
+    if (!ProjectTrust.isTrusted(project)) return null
+    val active = ProjectSettings.getInstance(project).activeShaderVariant()
+    val publication = validation.revision.value
+    val dependencies = compiler.dependencyRevision
+    val reports = validation.results(source)
+    val report = reports.singleOrNull { it.target.file == source && it.variant == active } ?: return null
+    if (report.state != ValidationState.PASSED) return null
+    val resources = CachedValuesManager.getCachedValue(file) {
+        val declarations = ShaderDeclarations(directiveAwareTokens(file.viewProvider.contents).toList())
+        CachedValueProvider.Result.create(declarations, file)
+    }
+    val declaration = resources.unique(target.text) ?: return null
+    if (declaration.offset != target.textOffset ||
+        declaration.type != "StructuredBuffer" && declaration.type != "RWStructuredBuffer"
+    ) return null
+
+    fun currentLayout(build: ValidationReport): CompiledBufferLayout? {
+        val evidence = compiler.currentEvidence(build.target, build.variant, build.result ?: return null) ?: return null
+        return evidence.artifact.bufferLayout(declaration)
+    }
+
+    val layout = currentLayout(report) ?: return null
+    val changes = layout.changes(
+        report, reports,
+        settings = { analysisSettings(project, effectiveVariant(project, it.target, it.variant)) },
+        currentLayout = ::currentLayout,
+    )
+    val stride = layout.record.stride
+    val properties = buildList {
+        addAll(layout.properties(changes))
+        val address = layout.address ?: return@buildList
+        val peer = validation.linkedStage(report) ?: return@buildList
+        val other = compiler.currentEvidence(peer.target, active, peer.result ?: return@buildList) ?: return@buildList
+        val stage = (other.artifact as? PipelineArtifact.Spirv)?.module ?: return@buildList
+        val peerStride = stage.bufferStride(address) ?: return@buildList
+        // A common descriptor does not imply that the stages access the same bytes.
+        if (peerStride != stride) {
+            val label = SlangBundle.message("documentation.shader.peer.stride", peer.target.file.name, peer.target.entry)
+            add(ShaderProperty(label, peerStride.toString(), bytes = true))
+        }
+    }
+    if (validation.revision.value != publication || compiler.dependencyRevision != dependencies) return null
+    return EmittedBuffer(stride, layout.record.offsets(), properties)
+}
+
+internal fun CompiledBufferLayout.properties(changes: List<TargetLayoutChange>): List<ShaderProperty> = buildList {
+    fun stride(target: String, value: Long) {
+        val label = SlangBundle.message("documentation.shader.target.stride", target)
+        add(ShaderProperty(label, value.toString(), bytes = true))
+    }
+
+    fun offset(layout: CompiledBufferLayout, field: String) {
+        val value = layout.record.fieldOffset(field) ?: return
+        val label = SlangBundle.message("documentation.shader.target.offset", layout.target, field)
+        add(ShaderProperty(label, value.toString(), bytes = true))
+    }
+
+    stride(target, record.stride)
+    val shown = mutableSetOf<String>()
+    for (peer in changes) {
+        peer.change.stride?.let { stride(peer.layout.target, it) }
+        val field = peer.change.field ?: continue
+        if (shown.add(field)) offset(this@properties, field)
+        offset(peer.layout, field)
     }
 }
 
@@ -188,6 +285,7 @@ internal object NativeHoverDocumentation {
     data class Page(
         val html: String, val externalUrl: String? = null, val reusable: Boolean = true, val sourceName: String? = null,
         val layoutSourcePath: String? = null,
+        val bufferRevision: BufferRevision? = null,
     )
 
     class Hover(val preview: Page?, val finish: () -> Page?)
@@ -244,7 +342,9 @@ internal object NativeHoverDocumentation {
         }
         val cachePresentation = project.serviceIfCreated<RuntimeIndex>()?.file(virtualFile.path) == null
         if (cachePresentation && pageKey != null) {
-            pages?.get(pageKey)?.let { cached -> return Hover(null) { cached.takeIf { current(forReuse = true) } } }
+            pages?.get(pageKey)?.let { cached ->
+                return Hover(null) { cached.takeIf { current(forReuse = true) && pages[pageKey] === cached } }
+            }
         }
 
         val sizeExpression = runReadActionBlocking { if (file.isValid) VerifiedConstant.sizeExpressionAt(file, tokenOffset) else null }
@@ -287,7 +387,7 @@ internal object NativeHoverDocumentation {
             } else {
                 render()
             }
-            page?.takeIf { current() }
+            page?.takeIf { current() && (it.bufferRevision == null || it.bufferRevision == project.bufferRevision()) }
         }
     }
 
@@ -421,6 +521,7 @@ internal object NativeHoverDocumentation {
                 return@runReadActionBlocking Page(definition.render(project, document).toString())
             }
 
+            val revision = if ("StructuredBuffer" in presentation.signature) project.bufferRevision() else null
             val prepared = presentation.takeIf { it.signature.isNotEmpty() }
                 ?.prepare(project, document, sourceTarget ?: file.findElementAt(hoverOffset))
             buildString {
@@ -437,7 +538,8 @@ internal object NativeHoverDocumentation {
                 }
             }.takeIf { it.isNotBlank() }?.let {
                 val layoutPath = sourceTarget?.containingFile?.virtualFile?.path
-                Page(it, externalUrl, reusable, parts.fileName, layoutPath)
+                // Compiler evidence can change independently of PSI, colors and the selected variant.
+                Page(it, externalUrl, reusable, parts.fileName, layoutPath, revision)
             }
         }
     }

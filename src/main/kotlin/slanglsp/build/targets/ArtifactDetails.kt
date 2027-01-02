@@ -24,10 +24,12 @@ internal fun artifactDetails(path: Path, target: String): String? = try {
 
 private fun readDetails(path: Path, target: String): String? {
     val format = shaderOutput(target)
-    if (format != ShaderOutput.METALLIB && format != ShaderOutput.WGSL &&
+    if (format != ShaderOutput.SPIRV && format != ShaderOutput.SPIRV_ASM &&
+        format != ShaderOutput.METALLIB && format != ShaderOutput.WGSL &&
         format != ShaderOutput.PTX && format != ShaderOutput.LLVM_SHADER_IR
     ) return null
     val header = Files.newInputStream(path).use { it.readNBytes(HEADER_LIMIT) }
+    if (format == ShaderOutput.SPIRV) return spirvSummary(binaryDeclarations(header))
     if (format == ShaderOutput.METALLIB) {
         return metalFunction(header, Files.size(path))?.let { message("build.output.metal.function", it) }
     }
@@ -35,7 +37,9 @@ private fun readDetails(path: Path, target: String): String? {
     // Ignore an incomplete last line, including tokens split at the read limit.
     val end = header.lastIndexOf('\n'.code.toByte())
     if (end < 0) return null
-    val lines = String(header, 0, end, Charsets.US_ASCII).lineSequence().map { it.trim() }
+    val text = String(header, 0, end, Charsets.US_ASCII)
+    if (format == ShaderOutput.SPIRV_ASM) return spirvSummary(assemblyDeclarations(text))
+    val lines = text.lineSequence().map { it.trim() }
     return when (format) {
         ShaderOutput.WGSL -> {
             val directives = lines.takeWhile(wgslDirective::matches).take(9).toList()
@@ -55,6 +59,12 @@ private fun readDetails(path: Path, target: String): String? {
             message("build.output.llvm.triple", triple.groupValues[1])
         }
     }
+}
+
+private fun spirvSummary(declarations: Set<Pair<String, String>>?): String? {
+    if (declarations.isNullOrEmpty()) return null
+    val summary = declarations.take(16).joinToString(", ") { (kind, value) -> "$kind $value" }
+    return message("build.output.spirv.requirements", if (declarations.size > 16) "$summary…" else summary)
 }
 
 /** Recognize only the single-function macOS MTLB table observed in the pinned native fixture. */

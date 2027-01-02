@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import re
+from statistics import median
 import subprocess
 import sys
 
@@ -11,7 +12,7 @@ from dev.targets.replay import parse_json
 from .model import ROOT, TRIPLETS
 
 
-# Each selectable output has one native owner. The collector also verifies the
+# Each native output fixture has one owner. The collector also verifies the
 # relationship between the input, independent tool invocation and its product.
 OUTPUTS = {
     "spirv": ("linux", "validation", "common.stages.spirv"),
@@ -44,15 +45,18 @@ CAPTURE_SUITES = {"software", "software-ide", "benchmark", "stability"}
 STRICT = "ShaderCompilationTest.installedToolchainChecksEverySupportedLinuxFixtureWithoutSkipping"
 CASES = {
     "plugin": (
-        "ShaderOutputTest.recognizesConcreteSlangOutputsAndRejectsDisabledVariants",
+        "ShaderOutputTest.recognizesAllConcreteSlangOutputsAndAliases",
         "ShaderOutputTest.selectableTargetsUseVerifiedArtifactSuffixesAndDownstreamCompilers",
         "ShaderOutputTest.selectableTargetsAcceptOnlyVerifiedProfiles",
         "ShaderOutputTest.onlyMatchingProfilesRoundTripIncludingEmptySourceDefaults",
         "ShaderCompilationTest.recognizedTargetsAndAliasesMatchInstalledCompiler",
-        "ShaderCompilationTest.eachSelectableTargetReportsSourceErrorsAndDisabledTargetsRefuseCompilation",
+        "ShaderCompilationTest.everyTargetReportsSourceErrors",
+        "ShaderCompilationTest.frontendTargetsNeverPublishAnArtifact",
+        "ShaderCompilationTest.validatesRealVmFramingAndRejectsCorruptLengths",
         "ShaderCompilationTest.eachSelectableOutputDistinguishesMissingValidatorsFromUnsupportedChecks",
         "ShaderCompilationTest.compiledPipelineUsesRealLocationsDescriptorsAndBufferOffsets",
-        "ShaderCompilationTest.requirementsUseEmittedCapabilitiesEvenWithoutPipelineConfiguration",
+        "ShaderCompilationTest.missingValidatorStillAllowsArtifactDecoding",
+        "StageSelectionTest.comparesOnlySelectedCurrentArtifactsWithoutHostFiles",
         "ShaderBuildUiTest.missingValidatorKeepsTheBuildUsableAndMarksPartialCoverage",
     ),
     "output-tools": (STRICT, "ShaderValidationTest.automaticChecksRejectOverlappingOutputAndClearAfterRepair"),
@@ -90,7 +94,24 @@ def required_cases(name, platform):
     return list(CASES.get(name, ()) + (PLATFORM_CASES[platform] if name == "plugin" else ()))
 
 
+def validate_frontend(rows):
+    if not isinstance(rows, dict) or rows.keys() != set(TARGETS):
+        raise ValueError("incomplete frontend target inventory")
+    for target, result in rows.items():
+        if not isinstance(result, dict) or result.get("negative") != "E30015":
+            raise ValueError(f"{target}: missing frontend rejection")
+        samples = result.get("positiveNs")
+        if (not isinstance(samples, list) or len(samples) != 3
+                or any(type(ns) != int or ns <= 0 for ns in samples)):
+            raise ValueError(f"{target}: missing successful frontend timings")
+        # Allow hosted CPU variance and a single slow launch per target.
+        if median(samples) > 1_500_000_000:
+            raise ValueError(f"{target}: median frontend time exceeds 1500 ms")
+
+
 def validate_row(name, platform, row):
+    if name == "frontend":
+        validate_frontend(row.get("frontend"))
     if name in CAPTURE_SUITES:
         captures = row.get("captures")
         if (not isinstance(captures, list) or len(captures) != 2 or captures[0] == captures[1]
@@ -191,12 +212,12 @@ def collect(name, directory):
 
 def focused(target, platform=sys.platform):
     if target not in OUTPUTS:
-        return ("plugin", "extended" if platform == "linux" else "native")
+        return ("frontend", "plugin", "extended") if platform == "linux" else ("plugin", "native")
     owner = OUTPUTS[target][0]
     if owner != platform:
         raise ValueError(f"{target} requires {owner} for native validation")
     if target in ("cuda", "ptx"):
-        return ("backend.cuda", "output-tools")
+        return ("frontend", "backend.cuda", "output-tools")
     if platform != "linux":
         return ("plugin", "native")
-    return ("plugin", "extended", "reflection", "output-tools")
+    return ("frontend", "plugin", "extended", "reflection", "output-tools")

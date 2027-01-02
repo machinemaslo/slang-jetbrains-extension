@@ -61,7 +61,7 @@ internal class ShaderBuildSettingsTest {
             val options = listOf("-entry", "main", "-target", alias)
             assertEquals(target, checkNotNull(recordedVariant("Imported", options, emptyList())).target)
         }
-        assertNull(recordedVariant("Host", listOf("-entry", "main", "-target", "callable"), emptyList()))
+        assertEquals("host-callable", recordedVariant("Host", listOf("-entry", "main", "-target", "callable"), emptyList())?.target)
         val assembly = listOf("-entry", "main", "-target", "spirv-assembly", "-profile", "spirv_1_5", "-emit-spirv-directly")
         val direct = checkNotNull(recordedVariant("Assembly", assembly, emptyList()))
         assertEquals("spirv-asm", direct.target)

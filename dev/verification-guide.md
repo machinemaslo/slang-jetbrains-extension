@@ -12,10 +12,13 @@ For Slang 2026.22 the common compute fixture has 29 successful frontend
 reflections and four expected rejections. `c` must report E36107; `cuobj`,
 `host-cpp` and `torch` must report E52009. The compiler exit code and
 diagnostic must agree. IntelliJ tests check aliases, selectable variants,
-profiles, file suffixes, missing validators and invalid sources. Recognizing
-a compiler output does not imply it is available in Shader Builds.
+profiles, file suffixes, missing validators and invalid sources. The Linux
+`frontend` suite separately checks valid and invalid source without requesting
+reflection on all 33 targets. It measures three successful launches per target
+and requires median latency below 1.5 seconds. Shader Builds also checks
+`slangvm` kernel framing without executing the generated module.
 
-| Native runner | Selectable outputs | Independent checks |
+| Native runner | Native fixtures | Independent checks |
 |---|---|---|
 | Linux | `spirv`, `spirv-asm`, `glsl` | SPIR-V Tools, glslang, stage pairs and software Vulkan replay |
 | Linux | `cpp`, `llvm-shader-ir` | native compilation, host layout and dispatch, LLVM verifier |

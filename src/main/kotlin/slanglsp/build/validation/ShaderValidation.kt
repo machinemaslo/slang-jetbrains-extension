@@ -36,7 +36,6 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -45,6 +44,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import slanglsp.analysis.ProjectTrust
@@ -56,9 +56,8 @@ import slanglsp.build.ShaderTargets
 import slanglsp.build.ShaderVariant
 import slanglsp.build.ValidationMode
 import slanglsp.build.discoveryChanges
-import slanglsp.build.engine.REQUIREMENTS_FILE
 import slanglsp.build.hasStoredDependencies
-import slanglsp.gpu.validation.PIPELINE_FILE
+import slanglsp.gpu.validation.StageSelection
 import slanglsp.gpu.validation.pipelineDiagnostics
 import slanglsp.language.SlangFileType
 import slanglsp.settings.project.ProjectSettings
@@ -89,6 +88,24 @@ internal class ShaderValidation(private val project: Project, private val scope:
     private val problems = ValidationProblems(project)
     private val history = ValidationHistory()
     private val publications = MutableStateFlow(0L)
+    private class LinkedStages(val revision: Long, val peers: Map<ShaderTarget, ValidationReport>)
+
+    @Volatile private var linked = LinkedStages(-1L, emptyMap())
+    val linkedRevision: Long get() = linked.revision
+    @Volatile var stages = StageSelection()
+        private set
+
+    fun toggleStage(target: ShaderTarget) = synchronized(pending) {
+        stages = stages.toggle(target)
+        refreshDiagnostics()
+    }
+
+    fun linkedStage(report: ValidationReport): ValidationReport? {
+        val snapshot = linked
+        if (snapshot.revision != publications.value) return null
+        return snapshot.peers[report.target]?.takeIf { it.variant == report.variant }
+    }
+
     val revision = publications.asStateFlow()
     @Volatile var resetRevision = 0L
         private set
@@ -133,10 +150,21 @@ internal class ShaderValidation(private val project: Project, private val scope:
         watchFiles()
         scope.launch(Dispatchers.Default) {
             publications.collectLatest { revision ->
-                val (issues, config) = synchronized(pending) { history.diagnostics() to options }
-                val reports = if (issues.any { it.result?.shaderInterface != null }) {
-                    readAction { pipelineDiagnostics(project, issues) }
+                val (issues, config, selection) = synchronized(pending) {
+                    Triple(history.diagnostics(stages, options.active), options, stages)
+                }
+                val peers = mutableMapOf<ShaderTarget, ValidationReport>()
+                val reports = if (selection.vertex != null && selection.fragment != null) {
+                    readAction {
+                        peers.clear()
+                        selection.pipelineDiagnostics(project, issues, config.active) { vertex, fragment ->
+                            peers[vertex.target] = fragment
+                            peers[fragment.target] = vertex
+                        }
+                    }
                 } else issues
+                currentCoroutineContext().ensureActive()
+                linked = LinkedStages(revision, peers)
                 problems.update(reports, config) { revision == publications.value }
             }
         }
@@ -161,26 +189,16 @@ internal class ShaderValidation(private val project: Project, private val scope:
                 currentCoroutineContext().ensureActive()
                 val requests = synchronized(pending) {
                     if (generation != changes.value) return@collectLatest
+                    pending.removeAll(batch)
                     for (check in plan.skipped) {
                         history.begin(check.target, check.variant, check.trigger, skipped = true)
                     }
-                    plan.checks.map {
+                    plan.checks.mapNotNull {
                         history.begin(it.target, it.variant, it.trigger)
                     }.also { refreshDiagnostics() }
                 }
-                try {
-                    validate(requests, generation)
-                    currentCoroutineContext().ensureActive()
-                    synchronized(pending) {
-                        if (generation == changes.value) pending.removeAll(batch)
-                    }
-                } finally {
-                    synchronized(pending) {
-                        for (request in requests) {
-                            if (history.finish(request, null, cancelled = true)) refreshDiagnostics()
-                        }
-                    }
-                }
+                // collectLatest owns planning only. History cancels jobs whose inputs changed.
+                for (request in requests) validate(compiler, request)
             }
         }
     }
@@ -214,12 +232,11 @@ internal class ShaderValidation(private val project: Project, private val scope:
         }
     }
 
-    private suspend fun validate(requests: List<ValidationRequest>, generation: Long) {
-        if (requests.isEmpty()) return
-        val compiler = project.service<ShaderCompiler>()
-        // The compiler's FIFO semaphore owns the two process slots, including manual builds.
-        coroutineScope {
-            for (request in requests) launch(start = CoroutineStart.UNDISPATCHED) {
+    private fun validate(compiler: ShaderCompiler, request: ValidationRequest) {
+        scope.launch {
+            val job = currentCoroutineContext().job
+            if (!synchronized(pending) { history.attach(request, job) }) return@launch
+            try {
                 val result = try {
                     compiler.compile(request.target, request.variant, validation = true)
                 } catch (failure: IOException) {
@@ -229,7 +246,11 @@ internal class ShaderValidation(private val project: Project, private val scope:
                 currentCoroutineContext().ensureActive()
                 if (project.isDisposed || !ProjectTrust.isTrusted(project)) return@launch
                 synchronized(pending) {
-                    if (generation == changes.value && history.finish(request, result)) refreshDiagnostics()
+                    if (history.finish(request, result)) refreshDiagnostics()
+                }
+            } finally {
+                synchronized(pending) {
+                    if (history.finish(request, null, cancelled = true)) refreshDiagnostics()
                 }
             }
         }
@@ -247,7 +268,7 @@ internal class ShaderValidation(private val project: Project, private val scope:
     fun skipExplicit(target: ShaderTarget, variant: ShaderVariant) {
         discovery.start()
         synchronized(pending) {
-            history.begin(target, variant, skipped = true)
+            history.begin(target, variant, null, skipped = true)
             refreshDiagnostics()
         }
     }
@@ -264,19 +285,14 @@ internal class ShaderValidation(private val project: Project, private val scope:
 
     private fun changed(file: VirtualFile, saved: Boolean, created: Boolean = false) {
         if (project.isDisposed || !file.isInLocalFileSystem) return
-        if (file.name == REQUIREMENTS_FILE && file.parent?.path == project.basePath) {
-            resetRequirements(saved)
-            return
-        }
-        if (file.name == PIPELINE_FILE && file.parent?.path == project.basePath) {
-            refreshDiagnostics()
-            return
-        }
         val shadowed = if (created) consumers(file) else emptySet()
         if (created && shadowed.isEmpty()) return
         if (!created) {
             val source = file.isValid && file.fileType === SlangFileType && ProjectFileIndex.getInstance(project).isInContent(file)
-            if (!source && !synchronized(pending) { history.tracks(file) } && consumers(file).isEmpty()) return
+            if (!source && !synchronized(pending) { history.tracks(file) } && consumers(file).isEmpty()) {
+                synchronized(pending) { history.noteChange(file) }
+                return
+            }
         }
         if (!ProjectTrust.isTrusted(project)) return
         synchronized(pending) {
@@ -286,15 +302,12 @@ internal class ShaderValidation(private val project: Project, private val scope:
             }
             val mode = options.validation
             if (mode == ValidationMode.OFF) return
-            if (saved || mode == ValidationMode.TYPING) pending.add(file) else pending.remove(file)
-            changes.value++
-        }
-    }
-
-    private fun resetRequirements(saved: Boolean) {
-        reset()
-        if (options.validation != ValidationMode.OFF && (saved || options.validation == ValidationMode.TYPING)) {
-            refreshOpenFiles()
+            if (saved || mode == ValidationMode.TYPING) {
+                pending.add(file)
+                changes.value++
+            } else if (pending.remove(file)) {
+                changes.value++
+            }
         }
     }
 
@@ -327,10 +340,12 @@ internal class ShaderValidation(private val project: Project, private val scope:
         }, this)
         bus.subscribe(FileDocumentManagerListener.TOPIC, object : FileDocumentManagerListener {
             override fun afterDocumentSaved(document: Document) {
+                val file = documents.getFile(document) ?: return
                 val mode = options.validation
-                if (mode == ValidationMode.SAVE || mode == ValidationMode.SAVE_ALL) {
-                    documents.getFile(document)?.let { changed(it, saved = true) }
-                }
+                if (mode != ValidationMode.SAVE && mode != ValidationMode.SAVE_ALL &&
+                    project.getServiceIfCreated(ShaderCompiler::class.java)?.preservedOnSave(file) == true
+                ) return
+                changed(file, saved = true)
             }
 
             override fun unsavedDocumentDropped(document: Document) {
@@ -342,21 +357,11 @@ internal class ShaderValidation(private val project: Project, private val scope:
         bus.subscribe(VirtualFileManager.VFS_CHANGES, object : BulkFileListener {
             override fun after(events: List<VFileEvent>) {
                 if (project.isDisposed) return
-                val root = project.basePath
-                val pipelinePath = "$root/$PIPELINE_FILE"
-                val requirementsPath = "$root/$REQUIREMENTS_FILE"
                 for (event in events) {
-                    val oldPath = when (event) {
-                        is VFileMoveEvent -> event.oldPath
-                        is VFilePropertyChangeEvent -> if (event.isRename) event.oldPath else null
-                        else -> null
-                    }
-                    if (oldPath == pipelinePath) refreshDiagnostics()
-                    if (oldPath == requirementsPath) resetRequirements(saved = true)
                     val file = (if (event is VFileCopyEvent) event.findCreatedFile() else event.file) ?: continue
                     if (event is VFileCreateEvent || event is VFileCopyEvent) {
                         if (!file.isDirectory) changed(file, saved = true, created = true)
-                    } else if (event is VFileContentChangeEvent && (event.isFromRefresh || file.name == REQUIREMENTS_FILE) ||
+                    } else if (event is VFileContentChangeEvent && !event.isFromSave ||
                         event is VFileDeleteEvent ||
                         event is VFileMoveEvent || event is VFilePropertyChangeEvent && event.isRename
                     ) {

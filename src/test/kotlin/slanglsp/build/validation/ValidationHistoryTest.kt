@@ -3,6 +3,7 @@ package slanglsp.build.validation
 import com.intellij.lang.annotation.HighlightSeverity
 import com.intellij.openapi.util.TextRange
 import com.intellij.testFramework.LightVirtualFile
+import kotlinx.coroutines.Job
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
@@ -15,8 +16,10 @@ import slanglsp.build.ShaderTarget
 import slanglsp.build.ShaderVariant
 import slanglsp.build.TargetSelection
 import slanglsp.build.ValidationMode
+import slanglsp.build.ValidationOutcome
 import slanglsp.build.engine.DiagnosticLocation
 import slanglsp.build.engine.shaderDiagnostics
+import slanglsp.gpu.validation.StageSelection
 import slanglsp.language.PreprocessorDirectives
 
 internal class ValidationHistoryTest {
@@ -24,9 +27,70 @@ internal class ValidationHistoryTest {
     private val header = LightVirtualFile("common.slangh")
     private val target = ShaderTarget(main, "shade", "fragment", 10)
     private val variant = ShaderVariant()
-    private val passed = ShaderResult(true, emptyList())
-    private val failed = ShaderResult(false, listOf(ShaderDiagnostic(header, 2, 5, "bad value", true)))
+    private val passed = ShaderResult(ValidationOutcome.VERIFIED, emptyList())
+    private val failed = ShaderResult(ValidationOutcome.SOURCE_ERROR, listOf(ShaderDiagnostic(header, 2, 5, "bad value", true)))
     private val history = ValidationHistory()
+
+    @Test
+    fun automaticChecksCannotStartWithoutOwnership() {
+        val manual = history.begin(target, variant)
+        assertNull(history.begin(target, variant, main))
+        assertTrue(history.finish(manual, passed))
+    }
+
+    @Test
+    fun boundedQueueProtectsRunningChecksAndAcceptsMoreWorkAfterCompletion() {
+        val entries = List(33) { target.copy(entry = "entry$it") }
+        val scheduled = entries.mapNotNull { history.begin(it, variant, main) }
+        assertEquals(32, scheduled.size)
+        assertNull(history.begin(entries.first(), variant, main, skipped = true))
+        assertEquals(ValidationCoverage(running = 32, skipped = 1), history.coverage(main, variant))
+        assertTrue(history.finish(scheduled.first(), passed))
+        val next = checkNotNull(history.begin(entries.last(), variant, main))
+        assertTrue(history.finish(next, passed))
+        assertEquals(ValidationCoverage(running = 31, passed = 2), history.coverage(main, variant))
+    }
+
+    @Test
+    fun editsCancelOnlyAffectedJobsAndRejectQueuedAndLateCompletions() {
+        val otherFile = LightVirtualFile("other.slang")
+        val other = target.copy(file = otherFile)
+        history.finish(history.begin(target, variant), passed.copy(inputs = setOf(main, header), completeInputs = true))
+        val affected = checkNotNull(history.begin(target, variant, main))
+        val unaffected = checkNotNull(history.begin(other, variant, otherFile))
+        val first = Job()
+        val second = Job()
+        assertTrue(history.attach(affected, first))
+        assertTrue(history.attach(unaffected, second))
+        assertTrue(history.invalidate(header))
+        assertTrue(first.isCancelled)
+        assertTrue(second.isActive)
+        assertFalse(history.finish(affected, passed))
+        assertTrue(history.finish(unaffected, passed))
+        second.complete()
+        val queued = checkNotNull(history.begin(target, variant, main))
+        history.invalidate(main)
+        assertFalse(history.attach(queued, first))
+        val running = checkNotNull(history.begin(other, variant, otherFile))
+        val job = Job()
+        assertTrue(history.attach(running, job))
+        history.clear()
+        assertTrue(job.isCancelled)
+        assertFalse(history.finish(running, passed))
+    }
+
+    @Test
+    fun partialChecksAreCountedOnceAndNeverReportedAsVerified() {
+        val partial = passed.copy(outcome = ValidationOutcome.COMPILED)
+        history.finish(history.begin(target, variant), passed)
+        history.finish(history.begin(target.copy(entry = "second"), variant), partial)
+        history.finish(history.begin(target.copy(entry = "third"), variant), partial.copy(outcome = ValidationOutcome.FRONTEND))
+        val coverage = history.coverage(main, variant)
+        assertEquals(3, coverage.total)
+        assertEquals(1, coverage.verified)
+        assertEquals(1, coverage.frontendOnly)
+        assertEquals(1, coverage.compiledOnly)
+    }
 
     @Test
     fun replacingOneStageKeepsSiblingMainFilesAndVariants() {
@@ -40,7 +104,7 @@ internal class ValidationHistoryTest {
         history.finish(history.begin(target.copy(offset = 20), variant), null)
         assertEquals(ValidationCoverage(failed = 2, unavailable = 1), history.coverage(null, variant))
         assertEquals(ValidationCoverage(passed = 1), history.coverage(main, other))
-        assertEquals(setOf(sibling, second), history.diagnostics().map { it.target }.toSet())
+        assertEquals(setOf(sibling, second), history.diagnostics(StageSelection(), variant).map { it.target }.toSet())
         assertTrue(history.invalidate(header))
         assertFalse(history.invalidate(header))
         assertEquals(ValidationCoverage(stale = 2), history.coverage(header, variant))
@@ -63,7 +127,7 @@ internal class ValidationHistoryTest {
         history.finish(cancelled, passed, cancelled = true)
         assertFalse(history.finish(cancelled, passed))
         assertEquals(ValidationCoverage(cancelled = 1), history.coverage(main, variant))
-        val backend = ShaderResult(false, listOf(ShaderDiagnostic(null, 1, 1, "DXC missing", true)))
+        val backend = ShaderResult(ValidationOutcome.UNAVAILABLE, listOf(ShaderDiagnostic(null, 1, 1, "DXC missing", true)))
         history.finish(history.begin(target, variant), backend)
         assertEquals(ValidationCoverage(unavailable = 1), history.coverage(main, variant))
     }
@@ -80,7 +144,7 @@ internal class ValidationHistoryTest {
             assertEquals(1201 - limit, plan.skipped.size)
             assertTrue(plan.skipped.any { it.target == unknown })
             for (check in plan.skipped) history.begin(check.target, check.variant, check.trigger, skipped = true)
-            for (check in plan.checks) history.finish(history.begin(check.target, check.variant, check.trigger), passed)
+            for (check in plan.checks) history.finish(checkNotNull(history.begin(check.target, check.variant, check.trigger)), passed)
             assertEquals(ValidationCoverage(passed = limit, skipped = 1201 - limit), history.coverage(header, variant))
         }
         repeat(100) { history.begin(unknown, variant, LightVirtualFile("input$it.slangh"), skipped = true) }
@@ -126,8 +190,8 @@ internal class ValidationHistoryTest {
     fun narrowingSaveScopeDropsInactiveAutomaticResultsAndRejectsLateCompletions() {
         val other = ShaderVariant("Other")
         val options = BuildOptions(listOf(variant, other))
-        val pending = history.begin(target, other, header)
-        history.finish(history.begin(target, variant, header), passed)
+        val pending = checkNotNull(history.begin(target, other, header))
+        history.finish(checkNotNull(history.begin(target, variant, header)), passed)
         history.finish(history.begin(target.copy(entry = "manual"), other), failed)
         history.retain(options.copy(validation = ValidationMode.SAVE_ALL), ValidationMode.SAVE_ALL)
         assertEquals(3, history.results().size)

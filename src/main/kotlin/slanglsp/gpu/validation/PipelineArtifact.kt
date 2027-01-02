@@ -5,7 +5,6 @@ import java.nio.file.Path
 import slanglsp.SlangBundle.message
 import slanglsp.build.targets.shaderOutput
 import slanglsp.gpu.validation.buffers.BufferRecord
-import slanglsp.gpu.validation.buffers.description
 import slanglsp.gpu.validation.cpu.cppBufferRecords
 import slanglsp.gpu.validation.directx.DirectXBufferLayouts
 import slanglsp.gpu.validation.directx.DirectXInterface
@@ -21,10 +20,14 @@ import slanglsp.gpu.validation.spirv.problems
 
 internal const val MAX_INTERFACE_BYTES = 4 * 1024 * 1024
 
-/** Generated source describes its declarations only. Binary and source evidence never cross-match. */
+/** Validator products can establish linkage between like sources, but are not emitted buffer layouts. */
 internal sealed interface PipelineArtifact {
-    class Spirv(val module: CompiledInterface) : PipelineArtifact
-    class DirectX(val module: DirectXInterface, val layouts: DirectXBufferLayouts? = null) : PipelineArtifact
+    class Spirv(val module: CompiledInterface, val validatorProduct: Boolean = false) : PipelineArtifact
+    class DirectX(
+        val module: DirectXInterface,
+        val layouts: DirectXBufferLayouts? = null,
+        val validatorProduct: Boolean = false,
+    ) : PipelineArtifact
     class Buffers(val layouts: DirectXBufferLayouts) : PipelineArtifact
     class Cpp(val records: Map<String, BufferRecord>) : PipelineArtifact
     class Source(val module: SourceInterface) : PipelineArtifact
@@ -42,68 +45,39 @@ internal fun readPipelineArtifact(
     stage: String,
     layouts: DirectXBufferLayouts? = null,
     records: String? = null,
+    validatorProduct: Boolean = false,
 ): PipelineArtifact? {
     if (!hasPipelineDecoder(target) || Files.size(binary) > MAX_INTERFACE_BYTES) return null
     if (target == "cpp") return records?.let(::cppBufferRecords)?.takeIf { it.isNotEmpty() }?.let(PipelineArtifact::Cpp)
     val bytes = Files.newInputStream(binary).use { it.readNBytes(MAX_INTERFACE_BYTES + 1) }
     if (bytes.size > MAX_INTERFACE_BYTES) return null
     return when (target) {
-        "spirv" -> compiledInterface(bytes, entry, stage)?.let(PipelineArtifact::Spirv)
+        "spirv" -> compiledInterface(bytes, entry, stage)?.let { PipelineArtifact.Spirv(it, validatorProduct) }
         "dxil", "dxbc" -> directXInterface(bytes, stage)?.takeIf { it.dxil == (target == "dxil") }
-            ?.let { PipelineArtifact.DirectX(it, layouts) } ?: layouts?.let(PipelineArtifact::Buffers)
+            ?.let { PipelineArtifact.DirectX(it, layouts, validatorProduct) } ?: layouts?.let(PipelineArtifact::Buffers)
         "wgsl", "metal" -> sourceInterface(bytes, target, entry, stage)?.let(PipelineArtifact::Source)
         else -> null
     }
 }
 
-private fun PipelineArtifact.directXLayouts() = when (this) {
-    is PipelineArtifact.DirectX -> layouts
-    is PipelineArtifact.Buffers -> layouts
-    else -> null
-}
-
-internal fun PipelineLink.bufferProblems(writer: BufferRecord?, reader: BufferRecord?): List<String> {
-    if (writer == null || reader == null) return emptyList()
-    val difference = writer.difference(reader) ?: return emptyList()
-    return listOf(message("gpu.pipeline.buffer", name, producer.path, written, read, difference.description()))
-}
-
-/** Each build is checked against the explicit host ABI independently of other variants and targets. */
-internal fun HostLayout.problem(link: String, buffer: String, artifact: PipelineArtifact): String? {
-    val dx = artifact.directXLayouts()
-    val record = when (artifact) {
-        is PipelineArtifact.Spirv -> artifact.module.record(buffer)
-        is PipelineArtifact.Cpp -> artifact.records[buffer]
-        else -> dx?.record(buffer)
-    }
-    val constants = dx?.constantOffsets(buffer)
-    if (record == null && constants == null) return null
-    if (record != null && stride != null && stride.toLong() != record.stride) {
-        return message("gpu.pipeline.host.stride", link, buffer, stride.toString(), record.stride.toString())
-    }
-    for ((path, expected) in offsets) {
-        val actual = record?.fieldOffset(path) ?: constants?.get(path) ?: continue
-        if (actual != expected) {
-            return message("gpu.pipeline.host.offset", link, buffer, path, expected.toString(), actual.toString())
-        }
-    }
-    return null
+internal fun PipelineArtifact.record(name: String): BufferRecord? = when (this) {
+    is PipelineArtifact.DirectX -> if (validatorProduct) null else layouts?.record(name)
+    is PipelineArtifact.Buffers -> layouts.record(name)
+    is PipelineArtifact.Spirv -> if (validatorProduct) null else module.record(name)
+    is PipelineArtifact.Cpp -> records[name]
+    is PipelineArtifact.Source -> null
 }
 
 internal fun PipelineLink.problems(source: PipelineArtifact, consumer: PipelineArtifact): List<String> {
     if (source is PipelineArtifact.Spirv && consumer is PipelineArtifact.Spirv) {
+        if (source.validatorProduct != consumer.validatorProduct) return emptyList()
         return problems(source.module, consumer.module)
     }
     if (source is PipelineArtifact.Source && consumer is PipelineArtifact.Source) {
         return source.module.problems(consumer.module, this)
     }
-    if (written != null && read != null) {
-        if (source is PipelineArtifact.Cpp && consumer is PipelineArtifact.Cpp) {
-            return bufferProblems(source.records[written], consumer.records[read])
-        }
-        return bufferProblems(source.directXLayouts()?.record(written), consumer.directXLayouts()?.record(read))
-    }
-    if (written != null || source !is PipelineArtifact.DirectX || consumer !is PipelineArtifact.DirectX) return emptyList()
+    if (source !is PipelineArtifact.DirectX || consumer !is PipelineArtifact.DirectX) return emptyList()
+    if (source.validatorProduct != consumer.validatorProduct) return emptyList()
     return buildList {
         source.module.firstConflict(consumer.module)?.let { mismatch ->
             add(message(

@@ -49,14 +49,15 @@ internal class LocalSourceChanges : Disposable, ModificationTracker {
 
     private val bus = ApplicationManager.getApplication().messageBus
     private val buffers = EventDispatcher.create(BufferListener::class.java)
+    private val edits = EventDispatcher.create(BufferListener::class.java)
     private val changes = AtomicLong()
     private val fileTypes = AtomicLong()
 
     init {
         EditorFactory.getInstance().eventMulticaster.addDocumentListener(object : DocumentListener {
             override fun beforeDocumentChange(event: DocumentEvent) {
-                if (buffers.hasListeners()) {
-                    localFile(event.document)?.let(buffers.multicaster::invalidated)
+                if (buffers.hasListeners() || edits.hasListeners()) {
+                    localFile(event.document)?.let(::invalidate)
                 }
             }
 
@@ -67,7 +68,10 @@ internal class LocalSourceChanges : Disposable, ModificationTracker {
         val connection = bus.connect(this)
         connection.subscribe(FileDocumentManagerListener.TOPIC, object : FileDocumentManagerListener {
             override fun afterDocumentSaved(document: Document) {
-                localFile(document)?.let(::bufferChanged)
+                localFile(document)?.let { file ->
+                    buffers.multicaster.invalidated(file)
+                    sourceChanged(file)
+                }
             }
 
             override fun unsavedDocumentDropped(document: Document) {
@@ -75,7 +79,7 @@ internal class LocalSourceChanges : Disposable, ModificationTracker {
             }
 
             override fun unsavedDocumentsDropped() {
-                buffers.multicaster.invalidated(null)
+                invalidate(null)
                 notifyChange(null)
             }
 
@@ -104,14 +108,24 @@ internal class LocalSourceChanges : Disposable, ModificationTracker {
         buffers.addListener(listener, parent)
     }
 
+    /** For clients that check the persisted representation separately on save. */
+    fun onEditOrDiscard(parent: Disposable, listener: BufferListener) {
+        edits.addListener(listener, parent)
+    }
+
     override fun dispose() = Unit
 
     private fun localFile(document: Document): VirtualFile? =
         FileDocumentManager.getInstance().getFile(document)?.takeIf(VirtualFile::isInLocalFileSystem)
 
     private fun bufferChanged(file: VirtualFile) {
-        buffers.multicaster.invalidated(file)
+        invalidate(file)
         sourceChanged(file)
+    }
+
+    private fun invalidate(file: VirtualFile?) {
+        edits.multicaster.invalidated(file)
+        buffers.multicaster.invalidated(file)
     }
 
     private fun sourceChanged(file: VirtualFile) {

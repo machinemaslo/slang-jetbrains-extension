@@ -3,7 +3,6 @@ package slanglsp.gpu.validation.spirv
 import com.intellij.openapi.progress.ProgressManager
 import slanglsp.SlangBundle.message
 import slanglsp.gpu.validation.PipelineLink
-import slanglsp.gpu.validation.bufferProblems
 import slanglsp.gpu.validation.descriptors.descriptorType
 import slanglsp.gpu.validation.shaderType
 import slanglsp.renderdoc.BufferField
@@ -29,10 +28,6 @@ internal class PushConstants(val name: String, fields: List<BufferField>) {
 private fun BufferField.declaration() = "${shaderType(scalar, columns)} $name"
 
 internal fun PipelineLink.problems(source: CompiledInterface, target: CompiledInterface): List<String> = buildList {
-    if (written != null && read != null) {
-        addAll(bufferProblems(source.record(written), target.record(read)))
-        return@buildList
-    }
     if (source.stage != "Vertex" || target.stage != "Pixel") return@buildList
     val input = target.inputs.firstConflict(source.outputs)
     if (input != null) {

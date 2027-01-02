@@ -40,6 +40,10 @@ class CandidateTest(unittest.TestCase):
                 if suite in suites:
                     platforms = TRIPLETS if suite == "backend.replay" else (check.platform,)
                     data["results"][suite]["targets"] = {key: coverage.contracts(key) for key in platforms}
+            if "frontend" in suites:
+                data["results"]["frontend"]["frontend"] = {
+                    target: {"positiveNs": [1, 2, 3], "negative": "E30015"} for target in coverage.TARGETS
+                }
             if "plugin" in suites:
                 plugin = data["results"]["plugin"]
                 plugin.update(executed=plugin["cases"].copy(), excluded=[], tests=len(plugin["cases"]))
@@ -84,6 +88,19 @@ class CandidateTest(unittest.TestCase):
         excluded.append("AnotherTest.neverRun")
         path.write_text(json.dumps(data))
         self.assertEqual(self.problems(), {"plugin-ubuntu-latest"})
+
+    def test_frontend_requires_every_control_and_enforces_median_budget(self):
+        path = self.directory / "check-fixtures-x64-linux-abc/results.json"
+        data = json.loads(path.read_bytes())
+        rows = data["results"]["frontend"]["frontend"]
+        for change in ({"negative": "E52009"}, {"positiveNs": []}, {"positiveNs": [True, 1, 2]},
+                       {"positiveNs": [1, 1_500_000_001, 2_000_000_000]}):
+            rows["cuobj"] = {**rows["cuda"], **change}
+            path.write_text(json.dumps(data))
+            self.assertEqual(self.problems(), {"fixtures-x64-linux"})
+        del rows["cuobj"]
+        path.write_text(json.dumps(data))
+        self.assertEqual(self.problems(), {"fixtures-x64-linux"})
 
     def test_missing_performance_metric_blocks_candidate(self):
         path = self.directory / "check-software-abc/results.json"

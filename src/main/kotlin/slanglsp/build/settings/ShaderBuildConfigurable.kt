@@ -55,7 +55,7 @@ internal class ShaderBuildConfigurable(private val project: Project) : Searchabl
     }
 }
 
-private val buildTargets = ShaderOutput.entries.filter { it.profiles.isNotEmpty() }.map { it.id }
+private val buildTargets = ShaderOutput.entries.map { it.id }
 private val delayRange = 200..10000
 
 private fun targetHelp(output: ShaderOutput) = when (output) {
@@ -69,7 +69,8 @@ private fun targetHelp(output: ShaderOutput) = when (output) {
     ShaderOutput.PTX -> message("build.settings.target.ptx")
     ShaderOutput.METALLIB, ShaderOutput.METALLIB_ASM -> message("build.settings.target.metallib")
     ShaderOutput.LLVM_SHADER_IR -> message("build.settings.target.llvm")
-    else -> error("Unsupported build target: ${output.id}")
+    ShaderOutput.SLANG_VM -> message("build.settings.target.vm")
+    else -> message("build.check.frontend", output.id)
 }
 
 // Keep each item selectable even while two variants have identical, unfinished edits.

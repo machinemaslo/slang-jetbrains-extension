@@ -3,14 +3,14 @@ package slanglsp.build.targets
 private val shaderModels = (0..9).map { "sm_6_$it" }
 
 /**
- * Concrete outputs in Slang 2026.22 `slangc -h target`. An empty profile list
- * disables builds; an empty profile string lets the compiler choose a default.
+ * Concrete outputs in Slang 2026.22 `slangc -h target`. An empty suffix limits
+ * validation to the frontend. An empty profile string uses the compiler default.
  * Variants apply across entry points, so profiles must not fix a shader stage.
  */
 internal enum class ShaderOutput(
     val id: String,
     val suffix: String = "",
-    val profiles: List<String> = emptyList(),
+    val profiles: List<String> = listOf(""),
     val aliases: List<String> = emptyList(),
     val downstream: String? = null,
 ) {
@@ -50,10 +50,11 @@ internal enum class ShaderOutput(
     HOST_HOST_CALLABLE("host-host-callable"),
     WGSL_SPIRV_ASM("wgsl-spirv-asm", aliases = listOf("wgsl-spirv-assembly")),
     WGSL_SPIRV("wgsl-spirv"),
-    SLANG_VM("slangvm", aliases = listOf("slang-vm")),
+    SLANG_VM("slangvm", "slangvm", aliases = listOf("slang-vm")),
     HOST_OBJECT_CODE("host-object-code"),
     LLVM_HOST_IR("llvm-host-ir", aliases = listOf("llvm-ir"));
 
+    val frontendOnly: Boolean get() = suffix.isEmpty()
     val supportsDirectSpirv: Boolean get() = this == SPIRV || this == SPIRV_ASM
 }
 

@@ -4,6 +4,7 @@ import com.intellij.openapi.progress.ProgressManager
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.IntBuffer
+import slanglsp.gpu.model.Address
 import slanglsp.gpu.validation.MAX_INTERFACE_BYTES
 import slanglsp.gpu.validation.buffers.BufferRecord
 import slanglsp.gpu.validation.descriptors.uniqueDescriptors
@@ -23,11 +24,32 @@ internal class CompiledInterface(
     val inputs = module.inputs.locations(if (stage == "Pixel") reserved else emptySet())
     val outputs = module.outputs.locations(if (stage == "Vertex") reserved else emptySet())
     val descriptors = module.uniqueDescriptors(includeArrays = true)
+    private val addresses: Map<String, Address.Vulkan?> = buildMap {
+        for ((address, binding) in descriptors) {
+            if (binding == null || binding.name.isEmpty()) continue
+            put(binding.name, address.takeUnless { binding.name in this || binding.count != 1L })
+        }
+        // A colliding binding is absent from the index but still makes its name ambiguous.
+        for (binding in module.bindings) {
+            val address = get(binding.name) ?: continue
+            if (descriptors[address] !== binding) put(binding.name, null)
+        }
+    }
+
+    fun bufferAddress(name: String) = addresses[name]
+
+    fun bufferStride(address: Address.Vulkan): Long? {
+        val binding = descriptors[address] ?: return null
+        if (addresses[binding.name] != address || binding.resourceKind != "Buffer") return null
+        if (binding.resourceType != "StructuredBuffer" && binding.resourceType != "RWStructuredBuffer") return null
+        return binding.stride.takeIf { it > 0 }
+    }
+
     private val records: Map<String, BufferRecord?> by lazy {
         buildMap {
-            for (binding in descriptors.values) {
-                if (binding == null || binding.name.isEmpty() || binding.resourceKind != "Buffer") continue
-                put(binding.name, if (binding.name in this || binding.count != 1L) null else BufferRecord.create(binding))
+            for ((name, address) in addresses) {
+                val binding = descriptors[address ?: continue] ?: continue
+                if (binding.resourceKind == "Buffer") put(name, BufferRecord.create(binding))
             }
         }
     }

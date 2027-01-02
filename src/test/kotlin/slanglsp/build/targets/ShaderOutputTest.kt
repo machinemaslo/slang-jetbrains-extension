@@ -11,7 +11,7 @@ import slanglsp.build.recordedVariant
 
 internal class ShaderOutputTest {
     @Test
-    fun recognizesConcreteSlangOutputsAndRejectsDisabledVariants() {
+    fun recognizesAllConcreteSlangOutputsAndAliases() {
         val ids = """
             hlsl dxbc dxbc-asm dxil dxil-asm glsl spirv spirv-asm c cpp hpp torch host-cpp exe
             shader-sharedlib sharedlib cuda cuh ptx cuobj host-callable object-code host-host-callable
@@ -23,19 +23,14 @@ internal class ShaderOutputTest {
             for (id in output.aliases + output.id) {
                 assertEquals(output, shaderOutput(id))
                 val options = listOf("-entry", "main", "-target", id)
-                val profiles = output.profiles.ifEmpty { listOf("", "spirv_1_5", "sm_6_6") }
-                for (profile in profiles) {
+                assertTrue(output.profiles.isNotEmpty())
+                for (profile in output.profiles) {
                     val flags = if (profile.isEmpty()) options else options + listOf("-profile", profile)
                     val imported = recordedVariant("Recorded", flags, emptyList())
                     val variant = ShaderVariant(target = id, profile = profile)
-                    if (output.profiles.isEmpty()) {
-                        assertFalse(variant.isValid(), variant.toString())
-                        assertNull(imported, flags.toString())
-                    } else {
-                        assertTrue(variant.isValid(), variant.toString())
-                        assertEquals(output.id, imported?.target, flags.toString())
-                        assertEquals(profile, imported?.profile, flags.toString())
-                    }
+                    assertTrue(variant.isValid(), variant.toString())
+                    assertEquals(output.id, imported?.target, flags.toString())
+                    assertEquals(profile, imported?.profile, flags.toString())
                 }
             }
         }
@@ -47,8 +42,8 @@ internal class ShaderOutputTest {
 
     @Test
     fun selectableTargetsUseVerifiedArtifactSuffixesAndDownstreamCompilers() {
-        val outputs = ShaderOutput.entries.filter { it.profiles.isNotEmpty() }
-        assertEquals(16, outputs.size)
+        val outputs = ShaderOutput.entries.filterNot { it.frontendOnly }
+        assertEquals(17, outputs.size)
         assertEquals(
             mapOf(
                 "spirv" to "spv", "dxil" to "dxil", "dxbc" to "dxbc", "hlsl" to "hlsl",
@@ -56,6 +51,7 @@ internal class ShaderOutputTest {
                 "dxbc-asm" to "dxbc-asm", "dxil-asm" to "dxil-asm", "spirv-asm" to "spirv-asm",
                 "cpp" to "cpp", "cuda" to "cu", "ptx" to "ptx", "llvm-shader-ir" to "ll",
                 "metallib" to "metallib", "metallib-asm" to "metallib-asm",
+                "slangvm" to "slangvm",
             ),
             outputs.associate { it.id to it.suffix },
         )
@@ -82,14 +78,15 @@ internal class ShaderOutputTest {
                 "glsl" to listOf("", "glsl_450", "glsl_460"),
                 "metal" to defaults, "wgsl" to defaults, "cpp" to defaults, "cuda" to defaults,
                 "ptx" to defaults, "llvm-shader-ir" to defaults, "metallib" to defaults, "metallib-asm" to defaults,
+                "slangvm" to defaults,
             ),
-            ShaderOutput.entries.associate { it.id to it.profiles }.filterValues { it.isNotEmpty() },
+            ShaderOutput.entries.filterNot { it.frontendOnly }.associate { it.id to it.profiles },
         )
     }
 
     @Test
     fun onlyMatchingProfilesRoundTripIncludingEmptySourceDefaults() {
-        val outputs = ShaderOutput.entries.filter { it.profiles.isNotEmpty() }
+        val outputs = ShaderOutput.entries
         val profiles = outputs.flatMap { it.profiles }.toSet() + listOf("vs_6_0", "sm_6_5+raytracing", "-o")
         for (output in outputs) {
             for (profile in profiles) {

@@ -51,7 +51,8 @@ In a trusted project, click the **Compile** gutter icon beside a `[shader]` entr
 - In trusted projects the plugin recognizes direct `slangc` invocations in `compile_commands.json` and supported literal Ninja commands. An unambiguous `-entry` and `-stage` can identify a shader without a `[shader]` attribute. The default build can use a matching recipe when there are no project macro or include overrides. This applies to the matching entry only. Import settings to use them across the editor.
 - **Build → Import Shader Build Settings…** copies supported fields from indexed `compile_commands.json`, literal CMake `build.ninja` commands, or verified RenderDoc builds. Review the new variant before selecting it. Import leaves the active variant unchanged and never runs recorded commands. RenderDoc live preview continues to use the captured recipe.
 - **Run → Edit Configurations… → Slang Shader** saves a source path, entry name and optional variant for repeated builds. Leave **Active configuration** selected to follow the project setting.
-- **Automatic Validation** defaults to **On save** in trusted projects. **On save (all configured variants)** checks the active variant first and shows other variants’ diagnostics in **Problems**. Eight entry/variant checks share each save batch. The active variant can use all eight. Use **Validate All Shader Variants** for full coverage. **After typing** checks up to two active targets after 200–10,000 ms. **Off** disables automatic validation. The compiler runs at most two processes at once. Compiler dependency records for saved files can survive a restart, including macro-generated includes.
+- **Automatic Validation** defaults to **On save** in trusted projects. **On save (all configured variants)** checks the active variant first and shows other variants’ diagnostics in **Problems**. Eight entry/variant checks share each save batch. The active variant can use all eight. Use **Validate All Shader Variants** for full coverage. **After typing** checks up to two active targets after 200–10,000 ms. **Off** disables automatic validation.
+- Each project runs up to two shader builds at once. Compatible validation requests share one compilation. Edits cancel affected automatic checks while unrelated builds can finish. Across batches, up to 32 automatic checks can be queued or running; excess checks are marked skipped. Compiler dependency records for saved files can survive a restart, including macro-generated includes.
 
 Compilation uses `slangc` beside the selected `slangd`. SPIR-V is the default. **Compiler default** omits the profile argument. Choose an output supported by your shader stage and toolchain:
 
@@ -64,41 +65,27 @@ Compilation uses `slangc` beside the selected `slangd`. SPIR-V is the default. *
 | `metallib`, `metallib-asm` | Xcode Metal toolchain on macOS. |
 | `ptx` | NVIDIA NVRTC library. |
 | `llvm-shader-ir` | Slang distribution with compatible LLVM support. |
+| `slangvm` | Checks the version 100 container header and kernel length. No execution or bytecode verification. |
 
-Manual builds, **Validate All Shader Variants** and automatic checks validate the generated file before saving or discarding it. For example, `spirv-val` checks Vulkan layouts and can catch overlapping field offsets even when `slangc` succeeds. A confirmed rejection stops that build and points to the entry point. **Build** reports skipped checks separately, including missing tools on the IDE’s `PATH`. Explicit validation also shows inactive variants’ warnings in **Problems**.
+All 33 Slang 2026.22 targets support source checks. For targets outside the table, the plugin runs the selected target’s Slang frontend with `-no-codegen`. This checks source and capabilities without producing a file. Validation can also fall back to this mode if Slang reports a missing backend. A manual request for an artifact still reports the missing backend.
 
-For a known device or host contract, optionally add [slang-targets.json](dev/target-requirements.md) to the project root. It can warn about emitted SPIR-V capabilities and extensions, WGSL directives, PTX architectures and LLVM target triples. Without a policy the plugin makes no assumptions about device support. See [which tools check each output](dev/target-validation.md#wave-11-check-generated-outputs).
+Manual builds, **Validate All Shader Variants** and automatic checks validate generated files before saving or discarding them. For example, `spirv-val` can catch overlapping field offsets even when `slangc` succeeds. The plugin also warns when a SPIR-V module exceeds the requested profile. **Build** reports skipped checks separately, including missing tools on the IDE’s `PATH`. The status bar tooltip distinguishes independent checks, compilation alone and source checks alone. Explicit validation shows inactive variants’ warnings in **Problems**.
 
-Manual builds keep outputs under `slang/build` in the IDE system directory for at least seven days. When available, the Build log shows WGSL directives, the Metal library function name, the PTX target or the LLVM target triple. Compilation does not run generated programs or prove device compatibility. Validation discards its output files. Unsaved buffers are staged in a temporary directory; save a modified header if an absolute include bypasses this copy.
+Shader validation needs no plugin configuration files. The plugin uses the current build settings and available [output validators](dev/target-validation.md#wave-11-check-generated-outputs). It never assumes the local GPU is the deployment device.
+
+Manual builds keep outputs under `slang/build` in the IDE system directory for at least seven days. When available, the Build log shows SPIR-V capabilities and extensions, WGSL directives, the Metal library function name, the PTX target or the LLVM target triple. Compilation does not run generated programs or prove device compatibility. Validation discards its output files. Unsaved buffers are staged in a temporary directory; save a modified header if an absolute include bypasses this copy.
 
 ### Check linked shaders together
 
-In a trusted project, put `slang-pipelines.json` at the project root. Use project-relative paths and unique names. For example, in `dev/playground`:
+In a trusted project, open the compile gutter menu on a vertex entry and select **Use as Vertex Stage for Comparison**. Select **Use as Fragment Stage for Comparison** on the fragment entry. Each selection starts a build. One pair is kept for the project session. Clear either check mark to stop comparing. The plugin needs no host code and compares current, compatible builds of the active variant. Editing a shader clears derived warnings until both results are current.
 
-```json
-[
-  {
-    "name": "Tiles",
-    "writer": {"file": "renderdoc/fill.comp.slang", "entry": "main", "buffer": "tiles"},
-    "reader": {"file": "renderdoc/blend.frag.slang", "entry": "main", "buffer": "tiles"}
-  },
-  {
-    "name": "Blend",
-    "vertex": {"file": "renderdoc/fullscreen.vert.slang", "entry": "main"},
-    "fragment": {"file": "renderdoc/blend.frag.slang", "entry": "main"}
-  }
-]
-```
+For GLSL and HLSL the plugin reuses the temporary binaries from successful glslang and DXC checks. These comparisons describe the validator’s compilation environment. The temporary binaries never supply emitted buffer layouts.
 
-Build or validate **both** entries after adding the file. The plugin compares current SPIR-V results from the same variant. For example, swapping `scale` and `weight` in the reader produces a warning at `tiles`. Editing either shader clears the warning until both results are current. A pipeline warning leaves each shader’s compilation status unchanged. The file describes relationships only; it never runs commands.
-
-To check `Tile` against your host code, add `"host": {"stride": 48, "offsets": {"scale": 0, "tint": 16, "weight": 32}}` alongside `"name": "Tiles"`. Specify stride, field offsets or both in bytes. Each current SPIR-V endpoint is checked independently, even when only one has been built. Up to 128 field paths are supported, including `items[1].weight`. The plugin reports the first confirmed mismatch per endpoint. It does not infer a shared host layout from different target variants.
+Hover over a supported structured buffer declaration after a SPIR-V build to see the emitted element stride. If the selected peer uses a different stride at the same binding, the hover shows both values. Manual DXIL and generated C++ builds can also supply layouts through DXC and Clang. For equivalent builds of the same entry, the hover shows stride differences and the first differing field offset. Differences are informational. The plugin omits ambiguous results.
 
 Vulkan checks cover 16- and 32-bit stage values, supported matrices and fixed arrays, descriptor types including fixed descriptor arrays, and conflicting named push constants. Buffer comparisons support 32-bit scalar/vector fields, fixed arrays of up to 64 elements, nested records and explicitly laid out float matrices up to 4×4. Use SPIR-V 1.4 or newer for resource checks and retain names for buffer comparisons.
 
-The same host contract can check supported DXIL and C++ structured buffers using `dxc -dumpbin` and Clang record layouts. DXIL constant buffers support field offsets. Assembly checks use the reassembled SPIR-V or DXIL binary. Generated WGSL and Metal support simple vertex/fragment interfaces and resource comparisons. Use `"sharedRegisters": true` for Metal only when the two stages share argument slots. A layout warning describes declared fields; it cannot tell you which bytes a shader accessed at runtime.
-
-For DXIL and DXBC, use the `vertex`/`fragment` form above. The plugin checks used pixel inputs against vertex outputs by semantic, index, type and component mask when it can identify the compiler and read both signatures. For DXIL, add `"sharedRegisters": true` alongside `"name"` only if both stages share the same descriptor slots. This enables comparisons of view types at overlapping registers in the same namespace and space. Leave it out when the root signature uses separate stage visibility. Unsupported or ambiguous interfaces are skipped. The configuration accepts up to 256 links in 64 KiB; invalid configurations disable these comparisons.
+For DXIL and DXBC, the plugin checks used pixel inputs against vertex outputs by semantic, index, type and component mask when it can identify the compiler and read both signatures. It also reports when a checked vertex or pixel shader uses a higher shader model than the selected profile. Stage selection alone leaves register visibility unspecified.
 
 Without configuration, an imported Vulkan capture can supply the relationships. Under **Settings → Editor → Inspections → Slang**, the capture checks cover vertex and fragment interfaces, conflicting texture and buffer reads in one draw, and synchronized structured-buffer accesses. Both endpoints must match current sources. Intentional reinterpretation can trigger a weak warning.
 

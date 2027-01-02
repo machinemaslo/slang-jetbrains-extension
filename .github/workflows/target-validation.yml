@@ -136,6 +136,7 @@ jobs:
           path: |
             build/verification/results.json
             build/verification/diagnostics/
+            build/verification/evidence/*/frontend/report.json
             build/test-results/test/TEST-*ShaderCompilationTest.xml
             build/test-results/test/TEST-*ShaderValidationTest.xml
             build/verification/evidence/*/output-tools/strict.json

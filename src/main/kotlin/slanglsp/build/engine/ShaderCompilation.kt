@@ -6,6 +6,7 @@ import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.progress.coroutineToIndicator
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.io.FileUtil
+import com.intellij.openapi.vfs.VirtualFile
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
@@ -25,6 +26,7 @@ import slanglsp.analysis.ProjectTrust
 import slanglsp.build.ShaderResult
 import slanglsp.build.ShaderTarget
 import slanglsp.build.ShaderVariant
+import slanglsp.build.ValidationOutcome
 import slanglsp.build.analysisSettings
 import slanglsp.build.downstreamCompiler
 import slanglsp.build.targets.ShaderOutput
@@ -68,13 +70,15 @@ internal suspend fun compileShader(
     validation: Boolean,
     reflect: Boolean = false,
     checks: OutputChecks? = null,
+    verifiedInputs: Set<VirtualFile>? = null,
 ): ShaderResult {
     val options = variant.snapshot()
     val directory = PathManager.getSystemDir().resolve("slang/build")
-    val format = shaderOutput(options.target)?.takeIf { it.suffix.isNotBlank() && options.isValid() }
+    val format = shaderOutput(options.target)?.takeIf { options.isValid() }
         ?: throw IOException(message("build.engine.invalid"))
-    val suffix = format.suffix
-    val destination = if (validation) null else directory.resolve("shader-${UUID.randomUUID()}.$suffix")
+    // Slang 2026.22 can abort during cuobj frontend checks without an explicit output path.
+    val suffix = format.suffix.ifEmpty { if (format == ShaderOutput.CUOBJ) "cubin" else "check" }
+    val destination = if (validation || format.frontendOnly) null else directory.resolve("shader-${UUID.randomUUID()}.$suffix")
     try {
         return withContext(Dispatchers.IO) {
             coroutineToIndicator {
@@ -85,8 +89,30 @@ internal suspend fun compileShader(
                     if (destination != null) expireArtifacts(directory)
                     val binary = scratch.toRealPath().resolve("shader.$suffix")
                     val plan = checks ?: outputChecks(project, format, reflect, compiler.executable)
-                    val compiled = compile(project, compiler, target, options, binary)
-                    if (!compiled.success) return@coroutineToIndicator compiled
+                    val source = target.file.toNioPath()
+                    val paths = compiler.searchPaths.map { source.parent.resolve(it).normalize() }.distinct()
+                    val localOverlay = !options.inheritProjectSettings && source.parent !in paths
+                    val snapshotPaths = if (localOverlay) listOf(source.parent) + paths else paths
+                    val inputs = ShaderInputs(target.file, snapshotPaths, binary.parent, verifiedInputs, compiler.macros.isNotEmpty())
+                    // Only a moved source needs the fallback to adjacent files on disk.
+                    val includes = when {
+                        !localOverlay -> inputs.includes
+                        inputs.source == source -> paths
+                        else -> inputs.includes.filterNot { it == inputs.source.parent }
+                    }
+                    fun run(frontend: Boolean) = compile(project, compiler, target, options, binary, frontend, inputs, includes)
+                    val compiled = run(format.frontendOnly)
+                    if (format.frontendOnly) return@coroutineToIndicator compiled
+                    if (!compiled.success) {
+                        if (!validation || !compiled.missingBackend()) return@coroutineToIndicator compiled
+                        val frontend = run(true)
+                        if (!frontend.success) return@coroutineToIndicator frontend
+                        return@coroutineToIndicator frontend.copy(
+                            log = "${compiled.log}\n${frontend.log}",
+                            checkSummary = "${compiled.log}\n${frontend.checkSummary}",
+                            retryCheck = true,
+                        )
+                    }
                     val result = plan.checkOutput(project, format, binary, target, options, compiled, reflect)
                     ProgressManager.checkCanceled()
                     checkTrust(project)
@@ -114,6 +140,11 @@ internal suspend fun compileShader(
     }
 }
 
+private fun ShaderResult.missingBackend(): Boolean {
+    val errors = diagnostics.filter { it.error }
+    return unavailable && errors.isNotEmpty() && errors.all { it.code == "E00100" || it.code == "E52002" }
+}
+
 private fun checkTrust(project: Project) {
     if (project.isDisposed || !ProjectTrust.isTrusted(project)) throw IOException(message("build.trust.required"))
 }
@@ -138,22 +169,12 @@ private fun compile(
     target: ShaderTarget,
     variant: ShaderVariant,
     binary: Path,
+    frontendOnly: Boolean,
+    inputs: ShaderInputs,
+    includes: List<Path>,
 ): ShaderResult {
     val scratch = binary.parent
-    val source = target.file.toNioPath()
-    val paths = compiler.searchPaths.map { source.parent.resolve(it).normalize() }.distinct()
-    // Macro includes have no literal path for ShaderInputs to follow. Let it stage edited
-    // neighbours even when the recorded command relied entirely on source-relative lookup.
-    val localOverlay = !variant.inheritProjectSettings && source.parent !in paths
-    val snapshotPaths = if (localOverlay) listOf(source.parent) + paths else paths
-    val inputs = ShaderInputs(target.file, snapshotPaths, scratch)
-    val depfile = scratch.resolve("shader.d")
-    // Only a moved source needs the fallback to adjacent files on disk.
-    val includes = when {
-        !localOverlay -> inputs.includes
-        inputs.source == source -> paths
-        else -> inputs.includes.filterNot { it == inputs.source.parent }
-    }
+    val depfile = scratch.resolve(if (frontendOnly) "frontend.d" else "shader.d")
     val command = compiler.command(scratch, includes).withParameters(
         "-enable-machine-readable-diagnostics",
         "-entry", target.entry,
@@ -161,7 +182,11 @@ private fun compile(
         "-target", variant.target,
     )
     if (variant.profile.isNotEmpty()) command.addParameters("-profile", variant.profile)
-    shaderOutput(variant.target)?.downstream?.let { command.addParameter("-get-$it-path") }
+    if (frontendOnly) {
+        command.addParameter("-no-codegen")
+    } else {
+        shaderOutput(variant.target)?.downstream?.let { command.addParameter("-get-$it-path") }
+    }
     command.addParameters(variant.codeGenerationFlags())
     command.addParameters(
         "-depfile", depfile.toString(),
@@ -173,10 +198,17 @@ private fun compile(
     val result = inputs.result(output, depfile)
     ProgressManager.checkCanceled()
     checkTrust(project)
-    if (result.success && (!Files.isRegularFile(binary) || Files.size(binary) == 0L)) {
+    if (!result.success) return result
+    if (frontendOnly) {
+        val summary = message("build.check.frontend", variant.target)
+        return result.copy(
+            outcome = ValidationOutcome.FRONTEND, checkSummary = summary,
+            log = if (result.log.isBlank()) summary else "${result.log}\n$summary",
+        )
+    }
+    if (!Files.isRegularFile(binary) || Files.size(binary) == 0L) {
         throw IOException(message("build.engine.no.output"))
     }
-    if (!result.success) return result
     val downstream = downstreamCompiler(output.stderr, variant.target)
     return if (downstream == null) result else result.copy(downstream = downstream)
 }

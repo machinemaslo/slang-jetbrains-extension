@@ -43,7 +43,8 @@ internal class ShaderBuildConfigurableTest {
             message("build.settings.target.ptx") to listOf("ptx"),
             message("build.settings.target.metallib") to listOf("metallib", "metallib-asm"),
             message("build.settings.target.llvm") to listOf("llvm-shader-ir"),
-        )
+            message("build.settings.target.vm") to listOf("slangvm"),
+        ) + ShaderOutput.entries.filter { it.frontendOnly }.associate { message("build.check.frontend", it.id) to listOf(it.id) }
         assertEquals(target.items().toSet(), guidance.values.flatten().toSet())
         for ((help, targets) in guidance) {
             for (id in targets) {
@@ -58,7 +59,7 @@ internal class ShaderBuildConfigurableTest {
 
     @Test
     fun aliasesDisplayCanonicalTargetsAndSurviveUnrelatedEdits() = withSettings {
-        val variants = ShaderOutput.entries.filter { it.profiles.isNotEmpty() }.flatMap { output ->
+        val variants = ShaderOutput.entries.flatMap { output ->
             output.aliases.map { alias ->
                 ShaderVariant(name = alias, target = alias, profile = output.profiles.last())
             }
@@ -84,7 +85,7 @@ internal class ShaderBuildConfigurableTest {
 
     @Test
     fun sourceTargetsOfferCompilerDefaultsAndClearBinaryOptions() = withSettings {
-        val outputs = ShaderOutput.entries.filter { it.profiles.isNotEmpty() }
+        val outputs = ShaderOutput.entries
         assertEquals(outputs.map { it.id }, target.items())
         for (output in outputs) {
             target.selectedItem = output.id

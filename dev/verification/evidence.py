@@ -42,6 +42,8 @@ def inspect(suite, output, root=ROOT, *, name=None):
             raise ValueError(f"required tests did not all pass: {pattern}")
         count += len(cases)
     row = {}
+    if name == "frontend":
+        row["frontend"] = parse_json((output / "report.json").read_bytes())
     if name in coverage.CAPTURE_SUITES:
         captures = output if name == "software" else output.parent / "software"
         row["captures"] = [digest(captures / filename) for filename in ("frame.rdc", "extended.rdc")]

@@ -59,6 +59,7 @@ import slanglsp.build.BuildOptions
 import slanglsp.build.ShaderBuildSettings
 import slanglsp.build.ShaderDiagnostic
 import slanglsp.build.ShaderResult
+import slanglsp.build.ValidationOutcome
 import slanglsp.build.ShaderTargets
 import slanglsp.build.ShaderVariant
 import slanglsp.build.validation.ShaderValidation
@@ -122,7 +123,9 @@ internal class ShaderBuildUiTest {
                 listOf(
                     message("build.ui.compile"), message("build.ui.configure"),
                     message("action.Slang.ValidateAllShaderVariants.text"),
-                    message("action.Slang.CompileAffectedShaders.text"), message("action.Slang.ShaderBuildSettings.text"),
+                    message("action.Slang.CompileAffectedShaders.text"),
+                    message("build.ui.compare.vertex"), message("build.ui.compare.fragment"),
+                    message("action.Slang.ShaderBuildSettings.text"),
                 ),
                 popup.childActionsOrStubs.map { it.templatePresentation.text },
             )
@@ -189,7 +192,7 @@ internal class ShaderBuildUiTest {
         val stages = mutableListOf<String>()
         assertTrue(build().run(request.copy(file = source.virtualFile)) { target, _ ->
             stages.add(target.stage)
-            ShaderResult(true, emptyList())
+            ShaderResult(ValidationOutcome.VERIFIED, emptyList())
         })
         assertEquals(listOf("vertex", "fragment", "compute"), stages)
     }
@@ -219,9 +222,9 @@ internal class ShaderBuildUiTest {
             assertTrue(analysis === ProjectSettings.getInstance(project).sourceAnalysisSettings())
             calls.add(variant.name to target.entry)
             if (variant == other) {
-                ShaderResult(false, listOf(ShaderDiagnostic(target.file, 2, 1, "failure", true)))
+                ShaderResult(ValidationOutcome.SOURCE_ERROR, listOf(ShaderDiagnostic(target.file, 2, 1, "failure", true)))
             } else {
-                ShaderResult(true, emptyList())
+                ShaderResult(ValidationOutcome.VERIFIED, emptyList())
             }
         })
         assertEquals(listOf("Default" to "desktop", "Mobile" to "mobile"), calls)
@@ -247,7 +250,7 @@ internal class ShaderBuildUiTest {
         val request = ShaderBuildRequest(source.virtualFile, selectDraw(), listOf(ShaderVariant()), validation = true)
         val reason = message("build.check.missing", "spirv-val")
         assertTrue(build().run(request) { _, _ ->
-            ShaderResult(true, emptyList(), checkSummary = reason, checkSkipped = true)
+            ShaderResult(ValidationOutcome.COMPILED, emptyList(), checkSummary = reason)
         })
         assertTrue(events.any { it.message == reason })
         assertEquals(message("build.ui.validate.partial"), (events.last() as FinishBuildEvent).message)
@@ -262,7 +265,7 @@ internal class ShaderBuildUiTest {
         assertFalse(build().run(request) { target, variant ->
             assertEquals("draw", target.entry)
             calls.add(variant.name to target.stage)
-            ShaderResult(true, emptyList(), unavailable = variant == variants.last())
+            ShaderResult(if (variant == variants.last()) ValidationOutcome.UNAVAILABLE else ValidationOutcome.VERIFIED, emptyList())
         })
         assertEquals(variants.flatMap { listOf(it.name to "vertex", it.name to "fragment") }, calls)
         assertEquals(message("build.ui.validate.incomplete"), (events.last() as FinishBuildEvent).message)
@@ -278,7 +281,7 @@ internal class ShaderBuildUiTest {
             assertFalse(ApplicationManager.getApplication().isReadAccessAllowed)
             assertEquals(source.virtualFile, target.file)
             calls.add(variant.name to target.stage)
-            ShaderResult(true, emptyList(), inputs = setOf(header.virtualFile, target.file))
+            ShaderResult(ValidationOutcome.VERIFIED, emptyList(), inputs = setOf(header.virtualFile, target.file))
         })
         assertEquals(variants.flatMap { variant ->
             listOf("vertex", "fragment", "compute").map { variant.name to it }
@@ -307,7 +310,7 @@ internal class ShaderBuildUiTest {
             runInEdtAndWait {
                 WriteCommandAction.runWriteCommandAction(project) { guarded.fileDocument.insertString(0, "// edit\n") }
             }
-            ShaderResult(true, emptyList())
+            ShaderResult(ValidationOutcome.VERIFIED, emptyList())
         })
         val root = events.first() as StartBuildEvent
         val groups = events.filterIsInstance<FinishEvent>().filter { it.parentId == root.id }
@@ -330,7 +333,7 @@ internal class ShaderBuildUiTest {
                     WriteCommandAction.runWriteCommandAction(project) { header.fileDocument.insertString(0, "// edit\n") }
                 }
             }
-            ShaderResult(true, emptyList())
+            ShaderResult(ValidationOutcome.VERIFIED, emptyList())
         })
         assertEquals(3, count)
         assertEquals(message("build.ui.validate.incomplete"), (events.last() as FinishBuildEvent).message)
@@ -342,8 +345,8 @@ internal class ShaderBuildUiTest {
         val validation = project.service<ShaderValidation>()
         assertFalse(build().run(request) { target, variant ->
             val newer = validation.beginExplicit(target, variant)
-            validation.finishExplicit(newer, ShaderResult(true, emptyList()))
-            ShaderResult(true, emptyList())
+            validation.finishExplicit(newer, ShaderResult(ValidationOutcome.VERIFIED, emptyList()))
+            ShaderResult(ValidationOutcome.VERIFIED, emptyList())
         })
         assertEquals(message("build.ui.validate.incomplete"), (events.last() as FinishBuildEvent).message)
     }
@@ -363,7 +366,7 @@ internal class ShaderBuildUiTest {
         val request = ShaderBuildRequest(guarded.virtualFile, null, listOf(ShaderVariant()), validation = true)
         assertFalse(build().run(request) { target, _ ->
             assertEquals("active", target.entry)
-            ShaderResult(true, emptyList())
+            ShaderResult(ValidationOutcome.VERIFIED, emptyList())
         })
         assertTrue(events.filterIsInstance<MessageEvent>().any {
             it.kind == MessageEvent.Kind.WARNING && it.message.contains("uncertain")
@@ -388,7 +391,7 @@ internal class ShaderBuildUiTest {
             assertEquals(offset, target.offset)
             assertEquals(variant, configuration)
             stages.add(target.stage)
-            ShaderResult(true, emptyList())
+            ShaderResult(ValidationOutcome.VERIFIED, emptyList())
         }
         assertTrue(success)
         assertEquals(listOf("vertex", "fragment"), stages)
@@ -443,7 +446,7 @@ internal class ShaderBuildUiTest {
         val success = build().run(guarded.virtualFile, null, variant) { target, configuration ->
             assertEquals("guarded", target.entry)
             assertEquals(variant, configuration)
-            ShaderResult(true, emptyList())
+            ShaderResult(ValidationOutcome.VERIFIED, emptyList())
         }
         assertTrue(success)
     }
@@ -458,7 +461,7 @@ internal class ShaderBuildUiTest {
                 val start = document.text.indexOf("pixel")
                 WriteCommandAction.runWriteCommandAction(project) { document.replaceString(start, start + 5, "compute") }
             }
-            ShaderResult(true, emptyList())
+            ShaderResult(ValidationOutcome.VERIFIED, emptyList())
         }
         assertFalse(success)
         assertEquals(listOf("vertex"), stages)
@@ -471,7 +474,7 @@ internal class ShaderBuildUiTest {
         runInEdtAndWait { project.service<ShaderBuildSettings>().options = BuildOptions(variants) }
         val request = ShaderBuildRequest(source.virtualFile, selectDraw(), variants, validation = true)
         val issue = ShaderDiagnostic(header.virtualFile, 2, 7, "layout mismatch", false, 2, 12)
-        assertTrue(build().run(request) { _, _ -> ShaderResult(true, listOf(issue, issue)) })
+        assertTrue(build().run(request) { _, _ -> ShaderResult(ValidationOutcome.VERIFIED, listOf(issue, issue)) })
         val warnings = events.filterIsInstance<FileMessageEvent>()
         assertEquals(4, warnings.size)
         assertEquals(4, warnings.map { it.parentId }.distinct().size)
@@ -501,9 +504,9 @@ internal class ShaderBuildUiTest {
         val success = build().run(dependency, null, ShaderVariant()) { target, _ ->
             assertFalse(ApplicationManager.getApplication().isReadAccessAllowed)
             when (target.stage) {
-                "vertex" -> ShaderResult(false, listOf(ShaderDiagnostic(dependency, 2, 7, "bad value", true)), log = "log")
+                "vertex" -> ShaderResult(ValidationOutcome.SOURCE_ERROR, listOf(ShaderDiagnostic(dependency, 2, 7, "bad value", true)), log = "log")
                 "fragment" -> throw IOException("setup")
-                else -> ShaderResult(true, listOf(ShaderDiagnostic(null, 1, 1, "warning", false)), path)
+                else -> ShaderResult(ValidationOutcome.VERIFIED, listOf(ShaderDiagnostic(null, 1, 1, "warning", false)), path)
             }
         }
         assertFalse(success)
