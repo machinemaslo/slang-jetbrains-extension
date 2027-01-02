@@ -112,6 +112,7 @@ internal class DiscoveredBuildsTest {
             val release = ShaderVariant("Release", defines = listOf("LEVEL=3"), includePaths = listOf("release"))
             settings.setState(settings.state.copy(shaderBuilds = BuildOptions(listOf(ShaderVariant(), release), release.name)))
             assertEquals(recipe, effectiveVariant(project, target, ShaderVariant()))
+            assertEquals(recipe.copy(maxGroupX = 64), effectiveVariant(project, target, ShaderVariant(maxGroupX = 64)))
             assertEquals(release, effectiveVariant(project, target, release))
             settings.setState(settings.state.copy(predefinedMacros = mutableListOf("LEVEL=2")))
             assertNull(discoveredVariant(project, target))

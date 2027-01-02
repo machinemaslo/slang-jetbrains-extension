@@ -165,19 +165,28 @@ jobs:
             build/reports/tests/
             build/test-results/
       - uses: actions/upload-artifact@v7
+        if: runner.os != 'Linux'
+        with:
+          name: compiler-worker-${{ matrix.os }}-${{ github.sha }}
+          path: build/native/compiler/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
         with:
           name: plugin-distribution-${{ matrix.os }}-${{ github.sha }}
           path: build/distributions/*.zip
           if-no-files-found: error
 
   verify:
-    needs: plan
+    needs: test
     name: Verify minimum IntelliJ IDEA SDK
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-native
+        with:
+          profile: plugin
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -186,6 +195,15 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: compiler-worker-*-${{ github.sha }}
+          merge-multiple: true
+          path: .ci/workers
+      - name: Collect tested compiler workers
+        run: |
+          mv .ci/workers/*-osx .ci/workers/universal-osx
+          echo "SLANG_PLATFORM_WORKERS=$GITHUB_WORKSPACE/.ci/workers" >> "$GITHUB_ENV"
       - uses: ./.github/actions/run-check
         with:
           check: verify

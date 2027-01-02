@@ -109,6 +109,12 @@ internal class DiagnosticNotifications(private val project: Project, private val
         }
     }
 
+    fun obsolete(file: VirtualFile, diagnostic: Diagnostic): Boolean = synchronized(reported) {
+        reported.values.any { report ->
+            report.file == file && report.stamp != report.document.modificationStamp && diagnostic in report.diagnostics
+        }
+    }
+
     override fun dispose() {
         discard { _, _ -> true }
     }

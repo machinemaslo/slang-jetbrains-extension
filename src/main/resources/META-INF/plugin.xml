@@ -188,6 +188,11 @@
                          groupBundle="messages.SlangBundle" groupKey="inspection.group.slang"
                          enabledByDefault="true" level="WARNING"
                          implementationClass="slanglsp.editor.inspections.resources.StageOutputInspection"/>
+        <localInspection language="Slang" shortName="SlangShaderSafety"
+                         bundle="messages.SlangBundle" key="safety.name"
+                         groupBundle="messages.SlangBundle" groupKey="inspection.group.slang"
+                         enabledByDefault="true" level="WARNING"
+                         implementationClass="slanglsp.editor.inspections.synchronization.ShaderSafetyInspection"/>
         <localInspection language="Slang" shortName="SlangDivergentGroupSync"
                          bundle="messages.SlangBundle" key="sync.divergent.name"
                          groupBundle="messages.SlangBundle" groupKey="inspection.group.slang"

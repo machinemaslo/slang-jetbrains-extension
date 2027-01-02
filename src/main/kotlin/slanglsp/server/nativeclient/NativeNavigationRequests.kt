@@ -46,8 +46,28 @@ internal class NativeNavigationRequests(private val project: Project, private va
         offset: Int,
         verify: Boolean,
         includePaths: Set<Path>? = null,
-    ): CompletableFuture<List<Location>?> =
-        request(file, document, offset, verify, includePaths, send = ::sendDefinitionRequest, convert = ::definitionLocations)
+    ): CompletableFuture<List<Location>?> {
+        if (!verify && includePaths == null) {
+            return request(file, document, offset, send = ::sendDefinitionRequest, convert = ::definitionLocations)
+        }
+        val stamp = document.modificationStamp
+        return scope.future {
+            project.service<NativeVerification>().withSnapshot(file, document, stamp, includePaths.orEmpty()) { snapshot ->
+                val position = readAction {
+                    if (!file.isValid || document.modificationStamp != stamp || offset !in 0..document.textLength) {
+                        return@readAction null
+                    }
+                    getLsp4jPosition(document, offset)
+                } ?: return@withSnapshot null
+                snapshot.cachedDefinition(offset)?.let { return@withSnapshot it }
+                val targets = snapshot.send { server, identifier ->
+                    definitionLocations(sendDefinitionRequest(server, identifier, position).await())
+                } ?: return@withSnapshot null
+                snapshot.rememberDefinition(offset, targets)
+                targets
+            }
+        }
+    }
 
     class DefinitionBatch(
         val replies: List<CompletableFuture<List<Location>?>>,
@@ -141,9 +161,7 @@ internal class NativeNavigationRequests(private val project: Project, private va
         offset: Int,
         timeoutMillis: Int,
     ): List<Location>? {
-        val request = request(
-            file, document, offset, verify = true, send = ::sendDefinitionRequest, convert = ::definitionLocations,
-        )
+        val request = definitions(file, document, offset, verify = true)
         return try {
             // The verification server has its own startup deadline. Bound the total wait as well.
             AnalysisDeadline.open(timeoutMillis.milliseconds).use { AnalysisDeadline.awaitOwned(request) }

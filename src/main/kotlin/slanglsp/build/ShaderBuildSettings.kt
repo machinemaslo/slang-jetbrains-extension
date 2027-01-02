@@ -35,8 +35,16 @@ data class ShaderVariant(
     /** Display-only record of the original input and entry, independent of the editable name. */
     var recordedFrom: String = "",
     var inheritProjectSettings: Boolean = true,
+    var maxGroupX: Int = 0,
+    var maxGroupY: Int = 0,
+    var maxGroupZ: Int = 0,
+    var maxInvocations: Int = 0,
+    var maxSharedBytes: Int = 0,
 ) {
+    internal fun limits() = listOf(maxGroupX, maxGroupY, maxGroupZ, maxInvocations, maxSharedBytes)
+
     fun isValid(): Boolean {
+        if (limits().any { it < 0 }) return false
         if (name.isBlank() || name != name.trim() || name.any(Char::isISOControl)) return false
         if (optimization !in optimizationLevels || debugInfo !in debugLevels) return false
         val output = shaderOutput(target) ?: return false
@@ -73,6 +81,7 @@ data class BuildOptions(
     var selected: String = "Default",
     var validation: ValidationMode = ValidationMode.SAVE,
     var delayMillis: Int = 750,
+    var sourceDelayMillis: Int = 250,
 ) {
     @get:Transient
     val active: ShaderVariant get() = variants.first { it.name == selected }
@@ -83,7 +92,7 @@ data class BuildOptions(
         ValidationMode.SAVE, ValidationMode.TYPING -> listOf(active)
     }
 
-    internal fun valid() = delayMillis in 200..10000 && variants.any { it.name == selected } &&
+    internal fun valid() = delayMillis in 200..10000 && sourceDelayMillis in 200..10000 && variants.any { it.name == selected } &&
         variants.all(ShaderVariant::isValid) && variants.distinctBy { it.name.lowercase() }.size == variants.size
 
     internal fun snapshot() = copy(variants = variants.map(ShaderVariant::snapshot))

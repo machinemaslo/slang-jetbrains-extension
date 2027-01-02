@@ -30,7 +30,8 @@ PRE_MERGE = {
 for platform, triplet in TRIPLETS.items():
     suites = ("native",)
     if platform == "linux":
-        suites = (*HARNESS, "frontend", "sdk", "specialized", "extended", "reflection", "output-tools")
+        suites = (*HARNESS, "frontend", "safety", "sdk", "specialized", "extended", "reflection", "output-tools",
+                  "validation-benchmark")
     artifacts = (f"target-validation-{triplet}",)
     if platform == "linux":
         artifacts += ("verification-harness", "specialized-targets")

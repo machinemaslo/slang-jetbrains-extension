@@ -5,6 +5,7 @@ import com.intellij.openapi.options.ConfigurationException
 import com.intellij.openapi.options.SearchableConfigurable
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
+import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBTextArea
 import com.intellij.ui.components.JBTextField
@@ -16,6 +17,7 @@ import java.awt.event.ItemEvent
 import javax.swing.DefaultComboBoxModel
 import javax.swing.JButton
 import javax.swing.JComponent
+import javax.swing.event.DocumentEvent
 import slanglsp.SlangBundle.message
 import slanglsp.build.BuildOptions
 import slanglsp.build.MatrixLayout
@@ -66,6 +68,7 @@ private fun targetHelp(output: ShaderOutput) = when (output) {
     ShaderOutput.HLSL, ShaderOutput.GLSL, ShaderOutput.METAL, ShaderOutput.WGSL ->
         message("build.settings.target.source")
     ShaderOutput.CPP, ShaderOutput.CUDA -> message("build.settings.target.prelude")
+    ShaderOutput.HPP, ShaderOutput.CUH -> message("build.settings.target.header")
     ShaderOutput.PTX -> message("build.settings.target.ptx")
     ShaderOutput.METALLIB, ShaderOutput.METALLIB_ASM -> message("build.settings.target.metallib")
     ShaderOutput.LLVM_SHADER_IR -> message("build.settings.target.llvm")
@@ -113,6 +116,33 @@ private class BuildForm(private val settings: ShaderBuildSettings) {
         }
     }
     private val delay = JBTextField(6)
+    private val sourceDelay = JBTextField(6)
+    private val limits = List(5) { index ->
+        JBTextField(8).apply {
+            if (index < 3) accessibleContext.accessibleName = "${message("safety.axes")} ${"XYZ"[index]}"
+        }
+    }
+    private val presets = listOf(
+        message("safety.unset") to listOf(0, 0, 0, 0, 0),
+        message("safety.vulkan") to listOf(128, 128, 64, 128, 16384),
+        message("safety.webgpu") to listOf(256, 256, 64, 256, 16384),
+        message("safety.d3d") to listOf(1024, 1024, 64, 1024, 32768),
+    )
+    private val device = ComboBox((presets.map { it.first } + message("safety.custom")).toTypedArray())
+    private var adjustingLimits = false
+
+    private fun showLimits(values: List<Int>) {
+        adjustingLimits = true
+        try {
+            values.forEachIndexed { i, value -> limits[i].text = if (value == 0) "" else value.toString() }
+            device.selectedIndex = presetIndex(values)
+        } finally {
+            adjustingLimits = false
+        }
+    }
+
+    private fun presetIndex(values: List<Int>) = presets.indexOfFirst { it.second == values }
+        .takeIf { it >= 0 } ?: presets.size
 
     val panel = panel {
         row(message("build.settings.active")) {
@@ -159,13 +189,41 @@ private class BuildForm(private val settings: ShaderBuildSettings) {
         row(message("build.settings.paths")) {
             scrollCell(paths).align(AlignX.FILL).comment(message("build.settings.paths.help"))
         }
+        group(message("safety.limits")) {
+            row(message("safety.profile")) {
+                cell(device)
+                device.addItemListener { event ->
+                    if (!adjustingLimits && event.stateChange == ItemEvent.SELECTED) {
+                        presets.getOrNull(device.selectedIndex)?.let { showLimits(it.second) }
+                    }
+                }
+            }
+            row(message("safety.axes")) {
+                for (axis in limits.take(3)) cell(axis)
+            }
+            row(message("safety.invocations")) { cell(limits[3]) }
+            row(message("safety.shared")) { cell(limits[4]).comment(message("safety.limits.help")) }
+        }
         group(message("build.settings.validation")) {
+            row(message("build.settings.source.delay")) { cell(sourceDelay) }
             row(message("build.settings.trigger")) { cell(trigger) }
             row(message("build.settings.delay")) { cell(delay) }
         }
     }
 
     init {
+        val listener = object : DocumentAdapter() {
+            override fun textChanged(e: DocumentEvent) {
+                if (adjustingLimits) return
+                adjustingLimits = true
+                try {
+                    device.selectedIndex = presetIndex(limits.indices.map(::limit))
+                } finally {
+                    adjustingLimits = false
+                }
+            }
+        }
+        for (field in limits) field.document.addDocumentListener(listener)
         active.addItemListener { event ->
             val draft = event.item as Draft
             if (event.stateChange == ItemEvent.DESELECTED) {
@@ -203,6 +261,7 @@ private class BuildForm(private val settings: ShaderBuildSettings) {
     }
 
     private fun showVariant(variant: ShaderVariant) {
+        showLimits(variant.limits())
         name.text = variant.name
         target.selectedItem = checkNotNull(shaderOutput(variant.target)).id
         profile.selectedItem = variant.profile
@@ -217,7 +276,17 @@ private class BuildForm(private val settings: ShaderBuildSettings) {
         paths.text = variant.includePaths.joinToString("\n")
     }
 
+    private fun limit(index: Int): Int {
+        val value = limits[index].text.trim()
+        return if (value.isEmpty()) 0 else value.toIntOrNull()?.takeIf { it > 0 } ?: -1
+    }
+
     private fun readVariant(draft: Draft = active.selectedItem as Draft) = ShaderVariant(
+        maxGroupX = limit(0),
+        maxGroupY = limit(1),
+        maxGroupZ = limit(2),
+        maxInvocations = limit(3),
+        maxSharedBytes = limit(4),
         name = name.text.trim(),
         target = draft.variant.target.takeIf { shaderOutput(it)?.id == target.selectedItem }
             ?: target.selectedItem as String,
@@ -246,6 +315,7 @@ private class BuildForm(private val settings: ShaderBuildSettings) {
             selected = variants[active.selectedIndex].name,
             validation = trigger.selectedItem as ValidationMode,
             delayMillis = delay.text.toIntOrNull() ?: 0,
+            sourceDelayMillis = sourceDelay.text.toIntOrNull() ?: 0,
         )
     }
 
@@ -263,12 +333,17 @@ private class BuildForm(private val settings: ShaderBuildSettings) {
         showVariant(selected.variant)
         remove.isEnabled = drafts.size > 1
         delay.text = options.delayMillis.toString()
+        sourceDelay.text = options.sourceDelayMillis.toString()
         trigger.selectedItem = options.validation
     }
 
     fun apply() {
         val value = options()
         if (value == original) return
+        if (value.sourceDelayMillis !in delayRange) {
+            sourceDelay.requestFocusInWindow()
+            throw ConfigurationException(message("build.settings.invalid.delay"))
+        }
         if (value.delayMillis !in delayRange) {
             delay.requestFocusInWindow()
             throw ConfigurationException(message("build.settings.invalid.delay"))
@@ -282,6 +357,11 @@ private class BuildForm(private val settings: ShaderBuildSettings) {
             }
             if (!variant.isValid()) {
                 active.selectedIndex = index
+                val invalid = variant.limits().indexOfFirst { it < 0 }
+                if (invalid >= 0) {
+                    limits[invalid].requestFocusInWindow()
+                    throw ConfigurationException(message("safety.invalid"))
+                }
                 if (!ShaderVariant(defines = variant.defines).isValid()) {
                     defines.requestFocusInWindow()
                     throw ConfigurationException(message("build.settings.invalid.defines"))

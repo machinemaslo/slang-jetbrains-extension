@@ -82,7 +82,13 @@ internal class ValidationProblems(override val project: Project) : ProblemsProvi
     fun highlights(file: VirtualFile) = snapshot.takeIf { it.current() }?.highlights?.get(file)
 
     /** One collectLatest producer. Group, localize and diff on its background dispatcher. */
-    suspend fun update(reports: List<ValidationReport>, config: BuildOptions, current: () -> Boolean) {
+    suspend fun update(
+        reports: List<ValidationReport>,
+        config: BuildOptions,
+        timing: ((Long, String) -> Unit)? = null,
+        revision: Long = 0,
+        current: () -> Boolean,
+    ) {
         val previous = snapshot
         val context = currentCoroutineContext()
         val active = config.active
@@ -144,11 +150,16 @@ internal class ValidationProblems(override val project: Project) : ProblemsProvi
             highlights[file] = ValidationHighlights(diagnostics, errors)
         }
         if (changed.isEmpty() && restart.isEmpty() && next.isEmpty()) return
+        timing?.invoke(revision, "grouping")
         withContext(Dispatchers.EDT) {
             currentCoroutineContext().ensureActive()
             if (project.isDisposed || !current()) return@withContext
+            timing?.invoke(revision, "edtQueue")
             snapshot = Snapshot(next, highlights, current)
-            if (changed.isEmpty() && restart.isEmpty()) return@withContext
+            if (changed.isEmpty() && restart.isEmpty()) {
+                timing?.invoke(revision, "edt")
+                return@withContext
+            }
             val collector = ProblemsCollector.getInstance(project)
             val daemon = DaemonCodeAnalyzer.getInstance(project)
             val manager = PsiManager.getInstance(project)
@@ -159,6 +170,7 @@ internal class ValidationProblems(override val project: Project) : ProblemsProvi
             for (file in restart) {
                 if (file.isValid) manager.findFile(file)?.let { daemon.restart(it, this@ValidationProblems) }
             }
+            timing?.invoke(revision, "edt")
         }
     }
 
@@ -212,21 +224,25 @@ internal class ShaderValidationAnnotator : Annotator {
     override fun annotate(element: PsiElement, holder: AnnotationHolder) {
         val file = element as? PsiFile ?: return
         val project = file.project
-        val validation = project.getServiceIfCreated(ShaderValidation::class.java) ?: return
         val source = file.virtualFile ?: return
-        val highlights = validation.highlights(source) ?: return
-        val issues = highlights.diagnostics
-        val errors = highlights.errors
-        if (issues.isEmpty() && errors.isEmpty()) return
+        val live = project.getServiceIfCreated(SourceDiagnostics::class.java)?.issues(source).orEmpty()
+        val highlights = project.getServiceIfCreated(ShaderValidation::class.java)?.highlights(source)
+        val issues = highlights?.diagnostics.orEmpty()
+        val errors = highlights?.errors.orEmpty()
+        if (issues.isEmpty() && errors.isEmpty() && live.isEmpty()) return
         val document = PsiDocumentManager.getInstance(project).getDocument(file) ?: return
         if (errors.isNotEmpty()) annotateVariantErrors(file, document, errors, holder)
         val native = project.getServiceIfCreated(DiagnosticNotifications::class.java)
-        for ((issue, text) in issues) {
-            if (native?.reports(document, issue) == true) continue
-            val range = document.diagnosticRange(issue, file) ?: continue
+        fun show(issue: ShaderDiagnostic, text: String) {
+            if (native?.reports(document, issue) == true) return
+            val range = document.diagnosticRange(issue, file) ?: return
             val annotation = holder.newAnnotation(issue.severity, text).range(range)
             if (range.isEmpty) annotation.afterEndOfLine()
             annotation.create()
+        }
+        for ((issue, text) in issues) show(issue, text)
+        for (issue in live) {
+            if (issues.none { it.first == issue }) show(issue, issue.diagnosticText())
         }
     }
 }

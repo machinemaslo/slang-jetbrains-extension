@@ -10,7 +10,7 @@ from .catalog import HARNESS, SUITES, Suite, plan
 from .selection import affected
 from .policy import PRE_MERGE, local_suites
 from . import coverage
-from .evidence import inspect
+from .evidence import benchmark_samples, inspect
 
 
 class VerificationTest(unittest.TestCase):
@@ -41,6 +41,22 @@ class VerificationTest(unittest.TestCase):
             self.assertTrue(set(check.suites) <= SUITES.keys())
         self.assertEqual(plan(["software-ide", "stability"]), ["software", "software-ide", "stability"])
         self.assertEqual(plan(["msbuild", "mcp", "plugin"]), ["plugin", "msbuild", "mcp"])
+
+    def test_benchmark_recomputes_percentiles_and_requires_all_workloads(self):
+        text = "Validation tiny.edit.total n=3 p50=3 p95=9 p99=9 max=9 raw=9,2,3\n"
+        timings = benchmark_samples(text)
+        self.assertEqual(timings, {"tiny.edit.total": [3, 3, 9, 9, 9]})
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            coverage.validate_row("validation-benchmark", "linux", {"timings": timings})
+        for target in ("spirv", "wgsl"):
+            for case in ("edit", "hit"):
+                samples = dict.fromkeys(coverage.REQUIRED_METRICS, [3, 3, 9, 9, 9])
+                del samples[f"compute.{target}.{case}.total"]
+                with self.assertRaisesRegex(ValueError, "incomplete"):
+                    coverage.validate_row("validation-benchmark", "linux", {"timings": samples})
+        for changed in (text + text, text.replace("p50=3", "p50=2"), text.replace("n=3", "n=4")):
+            with self.assertRaises(ValueError):
+                benchmark_samples(changed)
 
     def test_invalid_graph(self):
         with self.assertRaisesRegex(ValueError, "unknown"):

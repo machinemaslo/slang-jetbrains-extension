@@ -1,7 +1,7 @@
 package slanglsp.build.engine
 
-import com.intellij.execution.ExecutionException
 import com.intellij.openapi.application.PathManager
+import com.intellij.openapi.components.service
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.progress.coroutineToIndicator
 import com.intellij.openapi.project.Project
@@ -15,7 +15,6 @@ import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration.Companion.days
-import kotlin.time.Duration.Companion.seconds
 import kotlin.time.toJavaDuration
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -24,18 +23,17 @@ import kotlinx.coroutines.withContext
 import slanglsp.SlangBundle.message
 import slanglsp.analysis.ProjectTrust
 import slanglsp.build.ShaderResult
+import slanglsp.build.ShaderCompiler
 import slanglsp.build.ShaderTarget
 import slanglsp.build.ShaderVariant
 import slanglsp.build.ValidationOutcome
 import slanglsp.build.analysisSettings
-import slanglsp.build.downstreamCompiler
 import slanglsp.build.targets.ShaderOutput
 import slanglsp.build.targets.artifactDetails
 import slanglsp.build.targets.shaderOutput
 import slanglsp.compiler.Compiler
 import slanglsp.language.isAsciiIdentifier
 
-private val compileTimeout = 30.seconds
 private val artifactName = Regex("""shader-[a-f0-9-]{36}""")
 private val artifactSuffixes = ShaderOutput.entries.map { it.suffix }.filterTo(hashSetOf()) { it.isNotBlank() }
 private val lastCleanup = AtomicLong()
@@ -71,6 +69,9 @@ internal suspend fun compileShader(
     reflect: Boolean = false,
     checks: OutputChecks? = null,
     verifiedInputs: Set<VirtualFile>? = null,
+    timing: ((String) -> Unit)? = null,
+    worker: CompilerWorker = project.service<ShaderCompiler>().worker,
+    priority: CompilerPriority = CompilerPriority.USER,
 ): ShaderResult {
     val options = variant.snapshot()
     val directory = PathManager.getSystemDir().resolve("slang/build")
@@ -88,19 +89,18 @@ internal suspend fun compileShader(
                 try {
                     if (destination != null) expireArtifacts(directory)
                     val binary = scratch.toRealPath().resolve("shader.$suffix")
-                    val plan = checks ?: outputChecks(project, format, reflect, compiler.executable)
+                    val plan = checks ?: outputChecks(project, format, reflect || target.stage == "compute", compiler.executable)
                     val source = target.file.toNioPath()
                     val paths = compiler.searchPaths.map { source.parent.resolve(it).normalize() }.distinct()
                     val localOverlay = !options.inheritProjectSettings && source.parent !in paths
                     val snapshotPaths = if (localOverlay) listOf(source.parent) + paths else paths
+                    timing?.invoke("toolsAndScratch")
                     val inputs = ShaderInputs(target.file, snapshotPaths, binary.parent, verifiedInputs, compiler.macros.isNotEmpty())
-                    // Only a moved source needs the fallback to adjacent files on disk.
-                    val includes = when {
-                        !localOverlay -> inputs.includes
-                        inputs.source == source -> paths
-                        else -> inputs.includes.filterNot { it == inputs.source.parent }
-                    }
-                    fun run(frontend: Boolean) = compile(project, compiler, target, options, binary, frontend, inputs, includes)
+                    timing?.invoke("snapshots")
+                    fun run(frontend: Boolean) = compile(
+                        project, compiler, target, options, binary, frontend, inputs, timing, worker, paths, format,
+                        priority,
+                    )
                     val compiled = run(format.frontendOnly)
                     if (format.frontendOnly) return@coroutineToIndicator compiled
                     if (!compiled.success) {
@@ -113,7 +113,8 @@ internal suspend fun compileShader(
                             retryCheck = true,
                         )
                     }
-                    val result = plan.checkOutput(project, format, binary, target, options, compiled, reflect)
+                    val result = plan.checkOutput(project, format, binary, target, options, compiled, reflect, timing)
+                    timing?.invoke("decode")
                     ProgressManager.checkCanceled()
                     checkTrust(project)
                     if (!result.success || destination == null) return@coroutineToIndicator result
@@ -135,8 +136,6 @@ internal suspend fun compileShader(
         throw cancelled
     } catch (failure: InvalidPathException) {
         throw IOException(message("build.engine.invalid"), failure)
-    } catch (failure: ExecutionException) {
-        throw IOException(failure)
     }
 }
 
@@ -171,31 +170,34 @@ private fun compile(
     binary: Path,
     frontendOnly: Boolean,
     inputs: ShaderInputs,
-    includes: List<Path>,
+    timing: ((String) -> Unit)?,
+    worker: CompilerWorker,
+    paths: List<Path>,
+    format: ShaderOutput,
+    priority: CompilerPriority,
 ): ShaderResult {
-    val scratch = binary.parent
-    val depfile = scratch.resolve(if (frontendOnly) "frontend.d" else "shader.d")
-    val command = compiler.command(scratch, includes).withParameters(
+    val flags = compiler.arguments(paths).toMutableList()
+    flags.addAll(listOf(
         "-enable-machine-readable-diagnostics",
         "-entry", target.entry,
         "-stage", target.stage,
         "-target", variant.target,
-    )
-    if (variant.profile.isNotEmpty()) command.addParameters("-profile", variant.profile)
+    ))
+    if (variant.profile.isNotEmpty()) flags.addAll(listOf("-profile", variant.profile))
     if (frontendOnly) {
-        command.addParameter("-no-codegen")
+        flags.add("-no-codegen")
     } else {
-        shaderOutput(variant.target)?.downstream?.let { command.addParameter("-get-$it-path") }
+        format.downstream?.let { flags.add("-get-$it-path") }
     }
-    command.addParameters(variant.codeGenerationFlags())
-    command.addParameters(
-        "-depfile", depfile.toString(),
-        "-o", binary.toString(),
-        "--", inputs.source.toString(),
-    )
+    flags.addAll(variant.codeGenerationFlags())
     checkTrust(project)
-    val output = Compiler.run(command, null, compileTimeout.inWholeMilliseconds.toInt())
-    val result = inputs.result(output, depfile)
+    if (frontendOnly) Files.deleteIfExists(binary)
+    flags.addAll(listOf("-o", binary.toString(), "--", target.file.toNioPath().toString()))
+    val downstreamTarget = format.id.takeIf { !frontendOnly && format.downstream != null }
+    val reply = worker.compile(compiler.executable, flags, inputs.snapshots, downstreamTarget, priority = priority)
+    timing?.invoke("compiler")
+    val result = inputs.result(reply)
+    timing?.invoke("depfile")
     ProgressManager.checkCanceled()
     checkTrust(project)
     if (!result.success) return result
@@ -209,6 +211,5 @@ private fun compile(
     if (!Files.isRegularFile(binary) || Files.size(binary) == 0L) {
         throw IOException(message("build.engine.no.output"))
     }
-    val downstream = downstreamCompiler(output.stderr, variant.target)
-    return if (downstream == null) result else result.copy(downstream = downstream)
+    return if (reply.downstream == null) result else result.copy(downstream = reply.downstream)
 }

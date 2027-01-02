@@ -7,6 +7,7 @@ import java.nio.IntBuffer
 import slanglsp.gpu.model.Address
 import slanglsp.gpu.validation.MAX_INTERFACE_BYTES
 import slanglsp.gpu.validation.buffers.BufferRecord
+import slanglsp.gpu.validation.buffers.scalarBytes
 import slanglsp.gpu.validation.descriptors.uniqueDescriptors
 import slanglsp.gpu.validation.interfaces.locations
 import slanglsp.renderdoc.Binding
@@ -45,14 +46,17 @@ internal class CompiledInterface(
         return binding.stride.takeIf { it > 0 }
     }
 
-    private val records: Map<String, BufferRecord?> by lazy {
-        buildMap {
-            for ((name, address) in addresses) {
-                val binding = descriptors[address ?: continue] ?: continue
-                if (binding.resourceKind == "Buffer") put(name, BufferRecord.create(binding))
-            }
+    private val records = buildMap {
+        for ((name, address) in addresses) {
+            ProgressManager.checkCanceled()
+            val binding = descriptors[address ?: continue] ?: continue
+            if (binding.resourceKind == "Buffer") put(name, BufferRecord.create(binding, compiled = true))
         }
     }
+
+    val estimatedBytes = 512L * (module.inputs.size + module.outputs.size + descriptors.size) +
+        records.values.sumOf { it?.estimatedBytes ?: 0L } +
+        module.bindings.sumOf { 2L * it.name.length + 256L * it.fields.size }
 
     fun record(name: String) = records[name]
 }
@@ -132,6 +136,8 @@ private class ModuleDeclarations(private val words: IntBuffer) {
     fun read(entry: String, execution: Int): CompiledInterface? {
         var cursor = 5
         var matched = false
+        val ids = hashSetOf<Int>()
+        fun define(id: Int) = id in 1 until words[3] && ids.add(id)
         while (cursor < words.limit()) {
             ProgressManager.checkCanceled()
             val i = cursor
@@ -140,32 +146,48 @@ private class ModuleDeclarations(private val words: IntBuffer) {
             if (size == 0 || i + size > words.limit()) return null
             cursor += size
             when (op) {
-                5 -> if (size < 3 || names.put(words[i + 1], name(i + 2, cursor)) != null) return null
+                5 -> {
+                    // Slang can repeat OpName for the same local after each assignment.
+                    if (size < 3) return null
+                    val value = name(i + 2, cursor)
+                    val previous = names.put(words[i + 1], value)
+                    if (previous != null && (value.isEmpty() || previous != value)) return null
+                }
                 6 -> if (size < 4 || members.put(words[i + 1] to words[i + 2], name(i + 3, cursor)) != null) return null
                 15 -> {
-                    if (matched || size < 4 || words[i + 1] != execution) return null
+                    if (matched || size < 4 || words[i + 1] != execution || words[i + 2] !in 1 until words[3]) return null
                     // SPIR-V 1.4 and later also list the statically used descriptor variables.
                     val end = (i + 3 until cursor).firstOrNull { words[it] ushr 24 == 0 } ?: return null
                     // Slang normally renames the sole exported entry to main.
                     val exported = name(i + 3, end + 1)
                     if (exported != "main" && exported != entry) return null
                     for (index in end + 1 until cursor) {
-                        if (!active.add(words[index])) return null
+                        if (words[index] !in 1 until words[3] || !active.add(words[index])) return null
                     }
                     matched = true
                 }
-                21, 22, 23, 24, 25, 26, 28, 29, 30, 32 -> if (size < 2 || types.put(words[i + 1], i) != null) return null
-                43 -> if (size < 4 || constants.put(words[i + 2], i) != null) return null // OpConstant
+                21, 22, 23, 24, 25, 26, 28, 29, 30, 32 -> {
+                    if (size < 2 || !define(words[i + 1])) return null
+                    types[words[i + 1]] = i
+                }
+                43 -> {
+                    if (size < 4 || !define(words[i + 2])) return null
+                    constants[words[i + 2]] = i
+                }
                 54 -> return if (matched && size == 5) reflect(entry, execution) else null
-                59 -> if (size >= 4) {
-                    if (variables.size >= 1024) return null
+                59 -> {
+                    if (size !in 4..5 || variables.size >= 1024 || !define(words[i + 2])) return null
                     variables.add(i)
                 }
-                71 -> if (size == 3 && words[i + 2] == 2) {
-                    if (!blocks.add(words[i + 1])) return null
-                } else if (size == 4) {
-                    val target = decorations.getOrPut(words[i + 1]) { Decorations() }
-                    if (!target.record(words[i + 2], words[i + 3])) return null
+                71 -> {
+                    if (size < 3) return null
+                    val id = words[i + 1]
+                    when (val kind = words[i + 2]) {
+                        2 -> if (size != 3 || !blocks.add(id)) return null
+                        6, 11, 30, 31, 33, 34 -> {
+                            if (size != 4 || !decorations.getOrPut(id) { Decorations() }.record(kind, words[i + 3])) return null
+                        }
+                    }
                 }
                 72 -> {
                     if (size < 4) return null
@@ -196,11 +218,13 @@ private class ModuleDeclarations(private val words: IntBuffer) {
         val kind = when {
             integer != null && words[integer + 2] == 32 && words[integer + 3] in 0..1 ->
                 if (words[integer + 3] == 1) "SInt" else "UInt"
-            signature && integer != null && words[integer + 2] == 16 && words[integer + 3] in 0..1 ->
+            integer != null && words[integer + 2] == 16 && words[integer + 3] in 0..1 ->
                 if (words[integer + 3] == 1) "SShort" else "UShort"
+            !signature && integer != null && words[integer + 2] == 64 && words[integer + 3] in 0..1 ->
+                if (words[integer + 3] == 1) "SLong" else "ULong"
             floatWidth == 32 -> "Float"
-            signature && floatWidth == 16 -> "Half"
-            signature && floatWidth == 64 -> "Double"
+            floatWidth == 16 -> "Half"
+            floatWidth == 64 -> "Double"
             else -> return null
         }
         return kind to count
@@ -216,16 +240,18 @@ private class ModuleDeclarations(private val words: IntBuffer) {
         val wrapper = type(id, 30, 3)
         val arrayId = if (wrapper == null) id else {
             if (names[id]?.startsWith("_Array_") != true ||
-                members[id to 0] != "data" || plainOffset(id to 0) != 0
+                members[id to 0] != "data" || memberOffsets[id to 0] != 0
             ) return null
             words[wrapper + 2]
         }
         val array = type(arrayId, 28, 4) ?: return null
         val stride = decorations[arrayId]?.stride ?: return null
-        if (stride <= 0 || stride % 4 != 0) return null
+        if (stride <= 0 || stride % 2 != 0) return null
 
         val length = arrayLength(array)?.takeIf { it <= 64 } ?: return null
-        return FixedArray(words[array + 2], length, stride)
+        val element = words[array + 2]
+        if (wrapper != null && plainOffset(id to 0) == null && type(element, 24, 4) == null) return null
+        return FixedArray(element, length, stride)
     }
 
     private fun arrayLength(array: Int): Int? {
@@ -318,12 +344,26 @@ private class ModuleDeclarations(private val words: IntBuffer) {
                 if (member.isBlank() || member.any { it in ".[]" } || !namesSeen.add(member)) return null
                 val name = prefix + member
                 val relative = memberOffsets[key] ?: return null
-                if (name.length > 256 || relative !in 0 until (stride - base) || relative % 4 != 0) return null
+                if (name.length > 256 || relative !in 0 until (stride - base) || relative % 2 != 0) return null
                 val offset = base + relative
                 val target = words[struct + 2 + index]
                 val matrix = type(target, 24, 4)
+                val array = fixedArray(target)
+                val matrixElement = array?.let { type(it.element, 24, 4) }
                 val end = when {
                     matrix != null -> appendMatrix(matrix, key, name, offset)
+                    array != null && matrixElement != null -> {
+                        val wrapper = type(target, 30, 3) != null
+                        if (wrapper && plainOffset(key) == null || array.stride > (stride - offset) / array.length) return null
+                        val decorations = if (wrapper) target to 0 else key
+                        var next = offset
+                        for (element in 0 until array.length) {
+                            val last = appendMatrix(matrixElement, decorations, "$name[$element]", next) ?: return null
+                            next += array.stride
+                            if (last > next) return null
+                        }
+                        next
+                    }
                     key in matrixOrders || key in matrixStrides -> null
                     isRecord(target) -> append(target, offset, "$name.", depth + 1)
                     else -> appendField(target, name, offset, depth)
@@ -353,12 +393,15 @@ private class ModuleDeclarations(private val words: IntBuffer) {
             }
 
             val (scalar, columns) = numeric(array?.element ?: id) ?: return null
-            val step = array?.stride ?: (columns * 4)
-            if (step < columns * 4 || step > stride - offset || fields.size >= 128) return null
+            val width = scalarBytes(scalar)
+            val step = array?.stride ?: (columns * width)
+            if (width == 0 || offset % width != 0 || step % width != 0 ||
+                step < columns * width || step > stride - offset || fields.size >= 128
+            ) return null
             val field = BufferField(
                 name, offset, scalar, columns = columns, elements = array?.length ?: 1, arrayStride = array?.stride ?: 0,
             )
-            remainingWords -= field.columns * field.elements
+            remainingWords -= field.columns * field.elements * maxOf(1, width / 4)
             if (remainingWords < 0) return null
             fields.add(field)
             return offset + step * field.elements
@@ -459,7 +502,7 @@ private class ModuleDeclarations(private val words: IntBuffer) {
         val record = words[array + 2]
         val buffer = Binding(kind = "storage", resourceKind = "Buffer", resourceType = names[target].orEmpty())
         val struct = types[record] ?: return null
-        if (words[struct] and 65535 != 30 || stride > 65536 || stride % 4 != 0) return buffer
+        if (words[struct] and 65535 != 30 || stride > 65536 || stride % 2 != 0) return buffer
         val layout = RecordLayout(stride)
         layout.append(record) ?: return null
         val fields = layout.fields

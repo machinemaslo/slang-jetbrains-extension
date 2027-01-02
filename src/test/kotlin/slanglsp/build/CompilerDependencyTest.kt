@@ -166,7 +166,8 @@ internal class CompilerDependencyTest {
                     WriteCommandAction.runWriteCommandAction(project) { second.delete(this) }
                 }
                 assertEquals(setOf(source), restored.schedulingConsumers(second))
-                val other = ShaderVariant("Other")
+                assertEquals(setOf(source), restored.schedulingConsumers(second, ShaderVariant("Same invocation")))
+                val other = ShaderVariant("Other", defines = listOf("OTHER=1"))
                 val options = BuildOptions(listOf(other, variant), other.name)
                 val settings = project.service<ShaderBuildSettings>()
                 runInEdtAndWait { settings.options = options }

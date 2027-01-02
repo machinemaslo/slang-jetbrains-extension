@@ -35,6 +35,9 @@ internal data class ShaderResult(
     val downstream: DownstreamCompiler? = null,
     val checkSummary: String = "",
     val retryCheck: Boolean = false,
+    val evidenceId: Long = 0,
+    val outputDigest: String? = null,
+    val lookupMisses: Set<Path> = emptySet(),
 ) {
     val success: Boolean get() = when (outcome) {
         ValidationOutcome.FRONTEND, ValidationOutcome.COMPILED, ValidationOutcome.VERIFIED -> true
@@ -44,3 +47,6 @@ internal data class ShaderResult(
     val checkSkipped: Boolean get() = outcome == ValidationOutcome.COMPILED || frontendOnly
     val frontendOnly: Boolean get() = outcome == ValidationOutcome.FRONTEND
 }
+
+internal fun ShaderDiagnostic.estimatedBytes(): Long =
+    256L + 2L * (message.length + code.orEmpty().length) + notes.sumOf { it.estimatedBytes() }

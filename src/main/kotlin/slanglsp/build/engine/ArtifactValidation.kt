@@ -1,21 +1,32 @@
 package slanglsp.build.engine
 
+import com.intellij.openapi.application.runReadActionBlocking
+import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.Project
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.HexFormat
 import slanglsp.SlangBundle.message
+import slanglsp.analysis.sha256
 import slanglsp.build.ShaderResult
+import slanglsp.build.ShaderDiagnostic
 import slanglsp.build.ShaderTarget
 import slanglsp.build.ShaderVariant
 import slanglsp.build.ValidationOutcome
 import slanglsp.build.targets.ShaderOutput
 import slanglsp.build.targets.spirvMinorVersion
+import slanglsp.editor.inspections.synchronization.sourceSafety
 import slanglsp.gpu.validation.MAX_INTERFACE_BYTES
 import slanglsp.gpu.validation.PipelineArtifact
 import slanglsp.gpu.validation.directx.directXBufferLayouts
 import slanglsp.gpu.validation.hasPipelineDecoder
 import slanglsp.gpu.validation.readPipelineArtifact
+import slanglsp.gpu.validation.safety.ComputeSafety
+import slanglsp.gpu.validation.safety.SourceLines
+import slanglsp.gpu.validation.safety.computeSafety
+import slanglsp.gpu.validation.safety.dxilSafety
+import slanglsp.gpu.validation.safety.generatedGroup
 
 private const val MAX_CHECK_BYTES = 16L * 1024 * 1024
 private val linkedStages = setOf("vertex", "fragment")
@@ -28,7 +39,14 @@ private val ptxError = Regex("""(?im)^ptxas [^\n]*line \d+;?\s*(?:fatal|error)""
 private val ptxArchitecture = Regex("""(?m)^[ \t]*\.target[ \t]+(sm_[0-9]{2,3}[af]?)(?:[ \t]*,.*)?[ \t]*\r?$""")
 
 /** The decoder may use a scratch binary while the build keeps its original source or assembly. */
-private class CheckedOutput(val outcome: CheckOutcome, val path: Path, val format: ShaderOutput, val minor: Int? = null)
+private class CheckedOutput(
+    val outcome: CheckOutcome,
+    val path: Path,
+    val format: ShaderOutput,
+    val minor: Int? = null,
+    val group: ComputeSafety? = null,
+    val retryAnalysis: Boolean = false,
+)
 
 private fun Path.header(): String = Files.newInputStream(this).use {
     String(it.readNBytes(4096), Charsets.US_ASCII)
@@ -42,12 +60,34 @@ private fun OutputChecks.validate(
     variant: ShaderVariant,
     reflect: Boolean,
 ): CheckedOutput {
-    fun result(outcome: CheckOutcome) = CheckedOutput(outcome, binary, format)
+    var group: ComputeSafety? = null
+    fun result(outcome: CheckOutcome) = CheckedOutput(outcome, binary, format, group = group)
     fun skipped() = result(CheckOutcome.Skipped(message("build.check.unsupported", format.id)))
     if (Files.size(binary) > MAX_CHECK_BYTES) return result(CheckOutcome.Skipped(message("build.check.large")))
     val file = binary.fileName.toString()
     val directory = binary.parent
     fun run(name: String, command: CheckCommand) = verify(project, name, binary, command)
+    fun analyzeProduct(accepted: CheckOutcome.Accepted, product: Path): CheckedOutput {
+        // The source validator has already accepted the output. Failure of this optional
+        // step only withholds analysis. Retry transient failures on the next request.
+        val arguments = if (format == ShaderOutput.GLSL) {
+            listOf("--target-env", "vulkan1.2", product.fileName.toString())
+        } else {
+            // Naga's intermediate has no Vulkan environment contract.
+            listOf(product.fileName.toString())
+        }
+        val verified = try {
+            if (Files.size(product) > 262144) return result(accepted)
+            run("spirv-val", CheckCommand(arguments, spirvError))
+        } catch (_: IOException) {
+            return CheckedOutput(accepted, binary, format, group = group, retryAnalysis = true)
+        }
+        return when (verified) {
+            is CheckOutcome.Accepted -> CheckedOutput(accepted, product, ShaderOutput.SPIRV, group = group)
+            is CheckOutcome.Skipped -> CheckedOutput(accepted, binary, format, group = group, retryAnalysis = verified.retry)
+            is CheckOutcome.Rejected -> result(accepted)
+        }
+    }
     val outcome = when (format) {
         ShaderOutput.SLANG_VM -> checkVmContainer(binary)
         ShaderOutput.DXBC_ASM, ShaderOutput.METALLIB_ASM -> checkAssemblyStage(binary, format, target.stage)
@@ -87,7 +127,13 @@ private fun OutputChecks.validate(
         ))
         else -> {
             val tool = sourceTool(format) ?: return skipped()
-            val command = sourceCheck(format, binary, target, variant, prelude) ?: return skipped()
+            val compute = target.stage == "compute"
+            val translate = compute && format == ShaderOutput.WGSL && "spirv-val" in tools
+            val command = sourceCheck(format, binary, target, variant, prelude) { source ->
+                if (translate || compute && variant.limits().any { it > 0 }) {
+                    group = generatedGroup(format.id, target.entry, source)
+                }
+            } ?: return skipped()
             if (format == ShaderOutput.CPP && reflect && Files.size(binary) <= MAX_INTERFACE_BYTES) {
                 // Syntax-only mode can leave the global parameter block uninstantiated.
                 val args = listOf("-Xclang", "-fdump-record-layouts", "-S", "-emit-llvm", "-o", "layout.ll") +
@@ -95,9 +141,32 @@ private fun OutputChecks.validate(
                 val dump = CheckCommand(args, command.rejection, directory.resolve("layout.ll"))
                 return result(verify(project, tool, binary, dump, dumpRecords = true))
             }
-            val check = run(tool, command)
-            // Reuse the validator's product for stage linkage only. Never recursively validate
-            // it or run DXC again for a layout dump that would describe the scratch file.
+            if (translate && group != null) {
+                val product = directory.resolve("checked.spv")
+                val translated = run(tool, CheckCommand(listOf(file, "checked.spv"), command.rejection, product))
+                when (translated) {
+                    is CheckOutcome.Accepted -> return analyzeProduct(translated, product)
+                    is CheckOutcome.Rejected -> return result(translated)
+                    // Only an inconclusive writer failure needs a validation-only invocation.
+                    is CheckOutcome.Skipped -> if (!translated.retry) return result(translated)
+                }
+            }
+            val check = if (compute && format == ShaderOutput.HLSL) {
+                val arguments = buildList {
+                    addAll(command.arguments.dropLast(1))
+                    if (variant.debugInfo in setOf("-g1", "-g2", "-g3")) addAll(listOf("-Zi", "-Qembed_debug"))
+                    addAll(listOf("-Fc", "checked.list", file))
+                }
+                run(tool, CheckCommand(arguments, command.rejection, command.product))
+            } else if (compute && format == ShaderOutput.GLSL && variant.debugInfo in setOf("-g1", "-g2", "-g3")) {
+                run(tool, CheckCommand(listOf("-g") + command.arguments, command.rejection, command.product))
+            } else run(tool, command)
+            if (compute && check is CheckOutcome.Accepted && command.product != null) {
+                if (format == ShaderOutput.GLSL && "spirv-val" in tools) {
+                    return analyzeProduct(check, command.product)
+                }
+                if (format == ShaderOutput.HLSL) return CheckedOutput(check, command.product, ShaderOutput.DXIL, group = group)
+            }
             if (check !is CheckOutcome.Accepted || target.stage !in linkedStages) return result(check)
             val product = command.product ?: return result(check)
             return when (format) {
@@ -119,33 +188,54 @@ internal fun OutputChecks.checkOutput(
     variant: ShaderVariant,
     compiled: ShaderResult,
     reflect: Boolean,
+    timing: ((String) -> Unit)? = null,
 ): ShaderResult {
     val checked = try {
         validate(project, format, binary, target, variant, reflect)
     } catch (_: IOException) {
         CheckedOutput(CheckOutcome.Skipped(message("build.check.incomplete", format.id), retry = true), binary, format)
     }
+    timing?.invoke("validator")
     val outcome = checked.outcome
     val summary = when (outcome) {
         is CheckOutcome.Accepted -> message("build.check.accepted", format.id, outcome.tool)
         is CheckOutcome.Rejected -> message("build.check.rejected", format.id, outcome.tool, outcome.reason)
         is CheckOutcome.Skipped -> outcome.reason
     }
-    val log = listOf(compiled.log, summary).filter(String::isNotBlank).joinToString("\n")
+    fun log(checks: String) = if (compiled.log.isBlank()) checks else "${compiled.log}\n$checks"
     if (outcome is CheckOutcome.Rejected) {
         return compiled.copy(
             outcome = ValidationOutcome.ARTIFACT_REJECTED,
             diagnostics = compiled.diagnostics + target.outputDiagnostic(summary, error = true),
-            log = log, checkSummary = summary,
+            log = log(summary), checkSummary = summary,
         )
     }
     val diagnostics = compiled.diagnostics.toMutableList()
+    val analysis = mutableListOf<String>()
     // Native prelude headers have transitive SDK dependencies outside Slang's depfile.
-    var retry = prelude != null || outcome is CheckOutcome.Skipped && outcome.retry
+    var retry = prelude != null || checked.retryAnalysis || outcome is CheckOutcome.Skipped && outcome.retry
+    var digest: String? = null
     // Decode before scratch cleanup, even when no stages are selected for comparison.
     val artifact = try {
+        val compute = outcome is CheckOutcome.Accepted && target.stage == "compute"
+        if (compute && variant.limits().any { it > 0 }) {
+            val group = if (format == ShaderOutput.PTX && Files.size(binary) <= 262144) {
+                generatedGroup(format.id, target.entry, Files.readString(binary))
+            } else checked.group
+            group?.limits(variant)?.forEach {
+                diagnostics.add(target.outputDiagnostic(it, error = false))
+            }
+        }
         if (hasPipelineDecoder(checked.format.id) && Files.size(checked.path) <= MAX_INTERFACE_BYTES) {
-            decode(project, target, format, binary, checked, reflect) { retry = true }
+            decode(project, target, format, binary, checked, reflect, { retry = true }) { bytes, listing ->
+                if (compute && (checked.format == ShaderOutput.SPIRV || checked.format == ShaderOutput.DXIL)) {
+                    target.analyzeCompute(bytes, variant, diagnostics, analysis, compiled, checked.format, listing)
+                }
+                // Use the exact decoder input. A validator product cannot identify its source artifact.
+                if (format == ShaderOutput.DXIL || format == ShaderOutput.SPIRV) {
+                    digest = HexFormat.of().formatHex(sha256(bytes))
+                }
+            }
         } else null
     } catch (_: IOException) {
         retry = true
@@ -162,11 +252,79 @@ internal fun OutputChecks.checkOutput(
             diagnostics.add(target.outputDiagnostic(warning, error = false))
         }
     }
+    // Validation cache entries retain the check summary, excluding compiler output and file details.
+    // Include artifact findings here because some backends have no source locations to publish.
+    val checks = if (analysis.isEmpty()) summary else analysis.joinToString("\n", prefix = "$summary\n")
     return compiled.copy(
-        diagnostics = diagnostics, log = log, shaderInterface = artifact, checkSummary = summary,
+        outputDigest = digest,
+        diagnostics = diagnostics, log = log(checks), shaderInterface = artifact, checkSummary = checks,
         outcome = if (outcome is CheckOutcome.Accepted) ValidationOutcome.VERIFIED else ValidationOutcome.COMPILED,
         retryCheck = retry,
     )
+}
+
+private fun ShaderTarget.analyzeCompute(
+    bytes: ByteArray,
+    variant: ShaderVariant,
+    diagnostics: MutableList<ShaderDiagnostic>,
+    analysis: MutableList<String>,
+    compiled: ShaderResult,
+    product: ShaderOutput,
+    listing: String?,
+) {
+    val files = compiled.inputs.filter { it.isInLocalFileSystem }.associateBy { it.toNioPath().toString() }
+    val path = file.toNioPath().toString()
+    val sources = if (variant.target == "wgsl" || variant.debugInfo.isEmpty() || variant.debugInfo == "-g0") emptyMap() else runReadActionBlocking {
+        val documents = FileDocumentManager.getInstance()
+        var remaining = 1048576
+        buildMap {
+            for ((name, input) in files) {
+                val document = documents.getCachedDocument(input) ?: continue
+                if (document.textLength > minOf(remaining, 262144)) continue
+                remaining -= document.textLength
+                put(name, SourceLines(document.text))
+            }
+        }
+    }
+    val dxil = product == ShaderOutput.DXIL
+    val result = if (dxil) dxilSafety(bytes, entry, listing, path) else computeSafety(bytes, entry, path, sources, listing)
+    if (result == null) return
+    for (warning in result.limits(variant)) {
+        if (diagnostics.none { it.message == warning }) diagnostics.add(outputDiagnostic(warning, error = false))
+    }
+    if (result.findings.isEmpty()) return
+    val independent by lazy { sources[path]?.text?.let(::sourceSafety).orEmpty() }
+    val backend = when (variant.target) {
+        "glsl" -> "GLSL → SPIR-V"
+        "wgsl" -> "WGSL → Naga SPIR-V"
+        "hlsl" -> "HLSL → DXIL"
+        else -> if (dxil) "DXIL" else "SPIR-V"
+    }
+    for (finding in result.findings) {
+        val text = message("safety.artifact", backend, finding.details)
+        analysis.add(text)
+        val name = finding.sourcePath ?: path
+        val input = files[name] ?: continue
+        val lines = sources[name] ?: continue
+        val content = lines.text
+        val offset = when {
+            finding.sourcePath != null -> finding.offset
+            finding.sourceLine != null -> independent.singleOrNull {
+                it.kind == finding.kind && it.details == finding.details && lines.line(it.offset) == finding.sourceLine
+            }?.offset ?: continue
+            finding.offset >= 0 && finding in independent -> finding.offset
+            else -> continue
+        }
+        if (offset !in content.indices) continue
+        val line = lines.line(offset)
+        val column = offset - lines.start(line) + 1
+        var end = offset
+        while (end < content.length && (content[end].isLetterOrDigit() || content[end] == '_')) end++
+        diagnostics.add(ShaderDiagnostic(
+            input, line, column, text, false, line, column + (end - offset).coerceAtLeast(1),
+            code = "${product.name}_${finding.kind.name}",
+        ))
+    }
 }
 
 private fun OutputChecks.decode(
@@ -177,8 +335,10 @@ private fun OutputChecks.decode(
     checked: CheckedOutput,
     reflect: Boolean,
     retry: () -> Unit,
+    onBinary: (ByteArray, String?) -> Unit,
 ): PipelineArtifact? {
-    val dxc = tools["dxc"]?.takeIf { reflect }
+    val compute = target.stage == "compute" && checked.outcome is CheckOutcome.Accepted
+    val dxc = tools["dxc"]?.takeIf { reflect || compute }
     val definitions = when (format) {
         // Reassembly strips resource names. Use only this listing's own DXC definitions.
         ShaderOutput.DXIL_ASM if checked.outcome is CheckOutcome.Accepted && Files.size(binary) <= MAX_LAYOUT_REPORT ->
@@ -190,11 +350,26 @@ private fun OutputChecks.decode(
         }
         else -> null
     }
-    val layouts = definitions?.let { directXBufferLayouts(it, slangNames = true) }
+    val listing = when (format) {
+        ShaderOutput.HLSL if compute -> {
+            val file = binary.resolveSibling("checked.list")
+            if (Files.isRegularFile(file) && Files.size(file) <= MAX_LAYOUT_REPORT) Files.readString(file) else null
+        }
+        ShaderOutput.GLSL if compute && Files.size(binary) <= 262144 -> Files.readString(binary)
+        else -> definitions
+    }
+    val layouts = definitions?.takeIf { reflect || format == ShaderOutput.DXIL_ASM }?.let { directXBufferLayouts(it, slangNames = true) }
     val records = (checked.outcome as? CheckOutcome.Accepted)?.layoutDump
     val entry = if (format == ShaderOutput.GLSL) "main" else target.entry
+    if (compute && format != checked.format && format in setOf(ShaderOutput.GLSL, ShaderOutput.HLSL, ShaderOutput.WGSL)) {
+        // Consume the validator product only for safety. It cannot own the shader's emitted interface.
+        val bytes = Files.newInputStream(checked.path).use { it.readNBytes(MAX_INTERFACE_BYTES + 1) }
+        if (bytes.size <= MAX_INTERFACE_BYTES) onBinary(bytes, listing)
+        return if (format == ShaderOutput.WGSL) readPipelineArtifact(binary, format.id, entry, target.stage) else null
+    }
     return readPipelineArtifact(
         checked.path, checked.format.id, entry, target.stage, layouts, records,
         validatorProduct = format == ShaderOutput.GLSL || format == ShaderOutput.HLSL,
+        onBinary = { onBinary(it, listing) },
     )
 }

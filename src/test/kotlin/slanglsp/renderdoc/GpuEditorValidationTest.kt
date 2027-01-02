@@ -20,7 +20,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
-import slanglsp.compiler.Compiler
+import slanglsp.build.engine.compilerRequests
 import slanglsp.editor.NativeServerSupport
 import slanglsp.editor.navigation.gpu.ResourceMarkers
 import slanglsp.editor.navigation.gpu.UsageVision
@@ -32,7 +32,6 @@ import slanglsp.editor.navigation.gpu.verifiedTargets
 import slanglsp.gpu.connections.query.ResourceLinks
 import slanglsp.gpu.runtime.CaptureGraph
 import slanglsp.gpu.runtime.RuntimeIndex
-import slanglsp.gpu.runtime.compilePreview
 
 @Tag("gpuValidation")
 internal class GpuEditorValidationTest {
@@ -101,12 +100,12 @@ internal class GpuEditorValidationTest {
         val replay = service<RenderDocRuntime>()
         val inventory = project.service<CaptureGraph>().inventory
         val requests = replay.requestCount
-        val starts = Compiler.processStarts
+        val starts = compilerRequests
         val scans = inventory.discoveries
         val (insert, total) = commands()
         val restored = project.awaitCapture(path)
         check(restored.versions.history === active.versions.history && restored.verifiedCount == fragment.verifiedCount)
-        check(replay.requestCount == requests && Compiler.processStarts == starts && inventory.discoveries == scans)
+        check(replay.requestCount == requests && compilerRequests == starts && inventory.discoveries == scans)
         timings("baselineCommand", baselineCommands, 100_000_000, checkStalls = true)
         timings("editAndRestoreCommand", total, 100_000_000, checkStalls = true)
         val control = timings("baselineInsert", baseline, 100_000_000)
@@ -197,7 +196,7 @@ internal class GpuEditorValidationTest {
             val recipe = previewTargets(listOf(choice), fill.file.path, offset).first().build
             val changed = fragment.reviewSources.getValue(fill.file.path).replace("settings.scale", "settings.scale * 3.0")
             runBlocking(Dispatchers.IO) {
-                val change = ShaderReplacement(choice.event.id, shader.stage, shader.binary, compilePreview(compiler, recipe, changed))
+                val change = ShaderReplacement(choice.event.id, shader.stage, shader.binary, compileReplacement(compiler, recipe, changed))
                 val before = buffer.sample(project)
                 repeat(count) {
                     check("0.75" in buffer.sample(project, change))

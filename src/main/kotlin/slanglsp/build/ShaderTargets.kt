@@ -20,9 +20,16 @@ internal data class ShaderTarget(val file: VirtualFile, val entry: String, val s
 
 private val defaultVariant = ShaderVariant()
 
+private fun ShaderVariant.withLimitsFrom(other: ShaderVariant) = copy(
+    maxGroupX = other.maxGroupX, maxGroupY = other.maxGroupY, maxGroupZ = other.maxGroupZ,
+    maxInvocations = other.maxInvocations, maxSharedBytes = other.maxSharedBytes,
+)
+
+internal fun ShaderVariant.usesDiscovery() = this == defaultVariant || withLimitsFrom(defaultVariant) == defaultVariant
+
 /** A recorded command is scoped to one translation unit. Never copy its defines to other entries. */
 internal fun effectiveVariant(project: Project, target: ShaderTarget, variant: ShaderVariant): ShaderVariant =
-    if (variant == defaultVariant) discoveredVariant(project, target) ?: variant else variant
+    if (variant.usesDiscovery()) discoveredVariant(project, target)?.withLimitsFrom(variant) ?: variant else variant
 
 internal class TargetSelection(val active: List<ShaderTarget>, uncertain: List<ShaderTarget>) {
     private fun key(target: ShaderTarget) = Triple(target.file, target.entry, target.stage)
@@ -109,7 +116,9 @@ internal object ShaderTargets {
     fun affected(project: Project, source: VirtualFile?, file: PsiFile?, variant: ShaderVariant): List<ShaderTarget> {
         val manager = PsiManager.getInstance(project)
         val compiler = project.getServiceIfCreated(ShaderCompiler::class.java)
-        val variants = if (variant == defaultVariant) discoveredVariants(project) + variant else setOf(variant)
+        val variants = if (variant.usesDiscovery()) {
+            discoveredVariants(project).mapTo(linkedSetOf(variant)) { it.withLimitsFrom(variant) }
+        } else setOf(variant)
         val declarations = mutableMapOf<VirtualFile, List<ShaderTarget>>()
         val result = file?.let(::declared).orEmpty().toMutableList()
         val state = ProjectSettings.getInstance(project).state

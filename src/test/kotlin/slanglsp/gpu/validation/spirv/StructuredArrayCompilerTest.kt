@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import slanglsp.TestDependencies
 import slanglsp.compiler.Compiler
+import slanglsp.compiler.siblingCompiler
 import slanglsp.gpu.validation.PipelineEntry
 import slanglsp.gpu.validation.PipelineLink
 import slanglsp.gpu.validation.buffers.BufferDifference

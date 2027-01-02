@@ -9,6 +9,7 @@ import slanglsp.build.ShaderVariant
 import slanglsp.build.TargetSelection
 import slanglsp.build.ValidationMode
 import slanglsp.build.ValidationOutcome
+import slanglsp.build.estimatedBytes
 import slanglsp.gpu.validation.StageSelection
 
 internal enum class ValidationState { PASSED, FAILED, UNAVAILABLE, SKIPPED, STALE, CANCELLED, RUNNING }
@@ -44,6 +45,7 @@ internal class ValidationRequest(val target: ShaderTarget, val variant: ShaderVa
 }
 
 private const val MAX_HISTORY = 4096
+private const val HISTORY_BUDGET = 12L * 1024 * 1024
 private const val MAX_AUTOMATIC_REQUESTS = 32
 
 /** One budget across variants, in priority order. Bound pending skip records by history capacity. */
@@ -72,13 +74,18 @@ internal class AutomaticChecks(mode: ValidationMode) {
 /** Owned by ShaderValidation's pending-set lock. Only the latest request for a key can commit. */
 internal class ValidationHistory {
     private data class Key(val file: VirtualFile, val entry: String, val stage: String, val variant: String)
-    private class Slot(val request: ValidationRequest, var report: ValidationReport)
+    private class Slot(val request: ValidationRequest, var report: ValidationReport, var previous: ValidationReport?) {
+        val completed get() = previous ?: report
+        val bytes = 1024L + report.sources.size * 160L +
+            (report.result ?: previous?.result)?.diagnostics.orEmpty().sumOf { it.estimatedBytes() }
+    }
 
     private val slots = linkedMapOf<Key, Slot>()
     private val bySource = mutableMapOf<VirtualFile, MutableSet<Key>>()
     private val invalidated = mutableSetOf<VirtualFile>()
     private val running = mutableSetOf<ValidationRequest>()
     private val issues = mutableMapOf<Key, ValidationReport>()
+    private var retained = 0L
 
     private fun ShaderTarget.key(variant: ShaderVariant) = Key(file, entry, stage, variant.name)
 
@@ -90,13 +97,14 @@ internal class ValidationHistory {
         val fragment = selection.fragment ?: return@buildList
         for (target in listOf(vertex, fragment)) {
             val key = target.key(active)
-            val report = slots[key]?.report ?: continue
-            if (key !in issues && report.result?.shaderInterface != null) add(report)
+            val report = slots[key]?.completed ?: continue
+            if (key !in issues && report.result != null && report.result.evidenceId != 0L) add(report)
         }
     }
 
     private fun remove(key: Key) {
         val slot = slots.remove(key) ?: return
+        retained -= slot.bytes
         slot.request.automaticJob?.cancel()
         running.remove(slot.request)
         issues.remove(key)
@@ -111,21 +119,32 @@ internal class ValidationHistory {
     }
 
     private fun store(key: Key, request: ValidationRequest, report: ValidationReport) {
+        val previous = if (report.state == ValidationState.RUNNING) {
+            slots[key]?.completed?.takeIf {
+                it.variant == request.variant && it.state == ValidationState.PASSED && it.result != null && it.result.evidenceId != 0L
+            }
+        } else null
         remove(key)
-        slots[key] = Slot(request, report)
+        val slot = Slot(request, report, previous)
+        slots[key] = slot
+        retained += slot.bytes
         for (file in report.sources) {
             bySource.getOrPut(file) { linkedSetOf() }.add(key)
             invalidated.remove(file)
         }
         if (report.state == ValidationState.RUNNING) running.add(request)
         if (!report.result?.diagnostics.isNullOrEmpty()) issues[key] = report
-        if (slots.size > MAX_HISTORY) {
-            slots.entries.firstOrNull { it.value.report.state != ValidationState.RUNNING }?.let { remove(it.key) }
+        while (slots.size > MAX_HISTORY || retained > HISTORY_BUDGET) {
+            val victim = slots.entries.firstOrNull { it.value.report.state != ValidationState.RUNNING } ?: break
+            remove(victim.key)
         }
     }
 
     fun results(file: VirtualFile? = null) = if (file == null) slots.values.map { it.report }
     else bySource[file].orEmpty().map { slots.getValue(it).report }
+
+    /** A redundant request still counts as running, but its previous artifact may remain current. */
+    fun evidenceReports(file: VirtualFile) = bySource[file].orEmpty().map { slots.getValue(it).completed }
 
     fun coverage(file: VirtualFile?, variant: ShaderVariant): ValidationCoverage {
         val reports = results(file).filter { it.variant == variant }
@@ -199,9 +218,13 @@ internal class ValidationHistory {
         }
         request.changed.clear()
         request.automaticJob = null
-        val report = slot.report.copy(
+        val previous = slot.previous
+        val report = if (cancelled && previous != null) previous else slot.report.copy(
             state = state, sources = sources,
-            result = result?.takeUnless { state == ValidationState.STALE || state == ValidationState.CANCELLED },
+            result = result?.takeUnless { state == ValidationState.STALE || state == ValidationState.CANCELLED }?.copy(
+                output = null, log = "", shaderInterface = null, downstream = null, checkSummary = "", outputDigest = null,
+                lookupMisses = emptySet(),
+            ),
         )
         store(key, request, report)
         return true
@@ -229,6 +252,7 @@ internal class ValidationHistory {
                 slot.request.changed.clear()
                 running.remove(slot.request)
                 issues.remove(key)
+                slot.previous = null
                 slot.report = report.copy(state = ValidationState.STALE, result = null)
                 updated = true
             }
@@ -254,6 +278,7 @@ internal class ValidationHistory {
     fun clear() {
         for (request in running) request.automaticJob?.cancel()
         slots.clear()
+        retained = 0
         bySource.clear()
         invalidated.clear()
         running.clear()

@@ -1,6 +1,5 @@
 package slanglsp.editor.navigation
 
-import com.intellij.execution.ExecutionException
 import com.intellij.execution.process.ProcessOutput
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.components.service
@@ -22,6 +21,8 @@ import slanglsp.analysis.CodePointLocations
 import slanglsp.analysis.ProjectSourceRevision
 import slanglsp.analysis.ProjectTrust
 import slanglsp.analysis.projectSourceRevision
+import slanglsp.build.engine.CompilerOperation
+import slanglsp.build.engine.CompilerPriority
 import slanglsp.compiler.Compiler
 import slanglsp.compiler.CompilerSourceOverlay
 import slanglsp.compiler.isStandaloneSlangSource
@@ -129,8 +130,6 @@ internal class CompilerBindingProbe private constructor(
             }
         } catch (_: IOException) {
             null
-        } catch (_: ExecutionException) {
-            null
         } catch (_: CompletionException) {
             null
         }
@@ -208,11 +207,13 @@ internal class CompilerBindingProbe private constructor(
                 val compiler = Compiler.forExecutable(project, executable, search, settings)
                 val includePaths = includes(compiler.searchPaths)
 
-                fun run(bindings: MutableMap<Site, MutableSet<Site>>, vararg options: String): Boolean {
-                    val command = compiler.command(input.parent, includePaths).withParameters(
-                        "-enable-machine-readable-diagnostics", *options, input.toString(),
+                fun run(bindings: MutableMap<Site, MutableSet<Site>>, depfile: Path? = null): Boolean {
+                    val operation = if (depfile == null) CompilerOperation.CHECK else CompilerOperation.MODULE
+                    val output = compiler.analyze(
+                        input, AnalysisDeadline.remainingMillis(), operation, includePaths,
+                        depfile = depfile, priority = CompilerPriority.USER,
                     )
-                    return readBindings(Compiler.run(command, null, AnalysisDeadline.remainingMillis()), bindings)
+                    return readBindings(output, bindings)
                 }
 
                 if (toolchain != null && cacheSite.file == file) {
@@ -221,7 +222,7 @@ internal class CompilerBindingProbe private constructor(
                     val depfile = scratch.resolve("bindings.d")
                     val started = FileTime.from(Instant.now())
                     val module = mutableMapOf<Site, MutableSet<Site>>()
-                    val success = run(module, "-depfile", depfile.toString(), "-o", scratch.resolve("bindings.slang-module").toString())
+                    val success = run(module, depfile)
                     if (success && module[cacheSite]?.size == 1) {
                         val dependencies = observeDependencies(
                             depfile, input, overlay, started, compiler.searchPaths, originals,
@@ -232,7 +233,7 @@ internal class CompilerBindingProbe private constructor(
                     }
                 }
 
-                if (!run(result, "-no-codegen")) return null
+                if (!run(result)) return null
             }
             return CompiledBindings(result, null)
         } finally {

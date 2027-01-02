@@ -1,6 +1,5 @@
 package slanglsp.editor.inspections.packing
 
-import slanglsp.gpu.connections.query.ResourceLinks
 import com.intellij.codeInsight.daemon.HighlightDisplayKey
 import com.intellij.codeInsight.intention.HighPriorityAction
 import com.intellij.codeInspection.BatchQuickFix
@@ -41,12 +40,16 @@ import slanglsp.analysis.ProjectSlangChanges
 import slanglsp.build.MatrixLayout
 import slanglsp.build.ShaderVariant
 import slanglsp.build.targets.ShaderOutput
+import slanglsp.editor.documentation.BufferRevision
+import slanglsp.editor.documentation.bufferRevision
 import slanglsp.editor.inspections.BatchFixSummary
 import slanglsp.editor.inspections.BatchInspectionResults
 import slanglsp.editor.inspections.InspectionSuppressions
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator
 import slanglsp.editor.inspections.unused.UnusedSymbolsAnnotator.Input
 import slanglsp.editor.navigation.gpu.bufferDetails
+import slanglsp.gpu.connections.query.ResourceLinks
+import slanglsp.gpu.validation.currentBuffers
 import slanglsp.settings.project.ProjectSettings
 
 /** Keep script detection for unconfigured projects. An explicit recipe fixes the compiler defaults. */
@@ -118,11 +121,13 @@ internal class StructPackingAnnotator : ExternalAnnotator<Input, StructPackingAn
         private val hints: Boolean,
         private val buildStamp: Long?,
         private val variant: ShaderVariant,
+        private val evidenceRevision: BufferRevision,
         val compiledOffsets: Map<Int, Map<BufferLayout, Map<String, Long>>>,
     ) {
         fun current(): Boolean = source.isCurrent() && usage?.dependenciesCurrent() != false &&
             tool.target == target && tool.rowMajor == rowMajor && tool.layoutHints == hints &&
             ProjectSettings.getInstance(source.file.project).isActive(variant) &&
+            source.file.project.bufferRevision() == evidenceRevision &&
             (buildStamp == null || source.file.project.service<PackingBuilds>().revision == buildStamp)
     }
 
@@ -178,10 +183,15 @@ internal class StructPackingAnnotator : ExternalAnnotator<Input, StructPackingAn
         } else null
         val padding = usage?.unused.orEmpty().filter { it.isPadding }.mapTo(hashSetOf()) { it.range.startOffset }
         if (!input.source.isCurrent()) return null
-        val plans = snapshot.plans(input.text, file, padding, hints && !input.batchOnly)
+        val candidates = snapshot.plans(input.text, file, padding, hints && !input.batchOnly)
+        val evidenceRevision = project.bufferRevision()
+        val compiled = if (candidates.isEmpty()) null else runReadActionBlocking {
+            if (input.file.isValid && input.source.isCurrent()) input.file.currentBuffers() else null
+        }
         // Runtime evidence decorates a plan; it must never change plan equality or fix eligibility.
         val buffers = project.service<ResourceLinks>().observations(input.file.virtualFile?.path)?.buffers.orEmpty()
-        val observed = if (buffers.isEmpty()) emptyList() else records.filter { it.name.start in buffers }
+        val planned = if (compiled == null) emptySet() else candidates.mapTo(hashSetOf()) { it.name.startOffset }
+        val observed = records.filter { it.name.start in buffers || it.name.start in planned }
         val offsets = observed.associate { record ->
             val names = record.members.map { field ->
                 var end = field.offset
@@ -194,7 +204,15 @@ internal class StructPackingAnnotator : ExternalAnnotator<Input, StructPackingAn
             }
             record.name.start to layouts.toMap()
         }
-        return Result(input.source, usage, plans, tool, target, rowMajor, hints, buildStamp, variant, offsets)
+        val plans = if (compiled == null) candidates else candidates.filter { plan ->
+            val uses = compiled.forStructure(plan.name.substring(input.text)) ?: return@filter false
+            uses.all { use ->
+                plan.savings.any { saving ->
+                    saving.before == use.record.stride && offsets[plan.name.startOffset]?.get(saving.layout) == use.record.offsets()
+                }
+            }
+        }
+        return Result(input.source, usage, plans, tool, target, rowMajor, hints, buildStamp, variant, evidenceRevision, offsets)
     }
 
     override fun apply(file: PsiFile, result: Result?, holder: AnnotationHolder) {

@@ -31,7 +31,7 @@ private fun downstreamAt(path: Path, validatorPath: Path?): DownstreamCompiler? 
     }
 }
 
-/** Ask slangc during the actual build. Never search PATH or start another process on the editor thread. */
+/** Read the SDK's report from the actual build. Never search PATH or start a process on the editor thread. */
 internal fun downstreamCompiler(stderr: String, target: String): DownstreamCompiler? {
     val tool = shaderOutput(target)?.downstream ?: return null
     val prefix = "$tool path: "

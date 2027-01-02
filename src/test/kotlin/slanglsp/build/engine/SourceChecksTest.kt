@@ -39,6 +39,7 @@ internal class SourceChecksTest {
             mapOf(
                 ShaderOutput.GLSL to "glslangValidator", ShaderOutput.HLSL to "dxc",
                 ShaderOutput.CPP to "clang++", ShaderOutput.CUDA to "nvcc",
+                ShaderOutput.HPP to "clang++", ShaderOutput.CUH to "nvcc",
                 ShaderOutput.METAL to "xcrun", ShaderOutput.WGSL to "naga",
             ),
             ShaderOutput.entries.associateWith(::sourceTool).filterValues { it != null },
@@ -110,6 +111,8 @@ internal class SourceChecksTest {
         val include = Files.createDirectory(scratch.resolve("sdk/include"))
         val header = Files.createFile(include.resolve("slang-cpp-prelude.h")).toRealPath()
         assertEquals(header, compilerPrelude(compiler, ShaderOutput.CPP, project))
+        assertEquals(header, compilerPrelude(compiler, ShaderOutput.HPP, project))
+        assertNull(compilerPrelude(compiler, ShaderOutput.HPP, scratch))
         assertNull(compilerPrelude(compiler, ShaderOutput.CPP, scratch))
         assertNull(compilerPrelude(compiler, ShaderOutput.CUDA, project))
         val variant = ShaderVariant(target = "cpp", profile = "")
@@ -133,6 +136,8 @@ internal class SourceChecksTest {
         )
         for (line in unsafe) {
             assertNull(recipe(ShaderOutput.CPP, line), line)
+            assertNull(recipe(ShaderOutput.HPP, "#pragma once\n\n$line"), line)
+            assertNull(recipe(ShaderOutput.CUH, "#pragma once\n\n$line"), line)
         }
         assertNull(recipe(ShaderOutput.HLSL, "#include \"nvHLSLExtns.h\""))
         assertNull(recipe(ShaderOutput.CUDA, "#include \"slang-cuda-prelude.h\""))

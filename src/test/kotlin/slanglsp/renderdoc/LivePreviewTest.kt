@@ -30,6 +30,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -65,8 +66,16 @@ import slanglsp.editor.navigation.gpu.replacementFor
 import slanglsp.editor.navigation.gpu.sample
 import slanglsp.editor.navigation.gpu.synchronizedRanges
 import slanglsp.gpu.runtime.PreviewCompiler
+import slanglsp.gpu.runtime.ShaderBuild
 import slanglsp.gpu.runtime.compilePreview
 import slanglsp.gpu.runtime.debugBuild
+
+internal suspend fun compileReplacement(compiler: Path, build: ShaderBuild, text: String): String {
+    val host = service<RenderDocRuntime>().installation().host
+    return withContext(Dispatchers.IO) {
+        PreviewCompiler(host).use { compilePreview(compiler, build, mapOf(build.source to text), it) }
+    }
+}
 
 @Tag("gpu")
 @Tag("renderdoc")
@@ -123,7 +132,7 @@ internal class LivePreviewTest {
         for (extra in listOf(" -o other.spv", " -I -target", " -I \"unfinished", " -entry other", " @args")) {
             assertEquals(null, shader.copy(options = listOf(command + extra)).debugBuild(source, inputs))
         }
-        fun compile(value: Int, worker: PreviewCompiler? = null) = compilePreview(compiler, build, mapOf(
+        fun compile(value: Int, worker: PreviewCompiler) = compilePreview(compiler, build, mapOf(
             source to "#include \"value.slangh\"\n[shader(\"fragment\")] float main():SV_Target {return VALUE*MULTIPLIER;}",
             include to "#define VALUE $value\n",
         ), worker)
@@ -133,7 +142,7 @@ internal class LivePreviewTest {
             val pid = worker.pid
             val second = compile(2, worker)
             assertTrue(first != second)
-            assertEquals(compile(2), second)
+            assertEquals(PreviewCompiler(host).use { compile(2, it) }, second)
             if (java.nio.file.Files.isRegularFile(compiler.resolveSibling(System.mapLibraryName("slang-compiler")))) {
                 assertEquals(checkNotNull(pid), worker.pid)
             }
@@ -320,8 +329,8 @@ internal class LivePreviewTest {
             val ambiguous = fragment.copy(outputsByBinding = mapOf(binding to listOf(buffer.site, buffer.site)))
             assertEquals(null, ambiguous.replacementFor(selected))
             assertEquals(null, fragment.copy(outputsByBinding = emptyMap()).replacementFor(selected))
-            fun change(text: String) = ShaderReplacement(choice.event.id, shader.stage, shader.binary,
-                compilePreview(compiler, build, text))
+            suspend fun change(text: String) = ShaderReplacement(choice.event.id, shader.stage, shader.binary,
+                compileReplacement(compiler, build, text))
             val before = buffer.sample(project)
             val modified = change(source.replace("settings.scale", "settings.scale * 3.0"))
             val edited = buffer.sample(project, modified)
@@ -334,7 +343,7 @@ internal class LivePreviewTest {
             val draw = targets.first { it.output.event.id == 24L }
             val pixel = checkNotNull(draw.downstream)
             val text = fragment.reviewSources.getValue(pixel.source).replace("tile.tint * tile.scale", "tile.tint * tile.scale * 0.2")
-            val second = ShaderReplacement(24, "Pixel", pixel.binary, compilePreview(compiler, pixel, text))
+            val second = ShaderReplacement(24, "Pixel", pixel.binary, compileReplacement(compiler, pixel, text))
             val request = draw.output.imageRequest(false)
             suspend fun color(replacement: ShaderReplacement?): Int {
                 val result = project.service<TexturePreviews>().preview(path, fragment.digest,
@@ -420,7 +429,7 @@ internal class LivePreviewTest {
         val text = fragment.reviewSources.getValue(blend.file.path).replace("tile.tint * tile.scale", "tile.tint * 0.93")
         val compiler = Path.of(System.getenv("SLANG_PREVIEW_COMPILER"))
         runBlocking(Dispatchers.IO) {
-            val code = compilePreview(compiler, target.build, text)
+            val code = compileReplacement(compiler, target.build, text)
             val replacement = ShaderReplacement(39, target.stage, target.build.binary, code)
             val request = target.output.imageRequest(false)
             suspend fun load(change: ShaderReplacement?) = checkNotNull(project.service<TexturePreviews>()

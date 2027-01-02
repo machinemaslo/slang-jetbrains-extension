@@ -73,6 +73,8 @@ internal class InactiveBranchHighlightingTest {
         val fixture = NativeServerSupport.isolatedFixture("InactiveBranches")
         fixture.setUp()
         try {
+            (fixture as com.intellij.testFramework.fixtures.impl.CodeInsightTestFixtureImpl)
+                .canChangeDocumentDuringHighlighting(true)
             val settings = ProjectSettings.getInstance(fixture.project)
             val header = fixture.addFileToProject("headers/nested/value.h", "#define VALUE 2\n")
             val bridge = fixture.addFileToProject("headers/config.slangh", "#include \"nested/value.h\"\n")
@@ -106,6 +108,7 @@ internal class InactiveBranchHighlightingTest {
                 val document = fixture.editor.document
                 val virtualFile = shader.virtualFile
                 val cache = fixture.project.service<BranchHighlights>()
+                val stamp = document.modificationStamp
                 fixture.doHighlighting()
                 PlatformTestUtil.waitWithEventsDispatching(
                     "the background compiler publishes the current inactive ranges",
@@ -113,7 +116,9 @@ internal class InactiveBranchHighlightingTest {
                     10,
                 )
                 val text = document.text
-                return fixture.doHighlighting().filter {
+                val highlights = fixture.doHighlighting()
+                assertEquals(stamp, document.modificationStamp)
+                return highlights.filter {
                     it.forcedTextAttributesKey == CodeInsightColors.NOT_USED_ELEMENT_ATTRIBUTES
                 }.map { text.substring(it.startOffset, it.endOffset).trim() }
             }

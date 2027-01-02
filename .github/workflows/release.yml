@@ -78,6 +78,10 @@ jobs:
           java-version: '25'
       - uses: gradle/actions/setup-gradle@v6
         if: vars.GPU_RUNNER == 'enabled'
+      - uses: ./.github/actions/setup-native
+        if: vars.GPU_RUNNER == 'enabled'
+        with:
+          profile: plugin
       - if: vars.GPU_RUNNER == 'enabled'
         run: python3 -B -m dev.verification run renderdoc
       - uses: actions/upload-artifact@v7

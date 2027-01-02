@@ -13,6 +13,7 @@ import com.intellij.openapi.roots.ModuleRootModificationUtil
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiFile
 import com.intellij.testFramework.IndexingTestUtil
+import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.runInEdtAndWait
 import java.io.IOException
 import java.nio.file.Path
@@ -33,8 +34,9 @@ import slanglsp.TestDependencies
 import slanglsp.build.engine.outputChecks
 import slanglsp.build.targets.ShaderOutput
 import slanglsp.build.validation.ShaderValidation
+import slanglsp.build.validation.SourceDiagnostics
 import slanglsp.build.validation.ValidationCoverage
-import slanglsp.compiler.Compiler
+import slanglsp.build.engine.compilerRequests
 import slanglsp.editor.NativeServerSupport
 import slanglsp.language.dependencies.ShaderDependencies
 import slanglsp.replaceAllText
@@ -42,6 +44,61 @@ import slanglsp.settings.project.ProjectSettings
 
 @Timeout(60)
 internal class ShaderValidationTest {
+    @Test
+    fun liveFrontendDebouncesEditsAndClearsAfterRepairWithVariantChecksOff() = runInEdtAndWait {
+        val fixture = NativeServerSupport.isolatedFixture("SourceDiagnostics")
+        fixture.setUp()
+        try {
+            NativeServerSupport.configure(fixture, TestDependencies.slangd()) { fixture.tempDirPath }
+            val project = fixture.project
+            project.service<ShaderBuildSettings>().options = BuildOptions(validation = ValidationMode.OFF)
+            val file = fixture.addFileToProject("live.slang", "int f() { return 0; }").virtualFile
+            fixture.configureFromExistingVirtualFile(file)
+            val live = project.service<SourceDiagnostics>()
+            val worker = project.service<ShaderCompiler>().worker
+            val starts = worker.requests
+            fun edit(value: String) {
+                WriteCommandAction.runWriteCommandAction(project) {
+                    fixture.editor.document.replaceAllText("int f() { return $value; }")
+                }
+                PsiDocumentManager.getInstance(project).commitAllDocuments()
+            }
+            edit("obsolete")
+            edit("missingValue")
+            PlatformTestUtil.waitWithEventsDispatching("frontend error", {
+                live.issues(file)?.singleOrNull()?.message?.contains("missingValue") == true
+            }, 5)
+            assertEquals(starts + 1, worker.requests)
+            assertEquals(1, fixture.doHighlighting().count { it.description?.contains("missingValue") == true })
+            val started = System.nanoTime()
+            edit("1")
+            assertEquals(null, live.issues(file))
+            PlatformTestUtil.waitWithEventsDispatching("frontend repair", { live.issues(file)?.isEmpty() == true }, 5)
+            println("Warm frontend repair including debounce: ${(System.nanoTime() - started) / 1_000_000} ms")
+            assertEquals(starts + 2, worker.requests)
+            assertFalse(fixture.doHighlighting().any { it.description?.contains("missingValue") == true })
+
+            val header = fixture.addFileToProject("local.slangh", "int headerValue() { return 1; }\n")
+            val documents = PsiDocumentManager.getInstance(project)
+            val buffer = checkNotNull(documents.getDocument(header))
+            WriteCommandAction.runWriteCommandAction(project) {
+                fixture.editor.document.replaceAllText("#include \"local.slangh\"\nint f() { return headerValue(); }")
+            }
+            documents.commitAllDocuments()
+            PlatformTestUtil.waitWithEventsDispatching("header resolved", { live.issues(file)?.isEmpty() == true }, 5)
+            WriteCommandAction.runWriteCommandAction(project) { buffer.replaceAllText("int other() { return 2; }\n") }
+            documents.commitAllDocuments()
+            PlatformTestUtil.waitWithEventsDispatching("unsaved dependency", {
+                live.issues(file)?.any { "headerValue" in it.message } == true
+            }, 5)
+            WriteCommandAction.runWriteCommandAction(project) { buffer.replaceAllText("int headerValue() { return 2; }\n") }
+            documents.commitAllDocuments()
+            PlatformTestUtil.waitWithEventsDispatching("header repaired", { live.issues(file)?.isEmpty() == true }, 5)
+        } finally {
+            fixture.tearDown()
+        }
+    }
+
     @Test
     fun concurrentValidationsShareCompilerAndReuseUnchangedDependencies() = runBlocking(Dispatchers.IO) {
         val fixture = NativeServerSupport.isolatedFixture("SharedValidation")
@@ -69,7 +126,7 @@ internal class ShaderValidationTest {
             val compiler = project.service<ShaderCompiler>()
             compiler.awaitDependencies()
             val target = readAction { ShaderTargets.declared(shader).single() }
-            val starts = Compiler.processStarts
+            val starts = compiler.worker.requests
             suspend fun validate() = compiler.compile(target, ShaderVariant(), validation = true)
             val alias = ShaderVariant(name = "Same flags", recordedFrom = "other label")
             val results = List(8) { index ->
@@ -87,17 +144,17 @@ internal class ShaderValidationTest {
                 System.nanoTime() - start
             }.drop(10).sorted()
             println("Validation cache ns: median=${samples[49]}, p95=${samples[94]}, p99=${samples[98]}")
-            assertEquals(1, Compiler.processStarts - starts)
+            assertEquals(1, compiler.worker.requests - starts)
             val changed = ShaderVariant(defines = listOf("QUALITY=2"))
             assertTrue(compiler.compile(target, changed, validation = true).success)
-            assertEquals(2, Compiler.processStarts - starts)
+            assertEquals(2, compiler.worker.requests - starts)
             val dependency = results.first().inputs.single { it.name == "input1.slangh" }
             runInEdtAndWait {
                 val document = checkNotNull(FileDocumentManager.getInstance().getDocument(dependency))
                 WriteCommandAction.runWriteCommandAction(project) { document.replaceAllText("#define VALUE1 broken\n") }
             }
             assertFalse(validate().success)
-            assertEquals(3, Compiler.processStarts - starts)
+            assertEquals(3, compiler.worker.requests - starts)
         } finally {
             runInEdtAndWait { fixture.tearDown() }
         }
@@ -152,10 +209,10 @@ internal class ShaderValidationTest {
             val report = validation.results(file).single()
             fun evidence() = compiler.currentEvidence(report.target, report.variant, checkNotNull(report.result))
             assertNotNull(evidence())
-            val starts = Compiler.processStarts
+            val starts = compilerRequests
             runInEdtAndWait { FileDocumentManager.getInstance().saveDocument(shader.fileDocument) }
             assertNotNull(evidence())
-            assertEquals(starts, Compiler.processStarts)
+            assertEquals(starts, compilerRequests)
         } finally {
             runInEdtAndWait { fixture.tearDown() }
         }
@@ -232,7 +289,8 @@ internal class ShaderValidationTest {
             }
             assertTrue(result.success && result.completeInputs) { result.toString() }
             assertEquals(listOf(target), runReadActionBlocking { ShaderTargets.affected(header) })
-            val starts = Compiler.processStarts
+            val worker = project.service<ShaderCompiler>().worker
+            val starts = worker.requests
             runInEdtAndWait {
                 project.service<ShaderBuildSettings>().options = BuildOptions(validation = ValidationMode.TYPING, delayMillis = 200)
                 val document = header.fileDocument
@@ -248,7 +306,7 @@ internal class ShaderValidationTest {
             }
             assertNotNull(issues)
             assertTrue(issues.orEmpty().none { "obsolete" in it.second })
-            assertEquals(starts + 1, Compiler.processStarts)
+            assertEquals(starts + 1, worker.requests)
             runInEdtAndWait { TrustedProjects.setProjectTrusted(project, false) }
             assertNotNull(NativeServerSupport.awaitResult { true.takeIf { validation.diagnostics(header.virtualFile).isEmpty() } })
         } finally {
@@ -323,9 +381,9 @@ internal class ShaderValidationTest {
             val first = validate()
             assertTrue(first.success) { first.toString() }
             assertTrue(header.virtualFile in first.inputs)
-            val starts = Compiler.processStarts
+            val starts = compilerRequests
             assertTrue(validate().success)
-            assertEquals(starts, Compiler.processStarts)
+            assertEquals(starts, compilerRequests)
             val documents = FileDocumentManager.getInstance()
             val file = header.virtualFile
             val document = runReadActionBlocking { checkNotNull(documents.getDocument(file)) }

@@ -29,6 +29,48 @@ import slanglsp.editor.NativeServerSupport
 
 internal class ShaderBuildConfigurableTest {
     @Test
+    fun deviceProfilesFollowEditsAndVariantSelection() = withSettings {
+        assertEquals(message("safety.unset"), preset.selectedItem)
+        preset.selectedItem = message("safety.vulkan")
+        add.doClick()
+        preset.selectedItem = message("safety.webgpu")
+        add.doClick()
+        preset.selectedItem = message("safety.d3d")
+        configurable.apply()
+        assertEquals(listOf(
+            listOf(128, 128, 64, 128, 16384),
+            listOf(256, 256, 64, 256, 16384),
+            listOf(1024, 1024, 64, 1024, 32768),
+        ), settings.options.variants.map { it.limits() })
+        configurable.reset()
+        active.selectedIndex = 1
+        assertEquals(message("safety.webgpu"), preset.selectedItem)
+        invocations.text = "128"
+        assertEquals(message("safety.custom"), preset.selectedItem)
+        preset.selectedItem = message("safety.unset")
+        assertEquals("", invocations.text)
+        assertEquals("", shared.text)
+    }
+
+    @Test
+    fun limitsAreOptionalAndBelongToEachVariant() = withSettings {
+        shared.text = "-1"
+        reject(message("safety.invalid"))
+        shared.text = "32768"
+        invocations.text = "256"
+        add.doClick()
+        assertEquals("", shared.text)
+        invocations.text = "64"
+        configurable.apply()
+        assertEquals(listOf(32768, 0), settings.options.variants.map { it.maxSharedBytes })
+        assertEquals(listOf(256, 64), settings.options.variants.map { it.maxInvocations })
+        configurable.reset()
+        active.selectedIndex = 0
+        assertEquals("32768", shared.text)
+        assertEquals("256", invocations.text)
+    }
+
+    @Test
     fun targetGuidanceFollowsSelectionAndReset() = withSettings {
         val comment = UIUtil.findComponentsOfType(panel, JEditorPane::class.java).single {
             it.plainText() == message("build.settings.target.spirv")
@@ -40,6 +82,7 @@ internal class ShaderBuildConfigurableTest {
             message("build.settings.target.dxbc") to listOf("dxbc", "dxbc-asm"),
             message("build.settings.target.source") to listOf("hlsl", "glsl", "metal", "wgsl"),
             message("build.settings.target.prelude") to listOf("cpp", "cuda"),
+            message("build.settings.target.header") to listOf("hpp", "cuh"),
             message("build.settings.target.ptx") to listOf("ptx"),
             message("build.settings.target.metallib") to listOf("metallib", "metallib-asm"),
             message("build.settings.target.llvm") to listOf("llvm-shader-ir"),
@@ -316,6 +359,9 @@ internal class ShaderBuildConfigurableTest {
         val paths = field(message("build.settings.paths")) as JTextArea
         val trigger = field(message("build.settings.trigger")) as JComboBox<*>
         val delay = field(message("build.settings.delay")) as JTextField
+        val shared = field(message("safety.shared")) as JTextField
+        val preset = field(message("safety.profile")) as JComboBox<*>
+        val invocations = field(message("safety.invocations")) as JTextField
         val add: JButton = buttons.single { it.text == message("build.settings.add") }
         val duplicate: JButton = buttons.single { it.text == message("build.settings.duplicate") }
         val remove: JButton = buttons.single { it.text == message("build.settings.remove") }

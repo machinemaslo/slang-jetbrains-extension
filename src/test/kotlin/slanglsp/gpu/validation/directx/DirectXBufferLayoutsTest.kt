@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
+import slanglsp.gpu.model.Address
 import slanglsp.gpu.validation.buffers.BufferDifference
 
 @Tag("fast")
@@ -43,6 +44,17 @@ internal class DirectXBufferLayoutsTest {
     """.trimIndent().replace("BODY", body)
 
     @Test
+    fun registerSpaceAndKindDisambiguateSlots() {
+        assertEquals(Address.Register('t', 4, 2, 0), directXBufferLayouts(dump).register("items_0_0"))
+        val collision = dump.replace("u3 1", "t2,space4 1")
+        assertNull(directXBufferLayouts(collision).record("items_0_0"))
+        assertNull(directXBufferLayouts(dump.replace("u3 1", "t1,space4 2")).record("items_0_0"))
+        assertNull(directXBufferLayouts(dump.replace("u3 1", "t0,space4 unbounded")).record("items_0_0"))
+        assertNull(directXBufferLayouts(dump.replace("t2,space4", "t2,space9999999999")).record("items_0_0"))
+        assertNull(directXBufferLayouts(dump.replace("t2,space4", "u2,space4")).record("items_0_0"))
+    }
+
+    @Test
     fun structuredBuffersUseAbsoluteOffsetsAndOneSlangSuffix() {
         val layouts = directXBufferLayouts(dump.replace("\n", "\r\n"), slangNames = true)
         val reader = checkNotNull(layouts.record("items_0"))
@@ -61,8 +73,8 @@ internal class DirectXBufferLayoutsTest {
     @Test
     fun unsupportedOrAmbiguousEvidenceDoesNotProducePartialRecords() {
         val invalid = listOf(
-            dump.replace("float3 value_0", "float value_0[3]"),
-            dump.replace("float3", "half3"),
+            dump.replace("float3 value_0", "float value_0[4]"),
+            dump.replace("float3", "min16float3"),
             dump.replace("Offset: 16", "Offset: 12"),
             dump.replace("Offset: 16", "Offset: 2147483648"),
             dump.replace("tail_0_0", "x_0"),

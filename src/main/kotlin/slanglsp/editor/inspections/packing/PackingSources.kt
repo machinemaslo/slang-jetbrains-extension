@@ -215,6 +215,8 @@ internal fun qualify(namespace: String, name: String): String = if (namespace.is
 /** Parse only complete, movable declarations. Unknown and duplicate names remain ambiguous. */
 internal class PackingFile(source: CharSequence) {
     val records = mutableListOf<Record>()
+    // Keep explicit offsets available for declaration matching only. Never calculate or reorder these records.
+    val decoratedRecords = mutableListOf<Record>()
     val aliases = mutableListOf<Pair<String, MemberType>>()
     val names = mutableListOf<String>()
     val buffers = mutableListOf<BufferUse>()
@@ -332,7 +334,8 @@ internal class PackingFile(source: CharSequence) {
                             val end = tokens[cursor.index - 1].start
                             // Keep commented structs in the dependency graph but never detach a comment.
                             val movable = firstComment == comments.size || comments[firstComment] >= end
-                            records.add(Record(name, body, members, movable, qualified))
+                            val destination = if (cursor.decorated) decoratedRecords else records
+                            destination.add(Record(name, body, members, movable && !cursor.decorated, qualified))
                         }
                         "enum" -> {
                             val base = if (cursor.take(":")) cursor.type() ?: continue else MemberType("int")
@@ -410,11 +413,22 @@ internal class PackingFile(source: CharSequence) {
             return name
         }
 
+        var decorated = false
+            private set
+
         fun members(): List<Member>? {
+            decorated = false
             val members = mutableListOf<Member>()
             while (!take("}")) {
                 val first = tokens.getOrNull(index) ?: return null
                 if (first.type === SlangLexer.DIRECTIVE) return null
+                if (take("[")) {
+                    if (!take("[") || !take("vk") || !take(":") || !take(":") || !take("offset") || !take("(")) return null
+                    if (word?.toIntOrNull() == null) return null
+                    index++
+                    if (!take(")") || !take("]") || !take("]")) return null
+                    decorated = true
+                }
                 if (word in visibility) index++
                 val type = type() ?: return null
                 val name = tokens.getOrNull(index) ?: return null

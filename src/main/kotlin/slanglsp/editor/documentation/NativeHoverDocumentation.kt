@@ -24,14 +24,7 @@ import org.eclipse.lsp4j.MarkupKind
 import slanglsp.SlangBundle
 import slanglsp.analysis.AnalysisDeadline
 import slanglsp.analysis.EditorIncludeInputs
-import slanglsp.analysis.ProjectTrust
-import slanglsp.build.ShaderCompiler
-import slanglsp.build.analysisSettings
-import slanglsp.build.effectiveVariant
 import slanglsp.build.targets.ShaderOutput
-import slanglsp.build.validation.ShaderValidation
-import slanglsp.build.validation.ValidationReport
-import slanglsp.build.validation.ValidationState
 import slanglsp.editor.inspections.packing.BufferLayout
 import slanglsp.editor.inspections.packing.PackingTarget
 import slanglsp.editor.inspections.packing.PackingTypes
@@ -39,33 +32,61 @@ import slanglsp.editor.navigation.NavigationTargets
 import slanglsp.editor.navigation.gpu.captureChoices
 import slanglsp.editor.navigation.gpu.examples
 import slanglsp.editor.navigation.isSlangIdentifier
-import slanglsp.gpu.connections.ShaderDeclarations
 import slanglsp.gpu.runtime.RuntimeIndex
 import slanglsp.gpu.runtime.binding
 import slanglsp.gpu.validation.CompiledBufferLayout
 import slanglsp.gpu.validation.PipelineArtifact
 import slanglsp.gpu.validation.TargetLayoutChange
-import slanglsp.gpu.validation.bufferLayout
+import slanglsp.gpu.validation.buffers.BufferRecord
+import slanglsp.gpu.validation.buffers.scalarBytes
 import slanglsp.gpu.validation.changes
+import slanglsp.gpu.validation.currentBuffers
 import slanglsp.language.adjacentCodeToken
-import slanglsp.language.directiveAwareTokens
 import slanglsp.language.matchingCodeDelimiter
-import slanglsp.settings.project.ProjectSettings
 import slanglsp.server.BuiltinFiles
 import slanglsp.server.nativeclient.NativeNavigationRequests
 import slanglsp.server.nativeclient.NativeSignatureRequests
 import slanglsp.server.nativeclient.runningSlangClient
 
-internal data class LayoutMember(val name: String?, val offset: Long, val size: Long, val alignment: Int = 1)
+internal data class LayoutMember(
+    val name: String?,
+    val offset: Long,
+    val size: Long,
+    val alignment: Int? = null,
+    val span: Long = size,
+    val step: Int? = null,
+    val rowMajor: Boolean? = null,
+)
 
-internal data class FieldLayout(val member: LayoutMember, val padding: Long, val context: String? = null)
+private val matrixType = Regex("""float([2-4])x([2-4])""")
+
+/** Slang's logical coordinates survive lowering even when physical vector order changes. */
+private fun BufferRecord.matrix(name: String, shape: MatchResult): LayoutMember? {
+    val rows = shape.groupValues[1].toInt()
+    val columns = shape.groupValues[2].toInt()
+    fun offset(r: Int, c: Int) = member("$name[$r][$c]", "float")?.offset
+    val base = offset(0, 0) ?: return null
+    val dr = (offset(1, 0) ?: return null) - base
+    val dc = (offset(0, 1) ?: return null) - base
+    if (minOf(dr, dc) != 4) return null
+    for (r in 0 until rows) {
+        for (c in 0 until columns) {
+            if (offset(r, c) != base + r * dr + c * dc) return null
+        }
+    }
+    val span = (rows - 1) * dr + (columns - 1) * dc + 4L
+    return LayoutMember(name, base.toLong(), rows * columns * 4L, span = span, step = maxOf(dr, dc), rowMajor = dc == 4)
+}
+
+internal data class FieldLayout(val member: LayoutMember, val padding: Long, val context: String?, val emitted: Boolean)
 
 internal data class LayoutDetails(
     val size: Long,
-    val alignment: Int,
+    val alignment: Int?,
     val padding: Long,
     val members: List<LayoutMember>,
     val context: String? = null,
+    val stride: Long? = null,
 ) {
     // Captures may only reflect a subset of the fields or include nested paths.
     fun agreesWithOffsets(offsets: Map<String, Long>): Boolean = members.all { member ->
@@ -76,20 +97,84 @@ internal data class LayoutDetails(
 
 private class StructLayouts(private val file: PsiFile) {
     private val source = layoutSource(file)
-    private val records = source.records.associateBy { it.name.start }
+    private val records = (source.records + source.decoratedRecords).associateBy { it.name.start }
     private val owners = buildMap {
         for ((start, record) in records) {
             for (member in record.members) put(member.offset, start)
         }
     }
-    private val byName = source.records.groupBy { it.name.text }
+    private val byName = records.values.groupBy { it.name.text }
     private val types by lazy { PackingTypes(listOf(source), PackingTarget.AUTO) }
 
     private fun localRecord(type: String) = byName[type]?.singleOrNull()?.takeIf { it.qualified == type }
 
+    fun emitted(type: String, layout: CompiledBufferLayout): LayoutDetails? {
+        val record = layout.record
+        val members = mutableListOf<LayoutMember>()
+        var count = 0
+        fun append(name: String, prefix: String, depth: Int): Boolean {
+            if (depth >= 8 || source.names.count { it == name } != 1) return false
+            val declaration = localRecord(name) ?: return false
+            for ((fieldType, offset) in declaration.members) {
+                if (count >= record.memberCount) return false
+                val path = prefix + (file.findElementAt(offset)?.text ?: return false)
+                if (fieldType.dimensions.size > 1 || path.length > 256) return false
+                val numeric = fieldType.name + fieldType.shape
+                val elements = fieldType.dimensions.singleOrNull()
+                if (numeric in byName) {
+                    // Only leaf offsets are absolute. The first leaf need not start at the aggregate base.
+                    if (elements == null) {
+                        if (!append(numeric, "$path.", depth + 1)) return false
+                    } else {
+                        if (elements !in 1..64) return false
+                        for (index in 0 until elements) {
+                            if (!append(numeric, "$path[$index].", depth + 1)) return false
+                        }
+                    }
+                    continue
+                }
+                val shape = matrixType.matchEntire(numeric)
+                if (shape != null) {
+                    if (elements != null && elements !in 1..64) return false
+                    repeat(elements ?: 1) { index ->
+                        val matrix = record.matrix(if (elements == null) path else "$path[$index]", shape) ?: return false
+                        count += (matrix.size / 4).toInt()
+                        members.add(matrix)
+                    }
+                    continue
+                }
+                val field = record.member(path, numeric, elements ?: 1) ?: return false
+                count++
+                val width = field.columns.toLong() * scalarBytes(field.scalar)
+                val span = (field.elements - 1L) * field.arrayStride + width
+                val step = field.arrayStride.takeIf { it > 0 && elements != null }
+                members.add(LayoutMember(path, field.offset.toLong(), field.elements * width, span = span, step = step))
+            }
+            return true
+        }
+        if (!append(type, "", 0) || count != record.memberCount) return null
+        val occupied = members.sortedBy { it.offset }
+        if (occupied.zipWithNext().any { (a, b) -> a.offset + a.span > b.offset }) return null
+        val extent = record.occupiedExtent
+        return LayoutDetails(
+            extent, null, extent - record.occupiedBytes, segments(occupied, record.stride),
+            SlangBundle.message("documentation.shader.emitted", layout.target), record.stride,
+        )
+    }
+
+    private fun segments(occupied: List<LayoutMember>, limit: Long) = buildList {
+        var end = 0L
+        for (member in occupied) {
+            if (member.offset > end) add(LayoutMember(null, end, member.offset - end))
+            add(member)
+            end = member.offset + member.span
+        }
+        if (limit > end) add(LayoutMember(null, end, limit - end))
+    }
+
     fun plainData(type: String): Boolean {
         val record = localRecord(type) ?: return false
-        return record.members.isNotEmpty() && types.fields(record, BufferLayout.STD430) != null
+        return record in source.records && types.fields(record, BufferLayout.STD430) != null
     }
 
     fun payload(type: String, sources: LayoutSources): LayoutDetails? {
@@ -104,7 +189,7 @@ private class StructLayouts(private val file: PsiFile) {
         val index = layout.members.indexOfFirst { it.name != null && target.textMatches(it.name) }
         if (index < 0) return null
         val padding = layout.members.getOrNull(index + 1)?.takeIf { it.name == null }?.size ?: 0L
-        return FieldLayout(layout.members[index], padding, layout.context)
+        return FieldLayout(layout.members[index], padding, layout.context, layout.stride != null)
     }
 
     fun describe(offset: Int, stride: Long?, sources: LayoutSources): LayoutDetails? {
@@ -123,15 +208,10 @@ private class StructLayouts(private val file: PsiFile) {
             val value = layout.record(fields)
             if (stride != null && value.stride != stride) continue
             val padding = value.extent.size - fields.sumOf { it.size }
-            val members = buildList {
-                var end = 0L
-                for ((index, start) in value.offsets.withIndex()) {
-                    if (start > end) add(LayoutMember(null, end, start - end))
-                    add(LayoutMember(names[index], start, fields[index].size, fields[index].alignment))
-                    end = start + fields[index].size
-                }
-                if (value.extent.size > end) add(LayoutMember(null, end, value.extent.size - end))
+            val occupied = value.offsets.mapIndexed { index, start ->
+                LayoutMember(names[index], start, fields[index].size, fields[index].alignment)
             }
+            val members = segments(occupied, value.extent.size)
             val details = LayoutDetails(value.extent.size, value.extent.alignment, padding, members)
             if (result != null && result != details) return null
             result = details
@@ -157,9 +237,12 @@ internal fun HoverDefinition.withLayout(target: PsiElement, origin: VirtualFile?
     if (storage?.implicitEntry?.usesDefaultPushConstants(target.project) == false) return copy(storage = null)
     val file = target.containingFile
     if (!file.withinLayoutLimit()) return if (storage?.vulkanPush == true) copy(storage = null) else this
-    val buffer = if ("StructuredBuffer" in signature) emittedBuffer(target) else null
+    if ("StructuredBuffer" in signature) {
+        val buffer = emittedBuffer(target, origin)
+        if (buffer != null) return copy(layout = buffer.layout, details = details + buffer.properties)
+    }
     val payload = storage?.payload
-    val definition = when {
+    return when {
         payload != null || storage?.vulkanPush == true -> {
             val sources = file.project.service<LayoutCache>().resolve(file, origin)
             copy(
@@ -171,55 +254,25 @@ internal fun HoverDefinition.withLayout(target: PsiElement, origin: VirtualFile?
             copy(field = layoutsFor(target.containingFile).field(target, origin))
         else -> structLayoutDetails(target, origin)?.let { copy(layout = it) } ?: this
     }
-    if (buffer == null) return definition
-    return definition.copy(
-        layout = definition.layout?.takeIf { it.size == buffer.stride && it.agreesWithOffsets(buffer.offsets) },
-        details = definition.details + buffer.properties,
-    )
 }
 
-private class EmittedBuffer(val stride: Long, val offsets: Map<String, Long>, val properties: List<ShaderProperty>)
+private class EmittedBuffer(val layout: LayoutDetails?, val properties: List<ShaderProperty>)
 
 /** Only the active build of a unique global in this translation unit can supply its emitted stride. */
-private fun emittedBuffer(target: PsiElement): EmittedBuffer? {
-    val project = target.project
-    val validation = project.serviceIfCreated<ShaderValidation>() ?: return null
-    val compiler = project.serviceIfCreated<ShaderCompiler>() ?: return null
+private fun emittedBuffer(target: PsiElement, origin: VirtualFile?): EmittedBuffer? {
     val file = target.containingFile
-    val source = file.virtualFile ?: return null
-    if (!ProjectTrust.isTrusted(project)) return null
-    val active = ProjectSettings.getInstance(project).activeShaderVariant()
-    val publication = validation.revision.value
-    val dependencies = compiler.dependencyRevision
-    val reports = validation.results(source)
-    val report = reports.singleOrNull { it.target.file == source && it.variant == active } ?: return null
-    if (report.state != ValidationState.PASSED) return null
-    val resources = CachedValuesManager.getCachedValue(file) {
-        val declarations = ShaderDeclarations(directiveAwareTokens(file.viewProvider.contents).toList())
-        CachedValueProvider.Result.create(declarations, file)
-    }
-    val declaration = resources.unique(target.text) ?: return null
-    if (declaration.offset != target.textOffset ||
-        declaration.type != "StructuredBuffer" && declaration.type != "RWStructuredBuffer"
-    ) return null
+    val buffers = file.currentBuffers(origin) ?: return null
+    val declaration = buffers.declarations.unique(target.text) ?: return null
+    val layout = buffers.resource(target.text, target.textOffset) ?: return null
+    val details = declaration.argument?.let { layoutsFor(file).emitted(it, layout) }
 
-    fun currentLayout(build: ValidationReport): CompiledBufferLayout? {
-        val evidence = compiler.currentEvidence(build.target, build.variant, build.result ?: return null) ?: return null
-        return evidence.artifact.bufferLayout(declaration)
-    }
-
-    val layout = currentLayout(report) ?: return null
-    val changes = layout.changes(
-        report, reports,
-        settings = { analysisSettings(project, effectiveVariant(project, it.target, it.variant)) },
-        currentLayout = ::currentLayout,
-    )
+    val changes = layout.changes(buffers.report, buffers.reports, declaration, buffers.evidence, buffers::evidenceFor)
     val stride = layout.record.stride
     val properties = buildList {
         addAll(layout.properties(changes))
         val address = layout.address ?: return@buildList
-        val peer = validation.linkedStage(report) ?: return@buildList
-        val other = compiler.currentEvidence(peer.target, active, peer.result ?: return@buildList) ?: return@buildList
+        val peer = buffers.peer() ?: return@buildList
+        val other = buffers.evidenceFor(peer) ?: return@buildList
         val stage = (other.artifact as? PipelineArtifact.Spirv)?.module ?: return@buildList
         val peerStride = stage.bufferStride(address) ?: return@buildList
         // A common descriptor does not imply that the stages access the same bytes.
@@ -228,8 +281,7 @@ private fun emittedBuffer(target: PsiElement): EmittedBuffer? {
             add(ShaderProperty(label, peerStride.toString(), bytes = true))
         }
     }
-    if (validation.revision.value != publication || compiler.dependencyRevision != dependencies) return null
-    return EmittedBuffer(stride, layout.record.offsets(), properties)
+    return EmittedBuffer(details, properties).takeIf { buffers.current() }
 }
 
 internal fun CompiledBufferLayout.properties(changes: List<TargetLayoutChange>): List<ShaderProperty> = buildList {
@@ -248,9 +300,10 @@ internal fun CompiledBufferLayout.properties(changes: List<TargetLayoutChange>):
     val shown = mutableSetOf<String>()
     for (peer in changes) {
         peer.change.stride?.let { stride(peer.layout.target, it) }
-        val field = peer.change.field ?: continue
-        if (shown.add(field)) offset(this@properties, field)
-        offset(peer.layout, field)
+        for (field in peer.change.fields.take(8)) {
+            if (shown.add(field)) offset(this@properties, field)
+            offset(peer.layout, field)
+        }
     }
 }
 
@@ -261,10 +314,17 @@ private fun structLayoutDetails(target: PsiElement, origin: VirtualFile?): Layou
     val file = target.containingFile
     if (!file.withinLayoutLimit()) return null
     val layouts = layoutsFor(file)
-    val sources = file.project.service<LayoutCache>().resolve(file, origin) ?: return null
-    if (sources.output != ShaderOutput.SPIRV.id) return layouts.describe(target.textOffset, null, sources)
+    val buffers = file.currentBuffers(origin)
+    val matches = if (buffers == null) emptyList() else buffers.forStructure(target.text) ?: return null
+    val emitted = if (matches.isNotEmpty()) {
+        if (layoutSource(file).buffers.count { it.name == target.text } != matches.size) return null
+        matches.map { layouts.emitted(target.text, it) ?: return null }.distinct().singleOrNull() ?: return null
+    } else null
+    val sources = if (emitted == null) file.project.service<LayoutCache>().resolve(file, origin) ?: return null else null
+    if (sources != null && sources.output != ShaderOutput.SPIRV.id) return layouts.describe(target.textOffset, null, sources)
     // Repeated draws can agree on stride while disagreeing on member offsets.
-    val choices = captureChoices(file, target.textOffset).examples()
+    val choices = if (emitted != null && file.project.serviceIfCreated<RuntimeIndex>() == null) emptyList()
+    else captureChoices(file, target.textOffset).examples()
     var stride: Long? = null
     val offsets = mutableListOf<Map<String, Long>>()
     for (choice in choices) {
@@ -275,7 +335,8 @@ private fun structLayoutDetails(target: PsiElement, origin: VirtualFile?): Layou
         if (stride != null && stride != captured) return null
         stride = captured
     }
-    val layout = layouts.describe(target.textOffset, stride, sources) ?: return null
+    val layout = emitted ?: layouts.describe(target.textOffset, stride, checkNotNull(sources)) ?: return null
+    if (emitted != null && (stride != null && stride != emitted.stride || !checkNotNull(buffers).current())) return null
     return layout.takeIf { offsets.all(it::agreesWithOffsets) }
 }
 
@@ -302,7 +363,9 @@ internal object NativeHoverDocumentation {
 
     fun page(file: PsiFile, offset: Int): Page? = prepare(file, offset)?.finish?.invoke()
 
-    fun prepare(file: PsiFile, offset: Int): Hover? {
+    fun prepare(file: PsiFile, offset: Int): Hover? = prepare(file, offset, retry = true)
+
+    private fun prepare(file: PsiFile, offset: Int, retry: Boolean): Hover? {
         val project = file.project
         if (project.isDisposed) {
             return null
@@ -329,6 +392,17 @@ internal object NativeHoverDocumentation {
         } ?: return null
         val (document, stamp, tokenOffset, pageKey) = site
 
+        // Indexing or compiler evidence can finish between the request and presentation.
+        // Reacquire the entire snapshot once, never reuse a position after a buffer edit.
+        fun refresh(): Hover? {
+            if (!retry || project.isDisposed || document.modificationStamp != stamp) return null
+            val sameDocument = runReadActionBlocking {
+                file.isValid && PsiDocumentManager.getInstance(project).getDocument(file) === document
+            }
+            if (!sameDocument) return null
+            return prepare(file, offset, retry = false)?.takeIf { document.modificationStamp == stamp }
+        }
+
         fun current(forReuse: Boolean = false): Boolean = runReadActionBlocking {
             if (project.isDisposed || !file.isValid || document.modificationStamp != stamp) return@runReadActionBlocking false
             if (includes?.revision(virtualFile) != site.includes?.revision) return@runReadActionBlocking false
@@ -343,7 +417,9 @@ internal object NativeHoverDocumentation {
         val cachePresentation = project.serviceIfCreated<RuntimeIndex>()?.file(virtualFile.path) == null
         if (cachePresentation && pageKey != null) {
             pages?.get(pageKey)?.let { cached ->
-                return Hover(null) { cached.takeIf { current(forReuse = true) && pages[pageKey] === cached } }
+                return Hover(null) {
+                    if (current(forReuse = true) && pages[pageKey] === cached) cached else refresh()?.finish?.invoke()
+                }
             }
         }
 
@@ -359,7 +435,7 @@ internal object NativeHoverDocumentation {
         } else {
             request()
         }
-        if (!current()) return null
+        if (!current()) return refresh()
 
         val text = markup.documentationText()
         val markdown = markup?.kind == MarkupKind.MARKDOWN
@@ -380,14 +456,18 @@ internal object NativeHoverDocumentation {
             fun render() = render(
                 file, site, sizeExpression, local, parts, markdown, name, externalUrl,
             )
-            if (!current()) return@Hover null
+            if (!current()) return@Hover refresh()?.finish?.invoke()
 
             val page = if (cachePresentation && pageKey != null && pages != null && markup != null) {
                 pages.render(pageKey, { current(forReuse = true) }, ::render)
             } else {
                 render()
             }
-            page?.takeIf { current() && (it.bufferRevision == null || it.bufferRevision == project.bufferRevision()) }
+            if (!current() || page?.bufferRevision != null && page.bufferRevision != project.bufferRevision()) {
+                refresh()?.finish?.invoke()
+            } else {
+                page
+            }
         }
     }
 
@@ -521,7 +601,9 @@ internal object NativeHoverDocumentation {
                 return@runReadActionBlocking Page(definition.render(project, document).toString())
             }
 
-            val revision = if ("StructuredBuffer" in presentation.signature) project.bufferRevision() else null
+            val revision = if (sourceTarget != null || presentation.structOwner != null ||
+                "StructuredBuffer" in presentation.signature || "struct " in presentation.signature
+            ) project.bufferRevision() else null
             val prepared = presentation.takeIf { it.signature.isNotEmpty() }
                 ?.prepare(project, document, sourceTarget ?: file.findElementAt(hoverOffset))
             buildString {

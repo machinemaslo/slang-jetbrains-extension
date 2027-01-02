@@ -13,6 +13,7 @@ from .catalog import plan
 from .gate import evaluate
 from .model import ROOT, TRIPLETS
 from .policy import BUILD, PRE_MERGE, required
+from .test_safety import fixture_report
 
 
 class CandidateTest(unittest.TestCase):
@@ -44,6 +45,10 @@ class CandidateTest(unittest.TestCase):
                 data["results"]["frontend"]["frontend"] = {
                     target: {"positiveNs": [1, 2, 3], "negative": "E30015"} for target in coverage.TARGETS
                 }
+            if "safety" in suites:
+                data["results"]["safety"]["safety"] = fixture_report()
+            if "validation-benchmark" in suites:
+                data["results"]["validation-benchmark"]["timings"] = dict.fromkeys(coverage.REQUIRED_METRICS, [3, 1, 2, 3, 3])
             if "plugin" in suites:
                 plugin = data["results"]["plugin"]
                 plugin.update(executed=plugin["cases"].copy(), excluded=[], tests=len(plugin["cases"]))

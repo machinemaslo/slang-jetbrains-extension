@@ -3,7 +3,7 @@ package slanglsp.build
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.vfs.VirtualFile
 import slanglsp.build.engine.CheckTool
-import slanglsp.gpu.runtime.PreviewToolchain
+import slanglsp.build.engine.CompilerSdk
 import slanglsp.gpu.validation.PipelineArtifact
 import slanglsp.settings.project.SourceAnalysisSettings
 
@@ -15,12 +15,21 @@ import slanglsp.settings.project.SourceAnalysisSettings
 internal class CompilationEvidence(
     private val entry: CompilerEntry,
     private val settings: SourceAnalysisSettings,
-    private val compiler: PreviewToolchain,
+    private val compiler: CompilerSdk,
     private val inputs: Map<VirtualFile, String>,
     val artifact: PipelineArtifact,
     private val downstream: DownstreamCompiler? = null,
     private val checkTools: Map<String, CheckTool> = emptyMap(),
+    private val conditionalInputs: Boolean = false,
 ) {
+    /** Target macros can change a declaration without changing its resource or member names. */
+    fun sameDeclarationContext(other: CompilationEvidence): Boolean =
+        !conditionalInputs && !other.conditionalInputs && entry.source == other.entry.source &&
+            entry.name == other.entry.name && entry.stage == other.entry.stage && compiler == other.compiler &&
+            settings == other.settings && entry.variant.optimization == other.entry.variant.optimization &&
+            entry.variant.debugInfo == other.entry.variant.debugInfo &&
+            entry.variant.emitSpirvDirectly == other.entry.variant.emitSpirvDirectly && inputs == other.inputs
+
     fun compatibleWith(other: CompilationEvidence): Boolean =
         entry.variant == other.entry.variant && settings == other.settings &&
             compiler == other.compiler && downstream == other.downstream && checkTools == other.checkTools &&

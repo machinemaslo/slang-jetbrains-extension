@@ -23,11 +23,12 @@ internal fun dependencyDigest(value: Any): String = digest(json.toJson(value).en
 
 internal data class CompilerEntry(val source: String, val name: String, val stage: String, val variant: ShaderVariant)
 
-/** Only depfile evidence is durable. No source text, process output or executable command is replayed. */
+/** Only dependency evidence is durable. No source text, process output or executable command is replayed. */
 internal data class DependencyRecord(
     val entry: CompilerEntry,
     val environment: String,
     val inputs: Map<String, String>,
+    val misses: List<String> = emptyList(),
 )
 
 /** Project-private system cache. Accessed serially on the IO dispatcher. */
@@ -94,7 +95,9 @@ internal class CompilerDependencyStore(private val path: Path) {
             val entry = record.entry.copy(variant = record.entry.variant.snapshot())
             val inputs = checkedInputs(record.inputs)
             if (inputs.size !in 1..512 || entry.source !in inputs || !entry.variant.isValid()) return null
-            record.copy(entry = entry, inputs = inputs).takeIf { json.toJson(it) == data }
+            val misses = record.misses.toList()
+            if (misses.size > 2048 || misses.any { !Path.of(it).isAbsolute || Path.of(it).parent == null }) return null
+            record.copy(entry = entry, inputs = inputs, misses = misses).takeIf { json.toJson(it) == data }
         } catch (_: JsonParseException) {
             null
         } catch (_: IllegalArgumentException) {
@@ -130,7 +133,12 @@ internal class DependencySearch(private val candidates: Set<Path>) {
     }
 }
 
-internal fun dependencySearch(roots: List<Path>, source: Path, inputs: Set<Path>): DependencySearch? {
+internal fun dependencySearch(
+    roots: List<Path>,
+    source: Path,
+    inputs: Set<Path>,
+    misses: Set<Path> = emptySet(),
+): DependencySearch? {
     if (roots.size > 2048 || inputs.size > 512) return null
     val bases = roots.toMutableSet()
     for (input in inputs) bases.add(input.parent ?: return null)
@@ -152,5 +160,6 @@ internal fun dependencySearch(roots: List<Path>, source: Path, inputs: Set<Path>
             if (candidate !in inputs) candidates.add(candidate)
         }
     }
-    return DependencySearch(candidates)
+    candidates.addAll(misses)
+    return if (candidates.size <= 2048) DependencySearch(candidates) else null
 }

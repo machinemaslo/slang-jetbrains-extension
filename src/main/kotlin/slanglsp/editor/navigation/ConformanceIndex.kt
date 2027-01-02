@@ -1,6 +1,5 @@
 package slanglsp.editor.navigation
 
-import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.runReadActionBlocking
@@ -36,10 +35,7 @@ import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.attribute.FileTime
 import java.time.Instant
 import java.util.UUID
-import java.util.concurrent.CompletableFuture
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 import kotlinx.collections.immutable.PersistentMap
 import kotlinx.collections.immutable.PersistentSet
 import kotlinx.collections.immutable.persistentHashMapOf
@@ -47,7 +43,10 @@ import kotlinx.collections.immutable.persistentHashSetOf
 import slanglsp.analysis.AnalysisDeadline
 import slanglsp.analysis.AnalysisTiming
 import slanglsp.analysis.CodePointLocations
-import slanglsp.analysis.DiskRevision
+import slanglsp.build.engine.CompilerOperation
+import slanglsp.build.engine.CompilerPriority
+import slanglsp.build.engine.CompilerSdk
+import slanglsp.build.engine.compilerSdk
 import slanglsp.analysis.LocalSourceChanges
 import slanglsp.analysis.SharedAnalysis
 import slanglsp.compiler.Compiler
@@ -76,10 +75,10 @@ internal class ConformanceIndex(private val project: Project) : Disposable {
     data class GutterRevision(val sources: SourceRevision, val slangPsi: Long, val indexing: Long)
     private data class Toolchain(
         val executable: Path,
-        val revision: DiskRevision,
+        val revision: CompilerSdk,
     ) {
         fun checkCurrent() {
-            if (DiskRevision.read(executable, followLinks = true) != revision) {
+            if (compilerSdk(executable) != revision) {
                 throw ProcessCanceledException()
             }
         }
@@ -451,9 +450,7 @@ internal class ConformanceIndex(private val project: Project) : Disposable {
         val executable = AnalysisTiming.start("compiler discovery", project.name).use {
             Compiler.executable(project, settings)
         }
-        val revision = DiskRevision.read(executable, followLinks = true)?.takeIf { it.regularFile }
-            ?: throw ProcessCanceledException()
-        return Toolchain(executable, revision)
+        return Toolchain(executable, compilerSdk(executable))
     }
 
     private fun hasExternalSearchPaths(settings: SourceAnalysisSettings): Boolean {
@@ -717,6 +714,7 @@ internal class ConformanceIndex(private val project: Project) : Disposable {
                     prepare(entries, slot)
                 }
             }
+            // All siblings must see the unmodified overlay before any probes rewrite it.
             val initial = runInitialPasses(commands, revision)
 
             // Both initial passes are finished. Visit the left branch first as before, and keep probes serial.
@@ -817,7 +815,7 @@ internal class ConformanceIndex(private val project: Project) : Disposable {
         val directory: Path,
         val entry: Path,
         val entryText: String?,
-        private val command: GeneralCommandLine,
+        private val includes: List<Path>,
         private val depfile: Path,
         private val toolchain: Toolchain,
         private val stagedEntries: List<Path>,
@@ -830,10 +828,12 @@ internal class ConformanceIndex(private val project: Project) : Disposable {
         }
 
         fun <T> run(timeoutMillis: Int, readModule: (Sequence<String>) -> T): Output<T>? {
-            Files.deleteIfExists(depfile)
             toolchain.checkCurrent()
             val output = AnalysisTiming.start("conformance compiler", entry.fileName.toString()).use {
-                Compiler.run(command, null, timeoutMillis)
+                compiler.analyze(
+                    entry, timeoutMillis, CompilerOperation.WITNESSES, includes,
+                    depfile = depfile, priority = CompilerPriority.USER,
+                )
             }
             toolchain.checkCurrent()
             if (output.exitCode != 0) return null
@@ -850,58 +850,23 @@ internal class ConformanceIndex(private val project: Project) : Disposable {
     }
 
     private fun runInitialPasses(commands: List<Compilation?>, revision: SourceRevision): List<InitialPass?> {
-        val first = commands.first()
-        val second = commands.getOrNull(1)
-        if (first == null || second == null) {
-            return commands.map { it?.initialPass(AnalysisDeadline.remainingMillis()) }
-        }
-
         val progress = ProgressManager.getInstance()
         val parent = progress.progressIndicator
-        val stopped = AtomicBoolean()
-        val compilerFailure = AtomicReference<Throwable?>()
-        val timeoutMillis = AnalysisDeadline.remainingMillis()
-        val jobs = ArrayList<CompletableFuture<InitialPass?>>(2)
+        @Suppress("JavaDefaultMethodsNotOverriddenByDelegation") // Keep the deprecated section methods as no-ops.
+        val indicator = object : ProgressIndicator by EmptyProgressIndicator() {
+            override fun isCanceled(): Boolean =
+                parent?.isCanceled == true || disposed || project.isDisposed || revision != sourceRevision()
 
-        fun start(compilation: Compilation): CompletableFuture<InitialPass?> =
-            CompletableFuture.supplyAsync({
-                @Suppress("JavaDefaultMethodsNotOverriddenByDelegation") // Keep the deprecated section methods as no-ops.
-                val indicator = object : ProgressIndicator by EmptyProgressIndicator() {
-                    override fun isCanceled(): Boolean =
-                        stopped.get() || parent?.isCanceled == true || disposed || project.isDisposed ||
-                            revision != sourceRevision()
-
-                    override fun checkCanceled() {
-                        if (isCanceled) throw ProcessCanceledException()
-                    }
-                }
-                try {
-                    progress.runProcess(Computable {
-                        indicator.checkCanceled()
-                        compilation.initialPass(timeoutMillis).also { indicator.checkCanceled() }
-                    }, indicator)
-                } catch (failure: Throwable) {
-                    compilerFailure.compareAndSet(null, failure)
-                    stopped.set(true)
-                    throw failure
-                }
-            }, AppExecutorUtil.getAppExecutorService())
-
-        try {
-            jobs.add(start(first))
-            jobs.add(start(second))
-            return checkNotNull(AnalysisDeadline.await(jobs[0].thenCombine(jobs[1]) { left, right -> listOf(left, right) }))
-        } catch (cancelled: ProcessCanceledException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            throw compilerFailure.get() ?: failure
-        } finally {
-            stopped.set(true)
-            // These passes do no IDE read actions. Wait for them to exit before scratch cleanup or overlay reuse.
-            for (job in jobs) {
-                job.handle<Void?> { _, _ -> null }.join()
+            override fun checkCanceled() {
+                if (isCanceled) throw ProcessCanceledException()
             }
         }
+        return progress.runProcess(Computable {
+            commands.map { compilation ->
+                indicator.checkCanceled()
+                compilation?.initialPass(AnalysisDeadline.remainingMillis()).also { indicator.checkCanceled() }
+            }
+        }, indicator)
     }
 
     private fun prepareCompilation(
@@ -930,12 +895,8 @@ internal class ConformanceIndex(private val project: Project) : Disposable {
             Files.writeString(scratch.resolve("$name.slang"), entryText)
         }
         val depfile = scratch.resolve("navigation.d")
-        val command = compiler.command(directory, includes).withParameters(
-            "-g1", "-dump-ir", "-notes-disable", "88", "-depfile", depfile.toString(),
-            "-o", scratch.resolve("navigation.slang-module").toString(), "--", entry.toString(),
-        )
         return Compilation(
-            compiler, directory, entry, entryText, command, depfile, toolchain, entries.map(overlay::staged), projectSources,
+            compiler, directory, entry, entryText, includes, depfile, toolchain, entries.map(overlay::staged), projectSources,
         )
     }
 

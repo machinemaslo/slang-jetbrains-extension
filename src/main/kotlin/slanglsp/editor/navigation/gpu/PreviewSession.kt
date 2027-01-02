@@ -159,7 +159,7 @@ private class PreviewCompilation(private val project: Project) : AutoCloseable {
             if (revisions == recipe.inputs) return@mapNotNull null
             val toolchain = withContext(Dispatchers.IO) {
                 val settings = ProjectSettings.getInstance(project).sourceAnalysisSettings()
-                previewToolchain(Compiler.executable(project, settings))
+                previewToolchain(Compiler.locateServer(project, settings))
             }
             val compiler = worker ?: PreviewCompiler(
                 service<RenderDocRuntime>().installation(service<GpuPreferences>().state.settings()).host,

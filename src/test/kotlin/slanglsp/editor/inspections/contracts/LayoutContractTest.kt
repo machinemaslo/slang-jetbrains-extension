@@ -10,6 +10,10 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import slanglsp.editor.NativeServerSupport
+import slanglsp.gpu.validation.CompiledBufferLayout
+import slanglsp.gpu.validation.buffers.BufferRecord
+import slanglsp.renderdoc.Binding
+import slanglsp.renderdoc.BufferField
 import slanglsp.replaceAllText
 
 private val shader = """
@@ -28,6 +32,20 @@ private val header = """
 """.trimIndent()
 
 internal class LayoutContractTest {
+    @Test
+    fun currentCompiledRecordTakesPrecedenceOverCalculatedPacking() {
+        val record = checkNotNull(BufferRecord.create(Binding(
+            resourceKind = "Buffer", resourceType = "StructuredBuffer", stride = 16,
+            fields = listOf(BufferField("age", 0, "Float"), BufferField("position", 4, "Float", columns = 3)),
+        )))
+        val issues = layoutMismatches(shader, emitted = { name, offset ->
+            assertEquals("particles", name)
+            assertEquals(shader.lastIndexOf(name), offset)
+            CompiledBufferLayout("DXIL", record, null)
+        })
+        assertTrue(issues.isEmpty())
+    }
+
     @Test
     fun comparesStrideAndNamedOffsetsAgainstTheExplicitBufferLayout() {
         val issues = layoutMismatches(shader)

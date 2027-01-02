@@ -8,6 +8,9 @@ internal fun shaderType(scalar: String, columns: Int): String {
         "UShort" -> "uint16_t"
         "SInt" -> "int"
         "UInt" -> "uint"
+        "Double" -> "double"
+        "SLong" -> "int64_t"
+        "ULong" -> "uint64_t"
         else -> scalar
     }
     if (columns == 1) return type

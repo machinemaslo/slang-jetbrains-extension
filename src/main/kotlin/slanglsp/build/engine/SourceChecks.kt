@@ -13,8 +13,8 @@ import slanglsp.language.isAsciiIdentifier
 internal fun sourceTool(output: ShaderOutput): String? = when (output) {
     ShaderOutput.GLSL -> "glslangValidator"
     ShaderOutput.HLSL -> "dxc"
-    ShaderOutput.CPP -> "clang++"
-    ShaderOutput.CUDA -> "nvcc"
+    ShaderOutput.CPP, ShaderOutput.HPP -> "clang++"
+    ShaderOutput.CUDA, ShaderOutput.CUH -> "nvcc"
     ShaderOutput.METAL -> "xcrun"
     ShaderOutput.WGSL -> "naga"
     else -> null
@@ -46,6 +46,7 @@ internal fun sourceCheck(
     target: ShaderTarget,
     variant: ShaderVariant,
     prelude: Path? = null,
+    onSource: (String) -> Unit = {},
 ): CheckCommand? {
     val input = binary.fileName.toString()
     if (!sourceName.matches(input) || !input.endsWith(".${output.suffix}") || variant.profile !in output.profiles) return null
@@ -57,6 +58,7 @@ internal fun sourceCheck(
         // A missing prelude or undecodable source cannot be checked independently.
         return null
     }
+    if (output == ShaderOutput.WGSL || output == ShaderOutput.HLSL || output == ShaderOutput.GLSL) onSource(source)
     return when (output) {
         ShaderOutput.GLSL -> {
             val stage = glslStages[target.stage] ?: return null
@@ -79,6 +81,11 @@ internal fun sourceCheck(
             }
             CheckCommand(args, clangError, binary.resolveSibling("checked.dxil"))
         }
+        ShaderOutput.HPP -> CheckCommand(listOf("--no-default-config", "-std=c++17", "-x", "c++", "-fsyntax-only", input), clangError)
+        ShaderOutput.CUH -> CheckCommand(
+            listOf("--std=c++17", "-x", "cu", "--ptx", "-o", "checked.ptx", input),
+            cudaError, binary.resolveSibling("checked.ptx"),
+        )
         ShaderOutput.CPP -> CheckCommand(listOf("--no-default-config", "-std=c++17", "-fsyntax-only", input), clangError)
         ShaderOutput.CUDA -> CheckCommand(
             listOf("--std=c++17", "--ptx", "-o", "checked.ptx", input),
@@ -104,6 +111,12 @@ private fun safeSource(source: String, output: ShaderOutput, prelude: Path?): Bo
     if ('\u0000' in source || '\r' in source) return false
     if (output == ShaderOutput.WGSL) return true
     if (unsafeTokens.containsMatchIn(source)) return false
+    if (output == ShaderOutput.HPP || output == ShaderOutput.CUH) {
+        val prefix = "#pragma once\n\n"
+        if (!source.startsWith(prefix)) return false
+        val language = if (output == ShaderOutput.HPP) ShaderOutput.CPP else ShaderOutput.CUDA
+        return safeSource(source.removePrefix(prefix), language, prelude)
+    }
     val first = source.substringBefore('\n')
     val body = when (output) {
         ShaderOutput.HLSL -> {
@@ -135,8 +148,12 @@ private fun safeSource(source: String, output: ShaderOutput, prelude: Path?): Bo
 
 // Resolve only from the selected compiler installation. Never probe paths supplied by generated source.
 internal fun compilerPrelude(compiler: Path?, output: ShaderOutput, projectRoot: Path?): Path? {
-    if (compiler == null || output != ShaderOutput.CPP && output != ShaderOutput.CUDA) return null
-    val header = if (output == ShaderOutput.CPP) "slang-cpp-prelude.h" else "slang-cuda-prelude.h"
+    if (compiler == null) return null
+    val header = when (output) {
+        ShaderOutput.CPP, ShaderOutput.HPP -> "slang-cpp-prelude.h"
+        ShaderOutput.CUDA, ShaderOutput.CUH -> "slang-cuda-prelude.h"
+        else -> return null
+    }
     return try {
         val bin = compiler.toRealPath().parent ?: return null
         val root = when {

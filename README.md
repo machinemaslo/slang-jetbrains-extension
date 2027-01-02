@@ -52,9 +52,10 @@ In a trusted project, click the **Compile** gutter icon beside a `[shader]` entr
 - **Build → Import Shader Build Settings…** copies supported fields from indexed `compile_commands.json`, literal CMake `build.ninja` commands, or verified RenderDoc builds. Review the new variant before selecting it. Import leaves the active variant unchanged and never runs recorded commands. RenderDoc live preview continues to use the captured recipe.
 - **Run → Edit Configurations… → Slang Shader** saves a source path, entry name and optional variant for repeated builds. Leave **Active configuration** selected to follow the project setting.
 - **Automatic Validation** defaults to **On save** in trusted projects. **On save (all configured variants)** checks the active variant first and shows other variants’ diagnostics in **Problems**. Eight entry/variant checks share each save batch. The active variant can use all eight. Use **Validate All Shader Variants** for full coverage. **After typing** checks up to two active targets after 200–10,000 ms. **Off** disables automatic validation.
-- Each project runs up to two shader builds at once. Compatible validation requests share one compilation. Edits cancel affected automatic checks while unrelated builds can finish. Across batches, up to 32 automatic checks can be queued or running; excess checks are marked skipped. Compiler dependency records for saved files can survive a restart, including macro-generated includes.
+- In trusted projects, source diagnostics run after a typing pause (250 ms by default). Adjust **Source diagnostics delay** separately from shader validation. Source checks use the editor’s project settings and never generate artifacts.
+- Each project can have two builds in progress. Their SDK steps run one at a time, with interactive requests first. Compatible validation requests share one compilation. Edits cancel affected automatic checks while unrelated builds can finish. Across batches, up to 32 automatic checks can be queued or running; excess checks are marked skipped. Compiler dependency records for saved files can survive a restart, including macro-generated includes.
 
-Compilation uses `slangc` beside the selected `slangd`. SPIR-V is the default. **Compiler default** omits the profile argument. Choose an output supported by your shader stage and toolchain:
+Compilation runs in an isolated, persistent worker using the Slang SDK library beside the selected `slangd` or in the installation’s `lib` directory. No `slangc` executable is required. SPIR-V is the default. **Compiler default** omits the profile argument. Choose an output supported by your shader stage and toolchain:
 
 | Output | Requirements |
 |---|---|
@@ -62,6 +63,7 @@ Compilation uses `slangc` beside the selected `slangd`. SPIR-V is the default. *
 | `dxil`, `dxil-asm` | Compatible DXC library. |
 | `dxbc`, `dxbc-asm` | `sm_5_0` on Windows with FXC (`d3dcompiler_47.dll`). |
 | `hlsl`, `glsl`, `metal`, `wgsl`, `cpp`, `cuda` | Source generation. C++ and CUDA output can reference the installed Slang preludes. |
+| `hpp`, `cuh` | C++ and CUDA headers for exported declarations. Clang or NVCC can check them with the corresponding SDK prelude. |
 | `metallib`, `metallib-asm` | Xcode Metal toolchain on macOS. |
 | `ptx` | NVIDIA NVRTC library. |
 | `llvm-shader-ir` | Slang distribution with compatible LLVM support. |
@@ -81,7 +83,9 @@ In a trusted project, open the compile gutter menu on a vertex entry and select 
 
 For GLSL and HLSL the plugin reuses the temporary binaries from successful glslang and DXC checks. These comparisons describe the validator’s compilation environment. The temporary binaries never supply emitted buffer layouts.
 
-Hover over a supported structured buffer declaration after a SPIR-V build to see the emitted element stride. If the selected peer uses a different stride at the same binding, the hover shows both values. Manual DXIL and generated C++ builds can also supply layouts through DXC and Clang. For equivalent builds of the same entry, the hover shows stride differences and the first differing field offset. Differences are informational. The plugin omits ambiguous results.
+After a SPIR-V build, hover over a supported structured buffer, structure or field to inspect its emitted layout. The occupied extent ends at the last byte used by a field. The element stride includes any remaining padding before the next element. Manual DXIL and generated C++ builds can also supply layouts through DXC and Clang.
+
+Buffer hover compares strides at the same binding across selected stages. For equivalent builds of the same entry on different targets, it shows stride differences and up to eight differing field offsets per target. These differences are informational. The plugin omits ambiguous results.
 
 Vulkan checks cover 16- and 32-bit stage values, supported matrices and fixed arrays, descriptor types including fixed descriptor arrays, and conflicting named push constants. Buffer comparisons support 32-bit scalar/vector fields, fixed arrays of up to 64 elements, nested records and explicitly laid out float matrices up to 4×4. Use SPIR-V 1.4 or newer for resource checks and retain names for buffer comparisons.
 
@@ -92,6 +96,12 @@ Without configuration, an imported Vulkan capture can supply the relationships. 
 ## Check suspicious code
 
 Under **Settings → Editor → Inspections → Slang**, configure checks for integer division assigned to a floating-point value, normalization of zero, impossible `saturate` comparisons, overwritten locals, negative texture loads, duplicate built-in stage outputs and divergent group barriers. These checks cover simple, locally resolvable cases. Complex control flow, macros, aliases and unsupported types can prevent a finding.
+
+**Shader execution safety** checks simple, self-contained compute entry points for fixed-array bounds, zero integer divisors, invalid shifts, divergent barriers and conflicting shared accesses. It also flags derivatives in simple position-dependent fragment branches. The inspection follows local invocations through supported branches and early returns without running the shader.
+
+The plugin checks supported compute operations in SPIR-V and DXIL, including products from glslang, DXC and Naga. WGSL findings describe Naga’s SPIR-V translation and stay in the build log. Other findings require an exact source location or a unique matching source diagnostic for highlighting. A macro warning can point to its definition.
+
+In **Shader Builds**, choose a device profile or enter custom limits per variant. Presets describe API limits; the plugin does not query a GPU. Leave unknown limits blank. PTX requires an explicit `.reqntid` launch shape. Shared-memory checks cover a single supported fixed array. A clean result does not establish runtime safety.
 
 To compare a structured buffer with existing C++ assertions, put an explicit link immediately before the record and buffer:
 

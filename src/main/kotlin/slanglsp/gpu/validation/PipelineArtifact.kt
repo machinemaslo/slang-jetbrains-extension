@@ -33,6 +33,14 @@ internal sealed interface PipelineArtifact {
     class Source(val module: SourceInterface) : PipelineArtifact
 }
 
+internal fun PipelineArtifact.estimatedBytes(): Long = when (this) {
+    is PipelineArtifact.Spirv -> module.estimatedBytes
+    is PipelineArtifact.DirectX -> 512L * (module.fields.size + module.descriptors.size) + (layouts?.estimatedBytes ?: 0L)
+    is PipelineArtifact.Buffers -> layouts.estimatedBytes
+    is PipelineArtifact.Cpp -> records.values.toSet().sumOf { it.estimatedBytes }
+    is PipelineArtifact.Source -> 512L * (module.fields.size + module.resources.size)
+}
+
 internal fun hasPipelineDecoder(target: String) = when (shaderOutput(target)?.id) {
     "spirv", "spirv-asm", "dxil", "dxil-asm", "dxbc", "metal", "wgsl", "cpp" -> true
     else -> false
@@ -46,11 +54,13 @@ internal fun readPipelineArtifact(
     layouts: DirectXBufferLayouts? = null,
     records: String? = null,
     validatorProduct: Boolean = false,
+    onBinary: ((ByteArray) -> Unit)? = null,
 ): PipelineArtifact? {
     if (!hasPipelineDecoder(target) || Files.size(binary) > MAX_INTERFACE_BYTES) return null
     if (target == "cpp") return records?.let(::cppBufferRecords)?.takeIf { it.isNotEmpty() }?.let(PipelineArtifact::Cpp)
     val bytes = Files.newInputStream(binary).use { it.readNBytes(MAX_INTERFACE_BYTES + 1) }
     if (bytes.size > MAX_INTERFACE_BYTES) return null
+    onBinary?.invoke(bytes)
     return when (target) {
         "spirv" -> compiledInterface(bytes, entry, stage)?.let { PipelineArtifact.Spirv(it, validatorProduct) }
         "dxil", "dxbc" -> directXInterface(bytes, stage)?.takeIf { it.dxil == (target == "dxil") }

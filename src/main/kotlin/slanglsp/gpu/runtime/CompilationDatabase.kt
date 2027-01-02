@@ -7,6 +7,7 @@ import com.google.gson.stream.JsonReader
 import com.google.gson.stream.JsonToken
 import com.intellij.openapi.application.smartReadAction
 import com.intellij.openapi.components.Service
+import com.intellij.openapi.components.service
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.SystemInfo
@@ -18,8 +19,6 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
-import java.nio.file.attribute.BasicFileAttributes
-import java.util.Base64
 import java.util.HexFormat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -30,6 +29,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import slanglsp.analysis.ProjectTrust
 import slanglsp.analysis.sha256
+import slanglsp.build.ShaderCompiler
+import slanglsp.build.engine.CompilerSdk
+import slanglsp.build.engine.compilerSdk
 import slanglsp.build.targets.shaderOutput
 import slanglsp.compiler.Compiler
 import slanglsp.language.SlangLexer
@@ -176,9 +178,7 @@ private class RejectedEntries {
 @Service(Service.Level.PROJECT)
 internal class CompilationDatabase(private val project: Project) {
     private val compilerLock = Mutex()
-    private data class Recipe(
-        val build: ShaderBuild, val compiler: Path, val modified: String, val bytes: Long, val fileKey: String?,
-    )
+    private data class Recipe(val build: ShaderBuild, val compiler: CompilerSdk)
     private val verified = linkedMapOf<Recipe, Boolean>()
 
     suspend fun importCandidates(): List<Compilation> =
@@ -281,14 +281,21 @@ internal class CompilationDatabase(private val project: Project) {
                 if (!ProjectTrust.isTrusted(project)) return null
                 val settings = ProjectSettings.getInstance(project).sourceAnalysisSettings()
                 val key = withContext(Dispatchers.IO) {
-                    val compiler = Compiler.executable(project, settings).toRealPath()
-                    val attrs = Files.readAttributes(compiler, BasicFileAttributes::class.java)
-                    Recipe(build, compiler, attrs.lastModifiedTime().toString(), attrs.size(), attrs.fileKey()?.toString())
+                    Recipe(build, compilerSdk(Compiler.locateServer(project, settings).toRealPath()))
                 }
                 verified[key]?.let { return if (it) build else null }
                 val match = runInterruptible(Dispatchers.IO) {
-                    val code = Base64.getDecoder().decode(compilePreview(key.compiler, build, text))
-                    HexFormat.of().formatHex(sha256(code)) == shader.binary
+                    val directory = Files.createTempDirectory("slang-reproduce-")
+                    try {
+                        val file = Files.writeString(directory.resolve(source.file.name), text)
+                        val output = directory.resolve("shader.spv")
+                        val arguments = build.options + listOf("-o", output.toString(), "--", file.toString())
+                        val result = project.service<ShaderCompiler>().worker.compile(key.compiler.server, arguments, emptyMap())
+                        result.diagnostics.exitCode == 0 && Files.size(output) in 20..4_194_304 &&
+                            HexFormat.of().formatHex(sha256(Files.readAllBytes(output))) == shader.binary
+                    } finally {
+                        directory.toFile().deleteRecursively()
+                    }
                 }
                 currentCoroutineContext().ensureActive()
                 if (verified.size >= 256) verified.remove(verified.keys.first())

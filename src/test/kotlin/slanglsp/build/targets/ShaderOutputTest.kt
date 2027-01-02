@@ -43,7 +43,7 @@ internal class ShaderOutputTest {
     @Test
     fun selectableTargetsUseVerifiedArtifactSuffixesAndDownstreamCompilers() {
         val outputs = ShaderOutput.entries.filterNot { it.frontendOnly }
-        assertEquals(17, outputs.size)
+        assertEquals(19, outputs.size)
         assertEquals(
             mapOf(
                 "spirv" to "spv", "dxil" to "dxil", "dxbc" to "dxbc", "hlsl" to "hlsl",
@@ -51,7 +51,7 @@ internal class ShaderOutputTest {
                 "dxbc-asm" to "dxbc-asm", "dxil-asm" to "dxil-asm", "spirv-asm" to "spirv-asm",
                 "cpp" to "cpp", "cuda" to "cu", "ptx" to "ptx", "llvm-shader-ir" to "ll",
                 "metallib" to "metallib", "metallib-asm" to "metallib-asm",
-                "slangvm" to "slangvm",
+                "slangvm" to "slangvm", "hpp" to "hpp", "cuh" to "cuh",
             ),
             outputs.associate { it.id to it.suffix },
         )
@@ -78,7 +78,7 @@ internal class ShaderOutputTest {
                 "glsl" to listOf("", "glsl_450", "glsl_460"),
                 "metal" to defaults, "wgsl" to defaults, "cpp" to defaults, "cuda" to defaults,
                 "ptx" to defaults, "llvm-shader-ir" to defaults, "metallib" to defaults, "metallib-asm" to defaults,
-                "slangvm" to defaults,
+                "slangvm" to defaults, "hpp" to defaults, "cuh" to defaults,
             ),
             ShaderOutput.entries.filterNot { it.frontendOnly }.associate { it.id to it.profiles },
         )

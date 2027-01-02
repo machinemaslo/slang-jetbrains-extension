@@ -142,6 +142,10 @@ internal class NativeVerificationTest {
                     )
 
                     val reply = symbols()
+                    val target = Location(source.virtualFile.toNioPath().toUri().toString(), Range(Position(0, 4), Position(0, 9)))
+                    verification.withSnapshot(source.virtualFile, document, document.modificationStamp) {
+                        it.rememberDefinition(4, listOf(target))
+                    }
                     val initial = process()
                     val entered = CompletableDeferred<Unit>()
                     val finish = CompletableDeferred<Unit>()
@@ -161,6 +165,10 @@ internal class NativeVerificationTest {
                     withTimeout(5.seconds) { serving.onExit().await() }
                     assertFalse(initial.isAlive)
                     assertSame(reply, symbols(), "A self-contained cache hit must not restart slangd")
+                    val cached = verification.withSnapshot(source.virtualFile, document, document.modificationStamp) {
+                        it.cachedDefinition(4)
+                    }
+                    assertEquals(listOf(target), cached)
                     assertEquals(serving.pid(), launchedPid())
 
                     verification.request(source.virtualFile, document, document.modificationStamp) { _, _ -> }

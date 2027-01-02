@@ -47,6 +47,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.jetbrains.annotations.TestOnly
 import slanglsp.analysis.ProjectTrust
 import slanglsp.build.BuildOptions
 import slanglsp.build.ShaderCompiler
@@ -60,6 +61,7 @@ import slanglsp.build.hasStoredDependencies
 import slanglsp.gpu.validation.StageSelection
 import slanglsp.gpu.validation.pipelineDiagnostics
 import slanglsp.language.SlangFileType
+import slanglsp.build.engine.CompilerPriority
 import slanglsp.settings.project.ProjectSettings
 
 internal class ValidationStartup : ProjectActivity {
@@ -165,7 +167,12 @@ internal class ShaderValidation(private val project: Project, private val scope:
                 } else issues
                 currentCoroutineContext().ensureActive()
                 linked = LinkedStages(revision, peers)
-                problems.update(reports, config) { revision == publications.value }
+                val timing = benchmark
+                problems.update(reports, config, timing, revision) { revision == publications.value }
+                if (timing != null && revision == publications.value) {
+                    currentCoroutineContext().ensureActive()
+                    timing(revision, "published")
+                }
             }
         }
         scope.launch {
@@ -238,7 +245,7 @@ internal class ShaderValidation(private val project: Project, private val scope:
             if (!synchronized(pending) { history.attach(request, job) }) return@launch
             try {
                 val result = try {
-                    compiler.compile(request.target, request.variant, validation = true)
+                    compiler.compile(request.target, request.variant, validation = true, priority = CompilerPriority.VALIDATION)
                 } catch (failure: IOException) {
                     LOG.debug("Automatic shader validation unavailable", failure)
                     null
@@ -259,6 +266,8 @@ internal class ShaderValidation(private val project: Project, private val scope:
     fun coverage(file: VirtualFile? = null) = synchronized(pending) { history.coverage(file, options.active) }
 
     fun results(file: VirtualFile? = null) = synchronized(pending) { history.results(file) }
+
+    fun evidenceReports(file: VirtualFile) = synchronized(pending) { history.evidenceReports(file) }
 
     fun beginExplicit(target: ShaderTarget, variant: ShaderVariant) = synchronized(pending) {
         discovery.start()
@@ -372,13 +381,24 @@ internal class ShaderValidation(private val project: Project, private val scope:
         })
     }
 
+    @set:TestOnly
+    @Volatile
+    internal var benchmark: ((Long, String) -> Unit)? = null
+
     internal fun highlights(file: VirtualFile) = problems.highlights(file)
 
     internal fun diagnostics(file: VirtualFile) = highlights(file)?.diagnostics.orEmpty()
 
     internal fun variantErrors(file: VirtualFile) = highlights(file)?.errors.orEmpty()
 
-    override fun dispose() = problems.dispose()
+    override fun dispose() {
+        synchronized(pending) {
+            pending.clear()
+            history.clear()
+            linked = LinkedStages(-1, emptyMap())
+        }
+        problems.dispose()
+    }
 
     private companion object {
         val LOG = Logger.getInstance(ShaderValidation::class.java)

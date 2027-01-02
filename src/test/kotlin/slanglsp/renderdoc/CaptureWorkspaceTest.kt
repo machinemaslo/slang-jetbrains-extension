@@ -25,7 +25,7 @@ import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
 import org.junit.jupiter.api.io.TempDir
-import slanglsp.compiler.Compiler
+import slanglsp.build.engine.compilerRequests
 import slanglsp.editor.NativeServerSupport
 import slanglsp.editor.inspections.CaptureDetails
 import slanglsp.editor.inspections.UnconsumedInspection
@@ -341,7 +341,7 @@ internal class CaptureWorkspaceTest {
         val extractions = inventory.extractions
         val replay = service<RenderDocRuntime>()
         val requests = replay.requestCount
-        val compilerStarts = Compiler.processStarts
+        val compilerStarts = compilerRequests
         val reader = fragment.versions.matches.entries.single { it.value.source == target.virtualFile.path }
         inventory.releaseCachedSources()
         runInEdtAndWait {
@@ -354,7 +354,7 @@ internal class CaptureWorkspaceTest {
         assertEquals(discoveries, inventory.discoveries)
         assertEquals(extractions + 1, inventory.extractions)
         assertEquals(requests, replay.requestCount)
-        assertEquals(compilerStarts, Compiler.processStarts)
+        assertEquals(compilerStarts, compilerRequests)
         assertSame(fragment.versions.history, updated.versions.history)
         assertSame(reader.value, updated.versions.matches.getValue(reader.key))
         val stale = updated.versions.connections.single()

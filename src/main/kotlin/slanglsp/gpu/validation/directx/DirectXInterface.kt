@@ -95,7 +95,7 @@ internal fun directXInterface(bytes: ByteArray, stage: String): DirectXInterface
             tag == "SFI0" -> features.add(part)
             tag == "PSV0" -> validationParts.add(part)
             tag == "DXIL" || tag == "SHDR" || tag == "SHEX" -> {
-                if (program != null || !part.matchesProgram(tag, vertex)) return null
+                if (program != null || !part.matchesProgram(tag, if (vertex) 1 else 0)) return null
                 program = tag
                 shaderModel = part.getInt(0) and 0xffff
             }
@@ -151,10 +151,10 @@ private fun scalar(component: Int, minimum: Int, precision: Int): Scalar? = when
 
 private fun ByteBuffer.tag(offset: Int) = String(array(), arrayOffset() + offset, 4, Charsets.US_ASCII)
 
-private fun ByteBuffer.matchesProgram(tag: String, vertex: Boolean): Boolean {
+private fun ByteBuffer.matchesProgram(tag: String, stage: Int): Boolean {
     if (limit() < 12 || limit() % 4 != 0 || getInt(4) != limit() / 4) return false
     val version = getInt(0)
-    if (version ushr 16 != (if (vertex) 1 else 0)) return false
+    if (version ushr 16 != stage) return false
     val model = version and 0xffff
     return when (tag) {
         "SHDR" -> model in 0x40..0x41
@@ -163,6 +163,44 @@ private fun ByteBuffer.matchesProgram(tag: String, vertex: Boolean): Boolean {
             getInt(12) in 0x100..0x109 && getInt(16) == 16 &&
             getInt(20) == limit() - 24 && getInt(24) == 0xDEC04342.toInt()
     }
+}
+
+/** PSVRuntimeInfo2 and later carry NumThreads. Require a single compute program and matching PSV stage. */
+internal fun computeThreads(bytes: ByteArray): Triple<Int, Int, Int>? {
+    if (bytes.size !in 32..MAX_INTERFACE_BYTES || bytes.size % 4 != 0) return null
+    val data = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+    if (data.tag(0) != "DXBC" || data.getInt(20) != 1 || data.getInt(24) != bytes.size) return null
+    val count = data.getInt(28)
+    if (count !in 2..64 || 32 + count * 4 > bytes.size) return null
+    var end = 32 + count * 4
+    var program = false
+    var threads: Triple<Int, Int, Int>? = null
+    for (i in 0 until count) {
+        val offset = data.getInt(32 + 4 * i)
+        if (offset != end || offset > bytes.size - 8) return null
+        val length = data.getInt(offset + 4)
+        if (length !in 0..(bytes.size - offset - 8)) return null
+        end = offset + 8 + length
+        val part = data.slice(offset + 8, length).order(ByteOrder.LITTLE_ENDIAN)
+        when (data.tag(offset)) {
+            "SHDR", "SHEX" -> return null
+            "DXIL" -> {
+                if (program || !part.matchesProgram("DXIL", 5)) return null
+                program = true
+            }
+            "PSV0" -> {
+                if (threads != null || length < 56 || part.getInt(0) !in setOf(48, 52, 56, 60) ||
+                    part.getInt(0) > length - 8 || part.get(28).toInt() != 5
+                ) return null
+                val x = part.getInt(40)
+                val y = part.getInt(44)
+                val z = part.getInt(48)
+                if (x !in 1..1024 || y !in 1..1024 || z !in 1..64 || x * y * z > 1024) return null
+                threads = Triple(x, y, z)
+            }
+        }
+    }
+    return threads.takeIf { program && end == bytes.size }
 }
 
 // LLVM BinaryFormat/DXContainer.h: ProgramSignatureHeader and ProgramSignatureElement.

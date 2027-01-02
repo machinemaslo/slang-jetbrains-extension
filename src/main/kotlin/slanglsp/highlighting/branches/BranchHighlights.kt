@@ -28,9 +28,11 @@ import java.nio.file.Path
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import slanglsp.server.nativeclient.serverStatusChanged
 import slanglsp.settings.project.ProjectSettings
 import slanglsp.settings.project.SourceAnalysisSettings
@@ -146,13 +148,16 @@ internal class BranchHighlights(private val project: Project, private val scope:
         entry.task = scope.launch(Dispatchers.IO) {
             try {
                 val ranges = compiler.withLock { coroutineToIndicator { compute() } } ?: return@launch
-                val published = synchronized(this@BranchHighlights) {
-                    if (!owns(file, entry)) return@synchronized false
-
-                    entry.ranges = ranges
-                    true
+                // Publish and dirty the daemon pass in the same EDT turn. A warm worker
+                // can otherwise finish before the pass that requested it has applied.
+                withContext(Dispatchers.EDT) {
+                    ensureActive()
+                    synchronized(this@BranchHighlights) {
+                        if (!owns(file, entry)) return@withContext
+                        entry.ranges = ranges
+                    }
+                    if (ranges.isNotEmpty()) restartOpenFile(file)
                 }
-                if (published && ranges.isNotEmpty()) restart(listOf(file))
             } finally {
                 synchronized(this@BranchHighlights) { entry.task = null }
             }
@@ -286,11 +291,13 @@ internal class BranchHighlights(private val project: Project, private val scope:
         scope.launch(Dispatchers.EDT) {
             if (project.isDisposed) return@launch
 
-            for (file in files) {
-                if (file.isValid && FileEditorManager.getInstance(project).isFileOpen(file.virtualFile)) {
-                    DaemonCodeAnalyzer.getInstance(project).restart(file, this@BranchHighlights)
-                }
-            }
+            files.forEach(::restartOpenFile)
+        }
+    }
+
+    private fun restartOpenFile(file: PsiFile) {
+        if (!project.isDisposed && file.isValid && FileEditorManager.getInstance(project).isFileOpen(file.virtualFile)) {
+            DaemonCodeAnalyzer.getInstance(project).restart(file, this)
         }
     }
 

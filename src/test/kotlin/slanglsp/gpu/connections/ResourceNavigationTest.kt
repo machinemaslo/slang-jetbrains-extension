@@ -35,7 +35,7 @@ import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import slanglsp.compiler.Compiler
+import slanglsp.build.engine.compilerRequests
 import slanglsp.editor.NativeServerSupport
 import slanglsp.SlangBundle.message
 import slanglsp.editor.navigation.gpu.ConnectionUsage
@@ -182,7 +182,7 @@ internal class ResourceNavigationTest : ResourceFixture() {
             assertEquals(listOf("glow"), NativeServerSupport.awaitResult { links().takeIf { it.isNotEmpty() } })
             val service = fixture.project.service<ResourceLinks>()
             val index = service.indexForTests
-            val compilerStarts = Compiler.processStarts
+            val compilerStarts = compilerRequests
             val replay = service<RenderDocRuntime>()
             val requests = replay.requestCount
             val resolutions = service.destinationLookups
@@ -206,7 +206,7 @@ internal class ResourceNavigationTest : ResourceFixture() {
                 assertEquals(route, ShaderConnections(setOf(route)).direct)
                 assertEquals(Direction.BOTH, directionOf(setOf(route, route.copy(outgoing = false))))
                 assertEquals(resolutions, service.destinationLookups)
-                assertEquals(compilerStarts, Compiler.processStarts)
+                assertEquals(compilerStarts, compilerRequests)
                 assertEquals(requests, replay.requestCount)
                 assertEquals(input, marker.createGotoRelatedItems().single().element)
                 assertEquals(output, verifiedTargets(input).single())

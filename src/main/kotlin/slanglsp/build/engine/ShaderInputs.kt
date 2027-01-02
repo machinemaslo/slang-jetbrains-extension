@@ -17,7 +17,6 @@ import slanglsp.build.ShaderDiagnostic
 import slanglsp.build.ShaderResult
 import slanglsp.build.ValidationOutcome
 import slanglsp.build.isToolReport
-import slanglsp.compiler.CompilerSourceOverlay
 import slanglsp.compiler.isStandaloneSlangSource
 import slanglsp.language.SlangFileType
 import slanglsp.language.dependencies.DependencyKind
@@ -37,10 +36,7 @@ internal class ShaderInputs(
 ) {
     private val files = LocalFileSystem.getInstance()
     private val documents = FileDocumentManager.getInstance()
-    private val snapshots = snapshots(paths)
-    private val overlay = CompilerSourceOverlay(scratch.resolve("inputs"), snapshots)
-    val includes = overlay.includes(paths)
-    val source: Path = if (snapshots.isEmpty()) target.toNioPath() else overlay.staged(target.toNioPath())
+    val snapshots = snapshots(paths)
 
     private fun snapshots(paths: List<Path>): Map<Path, String> {
         val changes = runReadActionBlocking {
@@ -92,7 +88,7 @@ internal class ShaderInputs(
                 }
             }
         }
-        // A macro may produce the operand of #include only when slangc preprocesses it.
+        // A macro may produce the operand of #include only during preprocessing.
         for ((file, text) in changes) {
             if (file in visited || file.fileType !== SlangFileType && file !in verifiedInputs.orEmpty()) continue
             val path = file.toNioPath()
@@ -119,24 +115,23 @@ internal class ShaderInputs(
         return null
     }
 
-    fun result(output: ProcessOutput, depfile: Path): ShaderResult {
+    fun result(worker: WorkerOutput): ShaderResult {
         val inputs = linkedSetOf(target)
-        val dependencies = CompilerSourceOverlay.dependencies(depfile, scratch)
-        var complete = source in dependencies
-        for (path in dependencies) {
-            val file = original(path)
+        var complete = target.toNioPath() in worker.reads
+        for (path in worker.reads) {
+            val file = files.findFileByNioFile(path)
             if (file == null) {
                 complete = false
                 continue
             }
             // Absolute includes can bypass -I entirely. Never publish or cache a stale success.
-            if (overlay.original(path) == null && documents.isFileModified(file)) {
+            if (path !in snapshots && documents.isFileModified(file)) {
                 throw IOException(message("build.engine.unsaved", file.path))
             }
             inputs.add(file)
         }
         val locations = mutableMapOf<VirtualFile, Columns>()
-        val result = shaderBuildResult(output) { name, line, column, endLine, endColumn ->
+        val result = shaderBuildResult(worker.diagnostics) { name, line, column, endLine, endColumn ->
             val file = reportedFile(name)
             val columns = file?.let {
                 inputs.add(it)
@@ -149,19 +144,18 @@ internal class ShaderInputs(
                 if (endLine != null && endColumn != null) columns?.utf16(endLine, endColumn) ?: endColumn else null,
             )
         }
-        return result.copy(inputs = inputs, completeInputs = complete)
+        return result.copy(inputs = inputs, completeInputs = complete, lookupMisses = worker.misses)
     }
 
     private fun reportedFile(name: String): VirtualFile? {
         if (name.isEmpty()) return null
         return try {
-            original(scratch.resolve(name).normalize())
+            val path = scratch.resolve(name).normalize()
+            files.findFileByNioFile(path)
         } catch (_: InvalidPathException) {
             null
         }
     }
-
-    private fun original(path: Path): VirtualFile? = files.findFileByNioFile(overlay.original(path) ?: path)
 
     private class Columns(text: String?) {
         private val document = text?.let { DocumentImpl(it) }

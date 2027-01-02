@@ -12,7 +12,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import slanglsp.analysis.DiskRevision
 import slanglsp.build.engine.CheckTool
-import slanglsp.gpu.runtime.PreviewToolchain
+import slanglsp.build.engine.CompilerSdk
 import slanglsp.gpu.validation.PipelineArtifact
 import slanglsp.gpu.validation.spirv.CompiledInterface
 import slanglsp.renderdoc.ShaderModule
@@ -57,7 +57,7 @@ internal class CompilationEvidenceTest {
         val pixel = LightVirtualFile("pixel.slang")
         val time = FileTime.fromMillis(1)
         val revision = DiskRevision(DiskRevision.Kind.FILE, null, 10, time, time, null)
-        val compiler = PreviewToolchain(Path.of("slangc"), revision, revision)
+        val compiler = CompilerSdk(Path.of("slangd"), Path.of("sdk"), revision)
         val variant = ShaderVariant()
         val settings = ProjectSettings.State().sourceAnalysisSettings()
         val producer = CompilationEvidence(
@@ -68,7 +68,7 @@ internal class CompilationEvidenceTest {
         val fragment = PipelineArtifact.Spirv(CompiledInterface(ShaderModule(stage = "Pixel")))
         fun compare(
             shared: String = "old",
-            tools: PreviewToolchain = compiler,
+            tools: CompilerSdk = compiler,
             recipe: ShaderVariant = variant,
             macros: List<String> = emptyList(),
             validators: Map<String, CheckTool> = emptyMap(),

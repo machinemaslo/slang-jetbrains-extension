@@ -6,6 +6,9 @@ from [coverage.py](verification/coverage.py). Each native collector must
 account for the complete `ShaderOutput` registry. A registry change without
 matching coverage blocks the candidate.
 
+See [Phase 3 measurements](phase-3.md) for the paired safety controls on
+all 33 targets, the narrower artifact checks, and the IDE validation benchmark.
+
 ## Compiler and IDE contracts
 
 For Slang 2026.22 the common compute fixture has 29 successful frontend
@@ -17,6 +20,36 @@ profiles, file suffixes, missing validators and invalid sources. The Linux
 reflection on all 33 targets. It measures three successful launches per target
 and requires median latency below 1.5 seconds. Shader Builds also checks
 `slangvm` kernel framing without executing the generated module.
+
+### Persistent compiler
+
+Shader Builds and validation use the isolated C++17 SDK worker for all 33
+targets, including manual builds, frontend checks and full debug information.
+It loads the compiler library next to the configured `slangd` or in the
+SDK's sibling `lib` directory. Updating the SDK invalidates the session and
+cached results. There is no version allowlist or `slangc` fallback. Failed
+requests report an error; the next request can start a fresh worker.
+The SDK supplies compilation results only. Independent validators and
+artifact decoders still determine validation and layout evidence.
+
+Run `./gradlew test --tests '*ShaderCompilationTest'` for parity and recovery.
+Set `SLANG_TEST_SDK_ROOTS` to a platform path list of extracted Slang
+distributions to test additional releases. The upgrade test copies only
+`slangd` and the compiler library into an installation without `slangc`.
+Use `SLANG_VALIDATION_ROUNDS=100 ./gradlew validationBenchmark` to measure
+the SDK path. Put `spirv-val` and `naga` on PATH for both compute workloads.
+These measure validation before publication and check that cache hits start
+no compiler or validator. Each project can keep one worker,
+retired after 60 seconds idle, 512 requests or 512 MiB resident memory.
+Each request has a fresh filesystem and compilation context. Cancelling queued
+work leaves the worker running. Cancelling an active request terminates the
+process; a subsequent request starts a fresh global session.
+
+The same worker checks editor buffers, preprocesses conditional branches,
+checks modules and emits IR for navigation. `CompilerQueueTest` exercises
+priority and sharing. `ShaderValidationTest.liveFrontend*` checks unsaved
+edits, dependency changes and repairs with automatic variant checks disabled.
+`slangd` still provides interactive semantics and independent verification.
 
 | Native runner | Native fixtures | Independent checks |
 |---|---|---|

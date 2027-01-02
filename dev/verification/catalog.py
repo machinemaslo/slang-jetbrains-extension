@@ -14,7 +14,7 @@ from .model import ROOT, WRAPPER, Suite
 def gradle(*tasks, requires=(), needs=(), env=(), junit=(), preserve=()):
     return Suite(("./" + WRAPPER, *tasks, "--stacktrace", "--console=plain"),
                  ("java", "wrapper", *requires), needs, 3600,
-                 ("build.gradle.kts", "buildSrc", "src"), ("build/reports",), env=env, junit=junit, preserve=preserve)
+                 ("build.gradle.kts", "buildSrc", "src", "native/compiler"), ("build/reports",), env=env, junit=junit, preserve=preserve)
 
 
 PY = ("python", "-B")
@@ -38,7 +38,7 @@ SUITES = {
     "fast": gradle("fastCheck", junit=("fastTest/TEST-*ArtifactDetailsTest.xml",
                                        "fastTest/TEST-*DirectXInterfaceTest.xml", "fastTest/TEST-*CompiledBufferTest.xml")),
     "tasks": Suite((*PY, "dev/check_tasks.py"), ("linux", "java", "wrapper"), timeout=1200),
-    "plugin": gradle(":buildSrc:test", "check", "buildPlugin", requires=("vcpkg",),
+    "plugin": gradle(":buildSrc:test", "check", "buildPlugin", requires=("vcpkg", "cmake"),
                      preserve=("build/reports/tests", "build/test-results"),
                      env=(("SLANG_NATIVE_BUILD_TESTS", "1"),) + tuple((key, "1" if sys.platform == "linux" else "0") for key in (
                          "SLANG_REFLECTION_CONTRACT_TESTS", "SLANG_REFLECTION_BENCHMARK",
@@ -47,7 +47,7 @@ SUITES = {
                           ("linux", "java", "wrapper", "vcpkg", "slangc", *SPIRV_TOOLS, "glslangValidator",
                            "clang++", "opt", "dxc", "ptxas", "nvcc", "naga"), timeout=2400, trusted=True,
                           junit=("test/TEST-*ShaderCompilationTest.xml",), outputs=("strict.json",)),
-    "compatibility": gradle("verifyPlugin"),
+    "compatibility": gradle("verifyPlugin", requires=("vcpkg", "cmake")),
     "msbuild": gradle(":test", "-x", "installTestDependencies", "--tests", "*MsBuildReflectionTest",
                       requires=("win32", "MSBuild"), needs=("plugin",), env=(("SLANG_MSBUILD_FIXTURE_TESTS", "1"),),
                       junit=("test/TEST-*MsBuildReflectionTest.xml",)),
@@ -72,7 +72,7 @@ SUITES = {
                             ("linux", "java", "wrapper", "bundles"), timeout=2400, outputs=("matrix.md",),
                             junit=("fastTest/TEST-*RecordedTargetTest.xml",)),
     "stability": Suite((*PY, "dev/gpu_validation.py", "--tier", "medium", "--output", "{output}"),
-                       ("java", "wrapper", "linux"), needs=("software",), timeout=2700,
+                       ("java", "wrapper", "linux", "vcpkg", "cmake"), needs=("software",), timeout=2700,
                        env=(("SLANG_PREVIEW_COMPILER", "{slangc}"), ("SLANG_RENDERDOC_CAPTURE", "{software}/frame.rdc"),
                             ("SLANG_RENDERDOC_EXTENDED", "{software}/extended.rdc"),
                             ("SLANG_RENDERDOC_FIXTURE", "{root}/dev/playground/renderdoc"),
@@ -84,7 +84,7 @@ SUITES = {
                       timeout=900, trusted=True, inputs=("dev/renderdoc", "dev/playground/renderdoc"),
                       outputs=("software.json", "frame.rdc", "extended.rdc", "frame.slang-gpu.tsv")),
     "software-ide": Suite((*PY, "-m", "dev.verification.software", "{output}", "--ide", "{software}"),
-                          ("java", "wrapper", "git", "vkcube"), needs=("software",), outputs=("software.json",),
+                          ("java", "wrapper", "git", "vkcube", "vcpkg", "cmake"), needs=("software",), outputs=("software.json",),
                           env=(("SLANG_LVP_ICD", "{lvp}"), ("SLANG_PREVIEW_COMPILER", "{slangc}"),
                                ("SLANG_RENDERDOC_VKCUBE", "{vkcube}")), timeout=2700, trusted=True,
                           junit=("renderDocTest/TEST-*CaptureImportActionTest.xml", "renderDocTest/TEST-*LivePreviewTest.xml",
@@ -93,7 +93,7 @@ SUITES = {
     "capture": Suite((*PY, "dev/renderdoc/run.py", "--validate", "--extended"),
                      ("linux", "slangc", "renderdoccmd", "qrenderdoc", "cmake", "ninja"), timeout=900,
                      trusted=True),
-    "renderdoc": gradle("renderDocTest", requires=("linux",), needs=("capture",),
+    "renderdoc": gradle("renderDocTest", requires=("linux", "vcpkg", "cmake"), needs=("capture",),
                         env=(("SLANG_RENDERDOC_CAPTURE", "{root}/build/renderdoc/frame.rdc"),
                              ("SLANG_RENDERDOC_EXTENDED", "{root}/build/renderdoc/extended.rdc"),
                              ("SLANG_RENDERDOC_FIXTURE", "{root}/dev/playground/renderdoc"))),
@@ -101,6 +101,12 @@ SUITES = {
     "release-check": gradle("releaseCheck", requires=("vcpkg",)),
     "frontend": Suite((*PY, "-m", "dev.verification.frontend", "{slangc}", "{output}"),
                       ("linux", "slangc"), timeout=300, trusted=True, outputs=("report.json",)),
+    "safety": Suite((*PY, "-m", "dev.verification.safety", "{slangc}", "{output}"),
+                    ("linux", "slangc", "spirv-val", "spirv-as", "glslangValidator", "clang++", "opt", "dxc", "naga"),
+                    needs=("frontend",), timeout=600, trusted=True, outputs=("report.json",)),
+    "validation-benchmark": gradle("validationBenchmark", requires=("linux", "vcpkg", "cmake", "spirv-val", "naga"),
+                                   junit=("validationBenchmark/TEST-*ValidationBenchmarkTest.xml",),
+                                   preserve=("build/test-results/validationBenchmark",)),
     "reflection": Suite((*PY, "-m", "unittest", "dev.test_target_reflection"),
                         ("linux", "slangc", "spirv-dis", "spirv-opt", "spirv-val", "clang++"),
                         inputs=("dev/test_target_reflection.py", "dev/playground"), trusted=True),

@@ -28,7 +28,7 @@ import slanglsp.build.ShaderTarget
 import slanglsp.build.ShaderVariant
 import slanglsp.build.ValidationMode
 import slanglsp.build.ValidationOutcome
-import slanglsp.compiler.Compiler
+import slanglsp.build.engine.compilerRequests
 import slanglsp.editor.NativeServerSupport
 import slanglsp.server.nativeclient.matches
 
@@ -68,7 +68,7 @@ internal class ValidationProblemsTest {
             )
             val reports = List(512) { report(active, it) } + report(other, 0)
             val collector = ProblemsCollector.getInstance(fixture.project)
-            val starts = Compiler.processStarts
+            val starts = compilerRequests
             runBlocking(Dispatchers.Default) {
                 problems.update(reports, options) {
                     ApplicationManager.getApplication().assertIsDispatchThread()
@@ -97,7 +97,7 @@ internal class ValidationProblemsTest {
                 assertNull(problems.highlights(file))
                 assertTrue(collector.getFileProblems(file).none { it.provider === problems })
             }
-            assertEquals(starts, Compiler.processStarts)
+            assertEquals(starts, compilerRequests)
         } finally {
             runInEdtAndWait {
                 problems.dispose()

@@ -19,7 +19,9 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration.Companion.seconds
+import org.jetbrains.annotations.TestOnly
 import slanglsp.SlangBundle.message
 import slanglsp.analysis.DiskRevision
 import slanglsp.analysis.ProjectTrust
@@ -45,7 +47,11 @@ private val inheritedSettings = setOf(
 
 internal class CheckCommand(val arguments: List<String>, val rejection: Regex, val product: Path? = null)
 internal data class CheckTool(val path: Path, val revision: DiskRevision)
-internal data class OutputChecks(val tools: Map<String, CheckTool>, val prelude: Path? = null)
+internal data class OutputChecks(
+    val tools: Map<String, CheckTool>,
+    val prelude: Path? = null,
+    val preludeRevision: DiskRevision? = null,
+)
 
 /** Only fixed tool names on the IDE's absolute PATH. No project-provided command or working directory. */
 internal fun outputChecks(project: Project, output: ShaderOutput, reflect: Boolean, compiler: Path? = null): OutputChecks {
@@ -53,6 +59,8 @@ internal fun outputChecks(project: Project, output: ShaderOutput, reflect: Boole
         ShaderOutput.SPIRV -> listOf("spirv-val")
         ShaderOutput.SPIRV_ASM -> listOf("spirv-as", "spirv-val")
         ShaderOutput.DXIL -> listOfNotNull("dxv", "dxc".takeIf { reflect })
+        ShaderOutput.GLSL -> listOf("glslangValidator", "spirv-val")
+        ShaderOutput.WGSL -> listOf("naga", "spirv-val")
         ShaderOutput.DXIL_ASM -> listOf("dxa", "dxv")
         ShaderOutput.DXBC -> listOf("fxc")
         ShaderOutput.PTX -> listOf("ptxas")
@@ -76,7 +84,13 @@ internal fun outputChecks(project: Project, output: ShaderOutput, reflect: Boole
             }
         }
     }
-    return OutputChecks(tools, compilerPrelude(compiler, output, base))
+    val prelude = compilerPrelude(compiler, output, base) ?: return OutputChecks(tools)
+    return try {
+        val revision = DiskRevision.read(prelude, followLinks = false) ?: return OutputChecks(tools)
+        OutputChecks(tools, prelude, revision)
+    } catch (_: IOException) {
+        OutputChecks(tools)
+    }
 }
 
 internal fun ShaderTarget.outputDiagnostic(description: String, error: Boolean): ShaderDiagnostic = runReadActionBlocking {
@@ -90,6 +104,11 @@ internal fun ShaderTarget.outputDiagnostic(description: String, error: Boolean):
 }
 
 internal class ToolReport(val exit: Int, val text: String, val truncated: Boolean)
+
+private val starts = AtomicLong()
+
+@get:TestOnly
+internal val validatorStarts get() = starts.get()
 
 /** Nested compilers must not inherit injected flags, include paths or relative executable searches. */
 private fun checkEnvironment(project: Project): Map<String, String> {
@@ -125,6 +144,7 @@ internal fun CheckTool.runCheck(
             .withEnvironment(checkEnvironment(project))
             .withWorkDirectory(directory.toFile()).withParameters(arguments)
         val handler = OSProcessHandler(command)
+        starts.incrementAndGet()
         try {
             handler.processInput.close()
             val text = StringBuilder()

@@ -39,6 +39,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.FileTime
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
@@ -61,6 +62,8 @@ import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import slanglsp.SlangBundle
 import slanglsp.TestDependencies
+import slanglsp.build.ShaderCompiler
+import slanglsp.build.engine.CompilerOperation
 import slanglsp.analysis.AnalysisDeadline
 import slanglsp.analysis.DocumentSymbolRequests
 import slanglsp.editor.NativeServerSupport
@@ -311,63 +314,14 @@ internal class MethodImplementationsTest {
     @Test
     @Timeout(60)
     @EnabledOnOs(OS.LINUX, OS.MAC)
-    fun overlapsSiblingCompilesButStopsThemBeforeProbesOrCleanup(@TempDir temp: Path) {
+    fun cancelsSiblingCompilesBeforeProbesAndCleansUp() {
         val fixture = NativeServerSupport.isolatedFixture("ConformanceParallelSplit")
-        val sdk = Files.createDirectory(temp.resolve("sdk"))
-        val state = Files.createDirectory(temp.resolve("calls"))
-        val block = Files.createFile(state.resolve("block"))
-        val installed = Path.of(TestDependencies.slangd()).toRealPath().resolveSibling("slangc")
-        fun shellPath(path: Path) = "'" + path.toString().replace("'", "'\"'\"'") + "'"
-        val compiler = Files.writeString(sdk.resolve("slangc"), $$$"""
-            #!/bin/sh
-            state=$$${shellPath(state)}
-            real=$$${shellPath(installed)}
-            depfile=
-            previous=
-            for argument do
-                if [ "$previous" = -depfile ]; then depfile=$argument; fi
-                previous=$argument
-            done
-            case "$previous" in
-                */healthy.slang) root=healthy; peer=broken ;;
-                */broken.slang) root=broken; peer=healthy ;;
-                *) exec "$real" "$@" ;;
-            esac
-            if [ -f "$state/$root.ready" ]; then
-                touch "$state/probe-started"
-                if [ ! -f "$state/$peer.done" ]; then
-                    touch "$state/probe-overlapped"
-                    exit 1
-                fi
-                exec "$real" "$@"
-            fi
-            printf '%s\n%s\n' "$$" "$depfile" > "$state/$root.tmp"
-            mv "$state/$root.tmp" "$state/$root.ready"
-            if [ -f "$state/block" ]; then exec sleep 30; fi
-            remaining=100
-            while [ ! -f "$state/$peer.ready" ]; do
-                if [ "$remaining" -eq 0 ]; then exit 1; fi
-                remaining=$((remaining - 1))
-                sleep 0.05
-            done
-            if [ "$root" = broken ]; then
-                while [ ! -f "$state/healthy.done" ]; do sleep 0.05; done
-                sleep 0.25
-            fi
-            "$real" "$@"
-            result=$?
-            touch "$state/$root.done"
-            exit "$result"
-        """.trimIndent() + "\n")
-        val server = Files.writeString(sdk.resolve("slangd"), "Only compiler requests are used in this test.")
-        assertTrue(compiler.toFile().setExecutable(true))
-        assertTrue(server.toFile().setExecutable(true))
         runInEdtAndWait { fixture.setUp() }
 
         try {
             lateinit var healthy: PsiFile
             runInEdtAndWait {
-                NativeServerSupport.configure(fixture, server.toString()) {
+                NativeServerSupport.configure(fixture, TestDependencies.slangd()) {
                     healthy = fixture.addFileToProject(
                         "healthy.slang", "module healthy;\npublic interface Contract {}\npublic struct Working : Contract {}\n",
                     )
@@ -378,14 +332,27 @@ internal class MethodImplementationsTest {
             }
             val index = fixture.project.service<ConformanceIndex>()
             fun view() = AnalysisDeadline.open().use { index.view() }
-            val ready = listOf(state.resolve("healthy.ready"), state.resolve("broken.ready"))
+            val worker = fixture.project.service<ShaderCompiler>().worker
+            val ready = CompletableFuture<Path>()
+            val block = CountDownLatch(1)
+            val calls = mutableListOf<String>()
+            worker.onRequest = { operation, arguments ->
+                if (operation == CompilerOperation.WITNESSES) {
+                    val name = Path.of(arguments.last()).fileName.toString()
+                    if (name == "healthy.slang" || name == "broken.slang") {
+                        calls.add(name)
+                        ready.complete(Path.of(arguments[arguments.size - 3]))
+                        while (!block.await(10, TimeUnit.MILLISECONDS)) ProgressManager.checkCanceled()
+                    }
+                }
+            }
             val indicator = EmptyProgressIndicator()
             val interrupted = CompletableFuture.supplyAsync {
                 ProgressManager.getInstance().runProcess(Computable { view() }, indicator)
             }
             try {
                 runInEdtAndWait {
-                    PlatformTestUtil.waitWithEventsDispatching("Both sibling compilers started", { ready.all(Files::exists) }, 10)
+                    PlatformTestUtil.waitWithEventsDispatching("Sibling compilation started", { ready.isDone }, 10)
                     val manager = PsiDocumentManager.getInstance(fixture.project)
                     val document = checkNotNull(manager.getDocument(healthy))
                     WriteCommandAction.runWriteCommandAction(fixture.project) {
@@ -395,25 +362,21 @@ internal class MethodImplementationsTest {
                 }
                 val failure = assertThrows(ExecutionException::class.java) { interrupted.get(10, TimeUnit.SECONDS) }
                 assertTrue(failure.cause is ProcessCanceledException)
-                val calls = ready.map(Files::readAllLines)
-                assertEquals(2, calls.map { Path.of(it[1]).parent }.distinct().size)
-                for ((pid, depfile) in calls) {
-                    val running = ProcessHandle.of(pid.toLong()).filter(ProcessHandle::isAlive).isPresent
-                    assertFalse(running, "Compiler process $pid is still running")
-                    assertFalse(Files.exists(Path.of(depfile).parent))
-                }
+                assertEquals(1, calls.size)
+                assertFalse(Files.exists(ready.get().parent))
+                assertFalse(worker.process?.isAlive == true)
             } finally {
                 indicator.cancel()
+                block.countDown()
                 interrupted.handle<Void?> { _, _ -> null }.get(15, TimeUnit.SECONDS)
             }
 
-            Files.delete(block)
-            ready.forEach(Files::delete)
+            calls.clear()
             val recovered = view()
             val contract = NavigationSite(healthy.virtualFile.toNioPath(), site(healthy, "Contract").second, "Contract")
             assertEquals(listOf("Working"), recovered.children(contract).map(NavigationSite::name).toList())
-            assertTrue(Files.exists(state.resolve("probe-started")))
-            assertFalse(Files.exists(state.resolve("probe-overlapped")))
+            assertEquals(setOf("healthy.slang", "broken.slang"), calls.take(2).toSet())
+            assertTrue(calls.size > 2)
         } finally {
             try {
                 NativeServerSupport.stop(fixture.project)
@@ -957,17 +920,12 @@ internal class MethodImplementationsTest {
         runInEdtAndWait { fixture.setUp() }
         try {
             val installed = Path.of(TestDependencies.slangd()).toRealPath()
-            val sdk = Files.createDirectory(temp.resolve("sdk"))
-            val calls = Files.createFile(sdk.resolve("calls"))
-            val compiler = sdk.resolve("slangc")
-            fun shellPath(path: Path) = "'" + path.toString().replace("'", "'\"'\"'") + "'"
-            Files.writeString(
-                compiler,
-                "#!/bin/sh\nprintf '%s\\n' compile >> ${shellPath(calls)}\nexec ${shellPath(installed.resolveSibling("slangc"))} \"$@\"\n",
-            )
-            val server = Files.writeString(sdk.resolve("slangd"), "Only compiler requests are used in this test.")
-            assertTrue(compiler.toFile().setExecutable(true))
-            assertTrue(server.toFile().setExecutable(true))
+            val calls = Files.createFile(temp.resolve("calls"))
+            fixture.project.service<ShaderCompiler>().worker.onRequest = { operation, _ ->
+                if (operation == CompilerOperation.WITNESSES) {
+                    Files.writeString(calls, "compile\n", java.nio.file.StandardOpenOption.APPEND)
+                }
+            }
 
             val includes = Files.createDirectory(temp.resolve("includes"))
             val defaults = Files.createDirectory(includes.resolve("options"))
@@ -980,7 +938,7 @@ internal class MethodImplementationsTest {
             val unusedIncludes = (1..48).joinToString("\n") { "#include <unused-$it.h>" }
             lateinit var source: PsiFile
             runInEdtAndWait {
-                NativeServerSupport.configure(fixture, server.toString()) {
+                NativeServerSupport.configure(fixture, installed.toString()) {
                     source = fixture.addFileToProject("sample.slang", """
                         module sample;
                         #include <options/switches.h>

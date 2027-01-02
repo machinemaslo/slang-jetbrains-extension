@@ -47,11 +47,16 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import org.jetbrains.annotations.TestOnly
 import slanglsp.SlangBundle.message
 import slanglsp.analysis.DiskRevision
 import slanglsp.analysis.LocalSourceChanges
 import slanglsp.analysis.ProjectTrust
 import slanglsp.analysis.sha256
+import slanglsp.build.engine.CompilerPriority
+import slanglsp.build.engine.CompilerWorker
+import slanglsp.build.engine.CompilerSdk
+import slanglsp.build.engine.compilerSdk
 import slanglsp.build.engine.OutputChecks
 import slanglsp.build.engine.compileShader
 import slanglsp.build.engine.outputChecks
@@ -59,10 +64,27 @@ import slanglsp.build.targets.ShaderOutput
 import slanglsp.build.targets.shaderOutput
 import slanglsp.build.validation.ShaderValidation
 import slanglsp.compiler.Compiler
-import slanglsp.gpu.runtime.PreviewToolchain
-import slanglsp.gpu.runtime.previewToolchain
+import slanglsp.gpu.validation.PipelineArtifact
+import slanglsp.gpu.validation.estimatedBytes
 import slanglsp.settings.project.ProjectSettings
 import slanglsp.settings.project.SourceAnalysisSettings
+
+private const val EVIDENCE_BUDGET = 48L * 1024 * 1024
+private val evidenceIds = AtomicLong()
+private val commonDirective = Regex("""#[ \t]*(?:include[ \t]*[<"][^<>"\r\n]+[>"]|pragma[ \t]+once)[ \t]*""")
+
+// Literal includes have their own verified input digests. Other directives may
+// select target-specific declarations even when their names and types agree.
+private fun ByteArray.hasConditionalSource(): Boolean {
+    if ('#'.code.toByte() !in this) return false
+    return decodeToString().lineSequence().any { line ->
+        val start = line.indexOf('#')
+        start >= 0 && !commonDirective.matches(line.substring(start))
+    }
+}
+
+// Resolve discovered defaults before dropping presentation-only labels.
+private fun ShaderVariant.invocation() = copy(name = "Default", recordedFrom = "")
 
 private fun dependencyPath(project: Project): Path =
     PathManager.getSystemDir().resolve("slang/dependencies/${dependencyDigest(project.locationHash)}-v1")
@@ -73,10 +95,23 @@ internal fun hasStoredDependencies(project: Project): Boolean = Files.isRegularF
 /** Share the process budget between manual builds and background validation. */
 @Service(Service.Level.PROJECT)
 internal class ShaderCompiler(private val project: Project, private val scope: CoroutineScope) : Disposable {
+    @set:TestOnly
+    @Volatile
+    internal var benchmark: ((String) -> Unit)? = null
+
     private val permits = Semaphore(2)
+    @set:TestOnly
+    @Volatile
+    internal var worker = CompilerWorker(project)
+        set(value) {
+            field.stop(dispose = true)
+            field = value
+        }
     private val settings = ProjectSettings.getInstance(project)
     private val roots = ProjectRootModificationTracker.getInstance(project)
-    private val dependencies = linkedMapOf<CompilerEntry, Checked>()
+    private val dependencies = LinkedHashMap<CompilerEntry, Checked>(16, 0.75f, true)
+    private var retained = 0L
+    private var disposed = false
     private val reverse = mutableMapOf<VirtualFile, MutableSet<CompilerEntry>>()
     private val watched = TreeMap<String, MutableSet<CompilerEntry>>(String.CASE_INSENSITIVE_ORDER)
     private val storage = CompilerDependencyStore(dependencyPath(project))
@@ -95,7 +130,7 @@ internal class ShaderCompiler(private val project: Project, private val scope: C
         fun current(files: Set<VirtualFile>) = !reset && changed.none { it in files }
     }
 
-    private class Flight(val task: Deferred<ShaderResult>, val entry: CompilerEntry) {
+    private class Flight(val task: Deferred<ShaderResult>) {
         var consumers = 0
     }
 
@@ -167,6 +202,7 @@ internal class ShaderCompiler(private val project: Project, private val scope: C
                         active
                     }
                     for (job in jobs) job.cancel()
+                    worker.stop()
                 }
             },
         )
@@ -174,12 +210,24 @@ internal class ShaderCompiler(private val project: Project, private val scope: C
 
     suspend fun awaitDependencies() = restoration.join()
 
-    override fun dispose() = Unit
+    override fun dispose() {
+        worker.stop(dispose = true)
+        synchronized(dependencies) {
+            disposed = true
+            inFlight.clear()
+            for (observation in observations) observation.reset = true
+            dependencies.clear()
+            watched.clear()
+            reverse.clear()
+            retained = 0
+            revision.incrementAndGet()
+        }
+    }
 
     private data class Key(
         val entry: CompilerEntry,
         val settings: SourceAnalysisSettings,
-        val compiler: PreviewToolchain,
+        val compiler: CompilerSdk,
         val paths: List<Path>,
         val contentRoots: List<String>,
         val roots: Long,
@@ -200,19 +248,21 @@ internal class ShaderCompiler(private val project: Project, private val scope: C
         val result: ShaderResult?,
         val disks: Map<VirtualFile, DiskRevision> = emptyMap(),
         val buffers: Map<VirtualFile, BufferStamp> = emptyMap(),
+        conditionalInputs: Boolean = false,
     ) {
         var verified = searchRevision != null && inputs != null
         val evidence = if (inputs != null && searchRevision != null && result?.shaderInterface != null) {
             CompilationEvidence(
                 key.entry, key.settings, key.compiler, inputs, result.shaderInterface, result.downstream, key.checks.tools,
+                conditionalInputs,
             )
         } else null
 
         val tools = buildList {
             for (tool in key.checks.tools.values) add(tool.path)
             key.checks.prelude?.let(::add)
-            add(key.compiler.executable)
-            add(key.compiler.executable.resolveSibling(System.mapLibraryName("slang-compiler")))
+            add(key.compiler.server)
+            add(key.compiler.path)
             result?.downstream?.let {
                 add(it.path)
                 it.validatorPath?.let(::add)
@@ -223,6 +273,9 @@ internal class ShaderCompiler(private val project: Project, private val scope: C
             files.mapTo(this) { it.path }
             addAll(search?.paths.orEmpty())
         }
+        val bytes = 4096L + files.size * 1024L + paths.sumOf { 512L + 4L * it.length } +
+            (result?.shaderInterface?.estimatedBytes() ?: 0L) + result?.diagnostics.orEmpty().sumOf { it.estimatedBytes() } +
+            2L * result?.checkSummary.orEmpty().length
     }
 
     private fun Checked.invalidate() {
@@ -234,12 +287,13 @@ internal class ShaderCompiler(private val project: Project, private val scope: C
 
     /** No disk reads or process launches during publication. A report alone cannot prove freshness. */
     fun currentEvidence(target: ShaderTarget, variant: ShaderVariant, result: ShaderResult): CompilationEvidence? {
-        val artifact = result.shaderInterface ?: return null
-        if (!result.success || !result.completeInputs || !target.file.isValid) return null
-        val recipe = effectiveVariant(project, target, variant)
+        if (result.evidenceId == 0L || !result.success || !result.completeInputs || !target.file.isValid ||
+            project.isDisposed || !ProjectTrust.isTrusted(project)
+        ) return null
+        val recipe = effectiveVariant(project, target, variant).invocation()
         val entry = CompilerEntry(target.file.path, target.entry, target.stage, recipe)
         val checked = synchronized(dependencies) {
-            dependencies[entry]?.takeIf { it.verified && it.result?.shaderInterface === artifact }
+            dependencies[entry]?.takeIf { it.verified && it.result?.evidenceId == result.evidenceId }
         } ?: return null
         val key = checked.key
         if (checked.target.file != target.file || key.roots != roots.modificationCount ||
@@ -308,13 +362,14 @@ internal class ShaderCompiler(private val project: Project, private val scope: C
         if (candidates.isEmpty() || !ProjectTrust.isTrusted(project)) return emptySet()
         val state = settings.state
         val builds = state.shaderBuilds
-        val configured = if (scheduling && variant == null && builds.validation == ValidationMode.SAVE_ALL) {
-            builds.variants.toHashSet()
+        val all = scheduling && variant == null && builds.validation == ValidationMode.SAVE_ALL
+        val configured = if (all) {
+            builds.variants.filterNot { it.usesDiscovery() }.mapTo(hashSetOf()) { it.invocation() }
         } else emptySet()
         val fallback = when {
             variant != null -> null
-            configured.isEmpty() -> builds.active
-            else -> ShaderVariant().takeIf { it in configured }
+            !all -> builds.active
+            else -> builds.variants.firstOrNull { it.usesDiscovery() }
         }
         return buildSet {
             for (checked in candidates) {
@@ -322,12 +377,12 @@ internal class ShaderCompiler(private val project: Project, private val scope: C
                 val target = checked.target
                 if (!target.file.isValid || target.file.path != key.entry.source || roots.modificationCount != key.roots) continue
                 val recipe = when {
-                    variant != null -> variant
-                    key.entry.variant in configured -> effectiveVariant(project, target, key.entry.variant)
+                    variant != null -> effectiveVariant(project, target, variant)
+                    key.entry.variant in configured -> key.entry.variant
                     fallback != null -> effectiveVariant(project, target, fallback)
                     else -> continue
                 }
-                if (recipe != key.entry.variant || state.sourceAnalysisSettings(recipe) != key.settings) continue
+                if (recipe.invocation() != key.entry.variant || state.sourceAnalysisSettings(recipe) != key.settings) continue
                 add(target.file)
             }
         }
@@ -335,6 +390,7 @@ internal class ShaderCompiler(private val project: Project, private val scope: C
 
     private fun remove(entry: CompilerEntry) {
         val previous = dependencies.remove(entry) ?: return
+        retained -= previous.bytes
         if (previous.verified) previous.invalidate() else revision.incrementAndGet()
         for (path in previous.paths) {
             val entries = watched[path] ?: continue
@@ -351,56 +407,76 @@ internal class ShaderCompiler(private val project: Project, private val scope: C
     private fun remember(checked: Checked) = synchronized(dependencies) {
         val entry = checked.key.entry
         remove(entry)
+        if (checked.bytes > EVIDENCE_BUDGET || disposed || project.isDisposed) return@synchronized
         dependencies[entry] = checked
+        retained += checked.bytes
         for (path in checked.paths) watched.getOrPut(path) { linkedSetOf() }.add(entry)
         for (input in checked.files) {
             reverse.getOrPut(input) { linkedSetOf() }.add(entry)
         }
-        if (dependencies.size > 512) remove(dependencies.keys.first())
+        trimTo(EVIDENCE_BUDGET)
         revision.incrementAndGet()
     }
 
-    suspend fun compile(target: ShaderTarget, variant: ShaderVariant, validation: Boolean = false): ShaderResult =
+    internal fun trimTo(bytes: Long) = synchronized(dependencies) {
+        require(bytes >= 0)
+        while (dependencies.size > 512 || retained > bytes) {
+            val stale = dependencies.entries.firstOrNull { !it.value.verified }
+            remove(stale?.key ?: dependencies.keys.first())
+        }
+    }
+
+    suspend fun compile(
+        target: ShaderTarget,
+        variant: ShaderVariant,
+        validation: Boolean = false,
+        priority: CompilerPriority = CompilerPriority.USER,
+    ): ShaderResult =
         withContext(Dispatchers.IO) {
             if (!ProjectTrust.isTrusted(project)) throw IOException(message("build.trust.required"))
-            val snapshot = effectiveVariant(project, target, variant).snapshot()
-            if (!snapshot.isValid()) throw IOException(message("build.variant.invalid", snapshot.name))
+            val recipe = effectiveVariant(project, target, variant).snapshot()
+            if (!recipe.isValid()) throw IOException(message("build.variant.invalid", recipe.name))
+            val snapshot = recipe.invocation()
             if (!validation) return@withContext permits.withPermit {
-                build(target, key(target, snapshot, validation = false), validation = false)
+                build(target, key(target, snapshot, validation = false), validation = false, priority)
             }
             val entry = CompilerEntry(target.file.path, target.entry, target.stage, snapshot)
             val cached = verified(entry)
-            cached?.reusableResult(target)?.let { return@withContext it }
             val key = key(target, snapshot, validation = true)
-            sharedValidation(target, key, cached)
+            benchmark?.invoke("lookup")
+            cached?.reusableResult(key)?.let { return@withContext it }
+            sharedValidation(target, key, cached, priority)
         }
 
     private fun verified(entry: CompilerEntry) = synchronized(dependencies) {
         dependencies[entry]?.takeIf { it.verified }
     }
 
-    private suspend fun Checked.reusableResult(target: ShaderTarget): ShaderResult? {
-        if (result == null || result.retryCheck || key.reflect || !currentInputs()) return null
-        if (key != key(target, key.entry.variant, validation = true) || !ProjectTrust.isTrusted(project)) return null
+    private suspend fun Checked.reusableResult(request: Key): ShaderResult? {
+        if (result == null) return null
+        if (key.copy(reflect = false) != request || !currentInputs()) {
+            synchronized(dependencies) { invalidate() }
+            return null
+        }
+        if (result.retryCheck || !ProjectTrust.isTrusted(project)) return null
         return result.takeIf { verified(key.entry) === this }
     }
 
-    private suspend fun sharedValidation(target: ShaderTarget, key: Key, cached: Checked?): ShaderResult {
-        // Display labels and recorded command descriptions never reach the compiler.
-        val recipe = key.entry.variant.copy(name = "", recordedFrom = "")
-        val identity = key.copy(entry = key.entry.copy(variant = recipe))
+    private suspend fun sharedValidation(target: ShaderTarget, key: Key, cached: Checked?, priority: CompilerPriority): ShaderResult {
         currentCoroutineContext().ensureActive()
         val flight = synchronized(dependencies) {
-            val shared = inFlight[identity]?.takeUnless { it.task.isCompleted } ?: run {
+            val shared = inFlight[key]?.takeUnless { it.task.isCompleted } ?: run {
                 val task = scope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
                     permits.withPermit {
                         // Another flight may have committed between the cache miss and admission.
                         val latest = verified(key.entry)
-                        if (latest !== cached) latest?.reusableResult(target)?.let { return@withPermit it }
-                        build(target, key, validation = true)
+                        if (latest !== cached && latest?.key?.copy(reflect = false) == key) {
+                            latest.reusableResult(key)?.let { return@withPermit it }
+                        }
+                        build(target, key, validation = true, priority)
                     }
                 }
-                Flight(task, key.entry).also { inFlight[identity] = it }
+                Flight(task).also { inFlight[key] = it }
             }
             shared.consumers++
             shared
@@ -408,37 +484,22 @@ internal class ShaderCompiler(private val project: Project, private val scope: C
         try {
             val result = flight.task.await()
             currentCoroutineContext().ensureActive()
-            if (flight.entry != key.entry && result.success) rememberAlias(flight.entry, key, target, result)
             return result
         } finally {
             val last = synchronized(dependencies) {
                 flight.consumers--
-                if (flight.consumers == 0) inFlight.remove(identity, flight)
+                if (flight.consumers == 0) inFlight.remove(key, flight)
                 flight.consumers == 0
             }
             if (last && !flight.task.isCompleted) withContext(NonCancellable) { flight.task.cancelAndJoin() }
         }
     }
 
-    private fun rememberAlias(entry: CompilerEntry, key: Key, target: ShaderTarget, result: ShaderResult) {
-        synchronized(dependencies) {
-            val source = dependencies[entry] ?: return
-            if (!source.verified || source.key.copy(entry = key.entry) != key ||
-                source.result?.shaderInterface !== result.shaderInterface || source.inputs?.keys != result.inputs ||
-                dependencies[key.entry]?.result === source.result
-            ) return
-            remember(Checked(
-                key, target, source.files, source.inputs, source.search, source.searchRevision,
-                source.result, source.disks, source.buffers,
-            ))
-        }
-    }
-
-    private suspend fun build(target: ShaderTarget, key: Key, validation: Boolean): ShaderResult {
+    private suspend fun build(target: ShaderTarget, key: Key, validation: Boolean, priority: CompilerPriority): ShaderResult {
         val observation = Observation(currentCoroutineContext().job)
         synchronized(dependencies) { observations.add(observation) }
         try {
-            return build(target, key, validation, observation)
+            return build(target, key, validation, observation, priority)
         } finally {
             synchronized(dependencies) { observations.remove(observation) }
         }
@@ -461,55 +522,94 @@ internal class ShaderCompiler(private val project: Project, private val scope: C
         return searchRevision == search.revision()
     }
 
-    private suspend fun build(target: ShaderTarget, key: Key, validation: Boolean, observation: Observation): ShaderResult {
+    private suspend fun build(
+        target: ShaderTarget,
+        key: Key,
+        validation: Boolean,
+        observation: Observation,
+        priority: CompilerPriority,
+    ): ShaderResult {
         currentCoroutineContext().ensureActive()
         if (!ProjectTrust.isTrusted(project)) throw IOException(message("build.trust.required"))
         val snapshot = key.entry.variant
+        val timing = benchmark
+        timing?.invoke("admission")
         val structure = VirtualFileManager.VFS_STRUCTURE_MODIFICATIONS.modificationCount
-        val cached = synchronized(dependencies) { dependencies[key.entry] }?.takeIf { it.key == key }
+        val cached = synchronized(dependencies) { dependencies[key.entry] }?.takeIf { it.key.copy(reflect = key.reflect) == key }
         val verifiedInputs = cached?.takeIf {
             FileDocumentManager.getInstance().unsavedDocuments.isNotEmpty() &&
                 synchronized(dependencies) { it.verified } && it.currentInputs() && synchronized(dependencies) { it.verified }
         }?.files
         val started = FileTime.from(Instant.now())
-        val result = compileShader(project, target, snapshot, validation, key.reflect, key.checks, verifiedInputs)
+        // A native prelude may have changed outside the Slang depfile. Refresh an existing
+        // C++ layout in the same Clang check instead of carrying it over from source alone.
+        val extract = key.reflect || cached?.result?.shaderInterface is PipelineArtifact.Cpp
+        timing?.invoke("dependencies")
+        val result = compileShader(project, target, snapshot, validation, extract, key.checks, verifiedInputs, timing, worker, priority)
+        timing?.invoke("cleanup")
         val complete = result.success && result.completeInputs && target.file in result.inputs
         val files = if (complete) result.inputs else result.inputs + cached?.files.orEmpty()
         val disks = mutableMapOf<VirtualFile, DiskRevision>()
         val buffers = mutableMapOf<VirtualFile, BufferStamp>()
-        val inputs = if (complete && files.size <= 512) fingerprints(files, started, disks, buffers) else null
-        val search = if (cached != null && files == cached.files) cached.search else if (files.size <= 512) {
-            dependencySearch(key.paths, target.file.toNioPath(), files.mapTo(hashSetOf()) { it.toNioPath() })
+        var conditional = false
+        val inputs = if (complete && files.size <= 512) {
+            fingerprints(files, started, disks, buffers) { conditional = true }
+        } else null
+        val search = if (cached != null && files == cached.files && result.lookupMisses == cached.result?.lookupMisses) {
+            cached.search
+        } else if (files.size <= 512) {
+            dependencySearch(key.paths, target.file.toNioPath(), files.mapTo(hashSetOf()) { it.toNioPath() }, result.lookupMisses)
         } else null
         val knownTools = shaderOutput(snapshot.target)?.downstream == null || result.downstream?.predates(started) == true
         val searchRevision = if (inputs != null && knownTools) search?.revision(started) else null
-        val checked = if (files.size <= 512) {
-            val reusable = if (searchRevision != null) result.copy(output = null, log = result.checkSummary) else null
-            Checked(key, target, files, inputs, search, searchRevision, reusable, disks, buffers)
-        } else null
         val record = if (inputs != null && searchRevision != null && result.downstream == null &&
             files.none(FileDocumentManager.getInstance()::isFileModified)
         ) {
-            DependencyRecord(key.entry, key.environment(searchRevision), inputs.mapKeys { it.key.path })
+            DependencyRecord(
+                key.entry, key.environment(searchRevision), inputs.mapKeys { it.key.path }, result.lookupMisses.map(Path::toString),
+            )
         } else null
-        writes.withLock {
+        timing?.invoke("fingerprints")
+        return writes.withLock {
             if (!ProjectTrust.isTrusted(project) || key != key(target, snapshot, validation) ||
                 structure != VirtualFileManager.VFS_STRUCTURE_MODIFICATIONS.modificationCount
             ) {
                 return result
             }
             currentCoroutineContext().ensureActive()
-            synchronized(dependencies) {
+            val committed = synchronized(dependencies) {
                 if (!observation.current(files)) return result
-                if (checked != null) remember(checked) else remove(key.entry)
+                if (files.size > 512) {
+                    remove(key.entry)
+                    return@synchronized result
+                }
+                val previous = dependencies[key.entry]
+                val equivalent = if (result.outputDigest != null && previous?.verified == true &&
+                    previous.key.copy(reflect = key.reflect) == key && previous.inputs == inputs &&
+                    previous.searchRevision == searchRevision && previous.result?.outputDigest == result.outputDigest &&
+                    previous.result.downstream == result.downstream
+                ) previous.result else null
+                val artifact = when (val old = equivalent?.shaderInterface) {
+                    is PipelineArtifact.Buffers -> if (!key.reflect) old else result.shaderInterface
+                    is PipelineArtifact.DirectX -> if (!key.reflect && old.layouts != null) old else result.shaderInterface
+                    else -> result.shaderInterface
+                }
+                val published = if (searchRevision != null && artifact != null) {
+                    val id = equivalent?.evidenceId?.takeIf { it != 0L } ?: evidenceIds.incrementAndGet()
+                    result.copy(shaderInterface = artifact, evidenceId = id)
+                } else result
+                val reusable = if (searchRevision != null) published.copy(output = null, log = result.checkSummary) else null
+                remember(Checked(key, target, files, inputs, search, searchRevision, reusable, disks, buffers, conditional))
+                published
             }
             storage.replace(key.entry, record)
+            timing?.invoke("commit")
+            committed
         }
-        return result
     }
 
     private suspend fun restore(record: DependencyRecord) {
-        val entry = record.entry
+        val entry = record.entry.copy(variant = record.entry.variant.invocation())
         if (shaderOutput(entry.variant.target)?.downstream != null) return
         val local = LocalFileSystem.getInstance()
         val files = record.inputs.keys.associate { path ->
@@ -520,7 +620,9 @@ internal class ShaderCompiler(private val project: Project, private val scope: C
         val target = ShaderTarget(source, entry.name, entry.stage, 0)
         val key = key(target, entry.variant, validation = true)
         val structure = VirtualFileManager.VFS_STRUCTURE_MODIFICATIONS.modificationCount
-        val search = dependencySearch(key.paths, source.toNioPath(), files.keys.mapTo(hashSetOf()) { it.toNioPath() }) ?: return
+        val search = dependencySearch(
+            key.paths, source.toNioPath(), files.keys.mapTo(hashSetOf()) { it.toNioPath() }, record.misses.mapTo(hashSetOf(), Path::of),
+        ) ?: return
         val searchRevision = search.revision() ?: return
         if (key.entry != entry || key.environment(searchRevision) != record.environment) return
         val stamps = files.keys.associateWith(::stamp)
@@ -542,21 +644,22 @@ internal class ShaderCompiler(private val project: Project, private val scope: C
         val reflect = !validation && (output == ShaderOutput.DXIL || output == ShaderOutput.CPP)
         return Key(
             CompilerEntry(target.file.path, target.entry, target.stage, variant),
-            settings, previewToolchain(compiler.executable),
+            settings, compilerSdk(compiler.executable),
             compiler.searchPaths.map { source.parent.resolve(it).normalize() }.distinct(),
             readAction { ProjectRootManager.getInstance(project).contentRoots.map { it.url } },
             roots.modificationCount,
-            reflect, outputChecks(project, output, reflect, compiler.executable),
+            reflect, outputChecks(project, output, reflect || output == ShaderOutput.DXIL, compiler.executable),
         )
     }
 
-    /** Only reuse successful validations for the exact inputs reported by slangc. */
+    /** Only reuse successful validations for the exact inputs reported by the SDK. */
     private suspend fun fingerprints(
         files: Set<VirtualFile>,
         started: FileTime? = null,
         disks: MutableMap<VirtualFile, DiskRevision>? = null,
         buffers: MutableMap<VirtualFile, BufferStamp>? = null,
         previous: Checked? = null,
+        onDirective: (() -> Unit)? = null,
     ): Map<VirtualFile, String>? = withContext(Dispatchers.IO) {
         val documents = FileDocumentManager.getInstance()
         val result = mutableMapOf<VirtualFile, String>()
@@ -603,6 +706,7 @@ internal class ShaderCompiler(private val project: Project, private val scope: C
             }
             budget -= bytes.size
             if (budget < 0) return@withContext null
+            if (onDirective != null && bytes.hasConditionalSource()) onDirective()
             result[file] = HexFormat.of().formatHex(sha256(bytes))
         }
         result

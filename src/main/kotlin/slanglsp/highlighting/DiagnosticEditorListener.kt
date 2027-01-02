@@ -17,6 +17,7 @@ import com.intellij.openapi.editor.markup.MarkupEditorFilter
 import com.intellij.openapi.editor.markup.MarkupEditorFilterFactory
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.util.Disposer
+import slanglsp.build.validation.SourceDiagnostics
 import slanglsp.language.SlangFileType
 
 internal class DiagnosticEditorListener : EditorFactoryListener {
@@ -26,6 +27,9 @@ internal class DiagnosticEditorListener : EditorFactoryListener {
         val file = FileDocumentManager.getInstance().getFile(editor.document) ?: return
         if (file.fileType === SlangFileType) {
             project.service<DiagnosticMarkup>().watch(editor)
+            if (editor.editorKind == EditorKind.MAIN_EDITOR && file.isInLocalFileSystem) {
+                project.service<SourceDiagnostics>()
+            }
             if (editor.editorKind == EditorKind.DIFF && file.isInLocalFileSystem) {
                 project.service<SemanticHighlighting>().diffOpened(editor, file)
             }

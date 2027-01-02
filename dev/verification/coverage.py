@@ -38,12 +38,16 @@ RECOGNIZED = {
     "c", "hpp", "torch", "host-cpp", "exe", "shader-sharedlib", "sharedlib", "cuh", "cuobj", "host-callable",
     "object-code", "host-host-callable", "wgsl-spirv-asm", "wgsl-spirv", "slangvm", "host-object-code", "llvm-host-ir",
 }
+# These generation contracts are checked by the plugin outside the native collector.
+PLUGIN_OUTPUTS = {"slangvm", "hpp", "cuh"}
 TARGETS = sorted(set(OUTPUTS) | RECOGNIZED)
 REJECTIONS = {"c": "E36107", "cuobj": "E52009", "host-cpp": "E52009", "torch": "E52009"}
 UNITTEST = {"engine", "harness", "metrics", "ranges", "reflection", "sdk"}
 CAPTURE_SUITES = {"software", "software-ide", "benchmark", "stability"}
 STRICT = "ShaderCompilationTest.installedToolchainChecksEverySupportedLinuxFixtureWithoutSkipping"
 CASES = {
+    "validation-benchmark": ("ValidationBenchmarkTest.requestThroughPublication", "ValidationBenchmarkTest.automaticSaveAndTyping",
+                             "ValidationBenchmarkTest.computeSafetyAcrossEdits"),
     "plugin": (
         "ShaderOutputTest.recognizesAllConcreteSlangOutputsAndAliases",
         "ShaderOutputTest.selectableTargetsUseVerifiedArtifactSuffixesAndDownstreamCompilers",
@@ -52,6 +56,8 @@ CASES = {
         "ShaderCompilationTest.recognizedTargetsAndAliasesMatchInstalledCompiler",
         "ShaderCompilationTest.everyTargetReportsSourceErrors",
         "ShaderCompilationTest.frontendTargetsNeverPublishAnArtifact",
+        "ShaderCompilationTest.exportedHeadersContainDeclarationsAndKeepTheirOwnExtensions",
+        "ShaderBuildConfigurableTest.deviceProfilesFollowEditsAndVariantSelection",
         "ShaderCompilationTest.validatesRealVmFramingAndRejectsCorruptLengths",
         "ShaderCompilationTest.eachSelectableOutputDistinguishesMissingValidatorsFromUnsupportedChecks",
         "ShaderCompilationTest.compiledPipelineUsesRealLocationsDescriptorsAndBufferOffsets",
@@ -109,7 +115,32 @@ def validate_frontend(rows):
             raise ValueError(f"{target}: median frontend time exceeds 1500 ms")
 
 
+WORKLOADS = ("tiny", "small", "typical", "large", "shared", "variants", "complex", "stress")
+REQUIRED_METRICS = {f"{workload}.{metric}" for workload in WORKLOADS for metric in (
+    "edit.total", "edit.compiler", "edit.snapshots", "edit.validator", "edit.decode", "edit.commit",
+    "edit.jvmAllocatedBytes", "hit.total", "error.total", "error.edt", "cancel.join",
+)} | {f"{mode}.{metric}" for mode in ("SAVE", "TYPING") for metric in (
+    "invalid.total", "repair.total", "repair.afterLookup", "evidence", "cachedLayoutHover",
+)} | {f"compute.{target}.{case}.total" for target in ("spirv", "wgsl") for case in ("edit", "hit")}
+
+
 def validate_row(name, platform, row):
+    if name == "validation-benchmark":
+        timings = row.get("timings")
+        if not isinstance(timings, dict) or not REQUIRED_METRICS.issubset(timings):
+            raise ValueError("incomplete validation benchmark")
+        counts = set()
+        for metric in REQUIRED_METRICS:
+            values = timings[metric]
+            if (not isinstance(values, list) or len(values) != 5 or any(type(v) is not int or v <= 0 for v in values)
+                    or values[0] > 1000 or values[1:] != sorted(values[1:])):
+                raise ValueError(f"invalid validation benchmark: {metric}")
+            counts.add(values[0])
+        if len(counts) != 1:
+            raise ValueError("inconsistent validation benchmark counts")
+    if name == "safety":
+        from .safety import validate_matrix
+        validate_matrix(row.get("safety"))
     if name == "frontend":
         validate_frontend(row.get("frontend"))
     if name in CAPTURE_SUITES:
@@ -145,8 +176,10 @@ def validate_row(name, platform, row):
 
 def check_registry():
     source = ROOT / "src/main/kotlin/slanglsp/build/targets/ShaderOutput.kt"
-    entries = re.findall(r'^\s+[A-Z][A-Z_0-9]*\(\s*"([^"]+)"', source.read_text(encoding="utf-8"), re.M)
-    if (sorted(entries) != TARGETS or RECOGNIZED.intersection(OUTPUTS)
+    entries = re.findall(r'^\s+[A-Z][A-Z_0-9]*\(\s*"([^"]+)"(?:,\s*"([^"]+)")?',
+                         source.read_text(encoding="utf-8"), re.M)
+    if (sorted(target for target, _ in entries) != TARGETS or RECOGNIZED.intersection(OUTPUTS)
+            or {target for target, suffix in entries if suffix} != set(OUTPUTS) | PLUGIN_OUTPUTS
             or any(len(checks) < 2 or checks[0] not in TRIPLETS for checks in OUTPUTS.values())):
         raise ValueError("ShaderOutput changed: declare coverage for every Slang target")
 
@@ -220,4 +253,4 @@ def focused(target, platform=sys.platform):
         return ("frontend", "backend.cuda", "output-tools")
     if platform != "linux":
         return ("plugin", "native")
-    return ("frontend", "plugin", "extended", "reflection", "output-tools")
+    return ("frontend", "safety", "plugin", "extended", "reflection", "output-tools")

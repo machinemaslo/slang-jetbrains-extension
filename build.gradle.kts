@@ -132,6 +132,63 @@ val installTestDependencies =
         }
     }
 
+run {
+    val directory = layout.buildDirectory.dir("native/compiler/$testTriplet").get().asFile
+    val sdk = testInstalled.dir("$testTriplet/include").asFile
+    val host = directory.resolve(if (windowsHost) "worker.exe" else "worker")
+    val cmake = layout.buildDirectory.dir("cmake/compiler/$testTriplet").get().asFile
+    val configureWorker = tasks.register<Exec>("configureWorker") {
+        description = "Configure the native SDK worker for the current host."
+        dependsOn(installTestDependencies)
+        inputs.file("native/compiler/CMakeLists.txt")
+        inputs.property("include", sdk.absolutePath)
+        outputs.file(cmake.resolve("CMakeCache.txt"))
+        commandLine("cmake", "-S", "native/compiler", "-B", cmake, "-DCMAKE_BUILD_TYPE=Release",
+            "-DSLANG_INCLUDE=$sdk", "-DWORKER_OUTPUT=$directory")
+        if (hostOs == "osx") args("-DCMAKE_OSX_ARCHITECTURES=x86_64;arm64")
+    }
+    val compileWorker = tasks.register<Exec>("compileWorker") {
+        description = "Build the isolated Slang SDK compiler."
+        dependsOn(configureWorker)
+        inputs.dir("native/compiler")
+        inputs.files(fileTree(sdk) { include("slang*.h") })
+        outputs.file(host)
+        commandLine("cmake", "--build", cmake, "--config", "Release")
+    }
+    val workerPlatform = if (hostOs == "osx") "universal-osx" else testTriplet
+    val otherWorkers = providers.environmentVariable("SLANG_PLATFORM_WORKERS").orNull
+    tasks.named<Zip>("buildPlugin") {
+        filesMatching("**/native/compiler/*/worker*") { permissions { unix("755") } }
+        if (otherWorkers != null) {
+            for (relative in listOf("x64-windows/worker.exe", "universal-osx/worker")) {
+                val binary = file(otherWorkers).resolve(relative)
+                require(binary.isFile) { "Missing compiler worker: $relative" }
+                from(binary) {
+                    into("native/compiler/${relative.substringBefore('/')}")
+                    filePermissions { unix("755") }
+                }
+            }
+        }
+    }
+    tasks.withType<PrepareSandboxTask>().configureEach {
+        if (name.endsWith("Sandbox")) {
+            dependsOn(compileWorker)
+            from(host) {
+                into("${rootProject.name}/native/compiler/$workerPlatform")
+                filePermissions { unix("755") }
+            }
+        }
+    }
+    tasks.withType<Test>().configureEach {
+        if (name in setOf("validationBenchmark", "test", "renderDocTest", "gpuIdePerformanceTest", "gpuSoakTest")) {
+            dependsOn(compileWorker)
+            inputs.file(host)
+            systemProperty("slang.test.worker", host.absolutePath)
+            providers.environmentVariable("SLANG_TEST_SDK_ROOTS").orNull?.let { systemProperty("slang.test.sdkRoots", it) }
+        }
+    }
+}
+
 tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile>().configureEach {
     compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_25)
     compilerOptions.apiVersion.set(org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_2_4)
@@ -374,6 +431,10 @@ fun registerGpuSuite(suite: String, tags: String) {
             classpath += testSources.get().compileClasspath - sourceSets.main.get().compileClasspath - sourceSets.main.get().output
             configureIdeSuite()
             useJUnitPlatform { includeTags(tags) }
+            if (suite == "validationBenchmark") {
+                dependsOn(installTestDependencies)
+                systemProperty("slang.test.executable", testSlangd.asFile.absolutePath)
+            }
             if (suite == "gpuTest") return@configure
 
             outputs.upToDateWhen { false }
@@ -462,6 +523,7 @@ registerGpuSuite("gpuTest", "gpu & (fast | platform)")
 registerGpuSuite("renderDocTest", "renderdoc & !windowsReplay")
 registerGpuSuite("windowsReplayTest", "windowsReplay")
 registerGpuSuite("benchmarkGpu", "benchmark & gpu")
+registerGpuSuite("validationBenchmark", "validationBenchmark")
 gpuValidationSuites.forEach { registerGpuSuite(it, it) }
 
 tasks {

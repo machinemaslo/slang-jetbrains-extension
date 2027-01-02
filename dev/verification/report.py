@@ -3,6 +3,57 @@
 import json
 from html import escape
 
+from .safety_controls import decisions
+from .coverage import WORKLOADS
+
+
+def safety_summary(report):
+    controls = dict(decisions(report["controls"]))
+    checks = list(next(iter(controls.values())))
+    products = {row["target"] for row in report["artifacts"]}
+    times = sorted(row["analysisNs"] for row in report["artifacts"] if row["target"] == "spirv")
+    p95 = times[(95 * len(times) - 1) // 100]
+    yield ""
+    yield "## Safety controls"
+    yield ""
+    yield (f"{len(report['artifacts'])} generated outputs across {len(products)} targets. "
+           f"SPIR-V workgroup store analysis P95: {p95 / 1e6:.3f} ms ({len(times)} cases).")
+    yield ""
+    yield ("Compiler codes describe the changed input. Unsupported means the control itself was rejected. "
+           "Unresolved means the frontend accepted both inputs. The separate SPIR-V workgroup fixture "
+           "establishes reachable indices for one guarded store. No runtime safety guarantee follows.")
+    yield ""
+    yield "| Target | Generated here | " + " | ".join(checks) + " |"
+    yield "|" + "---|" * (len(checks) + 2)
+    for target, results in controls.items():
+        generated = "yes" if target in products else "—"
+        yield f"| `{target}` | {generated} | " + " | ".join(results[key] for key in checks) + " |"
+
+
+def benchmark_summary(timings):
+    yield ""
+    yield "## Validation latency"
+    yield ""
+    yield f"P95 milliseconds, {timings['tiny.edit.total'][0]} measured rounds per workload, one warmup."
+    yield ""
+    yield "| Workload | Edit to publication | Cache hit to publication | Error EDT work | Cancellation join |"
+    yield "|---|---:|---:|---:|---:|"
+    for workload in WORKLOADS:
+        metrics = ("edit.total", "hit.total", "error.edt", "cancel.join")
+        values = [timings[f"{workload}.{metric}"][2] / 1e6 for metric in metrics]
+        yield f"| {workload} | " + " | ".join(f"{v:.3f}" for v in values) + " |"
+    yield ""
+    for target in ("spirv", "wgsl"):
+        edit = timings[f"compute.{target}.edit.total"][2]
+        hit = timings[f"compute.{target}.hit.total"][2]
+        yield (f"- {target.upper()} compute validation excluding publication: "
+               f"edit {edit / 1e6:.3f} ms; cache hit {hit / 1e6:.3f} ms.")
+    for mode in ("SAVE", "TYPING"):
+        total = timings[f"{mode}.repair.total"][2]
+        hover = timings[f"{mode}.cachedLayoutHover"][2]
+        yield (f"- {mode}: repair including debounce {total / 1e6:.3f} ms; "
+               f"cached layout hover {hover / 1e6:.3f} ms.")
+
 
 def summary(report, hosted=False):
     provider = report.get("provider", "local")
@@ -33,6 +84,12 @@ def summary(report, hosted=False):
     for name in report.get("plan", []):
         if name not in report["results"]:
             lines.append(f"- **{name}**: not run")
+    safety = report["results"].get("safety", {})
+    if safety.get("status") == "passed":
+        lines.extend(safety_summary(safety["safety"]))
+    benchmark = report["results"].get("validation-benchmark", {})
+    if benchmark.get("status") == "passed":
+        lines.extend(benchmark_summary(benchmark["timings"]))
     return "\n".join(lines) + "\n"
 
 

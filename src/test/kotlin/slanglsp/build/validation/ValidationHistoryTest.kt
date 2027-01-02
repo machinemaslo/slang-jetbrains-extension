@@ -19,8 +19,11 @@ import slanglsp.build.ValidationMode
 import slanglsp.build.ValidationOutcome
 import slanglsp.build.engine.DiagnosticLocation
 import slanglsp.build.engine.shaderDiagnostics
+import slanglsp.gpu.validation.PipelineArtifact
 import slanglsp.gpu.validation.StageSelection
+import slanglsp.gpu.validation.spirv.CompiledInterface
 import slanglsp.language.PreprocessorDirectives
+import slanglsp.renderdoc.ShaderModule
 
 internal class ValidationHistoryTest {
     private val main = LightVirtualFile("main.slang")
@@ -30,6 +33,38 @@ internal class ValidationHistoryTest {
     private val passed = ShaderResult(ValidationOutcome.VERIFIED, emptyList())
     private val failed = ShaderResult(ValidationOutcome.SOURCE_ERROR, listOf(ShaderDiagnostic(header, 2, 5, "bad value", true)))
     private val history = ValidationHistory()
+
+    @Test
+    fun historyReleasesArtifactsAndCompilerTranscripts() {
+        repeat(512) { index ->
+            val request = history.begin(target.copy(entry = "main$index"), variant)
+            val result = passed.copy(
+                log = "compiler output $index",
+                shaderInterface = PipelineArtifact.Spirv(CompiledInterface(ShaderModule())),
+            )
+            assertTrue(history.finish(request, result))
+        }
+        val reports = history.results()
+        val chars = reports.sumOf { it.result?.log.orEmpty().length }
+        val artifacts = reports.count { it.result?.shaderInterface != null }
+        assertEquals(0, chars)
+        assertEquals(0, artifacts)
+        assertEquals(512, history.coverage(main, variant).passed)
+    }
+
+    @Test
+    fun diagnosticNotesCountTowardsTheHistoryBudget() {
+        val issue = failed.diagnostics.single()
+        repeat(64) { index ->
+            val request = history.begin(target.copy(entry = "main$index"), variant)
+            val note = issue.copy(message = "a".repeat(131072) + index)
+            assertTrue(history.finish(request, failed.copy(diagnostics = listOf(issue.copy(notes = listOf(note))))))
+        }
+        val retained = history.results()
+        assertTrue(retained.size in 1..48)
+        assertEquals("main63", retained.last().target.entry)
+        assertEquals(retained.size, history.coverage(header, variant).failed)
+    }
 
     @Test
     fun automaticChecksCannotStartWithoutOwnership() {

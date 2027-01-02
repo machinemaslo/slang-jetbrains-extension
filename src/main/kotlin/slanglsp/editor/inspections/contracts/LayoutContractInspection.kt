@@ -11,6 +11,7 @@ import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.project.Project
 import com.intellij.psi.PsiFile
 import slanglsp.SlangBundle.message
+import slanglsp.gpu.validation.currentBuffers
 
 internal class LayoutContractInspection : LocalInspectionTool() {
     override fun getShortName() = "SlangLayoutContract"
@@ -24,7 +25,10 @@ internal class LayoutContractInspection : LocalInspectionTool() {
         val shader = file.virtualFile ?: return holder.resultsArray
         val project = file.project
         val headers = ContractHeaders(project, shader)
-        val issues = layoutMismatches(file.viewProvider.contents, headers::assertions)
+        val buffers by lazy { file.currentBuffers() }
+        val issues = layoutMismatches(file.viewProvider.contents, { name, offset ->
+            buffers?.resource(name, offset)
+        }, headers::assertions)
         if (isOnTheFly) {
             val watches = if (headers.dependencies.isEmpty()) project.getServiceIfCreated(ContractWatches::class.java)
             else project.service<ContractWatches>()

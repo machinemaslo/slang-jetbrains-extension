@@ -6,6 +6,7 @@ import com.intellij.codeInspection.InspectionManager
 import com.intellij.codeInspection.InspectionProfileEntry
 import com.intellij.codeInspection.ex.GlobalInspectionContextBase
 import com.intellij.execution.configurations.GeneralCommandLine
+import com.intellij.openapi.components.service
 import com.intellij.lang.annotation.HighlightSeverity
 import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.application.runReadActionBlocking
@@ -41,7 +42,12 @@ import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import slanglsp.TestDependencies
+import slanglsp.build.ShaderCompiler
+import slanglsp.build.engine.CompilerOperation
+import slanglsp.build.engine.compilerSdk
 import slanglsp.compiler.Compiler
+import slanglsp.compiler.CompilerOracle
+import slanglsp.compiler.command
 import slanglsp.editor.NativeServerSupport
 import slanglsp.editor.inspections.naming.InconsistentNamingInspection
 import slanglsp.editor.inspections.naming.NamingAnnotator
@@ -66,7 +72,7 @@ internal class BatchDiagnosticsTest {
         runInEdtAndWait {
             fixture!!.setUp()
             ModuleRootModificationUtil.addContentRoot(fixture!!.module, fixture!!.tempDirPath)
-            NativeServerSupport.disable(fixture!!.project)
+            NativeServerSupport.enable(fixture!!.project)
             val state = ProjectSettings.getInstance(fixture!!.project).getState()
             state.explicitSlangdLocation = Path.of(TestDependencies.slangd()).parent.toString()
             state.useLocalVcpkgSlangd = false
@@ -86,27 +92,23 @@ internal class BatchDiagnosticsTest {
         val file = source("version.slang", "")
         val source = file.virtualFile.toNioPath()
         val compiler = Compiler.forProject(file.project, source)
-        val output = Compiler.run(compiler.command(source.parent).withParameters("-version"), null, 5000)
+        val output = CompilerOracle.run(compiler.command(source.parent).withParameters("-version"), null, 5000)
         Assertions.assertEquals(0, output.exitCode, output.stderr)
         Assertions.assertTrue(output.stdout.isNotBlank() || output.stderr.isNotBlank())
     }
 
     @Test
-    fun compilerRunnerStreamsStdoutWithoutRetainingIt() {
+    fun sdkPreprocessingSeparatesStdoutAndDiagnostics() {
         val file = source("preprocess.slang", "")
         val source = file.virtualFile.toNioPath()
         val compiler = Compiler.forProject(file.project, source)
-        val seen = StringBuilder()
-        val output = Compiler.run(
-            compiler.command(source.parent).withParameters("-E", "--", "-"),
-            "int emitted;\n#warning keep stderr\n",
-            5000,
-            onStdout = { seen.append(it) },
+        val output = compiler.analyze(
+            source, 5000, CompilerOperation.PREPROCESS,
+            snapshots = mapOf(source to "int emitted;\n#warning keep stderr\n"),
         )
         Assertions.assertEquals(0, output.exitCode)
-        Assertions.assertTrue(Regex("""int\s+emitted\s*;""").containsMatchIn(seen))
+        Assertions.assertTrue(Regex("""int\s+emitted\s*;""").containsMatchIn(output.stdout))
         Assertions.assertTrue("keep stderr" in output.stderr)
-        Assertions.assertEquals("", output.stdout)
     }
 
     @Test
@@ -226,14 +228,14 @@ internal class BatchDiagnosticsTest {
         val errors = analyze(file)
         Assertions.assertTrue(
             errors.any { error ->
-                error.severity === HighlightSeverity.ERROR && error.description.contains("Slang compiler not found")
+                error.severity === HighlightSeverity.ERROR && error.description.contains("compiler library")
             },
             errors.toString())
 
         val input = checkNotNull(runReadActionBlocking { BatchDiagnosticsAnnotator().collectInformation(file) })
         settings.loadState(original)
         val failure = Assertions.assertThrows(IOException::class.java) { BatchDiagnostics.check(input) }
-        Assertions.assertTrue(failure.message.orEmpty().contains("Slang compiler not found"), failure.message)
+        Assertions.assertTrue(failure.message.orEmpty().contains("compiler library"), failure.message)
     }
 
     @Test
@@ -398,8 +400,7 @@ internal class BatchDiagnosticsTest {
         val right = source("more/right.slang", "implementing materials;\n#warning right marker\nint second() { return 2; }\n")
         val project = primary.project
         val (wrapper, invocations) = countingCompiler(primary)
-        // Exercise an executable above the retry cache's hashing limit in a scoped inspection run.
-        Files.writeString(wrapper, "# " + "x".repeat(2 * 1024 * 1024) + "\n", StandardOpenOption.APPEND)
+        Assertions.assertTrue(Files.size(wrapper) > 2 * 1024 * 1024)
 
         val tool = BatchDiagnosticsInspection()
         val manager = InspectionManager.getInstance(project)
@@ -456,9 +457,8 @@ internal class BatchDiagnosticsTest {
         Assertions.assertEquals(4, Files.readAllLines(invocations).size, "Compiler settings must be part of the shared key")
 
         val replacement = wrapper.resolveSibling("replacement")
-        Files.writeString(replacement, Files.readString(wrapper).replace("compile >>", "updated >>"))
+        Files.copy(wrapper, replacement)
         Assertions.assertEquals(Files.size(wrapper), Files.size(replacement))
-        Assertions.assertTrue(replacement.toFile().setExecutable(true))
         Files.setLastModifiedTime(replacement, Files.getLastModifiedTime(wrapper))
         Files.move(replacement, wrapper, StandardCopyOption.REPLACE_EXISTING)
 
@@ -625,9 +625,8 @@ internal class BatchDiagnosticsTest {
 
         val displacedCompiler = wrapper.resolveSibling("displaced")
         Files.move(wrapper, displacedCompiler)
-        Assertions.assertTrue(analyze(file).any { "Slang compiler not found" in it.description })
-        Files.writeString(wrapper, Files.readString(displacedCompiler).replace("compile >>", "updated >>"))
-        Assertions.assertTrue(wrapper.toFile().setExecutable(true))
+        Assertions.assertTrue(analyze(file).any { "compiler library" in it.description })
+        Files.copy(displacedCompiler, wrapper)
         Assertions.assertTrue(analyze(file).any { "OPTION" in it.description })
         Assertions.assertEquals("updated", Files.readAllLines(invocations).last())
     }
@@ -655,6 +654,7 @@ internal class BatchDiagnosticsTest {
     @Test
     fun unavailableServerIsNotReportedAsSuccessfulBatchAnalysis() {
         runInEdtAndWait {
+            NativeServerSupport.disable(fixture!!.project)
             fixture!!.enableInspections(InconsistentNamingInspection(), UnusedSymbolsInspection())
         }
         val file = source("names.slang", "int BadName(int BadParameter){return BadParameter;}\n")
@@ -690,9 +690,9 @@ internal class BatchDiagnosticsTest {
         val command = GeneralCommandLine("/bin/sh").withParameters("-c", "cat > \"$1\"", "capture-stdin", path.toString())
         val source = "a".repeat(8191) + "🧪\n\uD800" + "é".repeat(12_000)
 
-        Assertions.assertEquals(0, Compiler.run(command, source, 5000).exitCode)
+        Assertions.assertEquals(0, CompilerOracle.run(command, source, 5000).exitCode)
         Assertions.assertArrayEquals(source.toByteArray(Charsets.UTF_8), Files.readAllBytes(path))
-        Assertions.assertEquals(0, Compiler.run(command, null, 5000).exitCode)
+        Assertions.assertEquals(0, CompilerOracle.run(command, null, 5000).exitCode)
         Assertions.assertEquals(0L, Files.size(path))
     }
 
@@ -700,7 +700,7 @@ internal class BatchDiagnosticsTest {
     @Throws(Exception::class)
     fun unresponsiveCompilerTimesOutAndIsTerminated() {
         val marker = Path.of(fixture!!.tempDirPath, "timeout.pid")
-        val failure = Assertions.assertThrows(IOException::class.java) { Compiler.run(unresponsiveCompiler(marker), "", 2000) }
+        val failure = Assertions.assertThrows(IOException::class.java) { CompilerOracle.run(unresponsiveCompiler(marker), "", 2000) }
         Assertions.assertTrue(failure.message!!.contains("timed out"), failure.message)
         assertProcessStopped(marker)
     }
@@ -717,7 +717,7 @@ internal class BatchDiagnosticsTest {
                     .runProcess(
                         {
                             try {
-                                Compiler.run(command, "", 10000)
+                                CompilerOracle.run(command, "", 10000)
                             } catch (cancelled: ProcessCanceledException) {
                                 throw cancelled
                             } catch (failure: Exception) {
@@ -773,17 +773,17 @@ internal class BatchDiagnosticsTest {
 
     private fun countingCompiler(file: PsiFile): Pair<Path, Path> {
         val project = file.project
-        val compiler = Compiler.forProject(project, file.virtualFile.toNioPath()).executable
+        val compiler = compilerSdk(Compiler.forProject(project, file.virtualFile.toNioPath()).executable).path
         val installation = Files.createDirectory(Path.of(fixture!!.tempDirPath, "counting-sdk"))
         val invocations = installation.resolve("invocations.txt")
-        fun quoted(path: Path) = "'" + path.toString().replace("'", "'\"'\"'") + "'"
-        val wrapper = Files.writeString(
-            installation.resolve("slangc"),
-            "#!/bin/sh\nprintf '%s\\n' compile >> ${quoted(invocations)}\nexec ${quoted(compiler)} \"$@\"\n",
-        )
+        val wrapper = Files.copy(compiler, installation.resolve(compiler.fileName))
         val server = Files.writeString(installation.resolve("slangd"), "Discovery fixture; never executed.")
-        Assertions.assertTrue(wrapper.toFile().setExecutable(true))
         Assertions.assertTrue(server.toFile().setExecutable(true))
+        val original = compilerSdk(server)
+        project.service<ShaderCompiler>().worker.onRequest = { _, _ ->
+            val label = if (compilerSdk(server) == original) "compile" else "updated"
+            Files.writeString(invocations, "$label\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND)
+        }
         runInEdtAndWait {
             val settings = ProjectSettings.getInstance(project)
             settings.loadState(settings.state.copy(explicitSlangdLocation = installation.toString()))

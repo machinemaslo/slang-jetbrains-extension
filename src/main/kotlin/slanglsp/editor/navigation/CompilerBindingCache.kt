@@ -3,16 +3,14 @@ package slanglsp.editor.navigation
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.fileEditor.FileDocumentManager
-import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
 import java.io.IOException
-import java.nio.file.DirectoryIteratorException
-import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
-import slanglsp.analysis.DiskRevision
 import slanglsp.analysis.WeightedCache
+import slanglsp.build.engine.CompilerSdk
+import slanglsp.build.engine.compilerSdk
 import slanglsp.compiler.Compiler
 import slanglsp.editor.navigation.CompilerBindingProbe.Site
 import slanglsp.editor.navigation.CompilerBindingProbe.Snapshot
@@ -23,54 +21,18 @@ import slanglsp.settings.project.SourceAnalysisSettings
 internal class CompilerBindingCache(private val project: Project) {
     data class Key(val file: VirtualFile, val name: String)
 
-    class Toolchain private constructor(
-        private val executable: Path,
-        private val files: Map<Path, DiskRevision?>,
-    ) {
-        val pathCount: Int get() = files.size
-
+    class Toolchain private constructor(private val sdk: CompilerSdk) {
         fun isCurrent(project: Project, settings: SourceAnalysisSettings): Boolean =
-            read { executable == Compiler.executable(project, settings) && isCurrent() } == true
+            read { compilerSdk(Compiler.executable(project, settings)) == sdk } == true
 
-        fun isCurrent(): Boolean = read {
-            files.all { (path, revision) ->
-                ProgressManager.checkCanceled()
-                DiskRevision.read(path, followLinks = true) == revision
-            }
-        } == true
+        fun isCurrent(): Boolean = read { compilerSdk(sdk.server) == sdk } == true
 
         companion object {
-            fun observe(executable: Path): Toolchain? = read {
-                val revision = DiskRevision.read(executable, followLinks = true)?.takeIf(DiskRevision::regularFile)
-                    ?: return null
-                val files = linkedMapOf<Path, DiskRevision?>(executable to revision)
-
-                // Stock SDKs ship a small driver which loads its compiler library at startup.
-                val binaryDirectories = setOf(executable.parent, executable.toRealPath().parent)
-                val libraries = binaryDirectories + binaryDirectories.map { it.resolveSibling("lib") }
-                for (directory in libraries) {
-                    val version = DiskRevision.read(directory, followLinks = true, likelyMissing = true)
-                    files[directory] = version
-                    if (version?.directory != true) continue
-
-                    Files.newDirectoryStream(directory, "*slang*").use { paths ->
-                        for (path in paths) {
-                            ProgressManager.checkCanceled()
-                            val name = path.fileName.toString()
-                            if (!name.startsWith("libslang") && !name.endsWith(".dll", ignoreCase = true)) continue
-                            if (files.size >= MAX_TOOLCHAIN_PATHS) return null
-                            files[path] = DiskRevision.read(path, followLinks = true) ?: return null
-                        }
-                    }
-                }
-                Toolchain(executable, files)
-            }
+            fun observe(executable: Path): Toolchain? = read { Toolchain(compilerSdk(executable)) }
 
             private inline fun <T> read(action: () -> T?): T? = try {
                 action()
             } catch (_: IOException) {
-                null
-            } catch (_: DirectoryIteratorException) {
                 null
             } catch (_: InvalidPathException) {
                 null
@@ -115,10 +77,8 @@ internal class CompilerBindingCache(private val project: Project) {
         }
         if (confirmed.isEmpty()) return
 
-        val watchedPaths = inputs.toolchain.pathCount + inputs.dependencies.pathCount
+        val watchedPaths = 2 + inputs.dependencies.pathCount
         val weight = 256L + 2L * key.name.length + 128L * confirmed.size + 512L * watchedPaths
         entries.put(key, Entry(snapshot, inputs, confirmed), weight)
     }
 }
-
-private const val MAX_TOOLCHAIN_PATHS = 64

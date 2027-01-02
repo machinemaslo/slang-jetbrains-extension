@@ -67,9 +67,20 @@ internal class CompiledInterfaceTest {
     }
 
     @Test
+    fun repeatedLocalNamesMustAgree() {
+        fun named(second: Int) = decode(extra = intArrayOf(0x30005, 7, 120, 0x30005, 7, second))
+        assertEquals("Float", named(120)?.outputs?.get(2L)?.type)
+        assertNull(named(121))
+    }
+
+    @Test
     fun rejectsMissingVariablesAndContradictoryDeclarations() {
         assertNull(decode(variable = 7))
         assertNull(decode(extra = intArrayOf(0x40047, 4, 30, 3)))
+        assertNull(decode(extra = intArrayOf(0x30047, 4, 30)))
+        assertNull(decode(extra = intArrayOf(0x4003b, 3, 2, 3)))
+        assertNull(decode(extra = intArrayOf(0x30016, 32, 32)))
+        assertNull(decode(extra = intArrayOf(0x3003b, 3, 7)))
         assertNull(decode(extra = intArrayOf(0x30016, 2, 16)))
         assertNull(decode(extra = intArrayOf(0x6000f, 0, 7, 0x77617264, 0, 4)))
         assertNull(decode(extra = intArrayOf(0)))

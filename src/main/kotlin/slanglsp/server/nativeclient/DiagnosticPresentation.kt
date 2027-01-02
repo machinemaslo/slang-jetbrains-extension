@@ -7,6 +7,7 @@ import com.intellij.platform.lsp.api.customization.LspDiagnosticsSupport
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiFile
 import org.eclipse.lsp4j.Diagnostic
+import slanglsp.build.validation.SourceDiagnostics
 import slanglsp.language.adjacentCodeToken
 import slanglsp.language.matchingCodeDelimiter
 
@@ -17,8 +18,13 @@ internal object DiagnosticPresentation : LspDiagnosticsSupport() {
         textRange: TextRange,
         quickFixes: List<IntentionAction>,
     ) {
+        val file = holder.currentAnnotationSession.file
+        val source = file.virtualFile
+        if (source != null && file.project.getServiceIfCreated(SourceDiagnostics::class.java)?.issues(source) != null &&
+            file.project.getServiceIfCreated(DiagnosticNotifications::class.java)?.obsolete(source, diagnostic) == true
+        ) return
         val declaration = if (diagnostic.code?.right == EXPERIMENTAL_EXTENSION_DIAGNOSTIC) {
-            extensionKeyword(holder.currentAnnotationSession.file, textRange.startOffset)
+            extensionKeyword(file, textRange.startOffset)
         } else {
             null
         }

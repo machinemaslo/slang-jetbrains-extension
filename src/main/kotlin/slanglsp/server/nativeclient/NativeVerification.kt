@@ -197,11 +197,15 @@ internal class NativeVerification internal constructor(
                 active.session
             },
             symbols = { documentSymbols(cache, revision, workspace.vfs, document, it, ::selfContained) },
-            definition = { offset -> definitions()?.get(revision, offset, workspace.vfs) },
+            definition = { offset ->
+                cache.localDefinitions.get(revision, offset, workspace.vfs)
+                    ?: definitions()?.get(revision, offset, workspace.vfs)
+            },
             remember = { offset, targets ->
-                definitions()?.let { replies ->
-                    val local = definitionsStayInDocument(revision.uri, targets) && selfContained()
-                    replies.remember(revision, offset, targets, if (local) null else workspace.vfs)
+                if (definitionsStayInDocument(revision.uri, targets) && selfContained()) {
+                    cache.localDefinitions.remember(revision, offset, targets, null)
+                } else {
+                    definitions()?.remember(revision, offset, targets, workspace.vfs)
                 }
             },
         )
@@ -336,7 +340,12 @@ internal class NativeVerification internal constructor(
                     active?.definitionReplies?.clear()
                 }
             }
-            if (sameOverlays) cache.symbolReplies.discardDiskDependent() else cache.symbolReplies.clear()
+            if (sameOverlays) {
+                cache.symbolReplies.discardDiskDependent()
+            } else {
+                cache.symbolReplies.clear()
+                cache.localDefinitions.clear()
+            }
         }
         return current.also { cache.projectDocuments = it }
     }
@@ -594,6 +603,8 @@ internal class NativeVerification internal constructor(
     private class RequestCache {
         var projectDocuments: ProjectDocuments? = null
         val symbolReplies = SymbolReplyCache()
+        // Proven document-local definitions remain valid across idle session shutdown.
+        val localDefinitions = DefinitionReplyCache(MAX_DEFINITION_REPLY_BYTES / 4)
     }
 
     /** Successful batch verification replies for this connection, before any caller-specific repair. */

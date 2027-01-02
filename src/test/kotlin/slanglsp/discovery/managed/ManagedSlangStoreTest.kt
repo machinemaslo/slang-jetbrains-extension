@@ -155,7 +155,8 @@ internal class ManagedSlangStoreTest {
 
     private fun archive(): ByteArray {
         val buffer = ByteArrayOutputStream()
-        val files = listOf("bin/slangd$suffix", "bin/slangc$suffix")
+        val library = System.mapLibraryName("slang-compiler")
+        val files = listOf("bin/slangd$suffix", if (SystemInfo.isWindows) "bin/$library" else "lib/$library")
         if (SystemInfo.isWindows) {
             ZipOutputStream(buffer).use { zip ->
                 for (file in files) {

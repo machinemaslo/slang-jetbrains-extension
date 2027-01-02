@@ -32,7 +32,7 @@ internal class ManagedSlangStore(
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
     private val metadata = directory.resolve("release-check.properties")
-    private val compilerName = if (executableName.endsWith(".exe")) "slangc.exe" else "slangc"
+    private val libraryName = System.mapLibraryName("slang-compiler")
     data class Installation(val version: SlangVersion, val executable: Path)
     data class Update(val installed: SlangVersion, val available: SlangVersion)
 
@@ -123,7 +123,7 @@ internal class ManagedSlangStore(
                 }
                 .extract(unpacked)
             val executable = distributionExecutable(unpacked)
-                ?: throw IOException("Slang archive has no usable slangd and slangc")
+                ?: throw IOException("Slang archive lacks slangd or the compiler library")
             ProgressManager.checkCanceled()
             move(unpacked, target)
             return target.resolve(unpacked.relativize(executable))
@@ -160,8 +160,9 @@ internal class ManagedSlangStore(
     private fun distributionExecutable(distribution: Path): Path? {
         val bin = distribution.resolve("bin")
         val executable = bin.resolve(executableName)
+        if (!ExecutableLocator.isExecutable(executable)) return null
         return executable.takeIf {
-            ExecutableLocator.isExecutable(it) && ExecutableLocator.isExecutable(bin.resolve(compilerName))
+            Files.isRegularFile(bin.resolve(libraryName)) || Files.isRegularFile(distribution.resolve("lib").resolve(libraryName))
         }
     }
 

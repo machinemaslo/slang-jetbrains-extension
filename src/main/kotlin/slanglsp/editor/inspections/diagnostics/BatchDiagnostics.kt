@@ -1,7 +1,7 @@
 package slanglsp.editor.inspections.diagnostics
 
 import com.intellij.analysis.AnalysisScope
-import com.intellij.execution.configurations.GeneralCommandLine
+import com.intellij.execution.process.ProcessOutput
 import com.intellij.lang.annotation.HighlightSeverity
 import com.intellij.openapi.application.runReadActionBlocking
 import com.intellij.openapi.components.service
@@ -23,8 +23,11 @@ import slanglsp.analysis.AnalysisTiming
 import slanglsp.analysis.ModuleSourceSnapshots
 import slanglsp.analysis.ModuleSourceSnapshots.Source
 import slanglsp.analysis.ProjectSourceRevision
+import slanglsp.analysis.ProjectTrust
 import slanglsp.analysis.forEachUnsavedProjectSource
 import slanglsp.analysis.projectSourceRevision
+import slanglsp.build.engine.CompilerOperation
+import slanglsp.build.engine.compilerSdk
 import slanglsp.compiler.Compiler
 import slanglsp.compiler.CompilerSourceOverlay
 import slanglsp.discovery.ExecutableLocator
@@ -35,7 +38,7 @@ import slanglsp.settings.project.ProjectSettings
 
 /**
  * Explicit, bounded batch validation. Slangd's unversioned, change-only push diagnostics cannot establish completion
- * for a clean/unchanged file. Use its sibling compiler.
+ * for a clean/unchanged file. Request a fresh frontend check from the SDK.
  */
 internal object BatchDiagnostics {
     private const val TIMEOUT_MILLIS = 10000
@@ -51,6 +54,7 @@ internal object BatchDiagnostics {
         reuseRecent: Boolean = false,
     ): List<BatchDiagnosticsAnnotator.Problem> {
         val project = input.file.project
+        if (!ProjectTrust.isTrusted(project)) throw IOException(SlangBundle.message("build.trust.required"))
         val settings = input.settings.sourceAnalysisSettings()
         val header = ModuleDirectives.header(input.text)
         val implementing = header?.primary == false
@@ -75,11 +79,9 @@ internal object BatchDiagnostics {
             }
         }
 
-        val command = compiler.command(input.path.parent)
-            .withParameters("-enable-machine-readable-diagnostics", "-no-codegen", "--", "-")
         fun compile(timeout: Int): List<BatchDiagnosticsAnnotator.Problem> =
             AnalysisTiming.start("compiler execution", input.path.toString()).use {
-                collectProblems(command, input.text, timeout)
+                collectProblems(compiler.analyze(input.path, timeout, snapshots = mapOf(input.path to input.text)))
         }
 
         if (retries == null || executable == null) return compile(timeoutMillis)
@@ -215,15 +217,16 @@ internal object BatchDiagnostics {
 
         companion object {
             fun read(path: Path): ExecutableRevision {
+                val library = compilerSdk(path).path
                 val revision = try {
-                    DiagnosticInputs.FileRevision.read(path)
+                    DiagnosticInputs.FileRevision.read(library)
                 } catch (failure: IOException) {
                     throw IOException(SlangBundle.message("compiler.executable.not.found", path), failure)
                 }
-                if (revision == null || !Files.isExecutable(path)) {
-                    throw IOException(SlangBundle.message("compiler.executable.not.found", path))
+                if (revision == null || !Files.isReadable(library)) {
+                    throw IOException(SlangBundle.message("compiler.executable.not.found", library))
                 }
-                val digest = if (revision.version.canReuseBytes) null else revision.contentDigest(path, MAX_COMPILER_BYTES_TO_HASH)
+                val digest = if (revision.version.canReuseBytes) null else revision.contentDigest(library, MAX_COMPILER_BYTES_TO_HASH)
                 return ExecutableRevision(path, revision, digest)
             }
         }
@@ -311,7 +314,7 @@ internal object BatchDiagnostics {
 
         fun compilerPath(input: BatchDiagnosticsAnnotator.Input): Path {
             ProgressManager.checkCanceled()
-            return Compiler.siblingCompiler(selectServer(input))
+            return selectServer(input).toRealPath()
         }
 
         @Synchronized
@@ -488,16 +491,12 @@ internal object BatchDiagnostics {
             // A compiled module is front-end output. Its depfile proves the implementation
             // was active and that the compiler saw the staged editor snapshot.
             val dependencies = scratch.resolve("module.d")
-            val command = compiler.command(root.parent, overlay.includes(includes)).withParameters(
-                "-enable-machine-readable-diagnostics",
-                "-notes-disable", "88",
-                "-depfile", dependencies.toString(),
-                "-o", scratch.resolve("checked.slang-module").toString(),
-                "--", overlay.staged(root).toString(),
-            )
             runReadActionBlocking { module.checkCurrent(project) }
             val problems = AnalysisTiming.start("compiler execution", root.toString()).use {
-                collectProblems(command, null, timeoutMillis)
+                val output = compiler.analyze(
+                    overlay.staged(root), timeoutMillis, CompilerOperation.MODULE, overlay.includes(includes), depfile = dependencies,
+                )
+                collectProblems(output)
             }
             runReadActionBlocking { module.checkCurrent(project) }
             val hasErrors = problems.any { it.severity === HighlightSeverity.ERROR }
@@ -514,14 +513,8 @@ internal object BatchDiagnostics {
         }
     }
 
-    private fun collectProblems(
-        command: GeneralCommandLine,
-        source: String?,
-        timeoutMillis: Int,
-    ): List<BatchDiagnosticsAnnotator.Problem> {
-        val output = Compiler.run(command, source, timeoutMillis)
-        return parse(output.stderr, output.stdout, output.exitCode)
-    }
+    private fun collectProblems(output: ProcessOutput): List<BatchDiagnosticsAnnotator.Problem> =
+        parse(output.stderr, output.stdout, output.exitCode)
 
     @Throws(IOException::class)
     fun parse(stderr: String, stdout: String = "", exitCode: Int = 0): List<BatchDiagnosticsAnnotator.Problem> {

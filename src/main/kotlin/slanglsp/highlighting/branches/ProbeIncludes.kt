@@ -8,6 +8,7 @@ import com.intellij.openapi.util.TextRange
 import com.intellij.openapi.util.io.FileUtil
 import java.nio.file.Path
 import slanglsp.analysis.DiskRevision
+import slanglsp.build.engine.CompilerOperation
 import slanglsp.compiler.Compiler
 import slanglsp.compiler.CompilerSourceOverlay
 import slanglsp.language.Directive
@@ -87,16 +88,15 @@ internal class ProbeIncludes(private val headers: ProbeHeaders) {
     }
 
     fun run(compiler: Compiler, path: Path, rootText: CharSequence, probe: BranchProbe): List<TextRange> {
-        fun preprocess(directory: Path, includes: List<Path>): List<TextRange> {
-            val command = compiler.command(directory, includes)
-                .withParameters("-E", "-warnings-disable", "15205", "--", "-")
+        fun preprocess(input: Path, includes: List<Path>): List<TextRange> {
             val trailer = probe.output()
-            val output = Compiler.run(command, probe.source, 5000, onStdout = trailer::accept)
+            val output = compiler.analyze(input, 5000, CompilerOperation.PREPROCESS, includes, mapOf(input to probe.source))
             // Some preprocessing errors still have exit code zero in Slang 2026.22.
             if (output.exitCode != 0 || output.stderr.isNotBlank()) return emptyList()
+            trailer.accept(output.stdout)
             return trailer.inactiveRanges().orEmpty()
         }
-        if (!dirty) return preprocess(path.parent, compiler.searchPaths)
+        if (!dirty) return preprocess(path, compiler.searchPaths)
         val temp = FileUtil.createTempDirectory("slang-branches-", null)
         try {
             val overlay = CompilerSourceOverlay(temp.toPath())
@@ -108,7 +108,7 @@ internal class ProbeIncludes(private val headers: ProbeHeaders) {
                 if (candidate == path) rootText else sources.getValue(candidate).stagingText(candidate)
             }
             val searchPaths = compiler.searchPaths.map { path.parent.resolve(it).normalize() }
-            return preprocess(overlay.staged(path).parent, overlay.includes(searchPaths))
+            return preprocess(overlay.staged(path), overlay.includes(searchPaths))
         } finally {
             FileUtil.delete(temp)
         }

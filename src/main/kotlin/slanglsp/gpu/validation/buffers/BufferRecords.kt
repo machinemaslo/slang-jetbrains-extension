@@ -6,55 +6,93 @@ import slanglsp.renderdoc.Binding
 import slanglsp.renderdoc.BufferField
 import slanglsp.renderdoc.Region
 
+internal fun scalarBytes(scalar: String): Int = when (scalar) {
+    "Half", "SShort", "UShort" -> 2
+    "Float", "SInt", "UInt" -> 4
+    "Double", "SLong", "ULong" -> 8
+    else -> 0
+}
+
+internal fun compiledScalar(type: String): String? = when (type) {
+    "half" -> "Half"
+    "int16_t" -> "SShort"
+    "uint16_t" -> "UShort"
+    "float" -> "Float"
+    "int", "int32_t" -> "SInt"
+    "uint", "unsigned int", "uint32_t" -> "UInt"
+    "double" -> "Double"
+    "int64_t" -> "SLong"
+    "uint64_t" -> "ULong"
+    else -> null
+}
+
 /** Index the occupied words only. Padding, including tail padding, never supplies a field. */
 internal class BufferRecord private constructor(
     val stride: Long,
+    val resourceType: String,
     private val fields: Map<String, BufferField>,
     private val words: Map<Long, BufferField>,
+    private val unit: Int,
 ) {
     companion object {
-        fun create(binding: Binding): BufferRecord? {
+        fun create(binding: Binding, compiled: Boolean = false): BufferRecord? {
             if (binding.resourceKind != "Buffer" || binding.stride !in 1..65536L ||
                 binding.resourceType != "StructuredBuffer" && binding.resourceType != "RWStructuredBuffer" ||
                 binding.fields.size !in 1..128
             ) return null
             val fields = linkedMapOf<String, BufferField>()
             val words = linkedMapOf<Long, BufferField>()
+            val unit = if (compiled && binding.fields.any { scalarBytes(it.scalar) != 4 }) 2 else 4
             for (field in binding.fields) {
+                val width = scalarBytes(field.scalar)
+                if (width == 0 || !compiled && width != 4 || compiled && binding.stride % width != 0L) return null
                 if (field.name.isBlank() || fields.put(field.name, field) != null ||
-                    field.offset < 0 || field.offset % 4 != 0 ||
+                    field.offset < 0 || field.offset % width != 0 ||
                     binding.offsets[field.name]?.let { it != field.offset.toLong() } == true ||
                     field.rows != 1 || field.columns !in 1..4 || field.elements !in 1..64 ||
-                    field.elements > 1 && (field.arrayStride < field.columns * 4 || field.arrayStride % 4 != 0) ||
-                    field.scalar != "Float" && field.scalar != "SInt" && field.scalar != "UInt"
+                    field.elements > 1 && (field.arrayStride < field.columns * width || field.arrayStride % width != 0)
                 ) return null
                 for (index in 0 until field.elements) {
                     val start = field.offset + index * field.arrayStride.toLong()
-                    if (start + 4 * field.columns > binding.stride) return null
-                    for (lane in 0 until field.columns) {
-                        if (words.put(start + lane * 4, field) != null) return null
+                    if (start + width * field.columns > binding.stride) return null
+                    for (byte in 0 until field.columns * width step unit) {
+                        if (words.put(start + byte, field) != null) return null
                     }
                 }
             }
-            return BufferRecord(binding.stride, fields, words)
+            return BufferRecord(binding.stride, binding.resourceType, fields, words, unit)
         }
     }
 
     fun offsets() = fields.mapValues { it.value.offset.toLong() }
 
+    val occupiedExtent: Long = words.keys.max() + unit
+    val occupiedBytes: Long = words.size.toLong() * unit
+    val memberCount: Int get() = fields.size
+
+    fun member(name: String, type: String, elements: Int = 1): BufferField? = fields[name]?.takeIf {
+        it.elements == elements && shaderType(it.scalar, it.columns) == type
+    }
+
+    val estimatedBytes: Long = 256L + words.size * 96L + fields.values.sumOf { 256L + it.name.length * 2L }
+
     /** Compare only matching logical records. A different field set may indicate target-specific source. */
     fun layoutChange(other: BufferRecord): LayoutChange? {
-        if (fields.keys != other.fields.keys) return null
-        var path: String? = null
+        if (resourceType != other.resourceType || fields.keys != other.fields.keys) return null
+        val changes = mutableListOf<String>()
         for ((name, field) in fields) {
             val peer = other.fields.getValue(name)
             if (field.scalar != peer.scalar || field.columns != peer.columns || field.elements != peer.elements) return null
-            if (path != null) continue
-            if (field.offset != peer.offset) path = name
-            else if (field.elements > 1 && field.arrayStride != peer.arrayStride) path = "$name[1]"
+            if (field.offset != peer.offset) changes.add(name)
+            if (field.elements > 1 && field.arrayStride != peer.arrayStride) {
+                val index = (1 until field.elements).firstOrNull {
+                    field.offset + it * field.arrayStride != peer.offset + it * peer.arrayStride
+                }
+                if (index != null) changes.add("$name[$index]")
+            }
         }
-        if (stride == other.stride && path == null) return null
-        return LayoutChange(other.stride.takeIf { it != stride }, path)
+        if (stride == other.stride && changes.isEmpty()) return null
+        return LayoutChange(other.stride.takeIf { it != stride }, changes)
     }
 
     fun fieldOffset(path: String): Int? {
@@ -77,6 +115,8 @@ internal class BufferRecord private constructor(
 
     /** The whole element is contracted for explicit links. Captures prove only synchronized ranges. */
     fun difference(reader: BufferRecord, range: Region? = null, origin: Long = 0): BufferDifference? {
+        // Capture ranges and their provenance currently establish 32-bit words only.
+        if (unit != 4 || reader.unit != 4) return null
         if (range != null) {
             if (range.offset < origin || range.size !in 4..16 || range.size % 4 != 0L) return null
             val offset = range.offset - origin
@@ -111,7 +151,9 @@ internal class BufferRecord private constructor(
         copy(name = "$name[$index]", offset = offset + index * arrayStride, elements = 1, arrayStride = 0)
 }
 
-internal class LayoutChange(val stride: Long?, val field: String?)
+internal class LayoutChange(val stride: Long?, val fields: List<String>) {
+    val field: String? get() = fields.firstOrNull()
+}
 
 internal sealed interface BufferDifference {
     class Stride(val writer: Long, val reader: Long) : BufferDifference

@@ -7,6 +7,9 @@ inputs:
 runs:
   using: composite
   steps:
+    - uses: ./.github/actions/setup-native
+      with:
+        profile: plugin
     - uses: actions/setup-python@v6
       with:
         python-version: '3.12'

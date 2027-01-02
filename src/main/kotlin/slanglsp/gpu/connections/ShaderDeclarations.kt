@@ -18,7 +18,20 @@ internal class ResourceDeclaration(
         ShaderFact(name, entry, stage, "global", resolved, offset, digest)
 }
 
-internal class ShaderDeclarations(private val tokens: List<CodeToken>) {
+internal class ShaderDeclarations(tokens: List<CodeToken>) {
+    val resources = ResourceParser(tokens).collectResources()
+    private val byName = resources.groupBy { it.name }
+    private val byAddress = resources.filter { it.address != null }.groupBy { it.address }
+
+    fun unique(name: String): ResourceDeclaration? {
+        val declaration = byName[name]?.singleOrNull() ?: return null
+        if (declaration.address != null && byAddress[declaration.address]?.size != 1) return null
+        return declaration
+    }
+}
+
+// The cached declaration index must not keep the entire token stream alive.
+private class ResourceParser(private val tokens: List<CodeToken>) {
     private fun word(i: Int) = tokens.getOrNull(i)?.text.orEmpty()
 
     private fun attribute(end: Int): Address? {
@@ -53,7 +66,7 @@ internal class ShaderDeclarations(private val tokens: List<CodeToken>) {
         return Address.Register(kind, space, index, 0)
     }
 
-    private fun collectResources(): List<ResourceDeclaration> {
+    fun collectResources(): List<ResourceDeclaration> {
         val result = mutableListOf<ResourceDeclaration>()
         var depth = 0
         for (i in tokens.indices) {
@@ -64,8 +77,12 @@ internal class ShaderDeclarations(private val tokens: List<CodeToken>) {
                 continue
             }
             if (depth != 0) continue
-            val generic = word(i + 1) == "<" && word(i + 3) == ">"
-            val id = if (generic) i + 4 else i + 1
+            val id = when {
+                word(i + 1) != "<" -> i + 1
+                word(i + 3) == ">" -> i + 4
+                word(i + 3) == "," && word(i + 4).isAsciiIdentifier() && word(i + 5) == ">" -> i + 6
+                else -> continue
+            }
             if (word(id + 1) != ";" && word(id + 1) != ":") continue
             if (!type.isAsciiIdentifier() || !word(id).isAsciiIdentifier()) continue
             val end = if (word(i - 1) == "public") i - 2 else i - 1
@@ -77,18 +94,8 @@ internal class ShaderDeclarations(private val tokens: List<CodeToken>) {
                 else -> continue
             }
             if (address == null && "Buffer" !in type && "Texture" !in type && "Sampler" !in type) continue
-            result.add(ResourceDeclaration(word(id), tokens[id].start, type, if (generic) word(i + 2) else null, address))
+            result.add(ResourceDeclaration(word(id), tokens[id].start, type, if (id != i + 1) word(i + 2) else null, address))
         }
         return result
-    }
-
-    val resources = collectResources()
-    private val byName = resources.groupBy { it.name }
-    private val byAddress = resources.filter { it.address != null }.groupBy { it.address }
-
-    fun unique(name: String): ResourceDeclaration? {
-        val declaration = byName[name]?.singleOrNull() ?: return null
-        if (declaration.address != null && byAddress[declaration.address]?.size != 1) return null
-        return declaration
     }
 }

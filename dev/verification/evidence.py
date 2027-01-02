@@ -11,6 +11,21 @@ from .model import ROOT
 from . import coverage
 
 
+def benchmark_samples(text):
+    samples = {}
+    for match in re.finditer(r"(?m)^\s*Validation ([\w.]+) n=(\d+) p50=(\d+) p95=(\d+) p99=(\d+) "
+                             r"max=(\d+) raw=([\d,]+)\s*$", text):
+        name, count, p50, p95, p99, maximum, raw = match.groups()
+        values = sorted(map(int, raw.split(",")))
+        if name in samples or len(values) != int(count) or len(values) > 1000:
+            raise ValueError(f"duplicate or incomplete benchmark: {name}")
+        percentiles = [values[(p * len(values) - 1) // 100] for p in (50, 95, 99, 100)]
+        if percentiles != list(map(int, (p50, p95, p99, maximum))):
+            raise ValueError(f"invalid benchmark percentiles: {name}")
+        samples[name] = [len(values), *percentiles]
+    return samples
+
+
 def test_counts(log):
     """Count every completed unittest invocation in a combined log."""
     with log.open("rb") as stream:
@@ -30,20 +45,25 @@ def inspect(suite, output, root=ROOT, *, name=None):
     for directory in suite.preserve:
         shutil.copytree(root / directory, output / directory)
     count = 0
+    row = {}
     for pattern in suite.junit:
         reports = list((root / "build/test-results").glob(pattern))
         if len(reports) != 1:
             raise ValueError(f"expected one report: {pattern}")
         try:
-            cases = ET.parse(reports[0]).findall("testcase")
+            report = ET.parse(reports[0])
+            cases = report.findall("testcase")
         except ET.ParseError as error:
             raise ValueError(f"malformed test report: {pattern}") from error
         if not cases or any(case.find(tag) is not None for case in cases for tag in ("failure", "error", "skipped")):
             raise ValueError(f"required tests did not all pass: {pattern}")
         count += len(cases)
-    row = {}
+        if name == "validation-benchmark":
+            row["timings"] = benchmark_samples("\n".join(node.text or "" for node in report.iter("system-out")))
     if name == "frontend":
         row["frontend"] = parse_json((output / "report.json").read_bytes())
+    if name == "safety":
+        row["safety"] = parse_json((output / "report.json").read_bytes())
     if name in coverage.CAPTURE_SUITES:
         captures = output if name == "software" else output.parent / "software"
         row["captures"] = [digest(captures / filename) for filename in ("frame.rdc", "extended.rdc")]
@@ -66,7 +86,7 @@ def inspect(suite, output, root=ROOT, *, name=None):
             raise ValueError("malformed stability report") from error
     expected = coverage.required_cases(name, sys.platform)
     if expected:
-        directory = {"backend.replay": "fastTest", "benchmark": "benchmarkGpu",
+        directory = {"backend.replay": "fastTest", "benchmark": "benchmarkGpu", "validation-benchmark": "validationBenchmark",
                      "software-ide": "renderDocTest"}.get(name, "test")
         results = root / "build/test-results" / directory
         passed = set()

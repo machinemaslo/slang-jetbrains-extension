@@ -95,19 +95,37 @@ internal data class HoverDefinition(
             add(HtmlChunk.tag("span").child(HtmlChunk.text(SlangBundle.message("documentation.shader.storage")).bold())
                 .addText(" ").addText(it.label))
         }
-        (layout?.context ?: field?.context)?.let {
-            add(HtmlChunk.tag("span").child(HtmlChunk.text(SlangBundle.message("documentation.shader.memory.layout")).bold())
-                .addText(" ").addText(it))
+        if (layout != null || field != null) {
+            val label = if (layout?.stride != null || field?.emitted == true) SlangBundle.message("documentation.shader.memory.layout")
+            else SlangBundle.message("documentation.shader.calculated")
+            val heading = HtmlChunk.tag("span").child(HtmlChunk.text(label).bold())
+            val context = layout?.context ?: field?.context
+            add(if (context == null) heading else heading.addText(" ").addText(context))
         }
         constantValue?.let { metric(SlangBundle.message("documentation.constant.value"), it) }
-        (layout?.size?.toString() ?: constantSize)?.let { metric(SlangBundle.message("documentation.constant.size"), it) }
-        layout?.let { metric(SlangBundle.message("documentation.alignment"), it.alignment.toString()) }
+        (layout?.size?.toString() ?: constantSize)?.let {
+            val label = if (layout?.stride != null) SlangBundle.message("documentation.shader.extent")
+            else SlangBundle.message("documentation.constant.size")
+            metric(label, it)
+        }
+        layout?.alignment?.let { metric(SlangBundle.message("documentation.alignment"), it.toString()) }
+        if (layout?.stride != null && storage == null && details.isEmpty()) {
+            metric(SlangBundle.message("documentation.shader.stride"), layout.stride.toString())
+        }
         if (layout != null && layout.padding > 0) {
             metric(SlangBundle.message("documentation.wasted.padding"), layout.padding.toString())
         }
         field?.let {
             metric(SlangBundle.message("documentation.constant.size"), it.member.size.toString(), it.padding)
-            metric(SlangBundle.message("documentation.alignment"), it.member.alignment.toString())
+            it.member.step?.let { step ->
+                val label = when (it.member.rowMajor) {
+                    true -> SlangBundle.message("documentation.shader.row.stride")
+                    false -> SlangBundle.message("documentation.shader.column.stride")
+                    null -> SlangBundle.message("documentation.shader.stride")
+                }
+                metric(label, step.toString())
+            }
+            it.member.alignment?.let { alignment -> metric(SlangBundle.message("documentation.alignment"), alignment.toString()) }
             metric(SlangBundle.message("documentation.shader.member.offset") + ":", it.member.offset.toString())
         }
         if (details.isNotEmpty()) add(details.propertyText(scheme))

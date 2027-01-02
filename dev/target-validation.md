@@ -15,9 +15,9 @@ compilers. Active-stage peers are published with the diagnostic revision.
 Resource documentation checks the translation unit's current reports, then
 uses indexed descriptor lookups. Distinct strides are informational.
 
-Slang 2026.22 supports frontend checks for 33 outputs, including
-[17 generation targets](../README.md), including a structural check of the
-version 100 VM envelope. The Linux `frontend` suite checks
+Slang 2026.22 supports frontend checks for 33 outputs. The plugin enables
+[19 generation targets](../README.md), including C++ and CUDA headers and
+a structural check of the version 100 VM envelope. The Linux `frontend` suite checks
 positive and negative fixtures and bounds median CLI time for each target.
 See the [SDK benchmark](targets/sdk/benchmark.md) for isolated session reuse.
 For a missing tool or an ambiguous layout, preserve editing, navigation and
@@ -86,11 +86,14 @@ The existing `reflection` package handles host metadata and MSBuild.
 `ShaderCompiler.currentEvidence` is the publication boundary for selected pipeline
 links. It returns the existing cache entry's `CompilationEvidence` only for a
 successful, complete build with verified inputs and search paths, a matching
-source, stage, entry, effective recipe, settings and project roots, and the same
-decoded artifact instance. Restored dependency records cannot supply artifacts.
-Edits, replacement and eviction invalidate that evidence and request publication
-again. The 512-entry compiler cache therefore bounds the number of builds eligible
-for comparison even when the validation history contains more reports.
+source, stage, entry, effective recipe, settings, project roots and evidence ID.
+Display labels do not affect the invocation. Equivalent SPIR-V and DXIL builds
+can retain the ID when their binary digests, inputs, search state and tools agree.
+Restored dependency records cannot supply artifacts. Invalidation and eviction
+trigger diagnostic refresh. Compiler entries own the decoded interfaces under
+an estimated 48 MiB budget and a 512-entry limit. History keeps diagnostics
+and IDs under a separate estimated 12 MiB budget, excluding IDE-owned objects.
+Eviction leaves the recorded validation outcome intact.
 
 `CompilationEvidence.compatibleWith` checks both effective recipes, compiler,
 validator and library disk revisions, settings, and fingerprints of shared inputs. Checking

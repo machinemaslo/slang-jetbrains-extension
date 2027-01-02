@@ -1,21 +1,27 @@
 package slanglsp.editor.documentation
 
 import com.intellij.testFramework.LightVirtualFile
+import java.nio.file.Path
+import java.nio.file.attribute.FileTime
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import slanglsp.SlangBundle.message
+import slanglsp.analysis.DiskRevision
+import slanglsp.build.CompilationEvidence
+import slanglsp.build.CompilerEntry
 import slanglsp.build.MatrixLayout
 import slanglsp.build.ShaderResult
-import slanglsp.build.ValidationOutcome
 import slanglsp.build.ShaderTarget
 import slanglsp.build.ShaderVariant
+import slanglsp.build.ValidationOutcome
 import slanglsp.build.validation.ValidationReport
 import slanglsp.build.validation.ValidationState
 import slanglsp.gpu.connections.ResourceDeclaration
 import slanglsp.gpu.model.Address
+import slanglsp.build.engine.CompilerSdk
 import slanglsp.gpu.validation.PipelineArtifact
 import slanglsp.gpu.validation.bufferLayout
 import slanglsp.gpu.validation.buffers.BufferRecord
@@ -62,11 +68,30 @@ internal class CompiledBufferHoverTest {
         setOf(file), explicit = true,
     )
 
-    private fun changes(vararg peers: ValidationReport, invalidated: ValidationReport? = null) = layout.changes(
-        active, listOf(active, *peers),
-        settings = { settings.sourceAnalysisSettings(it.variant) },
-        currentLayout = { if (it === invalidated) null else it.result?.shaderInterface?.bufferLayout(declaration) },
-    )
+    private fun evidence(report: ValidationReport, digest: String = "same", conditional: Boolean = false): CompilationEvidence {
+        val time = FileTime.fromMillis(1)
+        val revision = DiskRevision(DiskRevision.Kind.FILE, null, 10, time, time, null)
+        val result = checkNotNull(report.result)
+        return CompilationEvidence(
+            CompilerEntry(report.target.file.path, report.target.entry, report.target.stage, report.variant),
+            settings.sourceAnalysisSettings(report.variant), CompilerSdk(Path.of("slangd"), Path.of("sdk"), revision),
+            result.inputs.associateWith { digest }, checkNotNull(result.shaderInterface), conditionalInputs = conditional,
+        )
+    }
+
+    private fun changes(vararg peers: ValidationReport, invalidated: ValidationReport? = null) =
+        layout.changes(active, listOf(active, *peers), declaration, evidence(active)) {
+            if (it === invalidated) null else evidence(it)
+        }
+
+    @Test
+    fun skipsDifferentContentConditionalDeclarationsAndValidatorProducts() {
+        for (peer in listOf(evidence(dxil, "changed"), evidence(dxil, conditional = true))) {
+            assertTrue(layout.changes(active, listOf(dxil), declaration, evidence(active)) { peer }.isEmpty())
+        }
+        assertNull(PipelineArtifact.Spirv(spirv.module, validatorProduct = true).bufferLayout(declaration))
+        assertNull(spirv.bufferLayout(ResourceDeclaration("tiles", 0, "RWStructuredBuffer", "Tile", null)))
+    }
 
     @Test
     fun showsCompiledStrideAndFirstOffsetDifferenceEvenWhenStridesMatch() {
@@ -108,6 +133,13 @@ internal class CompiledBufferHoverTest {
         val bindings = listOf(binding, binding.copy(slot = 2), binding.copy(slot = 2, name = "alias"))
         val ambiguous = PipelineArtifact.Spirv(CompiledInterface(ShaderModule(bindings = bindings)))
         assertNull(ambiguous.bufferLayout(declaration))
+    }
+
+    @Test
+    fun comparesMoreThanOneChangedField() {
+        val a = record(binding.copy(fields = listOf(BufferField("x", 0, "Float"), BufferField("y", 16, "Float"))))
+        val b = record(binding.copy(fields = listOf(BufferField("x", 4, "Float"), BufferField("y", 8, "Float"))))
+        assertEquals(listOf("x", "y"), a.layoutChange(b)?.fields)
     }
 
     @Test

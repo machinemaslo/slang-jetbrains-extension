@@ -3,6 +3,7 @@ package slanglsp.mcp
 import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.openapi.application.WriteAction
 import com.intellij.openapi.application.runReadActionBlocking
+import com.intellij.openapi.components.service
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.module.Module
 import com.intellij.openapi.module.ModuleManager
@@ -14,11 +15,9 @@ import java.nio.file.Files
 import java.nio.file.Path
 import org.junit.jupiter.api.Assertions
 import org.junit.jupiter.api.Test
-import org.junit.jupiter.api.condition.EnabledOnOs
-import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import slanglsp.TestDependencies
-import slanglsp.compiler.Compiler
+import slanglsp.build.ShaderCompiler
 import slanglsp.editor.NativeServerSupport
 import slanglsp.mcp.AgentAnalysis.checkFiles
 import slanglsp.mcp.AgentAnalysis.symbol
@@ -35,6 +34,7 @@ internal class AgentAnalysisTest {
         runInEdtAndWait { fixture.setUp() }
         try {
             val project = fixture.project
+            NativeServerSupport.enable(project)
             val source = Path.of(checkNotNull(project.basePath)).resolve("shader.slang")
             val saved = "int shade() { return 1; }\n"
             Files.writeString(source, saved)
@@ -72,6 +72,7 @@ internal class AgentAnalysisTest {
         runInEdtAndWait { fixture.setUp() }
         try {
             val project = fixture.project
+            NativeServerSupport.enable(project)
             val root = Path.of(checkNotNull(project.basePath))
             val settings = ProjectSettings.getInstance(project)
             settings.loadState(settings.state.copy(
@@ -107,7 +108,6 @@ internal class AgentAnalysisTest {
     }
 
     @Test
-    @EnabledOnOs(OS.LINUX, OS.MAC)
     fun compilerToolChecksSharedModuleOncePerCall(@TempDir temporary: Path) {
         val factory = IdeaTestFixtureFactory.getFixtureFactory()
         val fixture = factory.createFixtureBuilder("SlangAgentModules", temporary.toRealPath(), false).getFixture()
@@ -134,20 +134,10 @@ internal class AgentAnalysisTest {
                 checkNotNull(LocalFileSystem.getInstance().refreshAndFindFileByNioFile(root.resolve(name)))
             }
 
-            val sdk = Files.createDirectory(root.resolve("counting-sdk"))
-            val invocations = sdk.resolve("invocations.txt")
-            val server = Files.writeString(sdk.resolve("slangd"), "Discovery fixture; never executed.")
-            val compiler = Compiler.siblingCompiler(Path.of(TestDependencies.slangd()))
-            fun shellPath(path: Path) = "'" + path.toString().replace("'", "'\"'\"'") + "'"
-            val wrapper = Files.writeString(
-                sdk.resolve("slangc"),
-                "#!/bin/sh\nprintf '%s\\n' compile >> ${shellPath(invocations)}\nexec ${shellPath(compiler)} \"$@\"\n",
-            )
-            Assertions.assertTrue(server.toFile().setExecutable(true))
-            Assertions.assertTrue(wrapper.toFile().setExecutable(true))
+            val worker = project.service<ShaderCompiler>().worker
             val settings = ProjectSettings.getInstance(project)
             settings.loadState(settings.state.copy(
-                explicitSlangdLocation = sdk.toString(),
+                explicitSlangdLocation = Path.of(TestDependencies.slangd()).parent.toString(),
                 useLocalVcpkgSlangd = false,
                 enableSearchingSubDirectoriesOfWorkspace = false,
             ))
@@ -155,11 +145,11 @@ internal class AgentAnalysisTest {
             val members = listOf("left.slang", "right.slang")
             val result = checkFiles(project, members)
             Assertions.assertTrue("left marker" in result && "right marker" in result, result)
-            Assertions.assertEquals(1, Files.readAllLines(invocations).size)
+            Assertions.assertEquals(1, worker.requests)
 
             val next = checkFiles(project, members)
             Assertions.assertEquals(result, next)
-            Assertions.assertEquals(2, Files.readAllLines(invocations).size)
+            Assertions.assertEquals(2, worker.requests)
         } finally {
             runInEdtAndWait { fixture.tearDown() }
         }

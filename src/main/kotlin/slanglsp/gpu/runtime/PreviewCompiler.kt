@@ -9,6 +9,7 @@ import java.util.Base64
 import java.util.concurrent.TimeUnit
 import slanglsp.analysis.DiskRevision
 import slanglsp.analysis.terminateTreeAndWait
+import slanglsp.build.engine.compilerSdk
 import slanglsp.renderdoc.RenderDocWorker
 import slanglsp.renderdoc.ReplayHost
 import slanglsp.renderdoc.WorkerProcess
@@ -17,10 +18,14 @@ internal data class PreviewToolchain(val executable: Path, val compiler: DiskRev
 
 internal fun previewToolchain(compiler: Path): PreviewToolchain {
     val executable = compiler.toRealPath()
-    val library = executable.resolveSibling(System.mapLibraryName("slang-compiler"))
+    val library = try {
+        compilerSdk(executable).library
+    } catch (_: IOException) {
+        null
+    }
     return PreviewToolchain(
         executable, DiskRevision.read(executable, followLinks = true) ?: throw IOException(),
-        DiskRevision.read(library, followLinks = true),
+        library,
     )
 }
 
@@ -30,19 +35,16 @@ internal class PreviewCompiler(private val host: ReplayHost) : AutoCloseable {
     private var process: Process? = null
     private var installation: PreviewToolchain? = null
     private var sequence = 0
-    private var unavailable = false
     val pid get() = process?.pid()
 
     @Synchronized
-    fun compile(compiler: Path, arguments: List<String>): ByteArray? {
+    fun compile(compiler: Path, arguments: List<String>): ByteArray {
         val toolchain = previewToolchain(compiler)
         if (installation != toolchain) {
             close()
             installation = toolchain
-            unavailable = false
         }
-        if (unavailable || toolchain.library?.regularFile != true) return null
-        val library = toolchain.executable.resolveSibling(System.mapLibraryName("slang-compiler"))
+        val library = compilerSdk(toolchain.executable).path
         if (process?.isAlive != true || sequence == 256) close()
         return try {
             val root = work ?: Files.createTempDirectory("slang-compiler-").also { work = it }
@@ -72,10 +74,9 @@ internal class PreviewCompiler(private val host: ReplayHost) : AutoCloseable {
         } catch (error: InterruptedException) {
             close()
             throw error
-        } catch (_: IOException) {
+        } catch (error: IOException) {
             close()
-            unavailable = true
-            null
+            throw error
         }
     }
 
@@ -91,11 +92,8 @@ internal class PreviewCompiler(private val host: ReplayHost) : AutoCloseable {
     private class CompilationError(message: String) : IOException(message)
 }
 
-internal fun compilePreview(compiler: Path, build: ShaderBuild, text: String) =
-    compilePreview(compiler, build, mapOf(build.source to text))
-
 internal fun compilePreview(
-    compiler: Path, build: ShaderBuild, texts: Map<String, String>, worker: PreviewCompiler? = null,
+    compiler: Path, build: ShaderBuild, texts: Map<String, String>, worker: PreviewCompiler,
 ): String {
     if (!build.previewable || texts.keys != build.inputs.keys || texts.values.sumOf { it.length.toLong() } > 32_000_000) {
         throw IOException()
@@ -120,8 +118,6 @@ internal fun compilePreview(
             Files.writeString(copy, text, java.nio.file.StandardOpenOption.CREATE_NEW)
         }
         val source = overlay.resolve(root.relativize(Path.of(build.source)))
-        val output = directory.resolve("preview.spv")
-        val log = directory.resolve("compiler.log")
         val arguments = buildList {
             add(source.toString())
             addAll(build.options)
@@ -130,22 +126,7 @@ internal fun compilePreview(
                 add(overlay.resolve(root.relativize(folder)).toString())
             }
         }
-        worker?.compile(compiler, arguments)?.let { return Base64.getEncoder().encodeToString(it) }
-        val process = ProcessBuilder(buildList {
-            add(compiler.toString())
-            addAll(arguments)
-            add("-o")
-            add(output.toString())
-        })
-            .directory(directory.toFile()).redirectErrorStream(true).redirectOutput(log.toFile()).start()
-        try {
-            if (!process.waitFor(15, TimeUnit.SECONDS)) throw IOException()
-            if (process.exitValue() != 0) throw IOException(Files.newInputStream(log).use { it.readNBytes(2048).decodeToString() })
-        } finally {
-            if (process.isAlive) process.destroyForcibly()
-        }
-        if (Files.size(output) !in 20..4_194_304) throw IOException()
-        return Base64.getEncoder().encodeToString(Files.readAllBytes(output))
+        return Base64.getEncoder().encodeToString(worker.compile(compiler, arguments))
     } finally {
         directory.toFile().deleteRecursively()
     }
